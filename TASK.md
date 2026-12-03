@@ -441,7 +441,7 @@ EXPORT_STATUS
 - 提示投影专项回归 `test_quality_gate.py`、`test_writer.py`、`test_auto_director.py` 共 293 passed。
 - 第1至3章质量通过。第4章仍为零字草稿，已有分支检查点，等待费用上限明确后再考虑真实生成。
 - 本次续接在 `AI_PROVIDER=disabled`、隔离 SQLite 下复跑候选分支失败恢复与旧运行预算保护测试，8 passed。验证覆盖保留已提交场景前缀、退役失败候选、旧运行空预算采用 100,000 token 默认值，以及达到预算时恢复请求必须显式提高预算。没有触发真实 Provider 请求。
-- 隔离工作区只读复核显示旧运行的 30 次修订额度已耗尽（30 个修订草稿、4 个额度耗尽检查点、1 个未提交检查点）。之前恢复请求可将上限提高到 50，新建运行的上限是 10。现在恢复接口与运行时都将最大修订数限制为 10，旧运行已记录的 30 次修订不会回退，也不会再启动新的 Repair 草稿调用。针对 `STAGNATION_GUARD` 只提交部分场景便使自动导演运行失败的问题，现已改为保存场景检查点并暂停，继续时沿原分支恢复，不进入 Writer。`test_auto_director.py` 与 `test_author_recovery_stages.py` 共 80 passed、616 warnings，Provider 禁用、隔离 SQLite。追加费用上限仍未明确，因此真实模型调用继续暂停。
+- 隔离工作区只读复核显示旧运行的 30 次修订额度已耗尽（30 个修订草稿、4 个额度耗尽检查点、1 个未提交检查点）。此前恢复请求可将上限提高到 50，新建运行入口上限为 10；随后创建/恢复接口和执行器曾统一限制为 10。2026-11-29 又根据历史 32 次修订调用、3,876,131 tokens 将自动导演每章修订硬上限进一步降到 2，创建、恢复请求都拒绝高于 2 的值，旧设置也会在执行时压到 2。已记录的 30 份历史修订不回退。针对 `STAGNATION_GUARD` 只提交部分场景便使自动导演运行失败的问题，现已改为保存场景检查点并暂停，继续时沿原分支恢复，不进入 Writer。此次修订上限变更后 `test_auto_director.py` 与 `test_author_recovery_stages.py` 共 82 passed、616 warnings，Provider 禁用、隔离 SQLite。追加费用上限仍未明确，因此真实模型调用继续暂停。
 - 32 次质量修订 Provider 调用中，28 个修订步骤各调用一次，另 2 步各调用两次。只读校验元数据显示其中一份草稿失败并记录 `MODEL_OUTPUT_INVALID`，另一份通过校验；历史账本没有逐请求的格式解析/grounding 状态，无法确定通过的草稿为何调用两次。未读取输出正文。该限制已补入费用审计。
 - Quality Repair 执行追踪现记录每个模型请求的序号、用途、request ID 与安全结果类别/错误码，不写入 prompt 或响应正文；无需迁移数据库。最终代码版本的 `test_quality_gate.py` 为 126 passed、542 warnings，Python 编译和差异检查通过。Ruff 当前未安装，未运行 lint。
 - 通用追踪与恢复候选的 `test_recovery_candidate.py`、`test_world_version.py` 复测 60 passed、7 warnings，Provider 禁用。
@@ -459,13 +459,162 @@ EXPORT_STATUS
 - 2026-11-29 00:43 +08:00：完成「下一步」第1条；未收到新的追加支出上限，真实模型调用继续暂停。本轮未发起 Provider 请求，未产生新的模型调用费用。
 
 - 2026-11-29 00:54 +08:00：再次完成「下一步」第1条；未收到新的追加支出上限，真实模型调用继续暂停。本轮未发起 Provider 请求，未产生新的模型调用费用。
+- 2026-11-29：请求前 token 预算预检改动完成完整 API 离线回归，结果为 1,569 passed、41 skipped，退出码 0，耗时 574.14 秒。完整输出保存在 `logs/test-runs/phase07-api-suite-2026-11-29.log`。数据库为隔离 SQLite，Provider 与 embedding provider 禁用，没有真实模型请求。
+- 本轮只改后端预算检查与文档，没有修改前端布局。六档视口和 token 预算暂停界面的最近浏览器验收沿用 `logs/usability-qa/continuous-writing-browser-0.2.0.json` 与 `logs/usability-qa/phase07-responsive/report.md`，没有在本轮重新启动浏览器环境。
+- 真实模型创作仍待作者明确追加费用上限及账单核对。第4章尚未生成，整本小说目标仍未完成。
+- 本轮将自动导演每章质量修订硬上限进一步降为2，来源是历史修订调用集中、用量偏高。定向测试 82 passed、616 warnings。若两轮后仍未通过质量审查，分支模式会暂停为 `QUALITY_REVIEW_REQUIRED`，需要作者处理后才能采用；上限不保证每章质量通过，也未实测人民币节省。
+- 作者已明确授权后续模型调用追加费用最多 ¥20。供应商公开价格接口于 2026-11-28 更新当前模型峰时费率为输入 ¥2/百万 tokens、输出 ¥8/百万 tokens。隔离账本追加费用闸门已启用，固定 420 条旧调用作为新增额度基线。新请求按峰时费率与 50% 提示词估算缓冲预留，最初单请求输出上限为 8,192 tokens，后来 Writer 连续撞上限后已同步提高到 32,768。未知用量会锁住后续调用，额度达到 ¥20 时自动暂停。供应商账户限额未更改。
+- 费用闸门覆盖 Tidal Echo Recorder 的普通与流式请求，也覆盖模型配置页的手动连接测试。未知账单待核对时所有调用入口锁定。价格估算使用输入 token 50% 余量、峰时单价和完整输出上限，供应商账户设置未触碰。
+- 隔离运行元数据复核：第1–3章 `QUALITY_APPROVED`，第4章 `OPEN` 分支保留，运行停在 `CHAPTER_SCENE_NOT_COMMITTED`，累计 13,542,214 tokens。恢复接口已允许累计运行 token 预算高于旧运行已用量，当前恢复预设 20,000,000 tokens，Provider 费用闸门仍独立生效。
+- 最新最终全量 API 离线回归用 `--cache-clear` 跑完，1,581 passed、41 skipped、4,746 warnings，退出码0，531.77秒。日志为 `logs/test-runs/phase07-final-engine-regression-2026-11-29.log`。费用暂停与 token 恢复输入六档视口浏览器检查通过，使用合成 API、Provider 禁用，证据为 `logs/usability-qa/phase07-cost-budget-responsive-2026-11-29.json`。
+- Web 测试22 passed、TypeScript检查通过。标准 Next.js 构建在页面数据采集时因主机内存不足发生 OOM，因此随后用临时单 worker 设置重跑，生产构建退出码0，日志为 `logs/test-runs/web-production-build-bounded-workers-2026-11-29.log`。临时 `next.config.mjs` 设置已还原。
+- 费用闸门专项44 passed，世界裁定、状态差异、场景提交与恢复组合专项249 passed。后续连接测试的费用预留、流式调用预算和场景恢复更改已纳入最新全量 API 套件。
+- 2026-11-29 13:15 +08 的活动隔离账本快照估算新增费用约 ¥0.3355，预留 ¥0，余量约 ¥19.6645。该快照已被后续调用更新。
+- 恢复前隔离运行保存的 `max_retries` 为 30。为控制本次检查点恢复次数，运行设置后来降为1。每章质量修订上限仍由代码限制为2。
+
+## 最新状态（2026-11-29）
+
+以下记录覆盖本文件上方关于真实模型尚未调用、8,192 输出上限、约 ¥0.3355 估算，以及 `max_retries:17` 的旧快照。
+
+- 费用上限为新增 ¥20。作者报告供应商账户总额从约 ¥23 增至 ¥24.5，即账户级增量 ¥1.50。账本用这一汇总增量解除未知状态与 ¥0.430474 预留，同时保留已确认用量峰值估算 ¥3.477696 作为保守额度占用，账面余量为 ¥16.522304。账户增量没有逐调用分配，也未证明未知请求本身恰好花费 ¥1.50。420 条旧调用仍单独归入授权前基线，供应商账户限额未更改。
+- 未知用量来自 2026-11-29 15:42:42 +08 开始的一次 `deepseek-v4.1-flash-1017` 请求。内部调用标识为 `model-call-9c11df5cad884b91b86cd05a9d61d4f2--attempt-01`，失败码为 `MODEL_UPSTREAM_ERROR`，Provider 报告了一次调用但没有 request ID 或 usage。该调用在作者报告的账户总额变化期间内，已按账户级汇总对账。单次实际费用仍未知，没有将账户增量摊给该请求或把预留值记作实际费用。
+- 已将 Critic 引用校验改为对唯一原文重算偏移，并只在模型提供的同长度区间与引用至少95%逐字符一致时，将引用规范为该区间的准确正文。未通过的必需事件报告可保存为 `REPAIR_REQUIRED`，但仍不能采用章节。自动导演的质量修订计数和历史修订草稿复用都已限定在当前章节，避免把前章草稿带入本章。
+- 第4章 Writer 修订稿为2,550词，真实 Critic PASS 经完整质量审计和3项必需事件证据校验后，自动采用到分支并正式设为 `QUALITY_APPROVED`。该 Critic PASS 是对三份已记录真实响应的本地重放，不新增 Provider 请求；后续评分84的 PASS 由真实 Critic 调用产生。第4章正文指纹、Writer 采用状态、质量状态和分支关闭状态均已在隔离数据库核实。
+- Critic 提示现对历史场景、角色决策和回忆上下文做紧凑投影；大段中文使用紧凑 UTF-8 JSON，修订稿输入估算由约56,000 tokens降至约23,000 tokens。`deepseek-v4.1-flash-1017` 的 Critic 请求按官方可选思考参数关闭 thinking，并把输出限制为12,288 tokens，费用预留按该上限执行。Writer 和其他模型角色不受此设置影响。三次高上限 Critic 输出为空、消耗32,768 completion tokens 的请求已保留真实账本记录，不删除。
+- 第5章首次候选失败原因为 `IMPOSSIBLE_LOCATION`。角色正处在旧港务档案馆，导演提案要求前往潮镜调度中心；提案已经明确声明并授权参与者 TRANSITION，但角色校验仍按普通场景阻止异地决策。现已允许符合目的地及参与者校验的 TRANSITION 决策通过，普通异地场景仍阻止。候选重建后，转场场景成功提交。
+- 第5章下一候选在一个 `INSPECT` 世界解析上返回 `WORLD_INFORMATION_MISSING`。只读复核显示该请求没有关联 Canon fact，4项未决信息与12条现有 Canon 没有词项交集。分支服务要求作者确认这类未知世界上下文，不能据此臆造事实。第5章分支保留1个已提交场景，运行状态为 `FAILED / CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED`，第5章尚未生成正文。作者已收到选择补充事实、改场景绕开未决检查，或暂停第5章的请求，等待回复。
+- 当前隔离账本为 `ACTIVE`，新增授权后峰值费率估算 ¥5.603142，预留 ¥0，剩余额度 ¥14.396858，已有63次授权后调用，没有未对账未知用量和在途调用。¥24.5账户总额是作者报告的聚合账单，新增¥1.50未分摊到单次请求；前一个未知请求仍有单次成本不确定，但已按汇总账户对账覆盖。此后63次授权后调用的峰值估算已计入，供应商当前账户总额仍未刷新。
+- Critic 诊断确认连续高输出由可选 thinking 占满 completion token 窗口引起。对 `deepseek-v4.1-flash-1017` 的 Critic 调用现使用官方 `thinking.type=disabled` 与12,288输出上限，并按此上限预留；非 Critic 调用仍使用原思考设置。Writer 保持32,768输出上限。
+- 自动导演 Resume 路径会把显式扩大的 `max_retries` 转交给 Retry 检查点；恢复路由和边界回归通过。
+- 最新全量 API 离线回归为1,604 passed、41 skipped。Critic 参数、费用预留和角色转场目标测试254 passed；转场、世界裁定和质量门专项267 passed；恢复重试预算定向测试4 passed。Web 测试22 passed，TypeScript 和单 worker 生产构建通过。全量 API 日志在 `logs/test-runs/phase07-final-current-engine-regression-2026-11-29.log`，第5章候选恢复记录在 `logs/test-runs/phase07-chapter5-transition-retry-2026-11-29.json`。
+- 已检查供应商公开站点，发现 `/account/usage` 与 `/account/invoices` 用户中心路由；无认证 HTTP 只能返回应用壳，公开 OpenAPI 路径返回404，没有账单数值。Computer Use 无法验证当前浏览器 URL 是否允许。作者报告的 ¥24.5 是账户级总额，尚无单次请求明细。
+- 2026-11-29 20:42 +08：作者再次报告供应商账户总额为 ¥24.5。隔离账本已记录从 ¥23 到 ¥24.5 的账户级增量 ¥1.50，没有分摊给单次请求。追加 ¥20 闸门仍为 `ACTIVE`，恢复前估算已用 ¥5.603142。
+- 按作者“继续任务”的指示，针对第5章仅进行1次受控恢复。运行指引要求未获 Canon 支撑的信息继续保持未知，并将场景限制为已确认事实和角色可观察证据。质量修订上限设为2，本次恢复上限设为1次。
+- 单次恢复新增15条已记录 Provider 调用，峰时费率估算新增 ¥0.696860。追加额度估算累计 ¥6.300002，预留 ¥0，剩余 ¥13.699998。没有未知或在途费用，供应商实际账单未按这15次调用核对。
+- 第5章分支现在暂存6个场景，最新世界运行在8个场景预算内已提交5个后，仍因4项无 Canon 依据的信息停止为 `CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED`。第5章正文仍为0词，未采用正文。自动恢复次数已到4次上限，未再发起请求。继续需要作者补充事实、决定改写调查场景以绕开未决信息，或暂停本章。
+- 重新读取隔离数据库中的最新 `UNRESOLVED` 世界裁定后，发现该条的 `missing_information` 实际有5项而非前面记录的4项，且关联 Canon facts 为0。已纠正此前数量并在聊天中告知作者，任务日志不保存具体小说内容。
+- 本轮补做隔离 UI 验收，使用端口 8003/3003 的空白 QA 数据库和仅用于验收的合成项目，不访问作者数据库，也没有通过 UI 验收发起模型请求。首页、新书向导、项目总览和章节工作台在 320、390、768、1024、1440、1920 CSS px 的文档宽度均未超过视口；向导提交按钮经页面滚动后在六档视口均位于可视区域。320 px 项目导航打开后，Escape 可关闭并把焦点还给菜单按钮。
+- 合成项目使用三章人工规划检查章节工作台，任务未锁定，尚无正文稿。章节工作台正常内容、长中文编辑器、加载及错误状态仍未验收。新书向导只检查了布局和按钮可达性，没有提交建书。
+- 为补齐章节正常正文态，在独立 SQLite 和第二组 8004/3004 服务中建立了三章合成项目及5,926字合成中文稿，Provider 禁用。章节阅读页与编辑器在320、390、768、1024、1440、1920 px均无页面横向溢出；编辑框 `scrollWidth` 与 `clientWidth` 相同。320 px时四个可见章节操作都在视口内，高37 px；编辑后取消成功，未改动测试正文。合成项目不含私有小说内容。
+
+## 最新接续状态（2026-12-02）
+
+- 本节原始章节存储状态来自2026-12-02预算暂停检查点，后续有效状态以2026-12-03 `GET /quality` 新鲜度复核为准。数据库存储字段中第1–4、6–7章为采用稿和 `PASS`；有效状态为第1–4章 `STALE`、第6–7章 `PASS`。第5章 v18 有2,900 WriterWordCounter单位，最新正式评估 `CRITIC_OUTPUT_INVALID`；第8章为0字草稿，Auto Director 暂停在 `COST_BUDGET_EXCEEDED`。第9–12章尚无完成稿。
+- 批准计划 v8 仍活动，v9 未批准。第4–6章日程冲突仍未解决，65个场景和67条活动时间线事件的 `world_time` 为空，人物知识表、卷连续性快照和伏笔台账均为空。第4章2,550低于配置下限2,700，因此有效质量状态为 `STALE`。完整小说、全文连续性审查和导出均未完成。
+- 隔离 Auto Director 暂停于第8章，无 worker claim。最新章节运行累计576次调用、17,617,230 tokens；章8分支为空。API 和 Web 隔离服务已停止。
+- 作者确认供应商¥29总额尚未更新，并明确要求不要重复询问，费用过高时会主动告知。当前授权账本为283次调用、5,520,692个确认 tokens、4次未知用量、无在途调用；峰值费率估算¥19.191928，未知用量预留¥0.564982，距现有¥20本地限额尚余¥0.243090。状态为 `USAGE_UNKNOWN`。最近两次成功调用已包含在这些数字中，合计36,897 tokens、估算¥0.103146；其后一次 `WORLD_RESOLVER` 请求在发往 Provider 前被费用闸门拒绝。未询问账单，未修改供应商限额或自动充值设置。
+- 在 `test_auto_director.py` 的候选失败恢复测试中补入 `COST_BUDGET_EXCEEDED`，同时覆盖候选重启判定。Provider 禁用、内存 SQLite 定向测试13项通过，日志为 `logs/test-runs/phase07-cost-pause-candidate-restart-2026-12-02.log`。
+- 第5章 v18 的只读确定性质量预览指纹匹配，2,900单位处于2,700–3,600配置范围。检测到1项 MAJOR 段落开头重复、2项 MINOR 句首重复，且唯一连续性阻塞为 `PLAN_REQUIRED_EVENT_REVIEW_REQUIRED`。一个必需事件有0个已验证事件，5个计划场景节拍均已覆盖；时间线错误和地点冲突计数为0。没有 Critic 评分或正式批准。脱敏结果见 `logs/test-runs/phase07-chapter5-v18-deterministic-preview-2026-12-02.log`。
+- 第5章 v18 的 Critic 失败元数据为 `CRITIC_SOURCE_REF_INVALID`，三次尝试后仍失败，没有分数。代码审查未发现可见引用集合与白名单不一致，现有测试覆盖无效引用拒绝与修正。后续该错误仅在 assessment/trace 保存安全整数诊断，不写引用ID、prompt、response 或正文。质量门全套 Provider-disabled 测试152项通过，日志见 `logs/test-runs/phase07-quality-gate-safe-critic-failure-diagnostics-2026-12-02.log`。
+- 续接详情见 `docs/diagnostics/2026-11/phase-07-budget-pause-checkpoint-2026-12-02.md`。
+
+## 浏览器验收补充（2026-12-03）
+
+- 隔离 Playwright 验收发现新书向导表单在异步提交失败后没有渲染 `workflowError`。`apps/web/app/page.tsx` 现将错误显示为 `role="alert"`，保留已创建的合成项目并允许从表单重试。
+- Home/Library、新书表单错误态和提交加载态在320、390、768、1024、1440、1920 CSS px通过尺寸检查。错误提示、可重试提交按钮在六档尺寸均可见，输入控件无横向溢出。首次延迟失败与后续重试均使用合成 HTTP 503 路由，不触发 Provider。
+- Tour 和模型设置对话框在六档尺寸均完整位于视口内；Escape 关闭后焦点返回打开按钮。未输入 API Key，也未提交连接测试。QA 数据库保留3个合成项目，0个 Auto Director 运行。
+- `pnpm test` 22项通过，生产构建及类型检查通过。证据为 `logs/usability-qa/phase07-wizard-error-state-2026-12-03.md`、`.json`、`logs/test-runs/phase07-wizard-error-state-web-tests-2026-12-03.log` 和 `logs/test-runs/phase07-wizard-error-state-production-build-2026-12-03.log`。隔离 API/Web 服务已停止。
+- 章节工作台用11,340字符合成章节在320、390、768、1024、1440、1920 CSS px重验。修复了移动断点下 `.app-shell` 固定高度/隐藏溢出导致页面无法滚动的缺陷，并让键盘焦点进入取消/保存区时滚动到视口中部。六档均无页面级横向溢出，长正文保存按钮均可见，焦点环可见。
+- 章节加载状态、工作台503和重试、编辑取消确认、延迟保存状态、保存503后的内容保留与重试均经 Playwright 合成路由验收。小屏与平板导航可打开、由菜单按钮或遮罩关闭。模拟保存首次503、重试成功，没有请求真实 Provider；保存请求被浏览器路由截获，未改隔离库章节数据。
+- 最新 Web 测试22项、TypeScript检查和生产构建通过。证据为 `logs/usability-qa/phase07-chapter-editor-responsive-2026-12-03.md`、`.json` 和 `.cjs`。隔离服务在验收后停止。
+
+## 连续性数据回填审计（2026-12-03）
+
+- 批准计划 v8 有10个唯一伏笔创建引用和9个回收引用，9个回收项均能匹配创建项。已采用章节1–4、6–7对应8项创建声明、4项回收声明。计划声明不证明实际正文已出现伏笔，且创建事件未纳入必需事件 Critic 审核，因此没有从计划填充 `ForeshadowingLedger`。
+- 隔离库有65个场景、67条时间线事件的 `world_time` 为空，项目 `current_world_time` 为空；角色知识和知识搜索索引均为0行，角色记忆477行。计划锚点无法推出逐场景具体时间，记忆也不能自动提升为角色已知事实。本轮未回填小说状态数据。
+- 第6章已采用正文的无正文文本回显扫描发现20个与未决信息词项重叠的段落候选，其中9段还含通用肯定词，无法据此判断这些句子是无依据断言。结论仍为语义未决，不能把“18项结构化裁定保持 unresolved”扩写成“正文已完成未知边界审计”。
+- 进一步两次独立逐项审查仍无法把92条 `missing_information` 与正文段落对应，也无法归类为事实、转述、推测、明确不确定或未涉及。章节状态仍保持原值；无依据断言未证实，但也未被排除。结构化质量 PASS 不替代这一正文级语义审查。无正文的审计记录见 `docs/diagnostics/2026-11/phase-07-chapter6-unresolved-boundary-audit-2026-12-03.md`。
+- 本次重做审计核验了当前v4稿与章节指纹一致、32个非空段落及18项 `UNRESOLVED`，但在不把正文回显到工具输出/日志的限制下，语义分类覆盖率仍为0/18：明确保留未知0，明确断言0，转述0，推测0，无法判定18。该结果不证明正文尊重或违反未知边界；没有写入正文或更新质量状态。
+
+## 第5章必需事件证据审计（2026-12-03）
+
+- 当前活动计划仍是批准的 v8。第5章只有一个必需事件 `ch05-hotfix-admission`，五项场景节拍。v9 的额外 `ch05-trace-preserved` 事件未获批准，不能据此补入热修复版本号或签署时间。
+- 只读检查确认第5章当前 v18 为2,900 WriterWordCounter单位，章节 `DRAFT / STALE`，v18 是 `AUTHOR_EDIT / ADOPTED`，父版本 v16 保留。隔离库中许峤的场景对话结构有签署、热修复、承认、分歧等线索，一条回合包含四类线索；这支持事件可能已写入场景记录。当前性能回合没有关联该必需事件引用，这些线索不构成正式事件审查，质量数据仍是0项已验证事件。
+- 隐去正文的段落结构筛查将两个段落标为语义不明，无法代替逐句复核。v18 最新评估 `CRITIC_OUTPUT_INVALID`，没有分数、有效发现或活动评估。因此保留 v18 与版本链，不作没有依据的改写，也不提升质量状态。脱敏审计见 `docs/diagnostics/2026-11/phase-07-chapter5-v18-event-evidence-audit-2026-12-03.md`。
+- 重读隔离库确认第6章场景改写已经完成并采用。当前章节为 `QUALITY_APPROVED / PASS`、2,799单位，活动质量评估86分，采用分支有9个场景；18项世界裁定仍为 `UNRESOLVED`，objective facts、state effects 和 Canon 引用均为0。第6章不是当前待办项。
+
+## 第4至6章时间窗口敏感度复核（2026-12-03）
+
+- v8窗口为第4章10:00–11:30、第5章11:30–12:30、第6章12:30–14:30。段落级审查确认第4章v3第28段的11:12标记仍对应档案地点；第19段的离场提示没有明确时刻或地点关联。按约40分钟行程推算，若11:12后出发则约11:52抵达，但文本未确认离场的实际时刻。
+- 第5章v18第2、11、15段有11:31、11:40、11:47时刻；没有一处把这些时刻关联到档案馆、潮镜调度中心或行程。第6段的2分钟、22分钟时长未共享可确认的起止点，因此不能再把它们合并为连续29分钟流程。
+- 如果这些时刻对应调度中心活动，条件上可能早于约11:52抵达下界；但文本没有建立地点关联，故不能确认发生时间冲突，也不能确认正文完整呈现出发—抵达顺序。具体出发、到达、时刻地点归属继续保留未知。未改场景时间、批准计划或采用v9。详细证据见 `docs/diagnostics/2026-11/phase-07-chapter4-5-text-time-anchor-audit-2026-12-03.md`。
+- 第4–6章当前27个场景和29条活动时间线事件的 `world_time` 全空。逐场景时间仍未知，早期脱敏敏感度计算见 `docs/diagnostics/2026-11/phase-07-chapter4-6-schedule-sensitivity-2026-12-03.md`。
+
+## 第4章长度质量门核验（2026-12-03）
+
+- 第4章现有草稿2,550 WriterWordCounter单位，当前 v8 项目范围为2,700–3,600。其活动 PASS assessment 保存的是旧 `novel-continuity-v2` 报告，该协议没有长度检查，因而历史审计仍可回放通过。
+- 引擎现已在当前 v3 长度门覆盖无规划任务的情况，并在质量新鲜度独立检查当前渲染范围。旧 PASS 超出当前长度合同会变为有效新鲜度不通过；再次评估会先将旧活动审批置为 stale，再按当前 v3 门运行。已保留历史报告原语义，未伪造或覆盖旧评估。
+- 回归验证：质量门155项、Authoring/Writer 121项通过。SQLite 只读核验确认第4章有效状态为 stale，且行数未变化。隔离数据库仍存有旧 `QUALITY_APPROVED / PASS` 字段，本轮没有执行状态写入或 Critic 调用。
+- 当前第4章仍需修订以达到最低2,700单位，且需要后续新鲜质量评估和正式批准。脱敏工程记录见 `docs/diagnostics/2026-11/phase-07-quality-length-contract-hardening-2026-12-03.md`。
+
+## 全章评估新鲜度复核（2026-12-03）
+
+- 隔离库 `GET /quality` 只读核验结果为：第1–4章存储字段仍是 `QUALITY_APPROVED / PASS`，但有效状态均为 `STALE`；第5章最新评估为 `FAILED` 且无分数；第6–7章有效 `PASS`；第8章 `NOT_ASSESSED` 且无当前稿。
+- 第1–3章当前章源和结构指纹仍匹配，POV、渲染配置、写作Bible指纹也匹配；当前章节任务仅四个计划身份字段与草稿时任务不同，但将旧任务替换回当前 Writer 上下文后仍不能重现旧上下文指纹，说明尚有其它上下文差异未能从保存元数据单独定位。服务按 `WRITER_SOURCE_CHANGED` 保守置为有效 `STALE`。不手工重绑历史评估到新计划。
+- 第4章还额外有2,550单位低于2,700下限。新鲜度接口现在将这一独立原因显式返回。Chapter/assessment/draft/finding 行数在SQLite只读检查前后不变。
+- 第1–4章需要基于当前Writer上下文重建/重新评估后才能恢复有效通过状态；这可能需要真实Writer/Critic调用。保持费用闸门，不用Fake Provider刷新正式质量状态。第6–7章无需因本检查重新生成。
+- 进一步只读比较第1–3章的11月26日快照确认：第1章在最早快照中已由当前新鲜度检查判为 `WRITER_SOURCE_CHANGED`，当时保存的 v5 计划身份字段仍匹配；第1–2章随后 plan fingerprint 在同 ID/版本/任务下变化，第3章则在这些字段匹配时仍旧 stale。用当前代码比较各快照的组件哈希时，最早基线之后唯一变化组件为 `planning_task`；但最早快照中的整体验证已失配，至少有一项更早组件差异缺少历史数据可核验。额外重建 saved manifest、saved task、titleless兼容及组合候选均未匹配历史指纹。保存的 Writer 指纹没有完整上下文分量快照，故不能归因单一字段或重绑旧评估。详见 `docs/diagnostics/2026-11/phase-07-chapter1-3-context-snapshot-audit-2026-12-03.md`。
+- 脱敏只读结果见 `docs/diagnostics/2026-11/phase-07-current-quality-freshness-audit-2026-12-03.md`。
+
+## 长篇有效质量状态修复（2026-12-03）
+
+- 章节总览现按当前Writer草稿ID和正文指纹查找质量评估，并执行 freshness 校验。仅有效 `PASS` 计入通过率；过期评估显示 `STALE`，当前草稿没有匹配评估时显示 `NOT_ASSESSED`。陈旧评分和原因码不再显示。已开始但未评估的章节计入需处理，未开始章节不计入。
+- 章节详情对过期评估显示重新审核提示。章节对象原有 `quality_status` 保持存储值，并增加 `effective_quality_status`；工作台读取顶层有效状态。
+- 修复“下一章”游标跳过最高编号空章节的问题：最高活动章节未通过当前有效质量门时，工作台继续指向该章；最新章 fresh `PASS` 后再前进到下一计划项。实际隔离库只读调用返回第8章 `NOT_ASSESSED / CHAPTER_SOURCE_NOT_READY`，不再误指第9章。较早章节陈旧状态仍由总览单独显示。
+- 章节详情将存储的流程状态标签改为“工作流记录”，避免把留存的 `QUALITY_APPROVED` 误当成当前质量通过。六档联测确认旧存储值与 `STALE` 质量徽标明确并列。
+- 新 Writer、作者编辑/恢复和备份重基稿在原有 `source_manifest` 中记录 Writer-context 顶层组件的 namespaced 哈希；QualityRepair继承快照。整体指纹协议及值不变，quality freshness API 只返回白名单组件名，prompt projection 去掉诊断字段。没有历史组件快照的旧稿继续报告通用 `WRITER_SOURCE_CHANGED`，不自动重绑。
+- 修复已批准窗口计划可被直接传入 `refine_window_plan` 后原地重写的 P1 风险。当前无版本级历史任务解析路径，因此 approved plan 在模型调用前拒绝输入变化，保留计划/任务/指纹并显式报错；避免悄然使既有 Writer context stale。合成回归锁定该不变式，详见 `docs/diagnostics/2026-11/phase-07-approved-plan-mutation-guard-2026-12-03.md`。
+- 对批准的 v8 计划执行只读结构核验：12章任务字段、必需事件/节拍、锁定状态和非空时间/起止锚点均完整；但11个相邻边界仅共享1个状态键，第9章该键存在一处差异，且存在32个前章独有结束键、23个后章独有起始键。键不匹配不等同语义冲突，但表明机器可检查的跨章状态衔接较稀疏。详见 `docs/diagnostics/2026-11/phase-07-approved-v8-plan-structure-audit-2026-12-03.md`。未改已批准计划。
+- 状态边界进一步只读列键名：第1→8、9→12的10个边界没有重名共享键；第8→9仅共享 `official_report` 且值不相等；总计32个前章 end-only 键和23个后章 start-only 键。已输出无状态值的边界表 `docs/diagnostics/2026-11/phase-07-approved-v8-state-boundary-key-audit-2026-12-03.md` 和可重复只读脚本 `apps/api/scripts/audit_tidal_echo_plan_state_boundaries.py`，JSON见隔离实验 `output/approved-v8-state-boundary-audit.json`。该差异是复核线索而非语义冲突证明，计划未被改写。
+- 本轮 Provider-disabled 全量 API 回归1678项通过、41项跳过；定向 Writer/作者改稿/质量/备份/长篇回归304项通过。全量记录见 `logs/test-runs/phase07-full-provider-disabled-api-regression-2026-12-03-context-components.log`。Web 22项测试通过；章节页最新生产构建成功，使用临时单worker配置后已移除该配置。合成数据、真实本地评估 API 与章节页浏览器联测在320、390、768、1024、1440、1920像素通过，移动/平板导航切换正常，无横向溢出。浏览器捕获的2条错误来自无关`/retcon`后台预取资源不足，页面回退导航成功；章节工作台和长篇API无页面错误。详见 `docs/diagnostics/2026-11/phase-07-long-form-effective-quality-status-2026-12-03.md` 与 `logs/usability-qa/phase07-long-form-effective-status-2026-12-03.md`。
+- 本轮对 Tidal Echo 隔离 SQLite 使用只读 URI 和 `query_only=ON` 复核：8章、78个Writer草稿、64项评估、1个运行、129个步骤；第1–4章有效状态 `STALE`、第5章 `FAILED`、第6–7章 `PASS`、第8章 `NOT_ASSESSED` 且无当前稿。Auto Director 为 `PAUSED / COST_BUDGET_EXCEEDED`，用量账本仍标记 `USAGE_UNKNOWN`。检查前后表行数一致，未读取正文或提示词，未调用 Provider。
+- 从隔离 Tidal Echo DB 只读导出78条 Writer 版本与64项质量审核元数据至 `phase07-runs/tidal-echo/output/tidal-echo-version-metadata.json/.csv`，字段不含章节正文/提示词/响应；导出脚本 `apps/api/scripts/export_tidal_echo_version_metadata.py`，结构核验确认共78行且正文类字段集合为空。完整小说 Markdown/TXT 和其余书目仍待创作与审校。
+- 新续写游标在合成数据库的真实 API 与浏览器联测通过，六个视口均显示下一项为第8章和来源未就绪状态，正文详情显示 `NOT_ASSESSED`。长篇工作流8项测试通过，记录在 `logs/test-runs/phase07-long-form-next-resume-regression-2026-12-03.log`。更新后的 QA 证据在 `logs/usability-qa/phase07-long-form-effective-status-2026-12-03.md`。
+- 在 Tidal Echo 独立实验目录生成了版本元数据 JSON 与 CSV，列出78条 Writer 版本、父子版本、状态、字数与关联审核记录；查询只选元数据列，校验输出不含正文/提示词/响应字段。章节8尚无 Writer 版本记录。导出路径为 `phase07-runs/tidal-echo/output/tidal-echo-version-metadata.json` 和 `.csv`，导出脚本为 `apps/api/scripts/export_tidal_echo_version_metadata.py`。这是版本记录交付，完整小说与其余成书材料仍未完成。
+- 从隔离 DB 导出权威的已批准 v8 计划至 `phase07-runs/tidal-echo/output/chapter-plan-v8-approved.json`，核验含12章、1卷、3弧及所有必需章节字段。旧 workspace `chapter-plan.json` 仍为较早版本，比较发现其与DB当前v8在第3、5、6章元数据有差异，故没有复制旧文件覆盖权威出口。Story Bible、timeline、角色关系、伏笔、设定冲突文件无可验证的v8绑定，本轮未将其冒充为当前正式导出。详见 `docs/diagnostics/2026-11/phase-07-foundation-export-freshness-audit-2026-12-03.md`。
+- 基于上述批准v8计划另外导出12项 `planned-chapter-summaries-v8.json`，逐项标记 `realized_prose_summary: false` 和 `summary_status: PLANNED_NOT_REALIZED_PROSE`。这是计划摘要交付，不能替代已完成章节正文的剧情摘要。
+- 增加可重复的只读阶段快照脚本 `apps/api/scripts/export_tidal_echo_progress_snapshot.py`，输出当前有效章节质量状态、连续性结构计数、最新运行暂停状态、本地费用闸门值与现有导出文件清单；不包含小说正文、提示词、模型响应或密钥。生成的 `phase07-runs/tidal-echo/output/phase07-progress-snapshot.json` 核验为第1–4章 `STALE`、第5章 `FAILED`、第6–7章 `PASS`、第8章 `NOT_ASSESSED`，Auto Director `PAUSED/COST_BUDGET_EXCEEDED`，本地费用闸门 `USAGE_UNKNOWN`、预留后余额约¥0.243090。脚本只读隔离 SQLite 并原子写入快照。
+- 导出隔离 DB 的结构化参考资料：人物档案7份、世界实体8条、Canon事实12条、剧情线程4条；当前时间线清单65个场景/67项活动事件，但逐场景与逐事件 world_time 全空；实际伏笔台账0条，v8计划声明的创建/回收项分列且不冒充正文证据。数据库导出字段不含章节正文、提示词、响应和角色记忆。产物及限制见 `phase07-runs/tidal-echo/output/README-structured-reference-exports.md` 与 `docs/diagnostics/2026-11/phase-07-structured-reference-exports-2026-12-03.md`，可重跑脚本为 `apps/api/scripts/export_tidal_echo_structured_reference_materials.py`。
+
+## 续接验收（2026-12-03）
+
+- 用户明确要求不要反复询问供应商账单总额，并表示费用过高时会主动告知。账单尚未更新的状态保留为 `USAGE_UNKNOWN`，本轮不再追问，也不修改供应商账户设置。
+- 重新运行只读进度快照脚本，修正其输出文件清单落后于结构化资料导出的情况。快照记录的11个文件与实验输出目录11个文件逐项一致；章节有效状态仍为第1–4章 `STALE`、第5章 `FAILED`、第6–7章 `PASS`、第8章 `NOT_ASSESSED`。过程未写入数据库、未读取正文、未调用 Provider。详情见 `docs/diagnostics/2026-11/phase-07-progress-snapshot-export-2026-12-03.md`。
+- 本轮 Web 复验结果为 `pnpm test` 22项通过，`pnpm exec tsc --noEmit` 和 `pnpm build` 均通过，摘要见 `logs/test-runs/phase07-web-post-plan-guard-recheck-2026-12-03.log`。随后全量 Provider-disabled API 套件1,679项通过、41项跳过；PostgreSQL专属测试会在SQLite环境下由条件跳过。全量日志见 `logs/test-runs/phase07-full-provider-disabled-api-regression-post-approved-plan-guard-2026-12-03.log`。静态隔离检查未发现测试直连外网，测试仅使用 Provider mock/disabled、内存SQLite或临时库。
+- 对历史大输入来源做了独立代码与统计复核。已知的 Critic/Repair 重复场景清单、重复任务事件字段与高修订上限已有投影和上限修复；未发现新的可安全确认的大型重复输入来源。真实 Provider 暂停期间无法测量实际 token 节省，未追加未经证据支持的提示词改动。
+- 对结构化导出做无内容回显的格式验收：9个 JSON 全部解析成功，版本元数据 CSV 为78行、20列；README 中明确列出的10个交付文件与实际导出文件逐项匹配。为消除 CSV 扩展名简称的歧义，已将 README 改为完整 CSV 文件名。正文、提示词和响应未读取到输出。
+- 13:43重新读取隔离账本并刷新进度快照：费用闸门仍为 `USAGE_UNKNOWN`，供应商总额未对账，无在途请求；11个导出文件清单仍精确匹配。章节有效状态没有变化。本轮未发起 Provider 请求，也不再向用户询问账单。
+- 对第6章“保留未知”恢复流程做了引擎旁路审计，发现通用 RecoveryCandidate adopt 路径会将结构有效的 `UNRESOLVED` world resolution 改标为 `VALID`，未检查章节级授权。现已在通用 adopt 路由拒绝所有 unresolved 世界结果，并在候选列表、详情及执行追踪 action projection 隐藏 `ADOPT`；保留 unresolved 的章节分支仍使用原有运行/计划/章节/分支绑定授权路径。新增回归验证返回409且不改候选状态。另新增时间未知回归，确保 `current_world_time=None` 时提交的 Scene 与 TimelineEvent 均保持 `None`。相关定向测试110项通过；最新全量 API 回归1,681项通过、41项跳过。诊断及日志见 `docs/diagnostics/2026-11/phase-07-unresolved-recovery-candidate-guard-2026-12-03.md`、`logs/test-runs/phase07-full-provider-disabled-api-regression-post-unresolved-guard-2026-12-03.log`。
+
+## 续接浏览器验收（2026-12-03）
+
+- 对恢复中心列表与详情页先以隔离 mock、再以新建的合成 SQLite 数据库及真实本地 API 完成 Playwright 浏览器验收。`UNRESOLVED` 候选不显示“采用”，仍显示手动修改/放弃；320、390、768、1024、1440、1920 CSS px均无页面横向溢出，键盘焦点进入“放弃”操作时会滚动至可见区域，最终浏览器控制台无错误/警告。只使用合成数据与 GET 请求，Provider 和 embedding provider 禁用，未访问作者数据库或 Tidal Echo 实验库。记录见 `logs/usability-qa/phase07-unresolved-recovery-2026-12-03.md`。
+
+## 续接账本闸门审计（2026-12-03）
+
+- 只读审计发现 `TIDAL_ECHO_PROVIDER_LEDGER_DISABLED=1` 可使公共 Provider 工厂在活动 Tidal Echo workspace 下跳过记账包装；另发现同时设置 Tidal Echo 和文学实验 ledger 根时，项目连接测试会优先走文学实验账本。现已移除工厂的环境变量绕过、在 Tidal Echo 启动脚本清除该变量，并让项目级连接测试在 ledger 根冲突时 Provider 创建前返回 `TIDAL_ECHO_LEDGER_CONFIGURATION_CONFLICT`。新增回归锁定两条拒绝行为。
+- 同次并发预留审计确认连接测试和能力调用共享跨进程文件锁，额度检查、增加预留和原子账本替换都在锁内；未知用量保留额度。本轮未发现可绕过本地限额的竞态，但目前缺少直接的并发多进程回归测试。
+- 已增加 Windows/跨平台可运行的双进程回归，令普通 capability 调用和连接测试并发争用一个不足以覆盖两笔预留的账本；验证仅一个预留成功、另一个被额度检查拒绝、账本预留不超限。该测试连续三次单测通过，只使用临时账本文件，不访问 Provider 或数据库。初次回归的一个失败来自测试断言未兼容连接入口包装后的 `COST_BUDGET_EXCEEDED`，已修正测试夹具并复跑确认。
+- 定向 Provider-disabled API 测试54项通过；费用预留并发单测连续三次通过。随后针对第6章未知状态修复后，当前全量 API 测试1,685项通过、41项跳过。最新全量日志见 `logs/test-runs/phase07-full-provider-disabled-api-regression-final-unresolved-state-guard-2026-12-03.log`，账本闸门审计见 `docs/diagnostics/2026-11/phase-07-spend-ledger-bypass-hardening-2026-12-03.md`。未调用 Provider、未写入 Tidal Echo DB、未读取密钥或小说正文。
+
+## 续接未知世界状态保护（2026-12-03）
+
+- 复核发现 world-resolution constraint checker 只要求 `UNRESOLVED` 没有 objective facts，却漏掉 `state_effects` 约束。现已要求此结论同时没有 objective facts 和 state effects；仍需列出 missing information。合成回归验证有效路径状态效果会被标记为拒绝，并且运行时不生成 StateDeltaBatch。
+- 世界裁决、自动世界循环与场景提交定向测试173项通过；当前全量 Provider-disabled API 套件1,685项通过、41项跳过。报告与日志见 `docs/diagnostics/2026-11/phase-07-unresolved-world-effects-guard-2026-12-03.md` 和 `logs/test-runs/phase07-full-provider-disabled-api-regression-final-unresolved-state-guard-2026-12-03.log`。测试使用合成夹具和SQLite，没有调用 Provider、访问Tidal Echo/作者数据库或读取小说正文。
+
+## 续接版本元数据完整性审计（2026-12-03）
+
+- 对隔离 Tidal Echo 版本元数据导出和进度快照做只读一致性核验：78条记录与计数吻合（8章、78份 Writer 草稿、64项质量审核）；第1–7章各有且仅有一份当前草稿，未发现重复当前稿或父版本不早于子版本的异常。
+- 两份导出均声明 `content_included: false`。进度快照显示费用闸门仍为 `USAGE_UNKNOWN`、在途调用为0；真实模型生成保持暂停。本轮仅检查已有导出，不查询或写入数据库、不调用 Provider、不读取小说正文、密钥或凭据。
+- 限制：本次是导出级核验，不是数据库即时查询，也不重新判断审核新鲜度；导出时间为2026-12-03 09:50:33 +08:00。证据见 `docs/diagnostics/2026-11/phase-07-version-metadata-integrity-audit-2026-12-03.md`。
 
 ## 下一步
 
-1. 真实模型调用继续暂停，直到作者给出新的追加支出上限。
-2. 可在不调用 Provider 的前提下继续离线检查、整理工程报告和验收记录。
-3. 恢复真实创作后，从第4章已保存的分支检查点继续，遇到预算暂停时先报告。
-4. 需要提交时只做本地提交，**不要 push、不要改远端**。
+1. 现有费用闸门为 `USAGE_UNKNOWN`，且预留后仅余¥0.243090。保持真实模型生成暂停在该闸门，继续可独立完成的 Provider-disabled 工程与元数据审计，不重复询问账单。
+2. 费用闸门允许后重建第1–4章当前Writer上下文并重新评估；第4章先达到至少2,700 WriterWordCounter单位。针对批准 v8 的第5章必需事件重跑正式质量审核。第4至6章排程仍未解决，日期不明信息继续保留未知，不擅自批准 v9 或选定时间方案。
+3. 费用闸门允许后从第8章继续真实模型创作，逐章审核，每三章检查连续性，完成第8–12章。
+4. 完成整本审校、证据支持的修订、独立实验目录导出和最终验收报告。
+5. 需要提交时只做本地提交，**不要 push、不要改远端**。
 
 ## 约束
 
