@@ -153,7 +153,13 @@ class StoryGravityContextBuilder:
         self.last_route: str = "UNSET"
         self.last_fallback_reason: str | None = None
 
-    def build(self, session: Session, project_id: str) -> dict[str, Any]:
+    def build(
+        self,
+        session: Session,
+        project_id: str,
+        *,
+        planning_task: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         self.last_route = "UNSET"
         self.last_fallback_reason = None
         project = session.get(Project, project_id)
@@ -178,7 +184,7 @@ class StoryGravityContextBuilder:
             self.last_fallback_reason = self._safe_route_reason(exc)
         if fast is not None:
             self.last_route = "FAST_HISTORY_PROJECTION"
-            return StoryGravityContext(fast)
+            return self._apply_planning_task_scope(StoryGravityContext(fast), planning_task)
         if self.last_route == "UNSET":
             self.last_route = "LEGACY_FORMAL_HISTORY"
             self.last_fallback_reason = "HISTORY_PROJECTION_UNAVAILABLE_OR_STALE"
@@ -233,7 +239,43 @@ class StoryGravityContextBuilder:
                         endpoints_valid = False
             if endpoints_valid:
                 valid_links.append(link)
-        return StoryGravityContext({"protocol_version": "story-gravity-context-v1", "project": {"id": project.id, "story_seed": project.story_seed, "autonomy_settings": project.autonomy_settings}, "current_sequence": current_sequence, "scenes": [self._scene(scene) for scene in scenes], "recent_scene_signatures": signatures, "characters": [self._character(character, knowledge_rows_by_character.get(character.id, [])) for character in characters], "story_threads": [self._thread(thread) for thread in threads], "story_arc": self._arc(arc), "locations": [{"id": row.id, "name": row.name} for row in locations], "knowledge": sorted(knowledge, key=lambda item: (item["character_id"], item["knowledge_id"])), "memories": sorted(memories, key=lambda item: (item["character_id"], item["memory_id"])), "state_changes": state_changes, "causal_links": [{"id": link.id, "fingerprint": link.link_fingerprint, "scene_id": link.scene_id, "sequence": link.sequence} for link in valid_links], "reveals": reveal})
+        context = StoryGravityContext({"protocol_version": "story-gravity-context-v1", "project": {"id": project.id, "story_seed": project.story_seed, "autonomy_settings": project.autonomy_settings}, "current_sequence": current_sequence, "scenes": [self._scene(scene) for scene in scenes], "recent_scene_signatures": signatures, "characters": [self._character(character, knowledge_rows_by_character.get(character.id, [])) for character in characters], "story_threads": [self._thread(thread) for thread in threads], "story_arc": self._arc(arc), "locations": [{"id": row.id, "name": row.name} for row in locations], "knowledge": sorted(knowledge, key=lambda item: (item["character_id"], item["knowledge_id"])), "memories": sorted(memories, key=lambda item: (item["character_id"], item["memory_id"])), "state_changes": state_changes, "causal_links": [{"id": link.id, "fingerprint": link.link_fingerprint, "scene_id": link.scene_id, "sequence": link.sequence} for link in valid_links], "reveals": reveal})
+        return self._apply_planning_task_scope(context, planning_task)
+
+    @staticmethod
+    def _apply_planning_task_scope(
+        context: StoryGravityContext,
+        planning_task: dict[str, Any] | None,
+    ) -> StoryGravityContext:
+        if not planning_task:
+            return context
+
+        available_ids = {item["id"] for item in context.get("characters", []) if item.get("id")}
+        allowed_ids = {
+            str(value)
+            for value in [
+                planning_task.get("pov_character_ref"),
+                *(planning_task.get("cast_refs") or []),
+            ]
+            if isinstance(value, str) and value
+        }
+        scoped_ids = allowed_ids.intersection(available_ids)
+        if scoped_ids:
+            context["characters"] = [
+                item for item in context.get("characters", []) if item.get("id") in scoped_ids
+            ]
+
+        location_ids = {
+            str(item.get("name")): item.get("id")
+            for item in context.get("locations", [])
+            if item.get("name") and item.get("id")
+        }
+        for character in context.get("characters", []):
+            current_state = character.get("current_state") or {}
+            location = current_state.get("location_id", current_state.get("location"))
+            if isinstance(location, str) and location in location_ids:
+                character["location_id"] = location_ids[location]
+        return context
 
     @staticmethod
     def _safe_route_reason(exc: BaseException) -> str:
@@ -346,7 +388,13 @@ class DirectorCandidateEngine:
     def __init__(self, weights: StoryGravityWeights | None = None):
         self.weights = weights or StoryGravityWeights()
 
-    def generate(self, context: dict[str, Any], gravity: StoryGravityReport) -> list[StoryGravityCandidate]:
+    def generate(
+        self,
+        context: dict[str, Any],
+        gravity: StoryGravityReport,
+        *,
+        planning_task: dict[str, Any] | None = None,
+    ) -> list[StoryGravityCandidate]:
         candidates = []
         top_character = gravity.character_gravity[0] if gravity.character_gravity else None
         character = next((row for row in context["characters"] if row["id"] == top_character["character_id"]), None) if top_character else None
@@ -395,7 +443,131 @@ class DirectorCandidateEngine:
             candidates.append(self._candidate(relationship_type, None, participants, location, "RELATIONSHIP", participants, "relationship", {"relationship_pressure": relationship_evidence.get("pressure_score", 1.0)}, ("STRUCTURED_RELATIONSHIP", "LOCATION_TRANSITION") if relationship_type == ProposalType.TRANSITION.value else ("STRUCTURED_RELATIONSHIP",), gravity=gravity, expected_progress=progress, evidence={"timeline_event_ids": [relationship_evidence["id"]] if relationship_evidence.get("id") else [], "target_type": relationship_evidence.get("target_type"), "target_id": relationship_evidence.get("target_id"), "path": relationship_evidence.get("path")}))
         if not candidates:
             candidates.append(self._candidate(ProposalType.NEW_THREAD.value, None, (), None, "PROJECT", (), "new_thread", {"fallback": 0.1}, ("NO_OPEN_THREAD",), gravity=gravity, expected_progress={"character_arc": False}, evidence={}))
+        if planning_task:
+            candidates = self._apply_planning_task_scope(candidates, context, gravity, planning_task)
         return self.rank(candidates)
+
+    def _apply_planning_task_scope(
+        self,
+        candidates: list[StoryGravityCandidate],
+        context: dict[str, Any],
+        gravity: StoryGravityReport,
+        planning_task: dict[str, Any],
+    ) -> list[StoryGravityCandidate]:
+        characters = {
+            str(item["id"]): item
+            for item in context.get("characters", [])
+            if item.get("id")
+        }
+        cast_ids = {
+            str(value)
+            for value in planning_task.get("cast_refs", [])
+            if isinstance(value, str) and value in characters
+        }
+        pov_id = planning_task.get("pov_character_ref")
+        if not isinstance(pov_id, str) or pov_id not in characters:
+            pov_id = None
+        if pov_id:
+            cast_ids.add(pov_id)
+        author_required_participants = {
+            str(value)
+            for value in planning_task.get("author_required_participant_refs", [])
+            if isinstance(value, str) and value in characters
+        }
+        cast_ids.update(author_required_participants)
+        if not cast_ids:
+            return candidates
+
+        locations = {
+            str(location.get("name")): str(location.get("id"))
+            for location in context.get("locations", [])
+            if location.get("name") and location.get("id")
+        }
+        planned_location_spec = str(planning_task.get("location") or "").strip()
+        planned_location_id = locations.get(planned_location_spec)
+        if not planned_location_id and planned_location_spec:
+            matching_locations = [
+                str(location["id"])
+                for location in context.get("locations", [])
+                if location.get("id")
+                and location.get("name")
+                and str(location["name"]) in planned_location_spec
+            ]
+            if len(matching_locations) == 1:
+                planned_location_id = matching_locations[0]
+        pov_location_id = characters[pov_id].get("location_id") if pov_id else None
+        planned_location_is_current = bool(
+            planned_location_id and pov_location_id == planned_location_id
+        )
+        planned_location_requires_transition = bool(
+            planned_location_id and not planned_location_is_current
+        )
+
+        scoped_candidates = []
+        for candidate in candidates:
+            participants = [
+                character_id
+                for character_id in candidate.participant_ids
+                if character_id in cast_ids
+            ]
+            if planned_location_is_current:
+                co_located_cast = [
+                    character_id
+                    for character_id in sorted(cast_ids)
+                    if characters[character_id].get("location_id") == planned_location_id
+                ]
+                if co_located_cast:
+                    participants = co_located_cast
+                elif pov_id:
+                    participants = [pov_id]
+            elif pov_id:
+                if pov_id not in participants:
+                    participants = []
+                if pov_id not in participants:
+                    participants.insert(0, pov_id)
+            elif not participants:
+                participants.append(sorted(cast_ids)[0])
+
+            participants = list(dict.fromkeys([*participants, *sorted(author_required_participants)]))
+
+            proposal_type = candidate.proposal_type
+            expected_progress = dict(candidate.expected_progress or {})
+            reason_codes = list(candidate.reason_codes)
+            if planned_location_requires_transition:
+                proposal_type = ProposalType.TRANSITION.value
+                expected_progress["transition"] = {
+                    "participant_ids": participants,
+                    "destination_location_id": planned_location_id,
+                }
+                reason_codes.append("LOCATION_TRANSITION")
+
+            location_id = planned_location_id or candidate.location_id
+            scoped_candidates.append(self._candidate(
+                proposal_type,
+                candidate.primary_thread_id,
+                participants,
+                location_id,
+                candidate.focus_type,
+                candidate.focus_ids,
+                candidate.pressure_kind,
+                candidate.score_components,
+                reason_codes,
+                gravity=gravity,
+                expected_progress=expected_progress,
+                evidence=candidate.evidence,
+                reveal_ids=candidate.reveal_ids,
+            ))
+        return scoped_candidates
+
+    def apply_planning_task_scope(
+        self,
+        candidates: list[StoryGravityCandidate],
+        context: dict[str, Any],
+        gravity: StoryGravityReport,
+        planning_task: dict[str, Any],
+    ) -> list[StoryGravityCandidate]:
+        """Apply the locked chapter's cast and location after candidate generation."""
+        return self._apply_planning_task_scope(candidates, context, gravity, planning_task)
 
     def _candidate(self, proposal_type, thread_id, participants, location, focus_type, focus_ids, pressure, components, reasons, *, gravity, expected_progress, evidence, reveal_ids=()):
         repetition = gravity.repetition_pressure
@@ -439,7 +611,10 @@ class DirectorProposalFactory:
         task = (context.get("planning_chapter_tasks") or [None])[0]
         task_identity = hashlib.sha256(json.dumps(task or {}, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:120]
         task_progress = {**candidate.expected_progress, "plan_id": (task or {}).get("plan_id"), "plan_chapter_id": (task or {}).get("chapter_plan_id"), "task_fingerprint": task_identity, "referenced_beat_ids": list((task or {}).get("scene_beats", [])), "referenced_must_events": list((task or {}).get("must_events", [])), "forbidden_event_check": {"forbidden_events": list((task or {}).get("forbidden_events", [])), "status": "PENDING"}}
-        return {"proposal_type": candidate.proposal_type, "primary_thread_id": candidate.primary_thread_id, "location_id": candidate.location_id, "proposed_location": None, "participants": participant_ids, "scene_goal": (task or {}).get("objective") or "Create an opportunity to respond to the current pressure.", "character_motivations": motivations, "entry_state": {"director_meta": meta, "planning_task": task, "task_fingerprint": task_identity}, "planned_pressure": (task or {}).get("conflict") or "A structured external pressure creates multiple plausible responses.", "expected_progress": task_progress, "allowed_reveals": list((task or {}).get("allowed_reveals", candidate.reveal_ids)), "forbidden_reveals": (task or {}).get("forbidden_reveals", []), "required_canon": [], "possible_outcomes": ["The pressure is refused, delayed, or investigated.", "The situation changes through an autonomous character choice."], "new_entity_requests": [], "risk_flags": list(candidate.reason_codes), "director_reasoning_summary": "Selected a structured situation; character decisions remain autonomous."}
+        task_reveals = {str(item) for item in (task or {}).get("allowed_reveals", [])}
+        candidate_reveals = {str(item) for item in candidate.reveal_ids}
+        scene_reveals = sorted(task_reveals & candidate_reveals) if candidate.proposal_type == ProposalType.REVEAL.value else []
+        return {"proposal_type": candidate.proposal_type, "primary_thread_id": candidate.primary_thread_id, "location_id": candidate.location_id, "proposed_location": None, "participants": participant_ids, "scene_goal": (task or {}).get("objective") or "Create an opportunity to respond to the current pressure.", "character_motivations": motivations, "entry_state": {"director_meta": meta, "planning_task": task, "task_fingerprint": task_identity}, "planned_pressure": (task or {}).get("conflict") or "A structured external pressure creates multiple plausible responses.", "expected_progress": task_progress, "allowed_reveals": scene_reveals, "forbidden_reveals": (task or {}).get("forbidden_reveals", []), "required_canon": [], "possible_outcomes": ["The pressure is refused, delayed, or investigated.", "The situation changes through an autonomous character choice."], "new_entity_requests": [], "risk_flags": list(candidate.reason_codes), "director_reasoning_summary": "Selected a structured situation; character decisions remain autonomous."}
 
 
 class DirectorCandidatePayload(BaseModel):
@@ -556,9 +731,28 @@ class DirectorContextBuilder:
         related_ids = self._related_entity_ids(characters, open_threads + paused_threads, recent_scenes)
         entities = [branch_service.effective_object(session, row) for row in session.scalars(select(WorldEntity).where(WorldEntity.project_id == project_id).order_by(WorldEntity.id)).all()]
         entities = [entity for entity in entities if entity.active]
-        selected_entities = [entity for entity in entities if entity.id in related_ids or entity.name in related_ids]
+        location_ids_by_name = {
+            entity.name: entity.id
+            for entity in entities
+            if entity.entity_type == EntityType.LOCATION
+        }
+        planned_location = str((planning_task or {}).get("location") or "").strip()
+        selected_entities = [
+            entity for entity in entities
+            if entity.id in related_ids or entity.name in related_ids or entity.name == planned_location
+        ]
+        selected_entity_ids = {entity.id for entity in selected_entities}
         canon = session.scalars(select(CanonFact).where(CanonFact.project_id == project_id).order_by(CanonFact.id)).all()
-        selected_canon = [fact for fact in canon if fact.fact_type == CanonType.CORE_CANON or (fact.fact_type == CanonType.WORLD_FACT and fact.locked) or fact.id in related_ids]
+        selected_canon = [
+            fact for fact in canon
+            if fact.fact_type == CanonType.CORE_CANON
+            or (fact.fact_type == CanonType.WORLD_FACT and fact.locked)
+            or fact.id in related_ids
+            or (
+                fact.fact_type == CanonType.WORLD_FACT
+                and str((fact.data or {}).get("location_id") or "") in selected_entity_ids
+            )
+        ]
         if include_secret_canon:
             selected_canon.extend(self._relevant_secret_canon(session, project_id, canon, related_ids, character_ids, [thread.id for thread in open_threads + paused_threads], active_arc.id if active_arc else None))
         writing = session.scalar(select(WritingBible).where(WritingBible.project_id == project_id, WritingBible.active.is_(True)).order_by(WritingBible.version.desc(), WritingBible.id))
@@ -570,7 +764,7 @@ class DirectorContextBuilder:
             "current_story_arc": self._arc(active_arc),
             "active_story_threads": [self._thread(thread) for thread in open_threads],
             "paused_story_threads": [self._thread(thread) for thread in paused_threads],
-            "active_characters": [self._character(character) for character in characters],
+            "active_characters": [self._character(character, location_ids_by_name) for character in characters],
             "character_knowledge": self._knowledge(knowledge),
             "recent_scenes": [self._scene(scene) for scene in recent_scenes],
             "canon": [self._canon(fact) for fact in selected_canon],
@@ -612,7 +806,11 @@ class DirectorContextBuilder:
         return result
     def _arc(self, arc): return None if not arc else {"id": arc.id, "title": arc.title, "core_question": arc.core_question, "core_conflict": arc.core_conflict, "progress": arc.progress, "state": arc.status}
     def _thread(self, thread): return {"id": thread.id, "title": thread.title, "type": thread.type, "weight": thread.weight, "goal": thread.goal, "progress": thread.progress, "state": thread.state}
-    def _character(self, character): return {"id": character.id, "name": character.name, "role_level": character.profile.get("role_level", "SUPPORTING"), "current_location": character.current_state.get("location_id", character.current_state.get("location")), "current_goals": character.goals, "core_values": character.core_values, "boundaries": character.boundaries, "physical_state": character.physical_state, "emotional_state": character.emotional_state, "relevant_abilities": character.abilities, "narrative_relevance": character.narrative_relevance}
+    def _character(self, character, location_ids_by_name: dict[str, str] | None = None):
+        location = (character.current_state or {}).get("location_id", (character.current_state or {}).get("location"))
+        if isinstance(location, str):
+            location = (location_ids_by_name or {}).get(location, location)
+        return {"id": character.id, "name": character.name, "role_level": character.profile.get("role_level", "SUPPORTING"), "current_location": location, "current_goals": character.goals, "core_values": character.core_values, "boundaries": character.boundaries, "physical_state": character.physical_state, "emotional_state": character.emotional_state, "relevant_abilities": character.abilities, "narrative_relevance": character.narrative_relevance}
     def _knowledge(self, knowledge):
         result: dict[str, dict[str, list[dict[str, Any]]]] = {}
         for item in knowledge: result.setdefault(item.character_id, {"KNOWN": [], "SUSPECTED": [], "FALSE_BELIEF": []})[item.status.value].append({"id": item.id, "knowledge_id": item.id, "proposition": item.proposition, "confidence": item.confidence, "status": item.status.value})

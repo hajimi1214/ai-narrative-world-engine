@@ -532,7 +532,15 @@ def test_phase16d3_continuous_scene_commit_scale(benchmark_session, monkeypatch,
     sequences = list(benchmark_session.scalars(select(Scene.sequence).where(Scene.project_id == project.id).order_by(Scene.sequence)))
     assert len(sequences) == scene_count
     assert scene_sequence_is_continuous(sequences)
-    print(report_json([metrics]))
+    metrics_json = report_json([metrics])
+    artifact_directory = os.getenv("PHASE16D3_ARTIFACT_DIRECTORY")
+    if artifact_directory:
+        destination = Path(artifact_directory)
+        if not destination.is_dir():
+            raise ValueError("PHASE16D3_ARTIFACT_DIRECTORY must already exist")
+        artifact_path = destination / f"continuous-scene-commit-{scene_count}.json"
+        artifact_path.write_text(f"{metrics_json}\n", encoding="utf-8")
+    print(metrics_json)
     assert capsys.readouterr().out
 
 

@@ -773,9 +773,11 @@ class NarrativeStructureProjectionService:
                 )).all()}
                 features: list[dict[str, Any]] = []
                 accumulator = dict((self._projection(db, project_id).feature_accumulator or _empty_accumulator()))
-                for scene in scenes:
-                    source = NarrativeStructureSourceFingerprintBuilder()._scene(db, scene)
-                    feature = NarrativeSceneFeatureBuilder().one(source)
+                source_builder = NarrativeStructureSourceFingerprintBuilder()
+                source_rows = source_builder.build_for_scenes(db, scenes)
+                feature_builder = NarrativeSceneFeatureBuilder()
+                for scene, source in zip(scenes, source_rows, strict=True):
+                    feature = feature_builder.one(source)
                     prior = existing.pop(scene.id, None)
                     if prior and prior.active:
                         accumulator = _accumulate(accumulator, prior.feature_fingerprint, -1)

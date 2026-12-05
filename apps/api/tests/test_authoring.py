@@ -11,7 +11,7 @@ from app.models import (
     VolumeContract, VolumeContractStatus,
 )
 from app.quality import QualityGateService
-from app.writer import WriterDomainError, WriterProjectionService
+from app.writer import WriterContextFingerprintBuilder, WriterDomainError, WriterProjectionService
 from test_writer import render, session, writer_project  # shared isolated fixtures
 
 
@@ -47,6 +47,9 @@ def test_author_edit_preserves_history_invalidates_approval_and_world(writer_pro
     draft = AuthorDraftService().save(session, chapter.id, edit_request(parent))
     assert draft.origin.value == "AUTHOR_EDIT" and draft.version == parent.version + 1
     assert draft.parent_draft_id == parent.id and draft.status.value == "ADOPTED"
+    component_key = WriterContextFingerprintBuilder.component_metadata_key
+    assert component_key in draft.source_manifest
+    assert draft.source_manifest[component_key]
     assert parent.content == "The hall remains quiet." and parent.status.value == "SUPERSEDED"
     assert chapter.content == draft.content and chapter.status == "DRAFT"
     assert chapter.current_quality_assessment_id is None and chapter.quality_status == "STALE"
@@ -173,6 +176,7 @@ def test_old_approved_version_can_be_restored_as_new_draft_and_reaudited(writer_
     )
     assert restored.version == 4
     assert restored.origin.value == "AUTHOR_EDIT"
+    assert WriterContextFingerprintBuilder.component_metadata_key in restored.source_manifest
     assert restored.parent_draft_id == first_edit.id
     assert restored.content == first_edit.content == "第一版人工修改留下的回声。"
     assert restored.status.value == "ADOPTED"

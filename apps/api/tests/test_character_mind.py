@@ -120,6 +120,59 @@ def test_director_puppeting_and_stale_context_block(session):
     assert any(issue.code == "DIRECTOR_PUPPETING" for issue in CharacterDecisionConstraintChecker().validate(session, ctx, puppeted).issues)
     assert any(issue.code == "CHARACTER_CONTEXT_STALE" for issue in CharacterDecisionConstraintChecker().validate(session, ctx, stale).issues)
 
+
+def test_approved_transition_allows_character_decision_at_destination(session):
+    project, _, actor, _, _, proposal = seed(session)
+    destination = WorldEntity(project_id=project.id, entity_type="LOCATION", name="Control room")
+    session.add(destination); session.flush()
+    proposal.proposal_type = ProposalType.TRANSITION
+    proposal.location_id = destination.id
+    proposal.expected_progress = {
+        "transition": {
+            "participant_ids": [actor.id],
+            "destination_location_id": destination.id,
+        },
+    }
+    session.add(proposal); session.commit()
+    ctx = context(session, project, actor, proposal)
+    report = CharacterDecisionConstraintChecker().validate(
+        session,
+        ctx,
+        decision(project, actor, proposal, ctx),
+    )
+
+    assert not any(issue.code == "IMPOSSIBLE_LOCATION" for issue in report.issues)
+    assert actor.current_state["location_id"] != destination.id
+
+
+@pytest.mark.parametrize(
+    "transition",
+    [
+        {"participant_ids": [], "destination_location_id": "destination"},
+        {"participant_ids": ["another-character"], "destination_location_id": "destination"},
+        {"participant_ids": ["actor"], "destination_location_id": "other-destination"},
+    ],
+)
+def test_transition_without_matching_participant_and_destination_still_rejects_location(session, transition):
+    project, _, actor, _, _, proposal = seed(session)
+    destination = WorldEntity(project_id=project.id, entity_type="LOCATION", name="Control room")
+    session.add(destination); session.flush()
+    proposal.proposal_type = ProposalType.TRANSITION
+    proposal.location_id = destination.id
+    proposal.participants = [actor.id]
+    transition = {**transition, "destination_location_id": transition["destination_location_id"].replace("destination", destination.id)}
+    proposal.expected_progress = {"transition": transition}
+    session.add(proposal); session.commit()
+    ctx = context(session, project, actor, proposal)
+
+    report = CharacterDecisionConstraintChecker().validate(
+        session,
+        ctx,
+        decision(project, actor, proposal, ctx),
+    )
+
+    assert any(issue.code == "IMPOSSIBLE_LOCATION" for issue in report.issues)
+
 def test_context_fingerprint_is_stable_and_changes_with_subjective_state(session):
     project, _, actor, _, _, proposal = seed(session)
     first = context(session, project, actor, proposal)["fingerprint"]

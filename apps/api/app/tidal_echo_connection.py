@@ -1,0 +1,1342 @@
+"""Private ledger for real-model connection checks in the Tidal Echo run."""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import tempfile
+import time
+import traceback
+from typing import Any
+from uuid import uuid4
+from decimal import Decimal, InvalidOperation
+
+from .literary_experiment_runner import _exclusive_file_lock
+
+
+MAX_ADDITIONAL_SPEND_CNY = Decimal("20.00")
+DEFAULT_OUTPUT_TOKEN_CAP = 32768
+INPUT_TOKEN_ESTIMATE_MARGIN_BASIS_POINTS = 15000
+
+
+class TidalEchoProviderRecorder:
+    """Record every real provider result and failure in the private Tidal Echo ledger."""
+
+    def __init__(self, provider, workspace: Path, project_id: str):
+        self.provider = provider
+        self.workspace = workspace.resolve()
+        self.project_id = project_id
+        self.name = getattr(provider, "name", "openai_compatible")
+        self.max_retries = getattr(provider, "max_retries", 0)
+        self.output_limit_error = None
+        try:
+            self.max_output_tokens = enforce_tidal_echo_output_limit(provider)
+        except ValueError as exc:
+            self.max_output_tokens = None
+            self.output_limit_error = str(exc)
+
+    def __getattr__(self, name: str):
+        return getattr(self.provider, name)
+
+    def configure_generation_options(self, **options: Any) -> None:
+        requested_max_tokens = options.get("max_tokens")
+        if requested_max_tokens is not None:
+            try:
+                requested_max_tokens = int(requested_max_tokens)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("TIDAL_ECHO_OUTPUT_CAP_INVALID") from exc
+            if requested_max_tokens <= 0 or requested_max_tokens > DEFAULT_OUTPUT_TOKEN_CAP:
+                raise ValueError("TIDAL_ECHO_OUTPUT_CAP_INVALID")
+            current_max_tokens = self.max_output_tokens or DEFAULT_OUTPUT_TOKEN_CAP
+            self.max_output_tokens = min(current_max_tokens, requested_max_tokens)
+            options["max_tokens"] = self.max_output_tokens
+        self.provider.configure_generation_options(**options)
+
+    def _reserve(self, messages, model):
+        if self.output_limit_error:
+            raise ValueError(self.output_limit_error)
+        call_id = f"model-call-{uuid4().hex}"
+        prompt_fingerprint = hashlib.sha256(
+            json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return start_capability_call(
+            self.workspace,
+            project_id=self.project_id,
+            capability_id=call_id,
+            provider=self.name,
+            base_url=getattr(self.provider, "base_url", None),
+            model=model,
+            provider_retry_limit=self.max_retries,
+            prompt_fingerprint=prompt_fingerprint,
+            estimated_input_tokens=_estimate_prompt_tokens(messages),
+            max_output_tokens=self.max_output_tokens,
+        )
+
+    def generate(self, messages, model):
+        from .ai.errors import ModelProviderError
+        from .ai.provider import classify_usage
+
+        try:
+            call = self._reserve(messages, model)
+        except ValueError as exc:
+            if str(exc).startswith((
+                "TIDAL_ECHO_SPEND_",
+                "TIDAL_ECHO_ADDITIONAL_SPEND_",
+                "TIDAL_ECHO_OUTPUT_CAP_",
+                "TIDAL_ECHO_PRICE_SCHEDULE_",
+            )):
+                from .ai.errors import COST_BUDGET_EXCEEDED
+
+                raise ModelProviderError(
+                    COST_BUDGET_EXCEEDED,
+                    str(exc),
+                    accounted_calls=0,
+                ) from exc
+            raise
+        started = time.perf_counter()
+        try:
+            result = self.provider.generate(messages, model)
+        except ModelProviderError as exc:
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=exc.accounted_calls,
+                usage=classify_usage(exc.usage, exc.accounted_calls),
+                elapsed_ms=exc.latency_ms if exc.latency_ms is not None else int((time.perf_counter() - started) * 1000),
+                request_id=exc.request_id,
+                failure_code=exc.code,
+                upstream_status=exc.upstream_status,
+                provider_error_code=exc.provider_error_code,
+                provider_error_type=exc.provider_error_type,
+                provider_error_message=exc.provider_error_message,
+            )
+            raise
+        except Exception as exc:
+            # InvalidURL, decoding errors, and other unexpected transport
+            # failures are still completed provider attempts. Leaving the
+            # reserved call IN_FLIGHT would block the novel worker after the
+            # original request had already failed.
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=1,
+                usage=classify_usage({}, 1),
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                request_id=None,
+                failure_code="UNEXPECTED_PROVIDER_EXCEPTION",
+                provider_error_type=type(exc).__name__,
+                provider_exception_frames=_safe_exception_frames(exc),
+            )
+            raise
+        finish_capability_call(
+            self.workspace,
+            project_id=self.project_id,
+            call_id=call["call_id"],
+            status="SUCCEEDED",
+            provider_calls=result.attempts,
+            usage=classify_usage(result.usage, result.attempts),
+            elapsed_ms=result.latency_ms,
+            request_id=result.request_id,
+            response_text=result.content,
+            reported_model=getattr(result, "reported_model", None),
+        )
+        return result
+
+    def generate_stream(self, messages, model, on_delta):
+        from .ai.errors import ModelProviderError
+        from .ai.provider import classify_usage
+
+        try:
+            call = self._reserve(messages, model)
+        except ValueError as exc:
+            if str(exc).startswith((
+                "TIDAL_ECHO_SPEND_",
+                "TIDAL_ECHO_ADDITIONAL_SPEND_",
+                "TIDAL_ECHO_OUTPUT_CAP_",
+                "TIDAL_ECHO_PRICE_SCHEDULE_",
+            )):
+                from .ai.errors import COST_BUDGET_EXCEEDED
+
+                raise ModelProviderError(
+                    COST_BUDGET_EXCEEDED,
+                    str(exc),
+                    accounted_calls=0,
+                ) from exc
+            raise
+        started = time.perf_counter()
+        try:
+            result = self.provider.generate_stream(messages, model, on_delta)
+        except ModelProviderError as exc:
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=exc.accounted_calls,
+                usage=classify_usage(exc.usage, exc.accounted_calls),
+                elapsed_ms=exc.latency_ms if exc.latency_ms is not None else int((time.perf_counter() - started) * 1000),
+                request_id=exc.request_id,
+                failure_code=exc.code,
+                upstream_status=exc.upstream_status,
+                provider_error_code=exc.provider_error_code,
+                provider_error_type=exc.provider_error_type,
+                provider_error_message=exc.provider_error_message,
+            )
+            raise
+        except Exception as exc:
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=1,
+                usage=classify_usage({}, 1),
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                request_id=None,
+                failure_code="UNEXPECTED_PROVIDER_EXCEPTION",
+                provider_error_type=type(exc).__name__,
+                provider_exception_frames=_safe_exception_frames(exc),
+            )
+            raise
+        finish_capability_call(
+            self.workspace,
+            project_id=self.project_id,
+            call_id=call["call_id"],
+            status="SUCCEEDED",
+            provider_calls=result.attempts,
+            usage=classify_usage(result.usage, result.attempts),
+            elapsed_ms=result.latency_ms,
+            request_id=result.request_id,
+            response_text=result.content,
+            reported_model=getattr(result, "reported_model", None),
+        )
+        return result
+
+
+class TidalEchoEmbeddingProviderRecorder:
+    """Record and budget embedding calls through the Tidal Echo ledger."""
+
+    def __init__(self, provider, workspace: Path, project_id: str):
+        self.provider = provider
+        self.workspace = workspace.resolve()
+        self.project_id = project_id
+        self.name = getattr(provider, "name", "openai_compatible")
+        self.base_url = getattr(provider, "base_url", None)
+
+    def __getattr__(self, name: str):
+        return getattr(self.provider, name)
+
+    def embed(self, inputs: list[str], model: str):
+        from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+        from .ai.provider import classify_usage
+
+        messages = [{"role": "user", "content": content} for content in inputs]
+        capability_id = f"embedding-{uuid4().hex}"
+        prompt_fingerprint = hashlib.sha256(
+            json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        try:
+            call = start_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                capability_id=capability_id,
+                provider=self.name,
+                base_url=self.base_url,
+                model=model,
+                provider_retry_limit=0,
+                prompt_fingerprint=prompt_fingerprint,
+                estimated_input_tokens=_estimate_prompt_tokens(messages),
+                max_output_tokens=1,
+            )
+        except ValueError as exc:
+            raise ModelProviderError(
+                COST_BUDGET_EXCEEDED,
+                str(exc),
+                accounted_calls=0,
+            ) from exc
+
+        started = time.perf_counter()
+        try:
+            result = self.provider.embed(inputs, model)
+        except ModelProviderError as exc:
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=exc.accounted_calls,
+                usage=classify_usage(exc.usage, exc.accounted_calls),
+                elapsed_ms=exc.latency_ms if exc.latency_ms is not None else int((time.perf_counter() - started) * 1000),
+                request_id=exc.request_id,
+                failure_code=exc.code,
+                upstream_status=exc.upstream_status,
+                provider_error_code=exc.provider_error_code,
+                provider_error_type=exc.provider_error_type,
+                provider_error_message=exc.provider_error_message,
+            )
+            raise
+        except Exception as exc:
+            finish_capability_call(
+                self.workspace,
+                project_id=self.project_id,
+                call_id=call["call_id"],
+                status="FAILED",
+                provider_calls=1,
+                usage=classify_usage({}, 1),
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                request_id=None,
+                failure_code="UNEXPECTED_EMBEDDING_PROVIDER_EXCEPTION",
+                provider_error_type=type(exc).__name__,
+                provider_exception_frames=_safe_exception_frames(exc),
+            )
+            raise
+
+        finish_capability_call(
+            self.workspace,
+            project_id=self.project_id,
+            call_id=call["call_id"],
+            status="SUCCEEDED",
+            provider_calls=1,
+            usage=classify_usage(getattr(result, "usage", None), 1),
+            elapsed_ms=result.latency_ms,
+            request_id=result.request_id,
+        )
+        return result
+
+
+def assert_tidal_echo_spend_active(project_id: str) -> tuple[Path, str] | None:
+    """Fail clearly before embedding work when the Tidal Echo budget is paused."""
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if not workspace_value:
+        return None
+    from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+    workspace = Path(workspace_value).resolve()
+    try:
+        summary = json.loads((workspace / "workspace-summary.json").read_text(encoding="utf-8"))
+        if summary.get("project_id") != project_id:
+            raise ValueError("TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH")
+        path = workspace / "provider-call-ledger.json"
+        with _exclusive_file_lock(workspace / ".provider-call-ledger.lock"):
+            record = _read(path, project_id)
+            control = record.get("additional_spend_control")
+            if not isinstance(control, dict) or not _spend_control_allows_requests(control):
+                raise ModelProviderError(
+                    COST_BUDGET_EXCEEDED,
+                    "TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED",
+                    accounted_calls=0,
+                )
+        return workspace, project_id
+    except ModelProviderError:
+        raise
+    except (OSError, KeyError, json.JSONDecodeError, ValueError) as exc:
+        raise ModelProviderError(
+            COST_BUDGET_EXCEEDED,
+            str(exc) if str(exc).startswith("TIDAL_ECHO_") else "TIDAL_ECHO_SPEND_LEDGER_CONFIG_INVALID",
+            accounted_calls=0,
+        ) from exc
+
+
+def wrap_tidal_echo_embedding_provider(provider, project_id: str | None = None):
+    """Apply the private ledger gate to embedding providers in the Tidal Echo workspace."""
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if not workspace_value:
+        return provider
+    workspace = Path(workspace_value).resolve()
+    try:
+        summary = json.loads((workspace / "workspace-summary.json").read_text(encoding="utf-8"))
+        workspace_project_id = summary["project_id"]
+    except (OSError, KeyError, json.JSONDecodeError) as exc:
+        from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+        raise ModelProviderError(
+            COST_BUDGET_EXCEEDED,
+            "TIDAL_ECHO_SPEND_LEDGER_CONFIG_INVALID",
+            accounted_calls=0,
+        ) from exc
+    if isinstance(provider, TidalEchoEmbeddingProviderRecorder):
+        if provider.workspace != workspace or provider.project_id != workspace_project_id:
+            from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+            raise ModelProviderError(
+                COST_BUDGET_EXCEEDED,
+                "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH",
+                accounted_calls=0,
+            )
+        if project_id is not None and project_id != provider.project_id:
+            from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+            raise ModelProviderError(
+                COST_BUDGET_EXCEEDED,
+                "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH",
+                accounted_calls=0,
+            )
+        return provider
+    if project_id is not None and project_id != workspace_project_id:
+        from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+        raise ModelProviderError(
+            COST_BUDGET_EXCEEDED,
+            "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH",
+            accounted_calls=0,
+        )
+    return TidalEchoEmbeddingProviderRecorder(provider, workspace, project_id or workspace_project_id)
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_exception_frames(exc: BaseException) -> list[dict[str, Any]]:
+    return [
+        {
+            "file": Path(frame.filename).name[:160],
+            "function": frame.name[:120],
+            "line": int(frame.lineno),
+        }
+        for frame in traceback.extract_tb(exc.__traceback__)[-8:]
+    ]
+
+
+def _read(path: Path, project_id: str) -> dict[str, Any]:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if record.get("project_id") != project_id:
+        raise ValueError("TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH")
+    return record
+
+
+def _write_atomic(path: Path, record: dict[str, Any]) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            json.dump(record, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+            output.flush()
+        temporary_path.replace(path)
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _to_cny_micros(value: float | int | str) -> int:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("TIDAL_ECHO_COST_AMOUNT_INVALID") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("TIDAL_ECHO_COST_AMOUNT_INVALID")
+    return int((amount * 1_000_000).to_integral_value())
+
+
+def enforce_tidal_echo_output_limit(provider, maximum: int = DEFAULT_OUTPUT_TOKEN_CAP) -> int:
+    options = getattr(provider, "generation_options", None)
+    if not isinstance(options, dict):
+        raise ValueError("TIDAL_ECHO_OUTPUT_CAP_UNAVAILABLE")
+
+    configured = options.get("max_tokens")
+    if configured is None:
+        output_limit = maximum
+    else:
+        try:
+            output_limit = min(maximum, int(configured))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("TIDAL_ECHO_OUTPUT_CAP_INVALID") from exc
+        if output_limit <= 0:
+            raise ValueError("TIDAL_ECHO_OUTPUT_CAP_INVALID")
+    options["max_tokens"] = output_limit
+    return output_limit
+
+
+def _estimate_prompt_tokens(messages: Any) -> int:
+    from .character_mind import ContextBudgetController
+
+    estimated = ContextBudgetController.estimate_tokens(messages)
+    return max(1, int(estimated))
+
+
+def _request_cost_reserve_micros(
+    input_tokens: int,
+    output_tokens: int,
+    provider_attempts: int,
+    control: dict[str, Any],
+) -> int:
+    if type(input_tokens) is not int or input_tokens < 0:
+        raise ValueError("TIDAL_ECHO_INPUT_TOKEN_ESTIMATE_INVALID")
+    if type(output_tokens) is not int or output_tokens <= 0:
+        raise ValueError("TIDAL_ECHO_OUTPUT_TOKEN_LIMIT_INVALID")
+    attempts = max(1, int(provider_attempts))
+    margin = int(control["input_estimate_margin_basis_points"])
+    padded_input = (input_tokens * margin + 9_999) // 10_000
+    schedule = control["price_schedule"]
+    input_rate = int(schedule["peak_input_price_cny_per_million"])
+    output_rate = int(schedule["peak_output_price_cny_per_million"])
+    return (padded_input * input_rate + output_tokens * output_rate) * attempts
+
+
+def _usage_cost_micros(
+    usage: dict[str, Any],
+    provider_calls: int,
+    control: dict[str, Any],
+) -> int:
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    schedule = control["price_schedule"]
+    input_rate = int(schedule["peak_input_price_cny_per_million"])
+    output_rate = int(schedule["peak_output_price_cny_per_million"])
+    return (prompt_tokens * input_rate + completion_tokens * output_rate) * max(0, provider_calls)
+
+
+def _spend_control_allows_requests(control: dict[str, Any]) -> bool:
+    status = control.get("status")
+    if status == "ACTIVE":
+        return True
+    authorization = control.get("usage_unknown_continuation_authorization")
+    if status != "USAGE_UNKNOWN" or not isinstance(authorization, dict):
+        return False
+    limit_micros = int(control.get("additional_limit_micros") or 0)
+    if int(authorization.get("additional_limit_micros") or 0) != limit_micros:
+        return False
+    projected_spend = int(control.get("estimated_spend_micros") or 0) + int(
+        control.get("reserved_spend_micros") or 0
+    )
+    return limit_micros > 0 and projected_spend < limit_micros
+
+
+def authorize_usage_unknown_continuation(
+    workspace: Path,
+    *,
+    project_id: str,
+    authorization_reference: str,
+) -> dict[str, Any]:
+    """Record the owner's authorization to proceed while retaining unknown usage."""
+    if not isinstance(authorization_reference, str) or not authorization_reference.strip():
+        raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_REFERENCE_REQUIRED")
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict) or control.get("status") != "USAGE_UNKNOWN":
+            raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_NOT_REQUIRED")
+        authorization_id = control.get("authorization_id")
+        calls = [*record.get("attempts", []), *record.get("capability_calls", [])]
+        unknown_calls = [
+            call for call in calls
+            if call.get("spend_authorization_id") == authorization_id
+            and call.get("status") != "IN_FLIGHT"
+            and int(((call.get("usage") or {}).get("unknown_usage_calls") or 0)) > 0
+            and call.get("actual_billed_cost_micros") is None
+            and not call.get("aggregate_billing_reconciliation_id")
+        ]
+        if not unknown_calls or control.get("reconciliation_call_id") not in {
+            call.get("call_id") for call in unknown_calls
+        }:
+            raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_NO_UNKNOWN_CALL")
+        if any(
+            call.get("status") == "IN_FLIGHT"
+            and call.get("spend_authorization_id") == authorization_id
+            for call in calls
+        ):
+            raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_HAS_IN_FLIGHT_CALL")
+        if int(control.get("reserved_spend_micros") or 0) <= 0:
+            raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_RESERVE_MISSING")
+        limit_micros = int(control.get("additional_limit_micros") or 0)
+        projected_spend = int(control.get("estimated_spend_micros") or 0) + int(
+            control.get("reserved_spend_micros") or 0
+        )
+        if limit_micros <= 0 or projected_spend >= limit_micros:
+            raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED")
+        authorization = {
+            "authorized_at": _now(),
+            "authorization_reference": authorization_reference.strip()[:160],
+            "additional_limit_micros": limit_micros,
+            "scope": "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT",
+        }
+        control["usage_unknown_continuation_authorization"] = authorization
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(control)
+
+
+def configure_additional_spend_limit(
+    workspace: Path,
+    *,
+    project_id: str,
+    additional_limit_cny: float,
+    model_id: str,
+    base_url: str,
+    price_schedule: dict[str, Any],
+    previously_reported_spend_cny: float = 23.0,
+) -> dict[str, Any]:
+    """Initialize one additional-spend budget without changing provider account settings."""
+    limit_micros = _to_cny_micros(additional_limit_cny)
+    maximum_micros = _to_cny_micros(MAX_ADDITIONAL_SPEND_CNY)
+    if limit_micros <= 0 or limit_micros > maximum_micros:
+        raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID")
+    if not isinstance(price_schedule, dict):
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    if price_schedule.get("model_id") != model_id or price_schedule.get("currency") != "CNY":
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_MODEL_MISMATCH")
+    if int(price_schedule.get("billing_unit") or 0) != 1_000_000:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_UNIT_INVALID")
+    for field in ("peak_input_price_cny_per_million", "peak_output_price_cny_per_million"):
+        if type(price_schedule.get(field)) not in {int, float} or price_schedule[field] <= 0:
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    as_of = price_schedule.get("as_of")
+    if not isinstance(as_of, str):
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID")
+    try:
+        rate_timestamp = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID") from exc
+    if rate_timestamp.tzinfo is None:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID")
+    if (datetime.now(timezone.utc) - rate_timestamp).total_seconds() > 7 * 24 * 60 * 60:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_STALE")
+
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        if record.get("additional_spend_control") is not None:
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_ALREADY_CONFIGURED")
+        all_calls = [*(record.get("attempts") or []), *(record.get("capability_calls") or [])]
+        if any(item.get("status") == "IN_FLIGHT" for item in all_calls if isinstance(item, dict)):
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_HAS_IN_FLIGHT_CALL")
+
+        total_input = 0
+        total_output = 0
+        total_tokens = 0
+        unknown_calls = 0
+        for call in all_calls:
+            if not isinstance(call, dict):
+                continue
+            usage = call.get("usage") or {}
+            total_input += int(usage.get("prompt_tokens") or 0)
+            total_output += int(usage.get("completion_tokens") or 0)
+            total_tokens += int(usage.get("total_tokens") or 0)
+            unknown_calls += int(usage.get("unknown_usage_calls") or 0)
+
+        control = {
+            "version": 1,
+            "authorization_id": f"spend-{uuid4().hex}",
+            "authorized_at": _now(),
+            "currency": "CNY",
+            "additional_limit_cny": limit_micros / 1_000_000,
+            "additional_limit_micros": limit_micros,
+            "previously_reported_spend_cny": float(previously_reported_spend_cny),
+            "previous_spend_reconciled": False,
+            "baseline": {
+                "recorded_call_rows": len(all_calls),
+                "input_tokens": total_input,
+                "output_tokens": total_output,
+                "total_tokens": total_tokens,
+                "unknown_usage_calls": unknown_calls,
+            },
+            "model_id": model_id,
+            "base_url": base_url.rstrip("/"),
+            "price_schedule": {
+                "source_url": price_schedule.get("source_url"),
+                "as_of": as_of,
+                "version": price_schedule.get("version"),
+                "billing_unit": 1_000_000,
+                "currency": "CNY",
+                "peak_input_price_cny_per_million": int(price_schedule["peak_input_price_cny_per_million"]),
+                "peak_output_price_cny_per_million": int(price_schedule["peak_output_price_cny_per_million"]),
+                "peak_cache_read_price_cny_per_million": float(price_schedule.get("peak_cache_read_price_cny_per_million") or 0),
+            },
+            "peak_rate_guard": True,
+            "input_estimate_margin_basis_points": INPUT_TOKEN_ESTIMATE_MARGIN_BASIS_POINTS,
+            "max_output_tokens_per_call": DEFAULT_OUTPUT_TOKEN_CAP,
+            "estimated_spend_micros": 0,
+            "reserved_spend_micros": 0,
+            "status": "ACTIVE",
+            "cost_basis": "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE",
+            "provider_account_limit_changed": False,
+        }
+        record["additional_spend_control"] = control
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(control)
+
+
+def _request_fingerprint(
+    provider: str,
+    base_url: str,
+    model: str,
+    credential_fingerprint: str | None,
+) -> str:
+    identity = {
+        "provider": provider,
+        "base_url": base_url.rstrip("/"),
+        "model": model,
+        "credential_fingerprint": credential_fingerprint,
+    }
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def reserve_connection_attempt(
+    workspace: Path,
+    *,
+    project_id: str,
+    provider: str,
+    base_url: str,
+    model: str,
+    credential_fingerprint: str | None,
+    estimated_input_tokens: int | None = None,
+    max_output_tokens: int = 64,
+) -> dict[str, Any]:
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    request_fingerprint = _request_fingerprint(provider, base_url, model, credential_fingerprint)
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        attempts = record.setdefault("attempts", [])
+        if any(attempt.get("status") == "IN_FLIGHT" for attempt in attempts):
+            raise ValueError("TIDAL_ECHO_CONNECTION_ALREADY_RUNNING")
+        if any(attempt.get("request_fingerprint") == request_fingerprint for attempt in attempts):
+            raise ValueError("TIDAL_ECHO_CONNECTION_CONFIGURATION_ALREADY_TESTED")
+
+        control = record.get("additional_spend_control")
+        cost_reservation_micros = None
+        if isinstance(control, dict):
+            from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+
+            if not _spend_control_allows_requests(control):
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED", accounted_calls=0)
+            schedule_as_of = control.get("price_schedule", {}).get("as_of")
+            try:
+                schedule_time = datetime.fromisoformat(str(schedule_as_of).replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID", accounted_calls=0) from exc
+            if schedule_time.tzinfo is None or (datetime.now(timezone.utc) - schedule_time).total_seconds() > 7 * 24 * 60 * 60:
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_STALE", accounted_calls=0)
+            if model != control.get("model_id") or base_url.rstrip("/") != control.get("base_url"):
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_ROUTE_NOT_PRICED", accounted_calls=0)
+            if estimated_input_tokens is None or type(max_output_tokens) is not int or max_output_tokens <= 0:
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_CONNECTION_COST_ESTIMATE_REQUIRED", accounted_calls=0)
+            cost_reservation_micros = _request_cost_reserve_micros(
+                estimated_input_tokens,
+                max_output_tokens,
+                1,
+                control,
+            )
+            projected = (
+                int(control["estimated_spend_micros"])
+                + int(control["reserved_spend_micros"])
+                + cost_reservation_micros
+            )
+            if projected > int(control["additional_limit_micros"]):
+                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED", accounted_calls=0)
+
+        attempt = {
+            "attempt_number": len(attempts) + 1,
+            "status": "IN_FLIGHT",
+            "started_at": _now(),
+            "provider": provider,
+            "base_url": base_url,
+            "model": model,
+            "request_fingerprint": request_fingerprint,
+            "provider_internal_retries": 0,
+            "provider_calls": None,
+            "usage": None,
+            "elapsed_ms": None,
+            "request_id": None,
+            "upstream_status": None,
+            "error_code": None,
+            "provider_error_code": None,
+            "provider_error_type": None,
+            "provider_error_message": None,
+            "reported_model": None,
+            "model_id_status": None,
+            "response_text": None,
+            "provider_cost_status": "UNKNOWN",
+            "spend_authorization_id": control.get("authorization_id") if isinstance(control, dict) else None,
+            "estimated_input_tokens": estimated_input_tokens,
+            "max_output_tokens": max_output_tokens if isinstance(control, dict) else None,
+            "cost_reservation_micros": cost_reservation_micros,
+        }
+        attempts.append(attempt)
+        if isinstance(control, dict):
+            control["reserved_spend_micros"] = int(control["reserved_spend_micros"]) + int(cost_reservation_micros or 0)
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(attempt)
+
+
+def finish_connection_attempt(
+    workspace: Path,
+    *,
+    project_id: str,
+    attempt_number: int,
+    status: str,
+    provider_calls: int,
+    usage: dict[str, Any],
+    elapsed_ms: int | None,
+    request_id: str | None,
+    upstream_status: int | None = None,
+    error_code: str | None = None,
+    provider_error_code: str | None = None,
+    provider_error_type: str | None = None,
+    provider_error_message: str | None = None,
+    reported_model: str | None = None,
+    model_id_status: str | None = None,
+    response_matches_expected: bool | None = None,
+    response_text: str | None = None,
+) -> dict[str, Any]:
+    if status not in {"SUCCEEDED", "FAILED"} or provider_calls < 0:
+        raise ValueError("TIDAL_ECHO_CONNECTION_RESULT_INVALID")
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        attempt = next(
+            (item for item in record.get("attempts", []) if item.get("attempt_number") == attempt_number),
+            None,
+        )
+        if not attempt or attempt.get("status") != "IN_FLIGHT":
+            raise ValueError("TIDAL_ECHO_CONNECTION_ATTEMPT_NOT_FOUND")
+        attempt.update({
+            "status": status,
+            "finished_at": _now(),
+            "provider_calls": provider_calls,
+            "usage": usage,
+            "elapsed_ms": elapsed_ms,
+            "request_id": request_id,
+            "upstream_status": upstream_status,
+            "error_code": error_code,
+            "provider_error_code": provider_error_code,
+            "provider_error_type": provider_error_type,
+            "provider_error_message": provider_error_message,
+            "reported_model": reported_model,
+            "model_id_status": model_id_status,
+            "response_matches_expected": response_matches_expected,
+            "response_text": response_text[:256] if isinstance(response_text, str) else None,
+            "provider_cost_status": "UNKNOWN",
+        })
+        control = record.get("additional_spend_control")
+        if isinstance(control, dict) and attempt.get("spend_authorization_id") == control.get("authorization_id"):
+            usage_status = usage.get("usage_status", "UNKNOWN")
+            unknown_usage_calls = int(usage.get("unknown_usage_calls") or 0)
+            reserved_micros = int(attempt.get("cost_reservation_micros") or 0)
+            if usage_status == "NOT_SENT" and provider_calls == 0:
+                control["reserved_spend_micros"] = max(0, int(control["reserved_spend_micros"]) - reserved_micros)
+                attempt["estimated_cost_micros"] = 0
+                attempt["estimated_cost_status"] = "NOT_SENT"
+            elif usage_status == "CONFIRMED" and unknown_usage_calls == 0:
+                actual_estimate_micros = _usage_cost_micros(usage, provider_calls, control)
+                control["reserved_spend_micros"] = max(0, int(control["reserved_spend_micros"]) - reserved_micros)
+                control["estimated_spend_micros"] = int(control["estimated_spend_micros"]) + actual_estimate_micros
+                attempt["estimated_cost_micros"] = actual_estimate_micros
+                attempt["estimated_cost_status"] = "PUBLIC_PEAK_RATE"
+                if int(control["estimated_spend_micros"]) + int(control["reserved_spend_micros"]) >= int(control["additional_limit_micros"]):
+                    control["status"] = "LIMIT_REACHED"
+            else:
+                control["status"] = "USAGE_UNKNOWN"
+                control["reconciliation_call_id"] = f"connection-attempt-{attempt_number}"
+                attempt["estimated_cost_micros"] = None
+                attempt["estimated_cost_status"] = "RESERVATION_HELD_FOR_UNKNOWN_USAGE"
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(attempt)
+
+
+def connection_attempt_status(
+    workspace: Path,
+    *,
+    project_id: str,
+    provider: str,
+    base_url: str,
+    model: str,
+    credential_fingerprint: str | None,
+) -> dict[str, Any]:
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    record = _read(path, project_id)
+    attempts = record.get("attempts") or []
+    current_fingerprint = _request_fingerprint(provider, base_url, model, credential_fingerprint)
+    latest = attempts[-1] if attempts else None
+    return {
+        "attempt_count": len(attempts),
+        "status": latest.get("status") if latest else "NOT_STARTED",
+        "can_test_current_configuration": not any(
+            attempt.get("request_fingerprint") == current_fingerprint for attempt in attempts
+        ) and not any(attempt.get("status") == "IN_FLIGHT" for attempt in attempts),
+        "model": latest.get("model") if latest else model,
+        "upstream_status": latest.get("upstream_status") if latest else None,
+        "error_code": latest.get("error_code") if latest else None,
+        "provider_error_code": latest.get("provider_error_code") if latest else None,
+        "provider_error_type": latest.get("provider_error_type") if latest else None,
+        "provider_error_message": latest.get("provider_error_message") if latest else None,
+        "usage_status": (latest.get("usage") or {}).get("usage_status", "NOT_SENT") if latest else "NOT_SENT",
+        "elapsed_ms": latest.get("elapsed_ms") if latest else None,
+        "request_id": latest.get("request_id") if latest else None,
+        "provider_cost_status": latest.get("provider_cost_status", "UNKNOWN") if latest else "UNKNOWN",
+        "model_id_status": latest.get("model_id_status") if latest else None,
+        "response_matches_expected": latest.get("response_matches_expected") if latest else None,
+    }
+
+
+def start_capability_call(
+    workspace: Path,
+    *,
+    project_id: str,
+    capability_id: str,
+    provider: str,
+    base_url: str | None,
+    model: str,
+    provider_retry_limit: int,
+    prompt_fingerprint: str,
+    estimated_input_tokens: int,
+    max_output_tokens: int,
+) -> dict[str, Any]:
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    if not re.fullmatch(r"[a-z0-9_-]{1,80}", capability_id):
+        raise ValueError("TIDAL_ECHO_CAPABILITY_ID_INVALID")
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        calls = record.setdefault("capability_calls", [])
+        if any(call.get("status") == "IN_FLIGHT" for call in calls):
+            raise ValueError("TIDAL_ECHO_CAPABILITY_CALL_ALREADY_RUNNING")
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict):
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_NOT_CONFIGURED")
+        if not _spend_control_allows_requests(control):
+            raise ValueError("TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED")
+        schedule_as_of = control.get("price_schedule", {}).get("as_of")
+        try:
+            schedule_time = datetime.fromisoformat(str(schedule_as_of).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID") from exc
+        if schedule_time.tzinfo is None or (datetime.now(timezone.utc) - schedule_time).total_seconds() > 7 * 24 * 60 * 60:
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_STALE")
+        if model != control.get("model_id"):
+            raise ValueError("TIDAL_ECHO_SPEND_MODEL_NOT_PRICED")
+        if base_url and base_url.rstrip("/") != control.get("base_url"):
+            raise ValueError("TIDAL_ECHO_SPEND_ROUTE_NOT_PRICED")
+        if max_output_tokens > int(control["max_output_tokens_per_call"]):
+            raise ValueError("TIDAL_ECHO_OUTPUT_CAP_EXCEEDED")
+        cost_reservation_micros = _request_cost_reserve_micros(
+            estimated_input_tokens,
+            max_output_tokens,
+            max(0, int(provider_retry_limit)) + 1,
+            control,
+        )
+        available_micros = int(control["additional_limit_micros"])
+        projected_total_micros = (
+            int(control["estimated_spend_micros"])
+            + int(control["reserved_spend_micros"])
+            + cost_reservation_micros
+        )
+        if projected_total_micros > available_micros:
+            blocked_requests = list(control.get("blocked_requests") or [])
+            blocked_requests.append({
+                "blocked_at": _now(),
+                "model": model,
+                "prompt_fingerprint": prompt_fingerprint,
+                "estimated_input_tokens": estimated_input_tokens,
+                "max_output_tokens": max_output_tokens,
+                "reserve_micros": cost_reservation_micros,
+                "remaining_micros": max(
+                    0,
+                    available_micros
+                    - int(control["estimated_spend_micros"])
+                    - int(control["reserved_spend_micros"]),
+                ),
+            })
+            control["blocked_requests"] = blocked_requests[-50:]
+            record["updated_at"] = _now()
+            _write_atomic(path, record)
+            raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED")
+
+        attempt_number = sum(call.get("capability_id") == capability_id for call in calls) + 1
+        call = {
+            "call_id": f"{capability_id}--attempt-{attempt_number:02d}",
+            "capability_id": capability_id,
+            "attempt_number": attempt_number,
+            "status": "IN_FLIGHT",
+            "started_at": _now(),
+            "provider": provider,
+            "base_url": base_url.rstrip("/") if isinstance(base_url, str) else None,
+            "model": model,
+            "provider_retry_limit": provider_retry_limit,
+            "provider_internal_retries": 0,
+            "prompt_fingerprint": prompt_fingerprint,
+            "provider_calls": 0,
+            "usage": None,
+            "elapsed_ms": None,
+            "request_id": None,
+            "reported_model": None,
+            "failure_code": None,
+            "upstream_status": None,
+            "provider_error_code": None,
+            "provider_error_type": None,
+            "provider_error_message": None,
+            "response_sha256": None,
+            "response_path": None,
+            "response_chars": None,
+            "provider_cost_status": "UNKNOWN",
+            "spend_authorization_id": control["authorization_id"],
+            "estimated_input_tokens": estimated_input_tokens,
+            "max_output_tokens": max_output_tokens,
+            "cost_reservation_micros": cost_reservation_micros,
+        }
+        calls.append(call)
+        control["reserved_spend_micros"] = int(control["reserved_spend_micros"]) + cost_reservation_micros
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(call)
+
+
+def finish_capability_call(
+    workspace: Path,
+    *,
+    project_id: str,
+    call_id: str,
+    status: str,
+    provider_calls: int,
+    usage: dict[str, Any],
+    elapsed_ms: int | None,
+    request_id: str | None,
+    response_text: str | None = None,
+    reported_model: str | None = None,
+    failure_code: str | None = None,
+    upstream_status: int | None = None,
+    provider_error_code: str | None = None,
+    provider_error_type: str | None = None,
+    provider_error_message: str | None = None,
+    provider_exception_frames: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if status not in {"SUCCEEDED", "FAILED"} or provider_calls < 0:
+        raise ValueError("TIDAL_ECHO_CAPABILITY_RESULT_INVALID")
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        call = next((item for item in record.get("capability_calls", []) if item.get("call_id") == call_id), None)
+        if not call or call.get("status") != "IN_FLIGHT":
+            raise ValueError("TIDAL_ECHO_CAPABILITY_CALL_NOT_FOUND")
+
+        if isinstance(response_text, str):
+            text_directory = root / "capability-checks"
+            text_directory.mkdir(parents=True, exist_ok=True)
+            response_bytes = response_text.encode("utf-8")
+            text_path = text_directory / f"{call_id}.txt"
+            if text_path.exists():
+                raise ValueError("TIDAL_ECHO_CAPABILITY_OUTPUT_ALREADY_EXISTS")
+            with text_path.open("xb") as output:
+                output.write(response_bytes)
+                output.flush()
+            call.update({
+                "response_sha256": hashlib.sha256(response_bytes).hexdigest(),
+                "response_path": text_path.relative_to(root).as_posix(),
+                "response_chars": len(response_text),
+            })
+
+        call.update({
+            "status": status,
+            "finished_at": _now(),
+            "provider_calls": provider_calls,
+            "provider_internal_retries": max(0, provider_calls - 1),
+            "usage": usage,
+            "elapsed_ms": elapsed_ms,
+            "request_id": request_id,
+            "reported_model": reported_model,
+            "failure_code": failure_code,
+            "upstream_status": upstream_status,
+            "provider_error_code": provider_error_code,
+            "provider_error_type": provider_error_type,
+            "provider_error_message": provider_error_message,
+            "provider_exception_frames": [
+                {
+                    "file": str(frame.get("file") or "")[:160],
+                    "function": str(frame.get("function") or "")[:120],
+                    "line": max(0, int(frame.get("line") or 0)),
+                }
+                for frame in (provider_exception_frames or [])[:8]
+                if isinstance(frame, dict)
+            ],
+            "provider_cost_status": "UNKNOWN",
+        })
+        control = record.get("additional_spend_control")
+        if isinstance(control, dict) and call.get("spend_authorization_id") == control.get("authorization_id"):
+            usage_status = usage.get("usage_status", "UNKNOWN")
+            unknown_usage_calls = int(usage.get("unknown_usage_calls") or 0)
+            if usage_status == "NOT_SENT" and provider_calls == 0:
+                reserved_micros = int(call.get("cost_reservation_micros") or 0)
+                control["reserved_spend_micros"] = max(
+                    0,
+                    int(control["reserved_spend_micros"]) - reserved_micros,
+                )
+                call["estimated_cost_micros"] = 0
+                call["estimated_cost_status"] = "NOT_SENT"
+            elif usage_status == "CONFIRMED" and unknown_usage_calls == 0:
+                actual_estimate_micros = _usage_cost_micros(usage, provider_calls, control)
+                reserved_micros = int(call.get("cost_reservation_micros") or 0)
+                control["reserved_spend_micros"] = max(
+                    0,
+                    int(control["reserved_spend_micros"]) - reserved_micros,
+                )
+                control["estimated_spend_micros"] = int(control["estimated_spend_micros"]) + actual_estimate_micros
+                call["estimated_cost_micros"] = actual_estimate_micros
+                call["estimated_cost_status"] = "PUBLIC_PEAK_RATE"
+                projected_spend = int(control["estimated_spend_micros"]) + int(control["reserved_spend_micros"])
+                if projected_spend > int(control["additional_limit_micros"]):
+                    control["status"] = "LIMIT_REACHED"
+                elif projected_spend == int(control["additional_limit_micros"]):
+                    control["status"] = "LIMIT_REACHED"
+            else:
+                control["status"] = "USAGE_UNKNOWN"
+                call["estimated_cost_micros"] = None
+                call["estimated_cost_status"] = "RESERVATION_HELD_FOR_UNKNOWN_USAGE"
+                control["reconciliation_call_id"] = call_id
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(call)
+
+
+def reconcile_unknown_capability_cost(
+    workspace: Path,
+    *,
+    project_id: str,
+    call_id: str,
+    billed_cost_cny: float,
+    billing_reference: str,
+) -> dict[str, Any]:
+    billed_micros = _to_cny_micros(billed_cost_cny)
+    if not isinstance(billing_reference, str) or not billing_reference.strip():
+        raise ValueError("TIDAL_ECHO_BILLING_REFERENCE_REQUIRED")
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict) or control.get("status") != "USAGE_UNKNOWN":
+            raise ValueError("TIDAL_ECHO_COST_RECONCILIATION_NOT_REQUIRED")
+        if control.get("reconciliation_call_id") != call_id:
+            raise ValueError("TIDAL_ECHO_BILLING_CALL_REFERENCE_INVALID")
+        call = next(
+            (
+                item
+                for item in record.get("capability_calls", [])
+                if item.get("call_id") == call_id
+                and item.get("spend_authorization_id") == control.get("authorization_id")
+            ),
+            None,
+        )
+        if call is None and call_id.startswith("connection-attempt-"):
+            try:
+                attempt_number = int(call_id.removeprefix("connection-attempt-"))
+            except ValueError as exc:
+                raise ValueError("TIDAL_ECHO_BILLING_CALL_REFERENCE_INVALID") from exc
+            call = next(
+                (
+                    item
+                    for item in record.get("attempts", [])
+                    if item.get("attempt_number") == attempt_number
+                    and item.get("spend_authorization_id") == control.get("authorization_id")
+                ),
+                None,
+            )
+        if not call or call.get("status") == "IN_FLIGHT":
+            raise ValueError("TIDAL_ECHO_BILLING_CALL_REFERENCE_INVALID")
+        reserved_micros = int(call.get("cost_reservation_micros") or 0)
+        control["reserved_spend_micros"] = max(
+            0,
+            int(control["reserved_spend_micros"]) - reserved_micros,
+        )
+        control["estimated_spend_micros"] = int(control["estimated_spend_micros"]) + billed_micros
+        call["actual_billed_cost_micros"] = billed_micros
+        call["actual_billed_cost_cny"] = billed_micros / 1_000_000
+        call["actual_billing_reference"] = billing_reference.strip()[:200]
+        call["estimated_cost_status"] = "RECONCILED_FROM_PROVIDER_BILLING"
+        unresolved_unknown_calls = [
+            item
+            for item in [*record.get("attempts", []), *record.get("capability_calls", [])]
+            if item.get("spend_authorization_id") == control.get("authorization_id")
+            and int(((item.get("usage") or {}).get("unknown_usage_calls") or 0)) > 0
+            and item.get("actual_billed_cost_micros") is None
+            and not item.get("aggregate_billing_reconciliation_id")
+        ]
+        if unresolved_unknown_calls:
+            control["status"] = "USAGE_UNKNOWN"
+            control["reconciliation_call_id"] = unresolved_unknown_calls[-1].get("call_id")
+        elif int(control["estimated_spend_micros"]) + int(control["reserved_spend_micros"]) >= int(control["additional_limit_micros"]):
+            control["status"] = "LIMIT_REACHED"
+        else:
+            control.pop("reconciliation_call_id", None)
+            control["status"] = "ACTIVE"
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(control)
+
+
+def reconcile_aggregate_account_total(
+    workspace: Path,
+    *,
+    project_id: str,
+    previous_account_total_cny: float,
+    current_account_total_cny: float,
+    source_reference: str,
+    covered_call_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Record a user-reported account total without allocating it per call."""
+    previous_micros = _to_cny_micros(previous_account_total_cny)
+    current_micros = _to_cny_micros(current_account_total_cny)
+    if current_micros < previous_micros:
+        raise ValueError("TIDAL_ECHO_AGGREGATE_ACCOUNT_TOTAL_INVALID")
+    if not isinstance(source_reference, str) or not source_reference.strip():
+        raise ValueError("TIDAL_ECHO_AGGREGATE_BILLING_REFERENCE_REQUIRED")
+
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict) or control.get("status") not in {"USAGE_UNKNOWN", "ACTIVE"}:
+            raise ValueError("TIDAL_ECHO_AGGREGATE_RECONCILIATION_NOT_REQUIRED")
+        if _to_cny_micros(control.get("previously_reported_spend_cny", 0)) != previous_micros:
+            raise ValueError("TIDAL_ECHO_AGGREGATE_BASELINE_MISMATCH")
+
+        authorization_id = control.get("authorization_id")
+        calls = [
+            *record.get("attempts", []),
+            *record.get("capability_calls", []),
+        ]
+        authorized_calls = [
+            item for item in calls
+            if item.get("spend_authorization_id") == authorization_id
+        ]
+        if any(item.get("status") == "IN_FLIGHT" for item in authorized_calls):
+            raise ValueError("TIDAL_ECHO_AGGREGATE_RECONCILIATION_HAS_IN_FLIGHT_CALL")
+
+        unknown_calls = [
+            item for item in authorized_calls
+            if int(((item.get("usage") or {}).get("unknown_usage_calls") or 0)) > 0
+            and item.get("actual_billed_cost_micros") is None
+            and not item.get("aggregate_billing_reconciliation_id")
+        ]
+        reconciliation_call_id = control.get("reconciliation_call_id")
+        if control.get("status") == "USAGE_UNKNOWN":
+            if not unknown_calls or reconciliation_call_id not in {
+                item.get("call_id") for item in unknown_calls
+            }:
+                raise ValueError("TIDAL_ECHO_AGGREGATE_RECONCILIATION_CALL_MISMATCH")
+            covered_calls = unknown_calls
+            covered_authorized_call_count = len(authorized_calls)
+        else:
+            if not covered_call_ids or len(covered_call_ids) != len(set(covered_call_ids)):
+                raise ValueError("TIDAL_ECHO_AGGREGATE_COVERED_CALLS_REQUIRED")
+            calls_by_id = {item.get("call_id"): item for item in authorized_calls}
+            covered_calls = []
+            already_covered = {
+                item.get("call_id") for item in authorized_calls
+                if item.get("aggregate_billing_reconciliation_id")
+            }
+            for call_id in covered_call_ids:
+                call = calls_by_id.get(call_id)
+                if not call or call_id in already_covered or call.get("status") == "IN_FLIGHT":
+                    raise ValueError("TIDAL_ECHO_AGGREGATE_COVERED_CALL_INVALID")
+                covered_calls.append(call)
+            covered_authorized_call_count = len(covered_calls)
+
+        reconciliation_id = f"aggregate-spend-{uuid4().hex}"
+        previous_estimate_micros = int(control.get("estimated_spend_micros") or 0)
+        aggregate_delta_micros = current_micros - previous_micros
+        reconciled_estimate_micros = max(previous_estimate_micros, aggregate_delta_micros)
+        unknown_reservation_micros = sum(
+            int(item.get("cost_reservation_micros") or 0)
+            for item in covered_calls
+            if int(((item.get("usage") or {}).get("unknown_usage_calls") or 0)) > 0
+        )
+        control["estimated_spend_micros"] = reconciled_estimate_micros
+        control["reserved_spend_micros"] = max(
+            0,
+            int(control.get("reserved_spend_micros") or 0) - unknown_reservation_micros,
+        )
+        reconciliation = {
+            "reconciliation_id": reconciliation_id,
+            "reconciled_at": _now(),
+            "source": "USER_REPORTED_AGGREGATE_ACCOUNT_TOTAL",
+            "source_reference": source_reference.strip()[:200],
+            "currency": "CNY",
+            "previous_account_total_cny": previous_micros / 1_000_000,
+            "current_account_total_cny": current_micros / 1_000_000,
+            "aggregate_increment_cny": aggregate_delta_micros / 1_000_000,
+            "covered_authorized_call_count": covered_authorized_call_count,
+            "covered_call_ids": [item.get("call_id") for item in covered_calls],
+            "unknown_call_ids": [
+                item.get("call_id") for item in covered_calls
+                if int(((item.get("usage") or {}).get("unknown_usage_calls") or 0)) > 0
+            ],
+            "unknown_cost_allocated_per_call": False,
+            "peak_estimate_before_reconciliation_cny": previous_estimate_micros / 1_000_000,
+            "conservative_budget_spend_after_reconciliation_cny": reconciled_estimate_micros / 1_000_000,
+        }
+        control.setdefault("aggregate_account_reconciliations", []).append(reconciliation)
+        control["aggregate_account_total_cny"] = current_micros / 1_000_000
+        control["previously_reported_spend_cny"] = current_micros / 1_000_000
+        if control.get("status") == "USAGE_UNKNOWN":
+            control.pop("reconciliation_call_id", None)
+        for item in covered_calls:
+            item["aggregate_billing_reconciliation_id"] = reconciliation_id
+            item["aggregate_billing_status"] = "ACCOUNT_TOTAL_COVERED_UNALLOCATED"
+            item["estimated_cost_status"] = "AGGREGATE_ACCOUNT_TOTAL_COVERED_UNALLOCATED"
+
+        projected_spend = (
+            int(control["estimated_spend_micros"])
+            + int(control["reserved_spend_micros"])
+        )
+        control["status"] = (
+            "LIMIT_REACHED"
+            if projected_spend >= int(control["additional_limit_micros"])
+            else "ACTIVE"
+        )
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(control)
+
+
+def record_capability_result(
+    workspace: Path,
+    *,
+    project_id: str,
+    capability_id: str,
+    status: str,
+    verification: dict[str, Any],
+) -> dict[str, Any]:
+    if status not in {"PASSED", "FAILED", "NOT_VERIFIED"}:
+        raise ValueError("TIDAL_ECHO_CAPABILITY_STATUS_INVALID")
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        results = record.setdefault("capability_results", [])
+        result = {
+            "capability_id": capability_id,
+            "status": status,
+            "verified_at": _now(),
+            "verification": deepcopy(verification),
+        }
+        results.append(result)
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(result)

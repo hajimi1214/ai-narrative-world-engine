@@ -654,6 +654,7 @@ class ResearchBM25Retriever:
                 from .retrieval_index import ResearchIndexedBM25Retriever, ResearchLexicalIndexService
                 if ResearchLexicalIndexService().fast_path_available(db, project_id):
                     lexical_hits = ResearchIndexedBM25Retriever().search(db, project_id, query_text, filters=filters, config=cfg)
+                    self.last_route = "INDEXED_FAST"
                     return self._hybrid(db, project_id, query_text, lexical_hits, filters, cfg, browse_mode=False)
                 self.last_route = "LEGACY_INDEX_UNAVAILABLE"
                 self.last_fallback_reason = "RESEARCH_LEXICAL_INDEX_NOT_READY"
@@ -747,9 +748,12 @@ class ResearchBM25Retriever:
             from .settings import get_settings
             route = EmbeddingRouter().resolve_research(db, project_id, get_settings())
             if not route.enabled:
-                self.last_route = "LEXICAL_ONLY"
+                if self.last_route not in {"INDEXED_FAST", "LEGACY_FALLBACK"}:
+                    self.last_route = "LEXICAL_ONLY"
                 return lexical_hits
             provider = self.embedding_provider_factory(route) if self.embedding_provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key or "")
+            from .tidal_echo_connection import wrap_tidal_echo_embedding_provider
+            provider = wrap_tidal_echo_embedding_provider(provider, project_id)
             result = provider.embed([query_text], route.model)
             if len(result.vectors) != 1 or result.dimension != route.dimension:
                 raise ValueError("EMBEDDING_DIMENSION_MISMATCH")
@@ -758,7 +762,8 @@ class ResearchBM25Retriever:
                 top_k=max(config.top_k * 4, config.top_k), filters=filters,
             )
             if not semantic_ids:
-                self.last_route = "LEXICAL_ONLY"
+                if self.last_route not in {"INDEXED_FAST", "LEGACY_FALLBACK"}:
+                    self.last_route = "LEXICAL_ONLY"
                 self.last_fallback_reason = "RESEARCH_SEMANTIC_INDEX_EMPTY"
                 return lexical_hits
             from .models import ResearchChunk, ResearchDocument, ResearchDocumentRevision
@@ -790,7 +795,8 @@ class ResearchBM25Retriever:
                     retrieval_channels=("SEMANTIC_VECTOR",),
                 ))
             if not semantic_hits:
-                self.last_route = "LEXICAL_ONLY"
+                if self.last_route not in {"INDEXED_FAST", "LEGACY_FALLBACK"}:
+                    self.last_route = "LEXICAL_ONLY"
                 self.last_fallback_reason = "RESEARCH_SEMANTIC_FILTER_EMPTY"
                 return lexical_hits
             fused = ResearchHybridRRF().merge(lexical_hits, semantic_hits, top_k=max(config.top_k * 4, config.top_k))
@@ -824,7 +830,8 @@ class ResearchBM25Retriever:
             self.last_fallback_reason = None
             return result_hits
         except Exception as exc:
-            self.last_route = "LEXICAL_FALLBACK" if lexical_hits else "LEXICAL_ONLY"
+            if self.last_route not in {"INDEXED_FAST", "LEGACY_FALLBACK"}:
+                self.last_route = "LEXICAL_FALLBACK" if lexical_hits else "LEXICAL_ONLY"
             self.last_fallback_reason = self._safe_route_reason(exc)
             return lexical_hits
 

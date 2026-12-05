@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 
 from .models import (
     AutoDirectorRun, AutoDirectorRunStatus, Chapter, ChapterPlanningWindow,
-    ChapterQualityAssessment, ChapterWriterDraft, QualityAssessmentStatus, VolumeContract, VolumeContractStatus,
-    WriterDraftOrigin, WriterDraftStatus,
+    ChapterQualityAssessment, ChapterWriterDraft, QualityAssessmentStatus,
+    VolumeContract, VolumeContractStatus, WriterDraftOrigin, WriterDraftStatus,
 )
 
 
@@ -43,7 +43,8 @@ class AuthorDraftService:
     def save(self, db: Session, chapter_id: str, request: dict[str, Any]) -> ChapterWriterDraft:
         from .writer import (
             WriterChapterSourceBuilder, WriterContextBuilder, WriterDomainError,
-            WriterProjectionService, WriterWordCounter, _fp, _value,
+            WriterContextFingerprintBuilder, WriterProjectionService,
+            WriterWordCounter, _fp, _value,
         )
 
         content = str(request["content"]).replace("\r\n", "\n").replace("\r", "\n")
@@ -112,7 +113,12 @@ class AuthorDraftService:
             writer_context_fingerprint=context["writer_context_fingerprint"],
             source_structure_status=_value(chapter.structure_status),
             source_scene_ids=source["source_scene_ids"],
-            source_manifest={**context["source_manifest"], "planning_task": context.get("planning_task")},
+            source_manifest={
+                **WriterContextFingerprintBuilder().source_manifest_with_component_fingerprints(
+                    context["source_manifest"], context,
+                ),
+                "planning_task": context.get("planning_task"),
+            },
             writing_bible_id=context["writing_bible"].id if context.get("writing_bible") else None,
             writing_bible_version=context["writing_bible"].version if context.get("writing_bible") else None,
             writing_bible_fingerprint=context["fingerprints"]["writing_bible"],

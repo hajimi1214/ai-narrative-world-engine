@@ -199,6 +199,70 @@ def test_world_information_missing_endpoints_are_read_only(session, monkeypatch)
         response = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/{endpoint}", json=body)
         assert response.status_code == 409 and response.json()["detail"]["code"] == "WORLD_FACT_REQUIRED"
 
+
+def test_unresolved_world_candidate_cannot_be_adopted_through_generic_recovery(session, monkeypatch):
+    project, _, _, _, proposal, _ = approved_setup(session, monkeypatch)
+    payload = {
+        "outcome": "UNRESOLVED",
+        "outcome_summary": "The available evidence does not resolve this result.",
+        "objective_facts": [],
+        "state_effects": [],
+        "actor_observation": None,
+        "public_observation": None,
+        "canon_fact_ids_used": [],
+        "world_entity_ids_used": [],
+        "resolution_basis_summary": None,
+        "missing_information": ["the unknown state"],
+    }
+    trace = ExecutionTraceRecorder().start(
+        session,
+        project_id=project.id,
+        stage=ExecutionStage.WORLD_RESOLVER,
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id="turn",
+        input_fingerprint="world-context",
+    )
+    candidate = RecoveryCandidateService().create(
+        session,
+        project_id=project.id,
+        trace=trace,
+        candidate_type="WORLD_RESOLUTION",
+        payload=payload,
+        context_fingerprint="world-context",
+        locator={
+            "project_id": project.id,
+            "proposal_id": proposal.id,
+            "performance_id": "performance",
+            "performance_turn_id": "turn",
+            "world_resolution_id": "resolution",
+        },
+        error_code="INVALID_CANON_REFERENCE",
+        validation_report={},
+        stage="WORLD_RESOLVER",
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id="turn",
+    )
+    candidate.status = RecoveryCandidateStatus.VALIDATED.value
+    session.commit()
+    client = client_for(session, monkeypatch)
+
+    listed = client.get(f"/projects/{project.id}/recovery-candidates").json()
+    listed_candidate = next(item for item in listed if item["candidate"]["id"] == candidate.id)
+    assert "ADOPT" not in listed_candidate["available_actions"]
+
+    traces = client.get(
+        f"/projects/{project.id}/execution-traces?source_id=turn"
+    ).json()
+    listed_trace = next(item for item in traces if item["id"] == trace.id)
+    assert "ADOPT" not in listed_trace["available_actions"]
+
+    response = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/adopt")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "UNRESOLVED_REQUIRES_SCOPED_AUTHORIZATION"
+    session.refresh(candidate)
+    assert candidate.status == RecoveryCandidateStatus.VALIDATED.value
+
 def test_ai_repair_missing_performance_returns_stale_not_500(session, monkeypatch):
     project, _, actor, _, proposal, _ = approved_setup(session, monkeypatch); client = client_for(session, monkeypatch)
     trace = ExecutionTraceRecorder().start(session, project_id=project.id, stage=ExecutionStage.CHARACTER_ACTOR, source_type="SCENE_PERFORMANCE", source_id="missing")

@@ -35,7 +35,9 @@ from .settings import get_settings
 from .world_resolution import (
     HeuristicWorldResolver, LLMWorldResolver, WorldObservationRouter,
     WorldResolutionConstraintChecker, WorldResolutionContextBuilder,
-    WorldResolutionPayload,
+    WorldResolutionOutputError, WorldResolutionPayload,
+    apply_approved_chapter_transition_effects,
+    is_author_accepted_unresolved_noop,
 )
 
 
@@ -49,7 +51,7 @@ def _guarded_provider(db: Session, provider):
 
         def generate(self, messages, model):
             try:
-                guard()
+                guard(messages, model)
             except ModelProviderError as exc:
                 exc.accounted_calls = 0
                 raise
@@ -57,7 +59,7 @@ def _guarded_provider(db: Session, provider):
 
         def generate_stream(self, messages, model, on_delta):
             try:
-                guard()
+                guard(messages, model)
             except ModelProviderError as exc:
                 exc.accounted_calls = 0
                 raise
@@ -94,6 +96,7 @@ def _emit_usage(
         "calls": calls,
         "provider": getattr(result, "provider", None) or getattr(error, "provider", None) or fallback_provider,
         "model": getattr(result, "model", None) or getattr(error, "model", None) or fallback_model,
+        "request_id": getattr(source, "request_id", None),
         **usage,
         "latency_ms": int(getattr(result, "latency_ms", 0) or 0),
         "error_code": getattr(error, "code", None),
@@ -115,12 +118,82 @@ def _primary_issue(report: dict[str, Any]) -> str:
     return codes[0] if codes else "VALIDATION_BLOCKED"
 
 
+def _block_world_output_error(trace, error: WorldResolutionOutputError) -> None:
+    ExecutionTraceRecorder().block(
+        trace,
+        MODEL_OUTPUT_INVALID,
+        validation_report={
+            "output_error": {
+                "phase": error.phase,
+                "attempts": error.attempts,
+                "diagnostics": error.diagnostics,
+            }
+        },
+        latency_ms=getattr(error.result, "latency_ms", None),
+        request_id=getattr(error.result, "request_id", None),
+    )
+
+
 def persisted_turns(db: Session, performance_id: str) -> list[ScenePerformanceTurn]:
     return db.scalars(
         select(ScenePerformanceTurn)
         .where(ScenePerformanceTurn.performance_id == performance_id)
         .order_by(ScenePerformanceTurn.sequence, ScenePerformanceTurn.id)
     ).all()
+
+
+def normalize_visible_nested_entity_targets(
+    raw: dict[str, Any],
+    context: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Resolve a visible nested record ID to its owning world entity ID."""
+    aliases = (context.get("scene") or {}).get("visible_entity_aliases") or {}
+    if not isinstance(aliases, dict):
+        return []
+
+    normalized = []
+    seen: set[tuple[str, str]] = set()
+    decision = raw.get("decision") if isinstance(raw.get("decision"), dict) else {}
+    action = raw.get("action") if isinstance(raw.get("action"), dict) else {}
+    request = action.get("world_resolution_request") if isinstance(action.get("world_resolution_request"), dict) else {}
+    for value in (
+        decision.get("target_entity_id"),
+        request.get("target_entity_id"),
+    ):
+        if not isinstance(value, str) or value not in aliases:
+            continue
+        entity_id = aliases[value]
+        if not isinstance(entity_id, str) or not entity_id:
+            continue
+        if decision.get("target_entity_id") == value:
+            decision["target_entity_id"] = entity_id
+        if request.get("target_entity_id") == value:
+            request["target_entity_id"] = entity_id
+        item = (value, entity_id)
+        if item not in seen:
+            seen.add(item)
+            normalized.append({"nested_record_id": value, "owning_entity_id": entity_id})
+    return normalized
+
+
+def visible_world_observation_references(
+    raw: dict[str, Any],
+    context: dict[str, Any],
+) -> list[dict[str, str]]:
+    decision = raw.get("decision") if isinstance(raw.get("decision"), dict) else {}
+    valid_ids = {
+        f"world_observation:{item.get('resolution_id')}:{item.get('visibility', '').lower()}"
+        for item in ((context.get("scene") or {}).get("world_observations") or [])
+        if item.get("resolution_id") and item.get("visibility") in {"ACTOR", "PUBLIC"}
+    }
+    references = []
+    for reference in decision.get("knowledge_used") or []:
+        if not isinstance(reference, dict):
+            continue
+        knowledge_id = reference.get("knowledge_id")
+        if isinstance(knowledge_id, str) and knowledge_id in valid_ids:
+            references.append({"knowledge_id": knowledge_id})
+    return references
 
 
 class PerformanceRuntimeService:
@@ -187,6 +260,7 @@ class PerformanceRuntimeService:
         )
         route_provider = None
         route_model = None
+        resolver = None
         try:
             if performance.mode == PerformanceMode.HEURISTIC:
                 raw, model_result = (heuristic_performer or HeuristicCharacterPerformer)().perform(context)
@@ -207,7 +281,13 @@ class PerformanceRuntimeService:
             _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
             ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
             performance.status, performance.stop_reason = initial_status, initial_stop_reason
-            raise RuntimeFailure(exc.code, {"upstream_status": exc.upstream_status, "retry_after": exc.retry_after}) from exc
+            raise RuntimeFailure(exc.code, {
+                "upstream_status": exc.upstream_status,
+                "retry_after": exc.retry_after,
+                "accounted_calls": exc.accounted_calls,
+            }) from exc
+        nested_entity_target_refs = normalize_visible_nested_entity_targets(raw, context)
+        world_observation_refs = visible_world_observation_references(raw, context)
         try:
             action = PerformanceActionPayload.model_validate(raw["action"])
         except Exception as exc:
@@ -218,6 +298,10 @@ class PerformanceRuntimeService:
         action_report = PerformanceActionConstraintChecker().validate(db, context, proposal, decision, action, performance.active_participant_ids)
         valid = decision_report.valid and action_report.valid
         report = {"decision": decision_report.as_dict(), "action": action_report.as_dict()}
+        if nested_entity_target_refs:
+            report["nested_entity_target_refs"] = nested_entity_target_refs
+        if world_observation_refs:
+            report["world_observation_refs"] = world_observation_refs
         decision.status = CharacterDecisionStatus.VALID if valid else CharacterDecisionStatus.REJECTED
         db.add(decision)
         db.flush()
@@ -266,7 +350,7 @@ class WorldResolutionRuntimeService:
         if performance.status != PerformanceStatus.AWAITING_WORLD:
             raise RuntimeFailure("PERFORMANCE_NOT_AWAITING_WORLD")
         turns = list(reversed(persisted_turns(db, performance.id)))
-        turn = next((item for item in turns if item.requires_world_resolution and (not (row := db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == item.id))) or row.status in {ResolutionStatus.UNRESOLVED, ResolutionStatus.REJECTED})), None)
+        turn = next((item for item in turns if item.requires_world_resolution and (not (row := db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == item.id))) or (row.status in {ResolutionStatus.UNRESOLVED, ResolutionStatus.REJECTED} and not is_author_accepted_unresolved_noop(item, row)))), None)
         if not turn or not turn.world_resolution_request:
             raise RuntimeFailure("NO_PENDING_WORLD_REQUEST")
         request = turn.world_resolution_request
@@ -294,6 +378,7 @@ class WorldResolutionRuntimeService:
         )
         route_provider = None
         route_model = None
+        resolver = None
         try:
             if mode == ResolverMode.HEURISTIC:
                 raw, model_result = (heuristic_resolver or HeuristicWorldResolver)().resolve(context)
@@ -314,7 +399,14 @@ class WorldResolutionRuntimeService:
         except ModelProviderError as exc:
             _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
             ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
-            raise RuntimeFailure(exc.code, {"upstream_status": exc.upstream_status, "retry_after": exc.retry_after}) from exc
+            raise RuntimeFailure(exc.code, {
+                "upstream_status": exc.upstream_status,
+                "retry_after": exc.retry_after,
+                "accounted_calls": exc.accounted_calls,
+            }) from exc
+        except WorldResolutionOutputError as exc:
+            _block_world_output_error(trace, exc)
+            raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
         except Exception as exc:
             ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
             raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
@@ -323,6 +415,75 @@ class WorldResolutionRuntimeService:
             ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
             raise RuntimeFailure("WORLD_CONTEXT_STALE")
         report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
+        if not report["valid"] and mode == ResolverMode.LLM and resolver is not None:
+            def repair_with_usage():
+                first_repair_result = len(resolver.results)
+                try:
+                    return resolver.repair(payload, report, fresh)
+                finally:
+                    for result in resolver.results[first_repair_result:]:
+                        _emit_usage(usage_collector, result, fallback_provider=route_provider, fallback_model=route_model)
+
+            try:
+                payload, repair_result = repair_with_usage()
+            except ModelProviderError as exc:
+                _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
+                ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+                raise RuntimeFailure(exc.code, {
+                    "upstream_status": exc.upstream_status,
+                    "retry_after": exc.retry_after,
+                    "accounted_calls": exc.accounted_calls,
+                }) from exc
+            except WorldResolutionOutputError as exc:
+                _block_world_output_error(trace, exc)
+                raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
+            except Exception as exc:
+                ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+                raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
+            model_result = repair_result
+            fresh = WorldResolutionContextBuilder().build(db, performance, turn, proposal, request)
+            if fresh["fingerprint"] != context_fingerprint:
+                ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+                raise RuntimeFailure("WORLD_CONTEXT_STALE")
+            report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
+            issue_codes = {
+                str(item.get("code"))
+                for item in report.get("issues", [])
+                if isinstance(item, dict) and item.get("code")
+            }
+            if not report["valid"] and "STATE_DELTA_PATH_UNRESOLVED" in issue_codes:
+                try:
+                    payload, repair_result = repair_with_usage()
+                except ModelProviderError as exc:
+                    _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
+                    ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+                    raise RuntimeFailure(exc.code, {
+                        "upstream_status": exc.upstream_status,
+                        "retry_after": exc.retry_after,
+                        "accounted_calls": exc.accounted_calls,
+                    }) from exc
+                except WorldResolutionOutputError as exc:
+                    _block_world_output_error(trace, exc)
+                    raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
+                except Exception as exc:
+                    ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+                    raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
+                model_result = repair_result
+                fresh = WorldResolutionContextBuilder().build(db, performance, turn, proposal, request)
+                if fresh["fingerprint"] != context_fingerprint:
+                    ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+                    raise RuntimeFailure("WORLD_CONTEXT_STALE")
+                report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
+        if report["valid"]:
+            transition_payload = apply_approved_chapter_transition_effects(payload, fresh)
+            if transition_payload is not payload:
+                payload = transition_payload
+                report = WorldResolutionConstraintChecker().validate(
+                    db,
+                    fresh,
+                    payload,
+                    project_id,
+                )
         status = ResolutionStatus.VALID if report["valid"] and payload.outcome != ResolutionOutcome.UNRESOLVED else (ResolutionStatus.UNRESOLVED if report["valid"] else ResolutionStatus.REJECTED)
         resolution = db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == turn.id))
         if resolution and resolution.status == ResolutionStatus.VALID:

@@ -2,13 +2,53 @@
 import hashlib
 import json
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from .ai.provider import ModelProvider, ModelResult
-from .llm_actor import _extract_single_json_object, _validation_diagnostics
-from .models import CanonFact, CanonType, Character, ResolutionOutcome, ResolutionStatus, RevealConstraint, RevealStatus, ScenePerformance, ScenePerformanceTurn, WorldEntity, WorldResolution
+from .llm_actor import DecisionPayloadParseError, _extract_single_json_object, _validation_diagnostics
+from .models import CanonFact, CanonType, Character, ProposalType, ResolutionOutcome, ResolutionStatus, RevealConstraint, RevealStatus, ScenePerformance, ScenePerformanceTurn, StateDeltaDomain, StateDeltaOperation, StateDeltaTargetType, WorldEntity, WorldResolution
 from .state_effect_contract import StateEffectPayload
+
+
+AUTHOR_ACCEPTED_UNRESOLVED_MARKER = "author_accepted_unresolved_world_resolution"
+AUTHOR_ACCEPTED_UNRESOLVED_MODE = "NO_OP_WHEN_NO_FACTS_OR_EFFECTS"
+AUTHOR_ACCEPTED_UNRESOLVED_REASON = "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS"
+
+
+def is_author_accepted_unresolved_noop(
+    turn: ScenePerformanceTurn,
+    resolution: WorldResolution | None,
+    *,
+    allow_legacy_missing_reason: bool = False,
+) -> bool:
+    validation = turn.validation_result if isinstance(turn.validation_result, dict) else {}
+    marker = validation.get(AUTHOR_ACCEPTED_UNRESOLVED_MARKER)
+    reason_matches = bool(
+        marker
+        and (
+            marker.get("reason_code") == AUTHOR_ACCEPTED_UNRESOLVED_REASON
+            or (allow_legacy_missing_reason and marker.get("reason_code") is None)
+        )
+    )
+    return bool(
+        isinstance(marker, dict)
+        and marker.get("authorized") is True
+        and bool(marker.get("auto_director_run_id"))
+        and marker.get("mode") == AUTHOR_ACCEPTED_UNRESOLVED_MODE
+        and reason_matches
+        and marker.get("resolution_id") == getattr(resolution, "id", None)
+        and marker.get("performance_turn_id") == turn.id
+        and marker.get("chapter_number")
+        and marker.get("plan_id")
+        and marker.get("branch_id")
+        and resolution is not None
+        and getattr(resolution.status, "value", resolution.status) == ResolutionStatus.UNRESOLVED.value
+        and getattr(resolution.outcome, "value", resolution.outcome) == ResolutionOutcome.UNRESOLVED.value
+        and bool(resolution.missing_information or [])
+        and not (resolution.objective_facts or [])
+        and not (resolution.state_effects or [])
+    )
 
 
 class WorldFactPayload(BaseModel):
@@ -32,9 +72,89 @@ class WorldResolutionPayload(BaseModel):
     resolution_basis_summary: str | None
     missing_information: list[str]
 
+    @field_validator("outcome", mode="before")
+    @classmethod
+    def normalize_wrapped_outcome(cls, value: Any) -> Any:
+        if isinstance(value, dict) and set(value) == {"type"}:
+            wrapped = value.get("type")
+            if isinstance(wrapped, str) and wrapped in {item.value for item in ResolutionOutcome}:
+                return wrapped
+        return value
+
+
+class WorldResolutionOutputError(Exception):
+    """A received resolver response failed JSON or output-contract validation."""
+
+    def __init__(self, phase: str, diagnostics: list[dict[str, str]], attempts: int, result: ModelResult):
+        super().__init__("WORLD_RESOLVER_OUTPUT_INVALID")
+        self.phase = phase
+        self.diagnostics = diagnostics
+        self.attempts = attempts
+        self.result = result
+
+
+def _safe_output_diagnostics(error: Exception) -> list[dict[str, str]]:
+    if isinstance(error, DecisionPayloadParseError):
+        values = error.diagnostics
+    elif isinstance(error, ValidationError):
+        values = _validation_diagnostics(error)
+    else:
+        return [{"path": "$", "type": type(error).__name__}]
+    return [
+        {"path": str(item.get("path") or "$"), "type": str(item.get("type") or "unknown")}
+        for item in values
+        if isinstance(item, dict)
+    ]
+
+
+def _parse_world_resolution_output(content: str) -> WorldResolutionPayload:
+    raw = _extract_single_json_object(content)
+    return WorldResolutionPayload.model_validate(raw)
+
 
 def world_resolution_contract() -> dict[str, Any]:
-    return {"fields": {"outcome": {"type": "enum", "values": [item.value for item in ResolutionOutcome]}, "outcome_summary": "string", "objective_facts": "WorldFact[]", "state_effects": "StateEffect[]", "actor_observation": "string|null", "public_observation": "string|null", "canon_fact_ids_used": "string[]", "world_entity_ids_used": "string[]", "resolution_basis_summary": "string|null", "missing_information": "string[]"}, "WorldFact": {"subject_type": ["ENTITY", "CHARACTER", "LOCATION", "SCENE"], "subject_id": "string", "predicate": "string", "value": "JSON value"}, "StateEffect": {"target_type": "CHARACTER|WORLD_ENTITY|STORY_THREAD|PROJECT", "domain": "structured state delta domain", "operation": "SET|ADD|REMOVE|UPSERT", "path": "RFC6901 JSON pointer", "value": "JSON value", "reason": "string", "evidence": "object"}, "rules": ["All fields are required except state_effects, which defaults to [].", "Observation-only resolutions use state_effects=[] .", "Only effects directly caused by this resolution are allowed.", "State effects never modify Canon and must not be inferred from prose.", "Every effect requires explicit structured evidence.", "UNRESOLVED requires missing_information and no objective facts."]}
+    return {
+        "fields": {
+            "outcome": {"type": "enum", "values": [item.value for item in ResolutionOutcome]},
+            "outcome_summary": "string",
+            "objective_facts": "WorldFact[]",
+            "state_effects": "StateEffect[]",
+            "actor_observation": "string|null",
+            "public_observation": "string|null",
+            "canon_fact_ids_used": "string[]",
+            "world_entity_ids_used": "string[]",
+            "resolution_basis_summary": "string|null",
+            "missing_information": "string[]",
+        },
+        "WorldFact": {
+            "subject_type": ["ENTITY", "CHARACTER", "LOCATION", "SCENE"],
+            "subject_id": "string",
+            "predicate": "string",
+            "value": "JSON value",
+        },
+        "StateEffect": {
+            "effect_kind": {"type": "enum", "values": ["STATE_CHANGE"]},
+            "target_type": {"type": "enum", "values": [item.value for item in StateDeltaTargetType]},
+            "target_id": "string",
+            "domain": {"type": "enum", "values": [item.value for item in StateDeltaDomain]},
+            "operation": {"type": "enum", "values": [item.value for item in StateDeltaOperation]},
+            "path": "RFC6901 JSON pointer",
+            "value": "JSON value",
+            "reason": "non-empty string, at most 1000 characters",
+            "evidence": "non-empty object",
+        },
+        "rules": [
+            "All fields are required except state_effects, which defaults to [].",
+            "Every enum must use an exact value listed in its enum values.",
+            "Observation-only resolutions use state_effects=[].",
+            "Only effects directly caused by this resolution are allowed.",
+            "State effects never modify Canon and must not be inferred from prose.",
+            "Every effect requires explicit structured evidence.",
+            "UNRESOLVED requires missing_information and no objective facts.",
+            "PARTIAL may contain confirmed objective facts together with missing_information for unresolved details.",
+            "Every canon_fact_ids_used value must exactly match an ID in world_context.canon.",
+        ],
+    }
 
 
 def world_context_fingerprint(context: dict[str, Any]) -> str:
@@ -68,8 +188,55 @@ class WorldResolutionContextBuilder:
         active = set(performance.active_participant_ids or [])
         if not target_character or target_character.project_id != performance.project_id or target_character.id not in active:
             target_character = None
+        approved_transition = None
+        transition = (proposal.expected_progress or {}).get("transition") or {}
+        if (
+            getattr(proposal.proposal_type, "value", proposal.proposal_type) == ProposalType.TRANSITION.value
+            and proposal.location_id
+            and transition.get("destination_location_id") == proposal.location_id
+        ):
+            transition_participants = {
+                item for item in (transition.get("participant_ids") or [])
+                if item in active and item in set(proposal.participants or [])
+            }
+            if transition_participants:
+                participant_rows = [
+                    branch_view.effective_object(session, session.get(Character, character_id))
+                    for character_id in sorted(transition_participants)
+                ]
+                approved_transition = {
+                    "proposal_id": proposal.id,
+                    "destination_location_id": proposal.location_id,
+                    "participants": [
+                        {
+                            "character_id": item.id,
+                            "current_location_id": (item.current_state or {}).get("location_id"),
+                        }
+                        for item in participant_rows
+                        if item and item.project_id == performance.project_id
+                    ],
+                }
+                approved_transition["participant_ids"] = [
+                    item["character_id"]
+                    for item in approved_transition["participants"]
+                ]
+                prior_resolutions = session.scalars(select(WorldResolution).where(
+                    WorldResolution.performance_id == performance.id,
+                    WorldResolution.status == ResolutionStatus.VALID,
+                    WorldResolution.performance_turn_id != turn.id,
+                )).all()
+                transition_already_applied = any(
+                    isinstance(effect, dict)
+                    and isinstance(effect.get("evidence"), dict)
+                    and effect["evidence"].get("source") == "APPROVED_CHAPTER_TRANSITION"
+                    and effect["evidence"].get("proposal_id") == proposal.id
+                    for prior in prior_resolutions
+                    for effect in (prior.state_effects or [])
+                )
+                if transition_already_applied:
+                    approved_transition = None
         project = branch_view.effective_object(session, session.get(__import__("app.models", fromlist=["Project"]).Project, performance.project_id))
-        scope = {"project_id": performance.project_id, "performance_id": performance.id, "performance_turn_id": turn.id, "actor_character_id": turn.actor_character_id, "target_character_id": target_character.id if target_character else None, "location_id": location.id if location else None}
+        scope = {"project_id": performance.project_id, "performance_id": performance.id, "performance_turn_id": turn.id, "actor_character_id": turn.actor_character_id, "target_character_id": target_character.id if target_character else None, "location_id": location.id if location else None, "transition_character_ids": [item["character_id"] for item in (approved_transition or {}).get("participants", [])]}
         allowed_entities = {item.id for item in (location, target_entity) if item and item.project_id == performance.project_id}
         scope_ids = allowed_entities | {turn.actor_character_id} | ({target_character.id} if target_character else set())
         canon = session.scalars(select(CanonFact).where(CanonFact.project_id == performance.project_id).order_by(CanonFact.id)).all()
@@ -83,7 +250,7 @@ class WorldResolutionContextBuilder:
         current_world_time = project.current_world_time if project else None
         if hasattr(current_world_time, "isoformat"):
             current_world_time = current_world_time.isoformat()
-        context = {"scope": scope, "project": {"current_world_time": current_world_time}, "request": request, "attempt": {"actor_character_id": turn.actor_character_id, "observable_action": turn.observable_action, "target_entity_id": request.get("target_entity_id"), "target_character_id": request.get("target_character_id")}, "location": _entity_view(location), "target_entity": _entity_view(target_entity), "target_character": {"id": target_character.id, "current_state": target_character.current_state, "physical_state": target_character.physical_state, "abilities": target_character.abilities, "inventory": target_character.inventory} if target_character else None, "actor": {"id": actor.id, "current_state": actor.current_state, "physical_state": actor.physical_state, "abilities": actor.abilities, "inventory": actor.inventory} if actor else None, "allowed_world_entity_ids": sorted(allowed_entities), "canon": [{"id": item.id, "proposition": item.proposition, "fact_type": item.fact_type.value, "locked": item.locked, "data": item.data} for item in canon if relevant(item)], "take_state": PerformanceWorldStateBuilder().build(session, performance.id)}
+        context = {"scope": scope, "project": {"current_world_time": current_world_time}, "request": request, "attempt": {"actor_character_id": turn.actor_character_id, "observable_action": turn.observable_action, "target_entity_id": request.get("target_entity_id"), "target_character_id": request.get("target_character_id")}, "location": _entity_view(location), "target_entity": _entity_view(target_entity), "target_character": {"id": target_character.id, "current_state": target_character.current_state, "physical_state": target_character.physical_state, "abilities": target_character.abilities, "inventory": target_character.inventory} if target_character else None, "actor": {"id": actor.id, "current_state": actor.current_state, "physical_state": actor.physical_state, "abilities": actor.abilities, "inventory": actor.inventory} if actor else None, "approved_transition": approved_transition, "allowed_world_entity_ids": sorted(allowed_entities), "canon": [{"id": item.id, "proposition": item.proposition, "fact_type": item.fact_type.value, "locked": item.locked, "data": item.data} for item in canon if relevant(item)], "take_state": PerformanceWorldStateBuilder().build(session, performance.id)}
         canon_by_id = {item.id: item for item in canon}
         forbidden_ids, forbidden_propositions = set(), set()
         for value in proposal.forbidden_reveals or []:
@@ -101,7 +268,7 @@ class WorldResolutionContextBuilder:
 
 class WorldContextSanitizer:
     def sanitize(self, context: dict[str, Any]) -> dict[str, Any]:
-        allowed = ("scope", "project", "request", "attempt", "location", "target_entity", "target_character", "actor", "allowed_world_entity_ids", "canon", "take_state")
+        allowed = ("scope", "project", "request", "attempt", "location", "target_entity", "target_character", "actor", "approved_transition", "allowed_world_entity_ids", "canon", "take_state")
         return {key: self._clean(context[key]) for key in allowed if key in context}
 
     def _clean(self, value: Any) -> Any:
@@ -111,6 +278,64 @@ class WorldContextSanitizer:
         if isinstance(value, list):
             return [self._clean(item) for item in value]
         return value
+
+
+def apply_approved_chapter_transition_effects(
+    payload: WorldResolutionPayload,
+    context: dict[str, Any],
+) -> WorldResolutionPayload:
+    transition = context.get("approved_transition")
+    if not transition or payload.outcome not in {ResolutionOutcome.SUCCESS, ResolutionOutcome.PARTIAL}:
+        return payload
+
+    destination_id = transition["destination_location_id"]
+    objective_facts = list(payload.objective_facts)
+    state_effects = list(payload.state_effects)
+    for participant in transition.get("participants", []):
+        character_id = participant.get("character_id")
+        if not character_id or participant.get("current_location_id") == destination_id:
+            continue
+        # The proposal owns this location change. Replace a resolver's
+        # conflicting location effect with the exact authorized transition so
+        # a missing legacy key can be initialized with UPSERT.
+        state_effects = [
+            item for item in state_effects
+            if not (
+                item.target_type.value == "CHARACTER"
+                and item.target_id == character_id
+                and item.path == "/current_state/location_id"
+            )
+        ]
+        objective_facts = [
+            fact for fact in objective_facts
+            if not (
+                fact.subject_type == "CHARACTER"
+                and fact.subject_id == character_id
+                and fact.predicate == "current_location_id"
+            )
+        ]
+        objective_facts.append(WorldFactPayload(
+            subject_type="CHARACTER",
+            subject_id=character_id,
+            predicate="current_location_id",
+            value=destination_id,
+        ))
+        state_effects.append(StateEffectPayload(
+            target_type="CHARACTER",
+            target_id=character_id,
+            domain="CHARACTER_LOCATION",
+            operation="UPSERT",
+            path="/current_state/location_id",
+            value=destination_id,
+            reason="The approved chapter transition places its participants at the selected scene location.",
+            evidence={
+                "source": "APPROVED_CHAPTER_TRANSITION",
+                "proposal_id": transition["proposal_id"],
+                "destination_location_id": destination_id,
+                "participant_id": character_id,
+            },
+        ))
+    return payload.model_copy(update={"objective_facts": objective_facts, "state_effects": state_effects})
 
 
 class HeuristicWorldResolver:
@@ -135,17 +360,132 @@ def _unresolved(summary: str, missing: str, entities: list[str] | None = None) -
 
 
 class LLMWorldResolver:
-    system_prompt = "You are the objective world resolution engine. Do not invent facts or choose dramatic outcomes. Return UNRESOLVED when information is missing. Return only required JSON."
-    def __init__(self, provider: ModelProvider, model: str): self.provider, self.model, self.results = provider, model, []
+    system_prompt = "You are the objective world resolution engine. Do not invent facts or choose dramatic outcomes. Use exact canon and entity IDs from world_context. Return UNRESOLVED when no requested fact can be established. Return PARTIAL when some facts are confirmed and other requested details remain unknown, listing both confirmed facts and missing information. Return only required JSON."
+    def __init__(self, provider: ModelProvider, model: str):
+        self.provider, self.model, self.results = provider, model, []
+        self.messages: list[dict[str, str]] = []
+        self.last_raw_content = ""
+
     def resolve(self, context: dict[str, Any]) -> tuple[dict[str, Any], ModelResult]:
         messages = [{"role":"system", "content":self.system_prompt}, {"role":"user", "content":json.dumps({"world_context":WorldContextSanitizer().sanitize(context), "output_contract":world_resolution_contract(), "instruction":"Return exactly one JSON object."}, ensure_ascii=True, sort_keys=True)}]
+        self.messages = messages
         first = self.provider.generate(messages, self.model)
         self.results.append(first)
-        try: return WorldResolutionPayload.model_validate(_extract_single_json_object(first.content)).model_dump(mode="json"), first
-        except ValidationError as error: diagnostics = _validation_diagnostics(error)
-        second = self.provider.generate(messages + [{"role":"assistant", "content":first.content}, {"role":"user", "content":json.dumps({"validation_errors":diagnostics, "instruction":"Repair exactly one valid JSON object without inventing facts."})}], self.model)
+        self.last_raw_content = first.content
+        try:
+            payload = _parse_world_resolution_output(first.content)
+            return payload.model_dump(mode="json"), first
+        except (DecisionPayloadParseError, ValidationError, TypeError) as error:
+            diagnostics = _safe_output_diagnostics(error)
+        repair_messages = messages + [
+            {"role": "assistant", "content": first.content},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "validation_errors": diagnostics,
+                        "output_contract": world_resolution_contract(),
+                        "instruction": (
+                            "Repair the JSON and every output-contract validation error, including enum values and "
+                            "required fields. Use only exact enum values listed in output_contract. Preserve the "
+                            "supported meaning and do not invent facts. Return exactly one valid JSON object."
+                        ),
+                    },
+                    ensure_ascii=True,
+                    sort_keys=True,
+                ),
+            },
+        ]
+        second = self.provider.generate(repair_messages, self.model)
         self.results.append(second)
-        return WorldResolutionPayload.model_validate(_extract_single_json_object(second.content)).model_dump(mode="json"), second
+        self.last_raw_content = second.content
+        try:
+            payload = _parse_world_resolution_output(second.content)
+        except (DecisionPayloadParseError, ValidationError, TypeError) as error:
+            raise WorldResolutionOutputError(
+                "initial_format_repair",
+                _safe_output_diagnostics(error),
+                attempts=2,
+                result=second,
+            ) from error
+        return payload.model_dump(mode="json"), second
+
+    def repair(
+        self,
+        candidate: WorldResolutionPayload,
+        validation_report: dict[str, Any],
+        context: dict[str, Any],
+    ) -> tuple[WorldResolutionPayload, ModelResult]:
+        allowed_canon_ids = [item["id"] for item in context.get("canon", [])]
+        allowed_entity_ids = list(context.get("allowed_world_entity_ids", []))
+        issue_codes = {
+            str(item.get("code"))
+            for item in validation_report.get("issues", [])
+            if isinstance(item, dict) and item.get("code")
+        }
+        state_effect_repair = (
+            " STATE_DELTA_PATH_UNRESOLVED was reported. Remove each state_effect whose exact JSON pointer does not resolve in the supplied world_context. Do not invent property names or change an operation to force a path to fit. Keep only independently supported facts and observations, and return an empty state_effects array when no valid state change remains."
+            if "STATE_DELTA_PATH_UNRESOLVED" in issue_codes
+            else ""
+        )
+        repair_prompt = {
+            "validation_errors": validation_report.get("issues", []),
+            "output_contract": world_resolution_contract(),
+            "allowed_canon_fact_ids": allowed_canon_ids,
+            "allowed_world_entity_ids": allowed_entity_ids,
+            "instruction": (
+                "Repair the rejected world resolution. Use only the listed exact Canon and entity IDs. "
+                "Keep every confirmed fact supported by world_context. Use PARTIAL for confirmed facts "
+                "with unresolved details and retain those details in missing_information. Do not invent facts. "
+                "Return exactly one JSON object matching the original contract."
+                + state_effect_repair
+            ),
+        }
+        messages = [
+            *self.messages,
+            {"role": "assistant", "content": self.last_raw_content or json.dumps(candidate.model_dump(mode="json"), ensure_ascii=True, sort_keys=True)},
+            {"role": "user", "content": json.dumps(repair_prompt, ensure_ascii=True, sort_keys=True)},
+        ]
+        result = self.provider.generate(messages, self.model)
+        self.results.append(result)
+        self.last_raw_content = result.content
+        try:
+            payload = _parse_world_resolution_output(result.content)
+        except (DecisionPayloadParseError, ValidationError, TypeError) as error:
+            diagnostics = _safe_output_diagnostics(error)
+            format_repair_messages = messages + [
+                {"role": "assistant", "content": result.content},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "validation_errors": diagnostics,
+                            "instruction": (
+                                "Repair the JSON encoding and every output-contract validation error in the "
+                                "preceding response, including exact enum values and required fields. Use only "
+                                "values listed in output_contract. Preserve supported claims and do not invent facts. "
+                                "Return exactly one JSON object matching the original contract."
+                            ),
+                        },
+                        ensure_ascii=True,
+                        sort_keys=True,
+                    ),
+                },
+            ]
+            format_repair = self.provider.generate(format_repair_messages, self.model)
+            self.results.append(format_repair)
+            self.last_raw_content = format_repair.content
+            try:
+                payload = _parse_world_resolution_output(format_repair.content)
+            except (DecisionPayloadParseError, ValidationError, TypeError) as format_error:
+                raise WorldResolutionOutputError(
+                    "constraint_repair_format_repair",
+                    _safe_output_diagnostics(format_error),
+                    attempts=2,
+                    result=format_repair,
+                ) from format_error
+            return payload, format_repair
+        return payload, result
 
 
 class WorldObservationRouter:
@@ -156,7 +496,14 @@ class WorldObservationRouter:
 
 
 class WorldResolutionConstraintChecker:
-    def validate(self, session: Session, context: dict[str, Any], payload: WorldResolutionPayload, project_id: str, world_view=None) -> dict[str, Any]:
+    def validate(
+        self,
+        session: Session,
+        context: dict[str, Any],
+        payload: WorldResolutionPayload,
+        project_id: str,
+        world_view=None,
+    ) -> dict[str, Any]:
         issues = []
         def add(code, message, ids=None): issues.append({"code":code, "severity":"BLOCKING", "message":message, "related_entity_ids":ids or []})
         allowed_entities = set(context.get("allowed_world_entity_ids", [])); scope = context["scope"]
@@ -172,15 +519,47 @@ class WorldResolutionConstraintChecker:
             if fact and fact.project_id != project_id: add("CROSS_PROJECT_REFERENCE", "Canon belongs to another project.", [canon_id])
             elif not fact or canon_id not in allowed_canon: add("INVALID_CANON_REFERENCE", "Canon is unavailable to this resolver.", [canon_id])
         for fact in payload.objective_facts:
-            expected = {"ENTITY": allowed_entities, "LOCATION": {scope["location_id"]} - {None}, "CHARACTER": {scope["actor_character_id"], scope["target_character_id"]} - {None}, "SCENE": {scope["performance_id"]}}[fact.subject_type]
+            expected = {
+                "ENTITY": allowed_entities,
+                "LOCATION": {scope["location_id"]} - {None},
+                "CHARACTER": {
+                    scope["actor_character_id"],
+                    scope["target_character_id"],
+                    *scope.get("transition_character_ids", []),
+                } - {None},
+                "SCENE": {scope["performance_id"]},
+            }[fact.subject_type]
             if fact.subject_id not in expected: add("INVALID_FACT_SUBJECT", "Objective fact subject is outside the explicit resolution scope.", [fact.subject_id])
             if fact.predicate.startswith(("project.", "story_thread.", "chapter.", "canon.")): add("UNSUPPORTED_FACT_SCOPE", "Resolver cannot mutate formal project/story/canon scope.", [fact.predicate])
         fact_subject_ids = {fact.subject_id for fact in payload.objective_facts}
+        transition = context.get("approved_transition") or {}
+        transition_participants = set(transition.get("participant_ids") or [])
+        from .state_delta import StateDeltaCandidateBuilder
+
+        state_delta_reader = StateDeltaCandidateBuilder()
         for effect in payload.state_effects:
             if effect.target_type.value == "WORLD_ENTITY" and effect.target_id not in set(payload.world_entity_ids_used) | fact_subject_ids:
                 add("UNSUPPORTED_STATE_EFFECT", "Entity StateEffect is outside the resolution scope.", [effect.target_id])
             if effect.target_type.value == "CHARACTER" and effect.target_id not in {scope["actor_character_id"], scope["target_character_id"]}:
-                add("UNSUPPORTED_STATE_EFFECT", "Character StateEffect is outside the resolution scope.", [effect.target_id])
+                if effect.target_id not in transition_participants:
+                    add("UNSUPPORTED_STATE_EFFECT", "Character StateEffect is outside the resolution scope.", [effect.target_id])
+            if effect.target_type.value == "CHARACTER" and effect.target_id in transition_participants:
+                if (
+                    effect.domain.value != "CHARACTER_LOCATION"
+                    or effect.operation.value not in {"SET", "UPSERT"}
+                    or effect.path != "/current_state/location_id"
+                    or effect.value != transition.get("destination_location_id")
+                    or (effect.evidence or {}).get("source") != "APPROVED_CHAPTER_TRANSITION"
+                    or (effect.evidence or {}).get("proposal_id") != transition.get("proposal_id")
+                ):
+                    add("UNSUPPORTED_TRANSITION_STATE_EFFECT", "Transition state effects must match the approved destination.", [effect.target_id])
+            try:
+                state_delta_reader._validate_effect(effect)
+                _, path_exists = state_delta_reader.reader.before_value(session, project_id, effect)
+                if not path_exists and effect.operation.value != "UPSERT":
+                    add("STATE_DELTA_PATH_UNRESOLVED", "State effect path does not exist in the current world state.", [effect.target_id])
+            except ValueError as exc:
+                add(str(exc), "State effect path is invalid for the current world state.", [effect.target_id])
         for canon in context.get("canon", []):
             data = canon.get("data") or {}
             if not canon.get("locked") or not {"subject_id", "predicate", "value"}.issubset(data):
@@ -197,6 +576,14 @@ class WorldResolutionConstraintChecker:
         for text in (payload.actor_observation, payload.public_observation):
             if any(item and item in (text or "") for item in forbidden):
                 add("OBSERVATION_LEAK", "Observation exposes a forbidden reveal.")
-        if payload.outcome == ResolutionOutcome.UNRESOLVED and (not payload.missing_information or payload.objective_facts): add("INVALID_RESOLUTION_STATE", "UNRESOLVED requires missing information and no objective facts.")
-        if payload.outcome != ResolutionOutcome.UNRESOLVED and payload.missing_information: add("INVALID_RESOLUTION_STATE", "Resolved outcomes cannot retain missing information.")
+        if payload.outcome == ResolutionOutcome.UNRESOLVED and (
+            not payload.missing_information
+            or payload.objective_facts
+            or payload.state_effects
+        ):
+            add(
+                "INVALID_RESOLUTION_STATE",
+                "UNRESOLVED requires missing information and no objective facts or state effects.",
+            )
+        if payload.outcome not in {ResolutionOutcome.UNRESOLVED, ResolutionOutcome.PARTIAL} and payload.missing_information: add("INVALID_RESOLUTION_STATE", "SUCCESS and FAILURE outcomes cannot retain missing information; use PARTIAL or UNRESOLVED.")
         return {"valid":not issues, "issues":issues}

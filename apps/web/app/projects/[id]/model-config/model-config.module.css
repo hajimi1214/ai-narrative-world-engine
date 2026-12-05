@@ -9,6 +9,8 @@
 .gateway-usage h3 { display: flex; align-items: center; gap: 6px; font-size: 14px; }
 
 .model-connection-banner { display: flex; align-items: center; gap: 12px; padding: 14px 16px; margin-bottom: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.model-connection-banner .check-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; color: var(--text); font-size: 12px; line-height: 1.5; }
+.model-connection-banner .check-row input { flex: 0 0 auto; margin-top: 3px; }
 .model-connection-banner > div:nth-child(2) { min-width: 0; flex: 1; }
 .model-connection-banner strong { font-size: 13px; }
 .model-connection-banner p { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
@@ -26,5 +28,20 @@
 @media (max-width: 900px) {
   .columns {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .model-connection-banner {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .model-connection-banner > div:nth-child(2) {
+    flex: 1 1 calc(100% - 52px);
+  }
+
+  .model-connection-banner > button {
+    margin-left: 46px;
   }
 }

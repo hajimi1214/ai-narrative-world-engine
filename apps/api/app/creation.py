@@ -53,7 +53,7 @@ def generate_creation_directions(db: Session, project_id: str, request: dict[str
     def generate(messages):
         if guard:
             try:
-                guard()
+                guard(messages, route.model)
             except ModelProviderError as exc:
                 exc.accounted_calls = 0
                 raise

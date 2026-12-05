@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
@@ -11,7 +12,8 @@ import app.runtime as runtime_module
 from app.ai.errors import MODEL_RATE_LIMITED, ModelProviderError
 from app.ai.provider import ModelResult
 from app.author_guided_volume import AuthorGuidedVolumeService
-from app.models import AutoDirectorRun, AutoDirectorStage, AutoDirectorStep, AutonomousWorldRun, Chapter, ChapterQualityAssessment, ChapterWorldBranch, ChapterWriterDraft, Scene
+from app.auto_director import AutoDirectorOrchestrator
+from app.models import AutoDirectorRun, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousWorldRun, Chapter, ChapterQualityAssessment, ChapterWorldBranch, ChapterWriterDraft, ExecutionTrace, Scene, WriterDraftStatus
 from app.author_recovery import recovery_payload, utc_now
 from app.auto_director_worker import AutoDirectorWorker
 from test_author_guided_volume import _setup
@@ -19,6 +21,273 @@ from test_author_guided_volume import _setup
 
 class InterruptedProcess(BaseException):
     pass
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [({}, 2), ({"max_repairs": None}, 2), ({"max_repairs": 0}, 0), ({"max_repairs": 1}, 1), ({"max_repairs": 30}, 2)],
+)
+def test_author_run_repair_default_matches_auto_director_create_contract(settings, expected):
+    assert AutoDirectorOrchestrator._max_repairs(SimpleNamespace(settings=settings)) == expected
+
+
+def test_repair_checkpoint_reopens_historical_skip_when_default_budget_allows_repair():
+    orchestrator = AutoDirectorOrchestrator()
+    skipped = SimpleNamespace(
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"skipped": True, "debt": "MAX_REPAIRS_REACHED"},
+    )
+    reopened = SimpleNamespace(status=AutoDirectorStepStatus.RUNNING, output_payload={})
+    requests = []
+    orchestrator._steps = lambda _db, _run: [skipped]
+
+    def get_step(_db, _run, _stage, request):
+        requests.append(request)
+        return reopened if "repair_budget_recovery" in request else skipped
+
+    orchestrator._step = get_step
+    step, repair_count = orchestrator._quality_repair_checkpoint(
+        SimpleNamespace(
+            scalar=lambda *_args, **_kwargs: SimpleNamespace(max_repair_attempts=1),
+            get=lambda *_args: None,
+        ),
+        SimpleNamespace(settings={}, project_id="project-1"),
+        SimpleNamespace(id="assessment-1", chapter_id="chapter-1"),
+    )
+
+    assert step is reopened
+    assert repair_count == 0
+    assert requests == [
+        {"assessment_id": "assessment-1"},
+        {
+            "assessment_id": "assessment-1",
+            "repair_budget_recovery": 2,
+            "project_repair_limit": 1,
+            "repair_attempt_limit": 1,
+            "completed_repairs": 0,
+        },
+    ]
+
+
+def test_repair_checkpoint_preserves_failed_attempt_and_opens_next_policy_checkpoint():
+    orchestrator = AutoDirectorOrchestrator()
+    skipped = SimpleNamespace(
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"skipped": True, "debt": "MAX_REPAIRS_REACHED"},
+    )
+    rejected = SimpleNamespace(
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"rejected_draft_id": "draft-1"},
+    )
+    rejected_draft = SimpleNamespace(id="draft-1", chapter_id="chapter-1")
+    reopened = SimpleNamespace(status=AutoDirectorStepStatus.RUNNING, output_payload={})
+    requests = []
+    orchestrator._steps = lambda _db, _run: [skipped, rejected]
+
+    def get_step(_db, _run, _stage, request):
+        requests.append(request)
+        return reopened if "repair_budget_recovery" in request else skipped
+
+    orchestrator._step = get_step
+    step, repair_count = orchestrator._quality_repair_checkpoint(
+        SimpleNamespace(
+            scalar=lambda *_args, **_kwargs: SimpleNamespace(max_repair_attempts=2),
+            get=lambda _model, draft_id: rejected_draft if draft_id == rejected_draft.id else None,
+        ),
+        SimpleNamespace(settings={}, project_id="project-1"),
+        SimpleNamespace(id="assessment-1", chapter_id="chapter-1"),
+    )
+
+    assert step is reopened
+    assert repair_count == 1
+    assert requests[-1] == {
+        "assessment_id": "assessment-1",
+        "repair_budget_recovery": 2,
+        "project_repair_limit": 2,
+        "repair_attempt_limit": 2,
+        "completed_repairs": 1,
+    }
+
+
+@pytest.mark.parametrize("status", [WriterDraftStatus.VALIDATED, WriterDraftStatus.ADOPTED])
+def test_recovery_uses_saved_assessment_for_latest_validated_repair(status):
+    fallback = SimpleNamespace(id="assessment-original")
+    repaired = SimpleNamespace(
+        id="assessment-repair",
+        project_id="project-1",
+        chapter_id="chapter-1",
+        writer_draft_id="draft-repair",
+    )
+    draft = SimpleNamespace(
+        id="draft-repair",
+        project_id="project-1",
+        chapter_id="chapter-1",
+        origin=__import__("app.models", fromlist=["WriterDraftOrigin"]).WriterDraftOrigin.QUALITY_REPAIR,
+        status=status,
+    )
+    records = {"assessment-repair": repaired, "draft-repair": draft}
+    run = SimpleNamespace(context={
+        "quality_repair_checkpoint": {"chapter_id": "chapter-1", "assessment_id": "assessment-repair", "draft_id": "draft-repair"},
+    })
+    chapter = SimpleNamespace(id="chapter-1", project_id="project-1")
+
+    recovered = AutoDirectorOrchestrator._recovered_quality_checkpoint(
+        SimpleNamespace(get=lambda _model, record_id: records.get(record_id)),
+        run,
+        chapter,
+        fallback,
+    )
+
+    assert recovered is repaired
+
+
+def test_recovery_finds_latest_repair_assessment_from_committed_review_checkpoint():
+    fallback = SimpleNamespace(id="assessment-writer", writer_draft_id="draft-writer")
+    repaired = SimpleNamespace(
+        id="assessment-repair",
+        project_id="project-1",
+        chapter_id="chapter-1",
+        writer_draft_id="draft-repair",
+    )
+    repair_draft = SimpleNamespace(
+        id="draft-repair",
+        project_id="project-1",
+        chapter_id="chapter-1",
+        origin=__import__("app.models", fromlist=["WriterDraftOrigin"]).WriterDraftOrigin.QUALITY_REPAIR,
+        status=WriterDraftStatus.VALIDATED,
+    )
+    writer_draft = SimpleNamespace(
+        id="draft-writer",
+        project_id="project-1",
+        chapter_id="chapter-1",
+        origin=__import__("app.models", fromlist=["WriterDraftOrigin"]).WriterDraftOrigin.WRITER,
+        status=WriterDraftStatus.VALIDATED,
+    )
+    writer_review = SimpleNamespace(output_payload={"assessment_id": "assessment-writer"})
+    repair_review = SimpleNamespace(output_payload={"assessment_id": "assessment-repair"})
+    records = {
+        "assessment-writer": fallback,
+        "assessment-repair": repaired,
+        "draft-writer": writer_draft,
+        "draft-repair": repair_draft,
+    }
+
+    class QueryResult:
+        def all(self):
+            return [writer_review, repair_review]
+
+    class RecoverySession:
+        def get(self, _model, record_id):
+            return records.get(record_id)
+
+        def scalars(self, _statement):
+            return QueryResult()
+
+    run = SimpleNamespace(id="run-1", context={})
+    chapter = SimpleNamespace(id="chapter-1", project_id="project-1")
+
+    recovered = AutoDirectorOrchestrator._recovered_quality_checkpoint(
+        RecoverySession(), run, chapter, fallback,
+    )
+
+    assert recovered is repaired
+
+
+def test_recovery_reviews_last_validated_repair_even_after_attempt_budget_is_spent():
+    orchestrator = AutoDirectorOrchestrator()
+    skipped = SimpleNamespace(
+        id="step-skip",
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"skipped": True, "debt": "MAX_REPAIRS_REACHED"},
+        completed_at=None,
+        created_at=None,
+    )
+    candidate = SimpleNamespace(
+        id="step-candidate",
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"draft_id": "draft-valid"},
+        completed_at=None,
+        created_at=None,
+    )
+    valid_draft = SimpleNamespace(chapter_id="chapter-1", status=WriterDraftStatus.VALIDATED)
+    orchestrator._quality_repair_checkpoint = lambda *_args: (skipped, 2)
+    orchestrator._steps = lambda *_args: [skipped, candidate]
+    db = SimpleNamespace(get=lambda _model, draft_id: valid_draft if draft_id == "draft-valid" else None)
+    run = SimpleNamespace(settings={"max_repairs": 2}, current_stage=AutoDirectorStage.AUTHOR_ADOPTION)
+
+    repaired_step = orchestrator._prepare_recovered_repair(
+        db,
+        run,
+        SimpleNamespace(),
+        1,
+        SimpleNamespace(id="assessment-original", chapter_id="chapter-1"),
+    )
+
+    assert repaired_step is candidate
+
+
+def test_quality_repair_count_is_scoped_to_the_assessment_chapter():
+    orchestrator = AutoDirectorOrchestrator()
+    other_chapter_step = SimpleNamespace(
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"draft_id": "draft-chapter-1"},
+    )
+    current_chapter_step = SimpleNamespace(
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"rejected_draft_id": "draft-chapter-4"},
+    )
+    drafts = {
+        "draft-chapter-1": SimpleNamespace(chapter_id="chapter-1"),
+        "draft-chapter-4": SimpleNamespace(chapter_id="chapter-4"),
+    }
+    orchestrator._steps = lambda _db, _run: [other_chapter_step, current_chapter_step]
+    db = SimpleNamespace(get=lambda _model, draft_id: drafts.get(draft_id))
+
+    count = orchestrator._quality_repair_count(db, SimpleNamespace(), "chapter-4")
+
+    assert count == 1
+
+
+def test_recovered_repair_does_not_reuse_a_valid_draft_from_another_chapter():
+    orchestrator = AutoDirectorOrchestrator()
+    skipped = SimpleNamespace(
+        id="skip-current-chapter",
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"skipped": True, "debt": "MAX_REPAIRS_REACHED"},
+        completed_at=None,
+        created_at=None,
+    )
+    candidate = SimpleNamespace(
+        id="repair-from-chapter-1",
+        stage=AutoDirectorStage.QUALITY_REPAIR,
+        status=AutoDirectorStepStatus.COMMITTED,
+        output_payload={"draft_id": "draft-chapter-1"},
+        completed_at=None,
+        created_at=None,
+    )
+    other_chapter_draft = SimpleNamespace(chapter_id="chapter-1", status=WriterDraftStatus.VALIDATED)
+    orchestrator._quality_repair_checkpoint = lambda *_args: (skipped, 2)
+    orchestrator._steps = lambda *_args: [skipped, candidate]
+    db = SimpleNamespace(get=lambda _model, draft_id: other_chapter_draft if draft_id == "draft-chapter-1" else None)
+    run = SimpleNamespace(settings={"max_repairs": 2}, current_stage=AutoDirectorStage.AUTHOR_ADOPTION)
+
+    repaired_step = orchestrator._prepare_recovered_repair(
+        db,
+        run,
+        SimpleNamespace(),
+        4,
+        SimpleNamespace(id="assessment-chapter-4", chapter_id="chapter-4"),
+    )
+
+    assert repaired_step is skipped
 
 
 @pytest.fixture
@@ -95,7 +364,9 @@ def author_run(monkeypatch):
             with sessions() as db:
                 run = db.get(AutoDirectorRun, run_id)
                 worlds = db.scalars(select(AutonomousWorldRun).where(AutonomousWorldRun.project_id == project_id)).all()
-                assert run.status.value == "RUNNING", (run.current_stage, run.pause_reason, [(world.stop_reason, world.last_error_code) for world in worlds])
+                traces = db.scalars(select(ExecutionTrace).where(ExecutionTrace.project_id == project_id, ExecutionTrace.stage == "CHARACTER_ACTOR").order_by(ExecutionTrace.created_at.desc()).limit(3)).all()
+                errors = [(trace.error_code, [(item.get("code"), item.get("related_entity_ids")) for item in (trace.validation_report or {}).get("action", {}).get("issues", [])]) for trace in traces]
+                assert run.status.value == "RUNNING", (run.current_stage, run.pause_reason, [(world.stop_reason, world.last_error_code) for world in worlds], errors)
         pytest.fail(f"Did not persist {stage.value}")
 
     return client, sessions, project_id, run_id, provider, tick, through
@@ -169,6 +440,7 @@ def test_expired_worker_claim_resumes_same_run_and_chapter_branch(author_run):
         chapter = db.get(Chapter, branch.chapter_id)
         assert run.id == run_id
         assert run.context["chapter_world_branch_id"] == branch_id
+        assert run.context["chapter_world_branch_status"] == branch.status.value
         assert run.context["current_chapter_number"] == chapter_number
         assert branch.run_id == run.id and branch.chapter_number == chapter_number
         assert chapter.pending_world_branch_id == branch_id
@@ -258,7 +530,7 @@ def test_planning_budget_pause_reopens_partial_checkpoint(monkeypatch):
         volume_id = run.context["volume_id"]
         assert run.pause_reason == "TOKEN_BUDGET_EXCEEDED"
         assert run.total_calls == 1 and run.total_tokens == 3
-        assert step and step.status.value == "RUNNING" and step.completed_at is None
+        assert step and step.status.value == "PAUSED" and step.completed_at is not None
 
     increased = client.post(f"/projects/{project_id}/volumes/{volume_id}/continue", json={"operational_token_budget": 10})
     assert increased.status_code == 200, increased.text

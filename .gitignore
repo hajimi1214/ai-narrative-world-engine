@@ -9,9 +9,11 @@ logs/
 # Isolated responsive QA source copy.
 apps/web-responsive-qa/
 research/opensource-downloads/
+research/evaluation/runs/
 .env
 node_modules/
 .next/
 .next-dev/
+.playwright-cli/
 dist/
 *.tsbuildinfo

@@ -545,6 +545,39 @@ class CausalLedgerService:
             decision = db.get(CharacterDecision, turn.character_decision_id)
             if decision and decision.project_id == scene.project_id:
                 for reference in decision.knowledge_used or []:
+                    observation_id = reference.get("knowledge_id") if isinstance(reference, dict) else None
+                    if isinstance(observation_id, str) and observation_id.startswith("world_observation:"):
+                        parts = observation_id.split(":")
+                        if len(parts) == 3 and parts[2] in {"actor", "public"}:
+                            resolution = db.get(WorldResolution, parts[1])
+                            if (
+                                resolution
+                                and resolution.project_id == scene.project_id
+                                and getattr(resolution.status, "value", resolution.status) == "VALID"
+                                and decision.character_id in (resolution.recipient_character_ids or [])
+                            ):
+                                source_turn = db.get(ScenePerformanceTurn, resolution.performance_turn_id)
+                                observation = (
+                                    resolution.actor_observation
+                                    if parts[2] == "actor"
+                                    and source_turn
+                                    and source_turn.actor_character_id == decision.character_id
+                                    else resolution.public_observation if parts[2] == "public" else None
+                                )
+                                if observation and reference.get("proposition") == observation:
+                                    self._link(
+                                        db,
+                                        scene.project_id,
+                                        CausalResourceType.WORLD_RESOLUTION,
+                                        resolution.id,
+                                        CausalResourceType.CHARACTER_DECISION,
+                                        decision.id,
+                                        CausalEdgeKind.CAUSAL,
+                                        CausalRelationType.KNOWLEDGE_INFORMED_DECISION,
+                                        scene,
+                                        {"explicit_reference": True, "observation_source": parts[2]},
+                                    )
+                        continue
                     knowledge = resolve_explicit_knowledge_reference(db, scene.project_id, decision, reference)
                     if knowledge:
                         self._link(db, scene.project_id, CausalResourceType.CHARACTER_KNOWLEDGE, knowledge.id, CausalResourceType.CHARACTER_DECISION, decision.id, CausalEdgeKind.CAUSAL, CausalRelationType.KNOWLEDGE_INFORMED_DECISION, scene, {"explicit_reference": True})

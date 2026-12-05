@@ -43,6 +43,22 @@ def test_phase2_plan_generation_creates_versioned_chapter_task_sheets(monkeypatc
         assert live[0]["status"] == "COMPLETED"
 
         chapter_id = body["chapters"][0]["id"]
+        plan_url = f"/projects/{project.id}/planning/plan?version=1"
+        plan_before_patch = TestClient(app).get(plan_url)
+        assert plan_before_patch.status_code == 200
+        assert plan_before_patch.json()["generation_report"]["state_boundary_audit"]["boundaries"][0]["mismatch_count"] == 0
+
+        patch_state = TestClient(app).patch(
+            f"/projects/{project.id}/planning/plans/{body['id']}/chapters/{chapter_id}",
+            json={"end_state": {"case": "investigating"}},
+        )
+        assert patch_state.status_code == 200
+        persisted_plan = TestClient(app).get(plan_url)
+        assert persisted_plan.status_code == 200
+        boundary = persisted_plan.json()["generation_report"]["state_boundary_audit"]["boundaries"][0]
+        assert boundary["from_chapter"] == 1 and boundary["to_chapter"] == 2
+        assert boundary["mismatch_count"] == 1
+
         patch = TestClient(app).patch(f"/projects/{project.id}/planning/plans/{body['id']}/chapters/{chapter_id}", json={"locked": True, "status": "LOCKED"})
         assert patch.status_code == 200
         blocked = TestClient(app).patch(f"/projects/{project.id}/planning/plans/{body['id']}/chapters/{chapter_id}", json={"title": "不应修改"})

@@ -24,16 +24,18 @@ from .ai.factory import get_model_provider
 from .execution_trace import ExecutionTraceRecorder
 from .model_router import ModelRouter, ProviderCredentialResolver
 from .models import (
-    AntiAIBible, Chapter, ChapterQualityAssessment, ChapterQualityFinding,
+    AntiAIBible, AutoDirectorRun, Chapter, ChapterQualityAssessment, ChapterQualityFinding,
+    ChapterWorldBranch,
     ChapterWriterDraft, Project, ProjectModelConfig, QualityAssessmentStatus,
     QualityFindingSeverity, QualityFindingSource, ExecutionTrace, WriterDraftOrigin,
-    WriterDraftStatus,
+    WriterDraftStatus, ScenePerformanceTurn, WorldResolution,
     CharacterKnowledge,
 )
 from .writer import (
     WriterChapterSourceBuilder, WriterContextBuilder, WriterDomainError,
     WriterGroundingValidator, WriterOutputPayload, WriterProjectionAudit,
     WriterProjectionService, WriterWordCounter, WriterContextFingerprintBuilder,
+    WriterRenderConfigResolver, prompt_source_manifest_projection,
 )
 from .planning import chapter_task_context, required_event_specs, task_event_specs
 
@@ -43,6 +45,8 @@ QUALITY_CATEGORIES = {
     "ANTI_AI_EXPRESSION", "REPETITION", "STYLE_CONSISTENCY",
     "CHARACTER_VOICE", "PACING", "CLARITY", "LANGUAGE_QUALITY", "FORMAT",
 }
+OPTIONAL_THINKING_CRITIC_MODEL = "deepseek-v4.1-flash-1017"
+CRITIC_OUTPUT_TOKEN_LIMIT = 12288
 
 
 def _value(value: Any) -> Any:
@@ -55,6 +59,24 @@ def _canonical(value: Any) -> str:
 
 def _fp(value: Any, protocol: str) -> str:
     return f"{protocol}:" + hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _writer_length_metrics(content: str, rendering_config: dict[str, Any]) -> dict[str, Any]:
+    minimum_words = rendering_config.get("min_words")
+    maximum_words = rendering_config.get("max_words")
+    if minimum_words is None and maximum_words is None:
+        return {}
+    word_count = WriterWordCounter().count(content)
+    within_range = not (
+        minimum_words is not None and word_count < minimum_words
+        or maximum_words is not None and word_count > maximum_words
+    )
+    return {
+        "prose_word_count": word_count,
+        "minimum_words": minimum_words,
+        "maximum_words": maximum_words,
+        "within_range": within_range,
+    }
 
 
 class QualityDomainError(ValueError):
@@ -612,17 +634,105 @@ class AntiAIStyleRuleEngine:
 class NovelContinuityQualityChecker:
     """Deterministic continuity checks that complement prose/style analysis."""
 
-    protocol = "novel-continuity-v1"
+    protocol = "novel-continuity-v3"
 
-    def evaluate(self, db: Session, context: dict[str, Any], *, mandatory_event_reviews: list[dict[str, Any]] | None = None, forbidden_event_reviews: list[dict[str, Any]] | None = None, reviewer_enabled: bool = False, review_forbidden_events: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _authorized_unresolved_noop(
+        db: Session,
+        chapter: Chapter,
+        source_manifest: dict[str, Any],
+        scene: dict[str, Any],
+        turn: dict[str, Any],
+    ) -> bool:
+        from .world_resolution import (
+            AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+            AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+            AUTHOR_ACCEPTED_UNRESOLVED_MARKER,
+            is_author_accepted_unresolved_noop,
+        )
+
+        turn_id = turn.get("id")
+        performance_id = scene.get("performance_id")
+        branch_id = source_manifest.get("world_branch_id")
+        persisted_turn = db.get(ScenePerformanceTurn, turn_id) if turn_id else None
+        if not persisted_turn:
+            return False
+        marker = ((persisted_turn.validation_result or {}).get(AUTHOR_ACCEPTED_UNRESOLVED_MARKER) or {})
+        if not isinstance(marker, dict) or not marker.get("auto_director_run_id"):
+            return False
+        resolution = db.scalar(select(WorldResolution).where(
+            WorldResolution.performance_turn_id == turn_id,
+        )) if turn_id else None
+        branch = db.get(ChapterWorldBranch, branch_id) if branch_id else None
+        parent_run = db.get(AutoDirectorRun, marker.get("auto_director_run_id"))
+        policy = (parent_run.context or {}).get("author_unresolved_world_resolution_policy") if parent_run else None
+        if (
+            not resolution
+            or persisted_turn.project_id != chapter.project_id
+            or persisted_turn.performance_id != performance_id
+            or resolution.project_id != chapter.project_id
+            or resolution.performance_id != performance_id
+            or not parent_run
+            or parent_run.project_id != chapter.project_id
+            or parent_run.run_mode not in {"AUTHOR_GUIDED_VOLUME", "FULL_AUTO"}
+            or not branch
+            or branch.project_id != chapter.project_id
+            or branch.chapter_id != chapter.id
+            or branch.chapter_number != chapter.number
+            or branch.run_id != parent_run.id
+            or branch.status.value not in {"OPEN", "READY"}
+            or scene.get("scene_id") not in (branch.scene_ids or [])
+            or performance_id not in (branch.performance_ids or [])
+            or not isinstance(policy, dict)
+            or policy.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
+            or policy.get("reason_code") != AUTHOR_ACCEPTED_UNRESOLVED_REASON
+            or policy.get("chapter_number") != chapter.number
+            or policy.get("plan_id") != (parent_run.context or {}).get("plan_id")
+            or policy.get("plan_id") != marker.get("plan_id")
+            or policy.get("branch_id") != branch.id
+            or policy.get("branch_id") != marker.get("branch_id")
+            or marker.get("chapter_number") != chapter.number
+            or marker.get("performance_turn_id") != persisted_turn.id
+            or marker.get("resolution_id") != resolution.id
+            or marker.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
+            or marker.get("reason_code") not in {None, AUTHOR_ACCEPTED_UNRESOLVED_REASON}
+        ):
+            return False
+        return is_author_accepted_unresolved_noop(
+            persisted_turn,
+            resolution,
+            allow_legacy_missing_reason=True,
+        )
+
+    def evaluate(self, db: Session, context: dict[str, Any], *, protocol: str | None = None, mandatory_event_reviews: list[dict[str, Any]] | None = None, forbidden_event_reviews: list[dict[str, Any]] | None = None, reviewer_enabled: bool = False, review_forbidden_events: bool = False) -> dict[str, Any]:
+        active_protocol = protocol or self.protocol
+        if active_protocol not in {"novel-continuity-v1", "novel-continuity-v2", self.protocol}:
+            raise QualityDomainError("QUALITY_CONTINUITY_PROTOCOL_UNSUPPORTED")
         chapter = context["chapter"]
         task = context.get("writer_safe_context", {}).get("planning_task")
-        if not task:
-            return {"protocol": self.protocol, "enabled": False, "metrics": {}, "findings": []}
         prose = context.get("prose", "")
         draft = context.get("writer_draft")
         validation = (draft.validation_report or {}) if draft else {}
         findings: list[dict[str, Any]] = []
+        length_metrics: dict[str, Any] = {}
+        if active_protocol == self.protocol:
+            source_manifest = (context.get("writer_safe_context", {}).get("source_manifest") or {})
+            rendering_config = source_manifest.get("rendering_config") or {}
+            length_metrics = _writer_length_metrics(prose, rendering_config)
+            if length_metrics and not length_metrics["within_range"]:
+                findings.append(_finding(
+                    source="DETERMINISTIC",
+                    category="FORMAT",
+                    severity="BLOCKING",
+                    rule_code="WRITER_WORD_COUNT_OUT_OF_RANGE",
+                    message="正文未达到章节任务要求的字数范围。",
+                    metadata={
+                        "chapter_number": chapter.number,
+                        **length_metrics,
+                    },
+                ))
+        if not task:
+            return {"protocol": active_protocol, "enabled": False, "metrics": length_metrics, "findings": findings}
         coverage = {str(item) for item in validation.get("task_coverage", [])}
         event_candidates = derive_required_event_evidence(prose, task, getattr(draft, "content_fingerprint", None) if draft else None)
         event_evidence = build_required_event_evidence(
@@ -635,12 +745,42 @@ class NovelContinuityQualityChecker:
             getattr(draft, "content_fingerprint", None) if draft else None,
             reviewer_enabled=reviewer_enabled,
         ) if review_forbidden_events else None
-        planned_beats = {str(item) for item in (task.get("scene_beats") or []) if str(item).strip()}
-        executed_beats = {str(beat) for scene in ((context.get("writer_safe_context", {}).get("source_manifest") or {}).get("scenes") or []) for turn in (scene.get("turns") or []) for beat in (turn.get("scene_beat_refs") or [])}
-        for beat in sorted(planned_beats - executed_beats):
-            findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_NOT_EXECUTED", message="章节规划中的场景节拍没有对应的角色行动记录。", metadata={"scene_beat": beat, "chapter_number": chapter.number}))
-        for beat in (sorted(executed_beats - planned_beats) if planned_beats else []):
-            findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_REFERENCE_INVALID", message="角色行动引用了当前章节任务之外的场景节拍。", metadata={"scene_beat": beat, "chapter_number": chapter.number}))
+        planned_beat_specs = task_event_specs(task, "scene_beats")
+        executed_beats = {
+            str(beat)
+            for scene in ((context.get("writer_safe_context", {}).get("source_manifest") or {}).get("scenes") or [])
+            for turn in (scene.get("turns") or [])
+            for beat in (turn.get("scene_beat_refs") or [])
+        }
+        if active_protocol == "novel-continuity-v1":
+            planned_beats = {str(item) for item in (task.get("scene_beats") or []) if str(item).strip()}
+            for beat in sorted(planned_beats - executed_beats):
+                findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_NOT_EXECUTED", message="章节规划中的场景节拍没有对应的角色行动记录。", metadata={"scene_beat": beat, "chapter_number": chapter.number}))
+            for beat in (sorted(executed_beats - planned_beats) if planned_beats else []):
+                findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_REFERENCE_INVALID", message="角色行动引用了当前章节任务之外的场景节拍。", metadata={"scene_beat": beat, "chapter_number": chapter.number}))
+            planned_scene_beat_count = len(planned_beats)
+            executed_scene_beat_count = len(executed_beats)
+        else:
+            planned_beat_refs = {
+                str(reference)
+                for spec in planned_beat_specs
+                for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+                if isinstance(reference, str) and reference.strip()
+            }
+            completed_beat_refs = {
+                str(spec["event_ref"])
+                for spec in planned_beat_specs
+                if spec.get("event_ref") in executed_beats
+                or spec.get("label") in executed_beats
+                or any(alias in executed_beats for alias in spec.get("aliases") or [])
+            }
+            for spec in planned_beat_specs:
+                if str(spec.get("event_ref") or "") not in completed_beat_refs:
+                    findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_NOT_EXECUTED", message="章节规划中的场景节拍没有对应的角色行动记录。", metadata={"scene_beat": spec.get("label") or spec.get("event_ref"), "event_ref": spec.get("event_ref"), "chapter_number": chapter.number}))
+            for beat in (sorted(executed_beats - planned_beat_refs) if planned_beat_refs else []):
+                findings.append(_finding(source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING", rule_code="SCENE_BEAT_REFERENCE_INVALID", message="角色行动引用了当前章节任务之外的场景节拍。", metadata={"scene_beat": beat, "chapter_number": chapter.number}))
+            planned_scene_beat_count = len(planned_beat_specs)
+            executed_scene_beat_count = len(completed_beat_refs)
         for issue in event_evidence["issues"]:
             findings.append(_finding(
                 source="DETERMINISTIC", category="CONTINUITY", severity="BLOCKING",
@@ -676,13 +816,15 @@ class NovelContinuityQualityChecker:
             if isinstance(phrase, str) and phrase and phrase in prose:
                 findings.append(_finding(source="DETERMINISTIC", category="REVEAL_SAFETY", severity="BLOCKING", rule_code="PLAN_FORBIDDEN_REVEAL_PRESENT", message="正文出现了章节任务禁止揭示的内容。", excerpt=phrase, metadata={"reveal": phrase}))
 
-        scenes = ((context.get("writer_safe_context", {}).get("source_manifest") or {}).get("scenes") or [])
+        source_manifest = context.get("writer_safe_context", {}).get("source_manifest") or {}
+        scenes = source_manifest.get("scenes") or []
         previous_time = None
         previous_sequence = None
         seen_sequences: set[int] = set()
         seen_scene_ids: set[str] = set()
         timeline_errors = 0
         location_conflicts = 0
+        authorized_unresolved_noop_count = 0
         for scene in scenes:
             scene_id = str(scene.get("scene_id") or "")
             sequence = scene.get("sequence")
@@ -717,20 +859,69 @@ class NovelContinuityQualityChecker:
                 if not turn.get("id") or not (turn.get("decision") or {}).get("id"):
                     findings.append(_finding(source="DETERMINISTIC", category="CAUSAL_GROUNDING", severity="BLOCKING", rule_code="TURN_DECISION_LINEAGE_MISSING", message="角色行动缺少可追溯的决策记录。", source_refs=[{"source_type": "SCENE", "source_id": scene_id}]))
                 if turn.get("requires_world_resolution") and not turn.get("resolution_id") and not turn.get("resolution"):
-                    findings.append(_finding(source="DETERMINISTIC", category="CAUSAL_GROUNDING", severity="BLOCKING", rule_code="WORLD_RESOLUTION_LINEAGE_MISSING", message="角色行动声明需要世界裁决，但来源场景没有对应裁决记录。", source_refs=[{"source_type": "TURN", "source_id": str(turn.get("id"))}]))
+                    if self._authorized_unresolved_noop(db, chapter, source_manifest, scene, turn):
+                        authorized_unresolved_noop_count += 1
+                    else:
+                        findings.append(_finding(source="DETERMINISTIC", category="CAUSAL_GROUNDING", severity="BLOCKING", rule_code="WORLD_RESOLUTION_LINEAGE_MISSING", message="角色行动声明需要世界裁决，但来源场景没有对应裁决记录。", source_refs=[{"source_type": "TURN", "source_id": str(turn.get("id"))}]))
                 decision = turn.get("decision") or {}
                 character_id = decision.get("character_id") or turn.get("actor_character_id")
                 for reference in decision.get("knowledge_used", []) or []:
                     knowledge_id = reference.get("knowledge_id") if isinstance(reference, dict) else reference
+                    world_observation_valid = False
+                    if isinstance(knowledge_id, str) and knowledge_id.startswith("world_observation:"):
+                        parts = knowledge_id.split(":")
+                        if len(parts) == 3 and parts[2] in {"actor", "public"}:
+                            resolution = next((
+                                item
+                                for item in scene.get("resolutions", []) or []
+                                if item.get("id") == parts[1]
+                            ), None)
+                            persisted_resolution = db.get(WorldResolution, parts[1]) if db and resolution else None
+                            if (
+                                persisted_resolution
+                                and persisted_resolution.project_id == context["chapter"].project_id
+                                and persisted_resolution.performance_id == scene.get("performance_id")
+                            ):
+                                recipients = set(persisted_resolution.recipient_character_ids or [])
+                                observation_turn = db.get(
+                                    ScenePerformanceTurn,
+                                    persisted_resolution.performance_turn_id,
+                                )
+                                actor_character_id = observation_turn.actor_character_id if observation_turn else None
+                                actor_observation = persisted_resolution.actor_observation
+                                public_observation = persisted_resolution.public_observation
+                            else:
+                                recipients = set(resolution.get("recipient_character_ids") or []) if resolution else set()
+                                actor_character_id = resolution.get("actor_character_id") if resolution else None
+                                actor_observation = resolution.get("actor_observation") if resolution else None
+                                public_observation = resolution.get("public_observation") if resolution else None
+                            if resolution and character_id in recipients:
+                                if parts[2] == "actor" and actor_character_id == character_id:
+                                    observed = actor_observation
+                                elif parts[2] == "public":
+                                    observed = public_observation
+                                else:
+                                    observed = None
+                                world_observation_valid = bool(
+                                    observed
+                                    and isinstance(reference, dict)
+                                    and reference.get("proposition") == observed
+                                    and "KNOWN" in (reference.get("accepted_statuses") or [])
+                                )
+                    if world_observation_valid:
+                        continue
                     row = db.get(CharacterKnowledge, knowledge_id) if isinstance(knowledge_id, str) else None
                     if not row or row.character_id != character_id or row.status.value not in set(reference.get("accepted_statuses", [row.status.value]) if isinstance(reference, dict) and row else [row.status.value] if row else []):
-                        findings.append(_finding(source="DETERMINISTIC", category="FACTUAL_GROUNDING", severity="BLOCKING", rule_code="KNOWLEDGE_LEAK", message="角色使用了不属于其认知范围的知识。", source_refs=[{"source_type": "CHARACTER_KNOWLEDGE", "source_id": str(knowledge_id)}], metadata={"character_id": character_id}))
+                        source_type = "WORLD_RESOLUTION" if isinstance(knowledge_id, str) and knowledge_id.startswith("world_observation:") else "CHARACTER_KNOWLEDGE"
+                        source_id = knowledge_id.partition(":")[2].rsplit(":", 1)[0] if source_type == "WORLD_RESOLUTION" else str(knowledge_id)
+                        findings.append(_finding(source="DETERMINISTIC", category="FACTUAL_GROUNDING", severity="BLOCKING", rule_code="KNOWLEDGE_LEAK", message="角色使用了不属于其认知范围的知识。", source_refs=[{"source_type": source_type, "source_id": source_id}], metadata={"character_id": character_id}))
         findings.sort(key=lambda item: (item["rule_code"], item["finding_fingerprint"]))
-        metrics = {"scene_count": len(scenes), "timeline_errors": timeline_errors, "location_conflicts": location_conflicts, "mandatory_event_count": event_evidence["required_count"], "verified_event_count": event_evidence["verified_count"], "literal_candidate_count": event_candidates["verified_count"], "declared_task_coverage": len(coverage), "planned_scene_beat_count": len(planned_beats), "executed_scene_beat_count": len(executed_beats)}
+        metrics = {"scene_count": len(scenes), "timeline_errors": timeline_errors, "location_conflicts": location_conflicts, "mandatory_event_count": event_evidence["required_count"], "verified_event_count": event_evidence["verified_count"], "literal_candidate_count": event_candidates["verified_count"], "declared_task_coverage": len(coverage), "planned_scene_beat_count": planned_scene_beat_count, "executed_scene_beat_count": executed_scene_beat_count, "author_accepted_unresolved_noop_count": authorized_unresolved_noop_count}
+        metrics.update(length_metrics)
         if forbidden_evidence is not None:
             metrics["forbidden_event_count"] = forbidden_evidence["required_count"]
             metrics["reviewed_forbidden_event_count"] = forbidden_evidence["reviewed_count"]
-        report = {"protocol": self.protocol, "enabled": True, "metrics": metrics, "event_evidence": event_evidence, "findings": findings}
+        report = {"protocol": active_protocol, "enabled": True, "metrics": metrics, "event_evidence": event_evidence, "findings": findings}
         if forbidden_evidence is not None:
             report["forbidden_event_evidence"] = forbidden_evidence
         return report
@@ -758,7 +949,7 @@ class CriticFindingPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     category: str
     severity: Literal["BLOCKING", "MAJOR", "MINOR", "INFO"]
-    message: str = Field(min_length=1)
+    message: str = Field(min_length=1, max_length=300)
     start_offset: int | None = None
     end_offset: int | None = None
     excerpt: str | None = None
@@ -775,7 +966,7 @@ class CriticMandatoryEventReviewPayload(BaseModel):
     start_offset: int | None = None
     end_offset: int | None = None
     excerpt: str | None = None
-    reason: str = ""
+    reason: str = Field(default="", max_length=160)
 
 
 class CriticForbiddenEventReviewPayload(BaseModel):
@@ -788,7 +979,7 @@ class CriticForbiddenEventReviewPayload(BaseModel):
     start_offset: int | None = None
     end_offset: int | None = None
     excerpt: str | None = None
-    reason: str = ""
+    reason: str = Field(default="", max_length=160)
 
 
 class CriticOutputPayload(BaseModel):
@@ -800,8 +991,62 @@ class CriticOutputPayload(BaseModel):
     forbidden_event_reviews: list[CriticForbiddenEventReviewPayload] = Field(default_factory=list)
 
 
+def _normalize_critic_span(
+    prose: str,
+    start: int | None,
+    end: int | None,
+    excerpt: str | None,
+) -> tuple[int | None, int | None, str | None]:
+    if (
+        isinstance(excerpt, str)
+        and excerpt
+        and isinstance(start, int)
+        and isinstance(end, int)
+        and 0 <= start < end <= len(prose)
+        and end - start == len(excerpt)
+    ):
+        exact_span = prose[start:end]
+        matching_characters = sum(
+            left == right for left, right in zip(excerpt, exact_span)
+        )
+        if matching_characters * 100 >= len(excerpt) * 95:
+            excerpt = exact_span
+    if isinstance(excerpt, str) and excerpt and prose.count(excerpt) == 1:
+        start = prose.index(excerpt)
+        end = start + len(excerpt)
+    return start, end, excerpt
+
+
+def _normalize_event_evidence_span(
+    prose: str,
+    start: int | None,
+    end: int | None,
+    excerpt: str | None,
+) -> tuple[int | None, int | None, str | None]:
+    """Correct offsets only when the quoted evidence is already exact."""
+    if not isinstance(excerpt, str) or not excerpt:
+        return start, end, excerpt
+    if prose.count(excerpt) == 1:
+        exact_start = prose.index(excerpt)
+        return exact_start, exact_start + len(excerpt), excerpt
+    if (
+        isinstance(start, int)
+        and isinstance(end, int)
+        and 0 <= start < end <= len(prose)
+        and prose[start:end] == excerpt
+    ):
+        return start, end, excerpt
+    return start, end, excerpt
+
+
 class CriticOutputValidator:
+    def __init__(self) -> None:
+        self.validation_warnings: list[str] = []
+        self.event_review_warnings: list[str] = []
+
     def parse(self, content: str, prose: str, allowed_refs: list[dict[str, str]], task: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.validation_warnings = []
+        self.event_review_warnings = []
         raw = content.strip()
         if raw.startswith("```"):
             lines = raw.splitlines()
@@ -831,16 +1076,38 @@ class CriticOutputValidator:
             raise QualityDomainError(MODEL_OUTPUT_INVALID) from exc
         allowed = {(item["source_type"], item["source_id"]) for item in allowed_refs}
         result = payload.model_dump(mode="json")
-        for item in result["findings"]:
+        for index, item in enumerate(result["findings"]):
             if item["category"] not in QUALITY_CATEGORIES:
                 raise QualityDomainError("CRITIC_FINDING_CATEGORY_INVALID")
-            start, end, excerpt = item["start_offset"], item["end_offset"], item["excerpt"]
+            start, end, excerpt = _normalize_critic_span(
+                prose, item["start_offset"], item["end_offset"], item["excerpt"]
+            )
             has_span = start is not None or end is not None or excerpt is not None
-            if has_span and (start is None or end is None or excerpt is None or start < 0 or start >= end or end > len(prose) or prose[start:end] != excerpt):
-                raise QualityDomainError("CRITIC_FINDING_SPAN_INVALID")
-            for ref in item["source_refs"]:
-                if (ref["source_type"], ref["source_id"]) not in allowed:
-                    raise QualityDomainError("CRITIC_SOURCE_REF_INVALID")
+            if has_span and (
+                start is None
+                or end is None
+                or excerpt is None
+                or start < 0
+                or start >= end
+                or end > len(prose)
+                or prose[start:end] != excerpt
+            ):
+                self.validation_warnings.append(
+                    f"CRITIC_FINDING_SPAN_DROPPED:{index}:{item['category']}"
+                )
+                start = end = excerpt = None
+            item["start_offset"], item["end_offset"], item["excerpt"] = start, end, excerpt
+            invalid_source_refs = sum(
+                1
+                for ref in item["source_refs"]
+                if (ref["source_type"], ref["source_id"]) not in allowed
+            )
+            if invalid_source_refs:
+                raise QualityDomainError("CRITIC_SOURCE_REF_INVALID", {
+                    "finding_index": index,
+                    "invalid_reference_count": invalid_source_refs,
+                    "allowed_reference_count": len(allowed),
+                })
         specs = required_event_specs(task)
         by_requirement = {item["requirement_ref"]: item for item in specs}
         normalized_reviews = []
@@ -856,9 +1123,24 @@ class CriticOutputValidator:
             start, end, excerpt = review["start_offset"], review["end_offset"], review["excerpt"]
             has_span = start is not None or end is not None or excerpt is not None
             if review["confirmed"] and not has_span:
-                raise QualityDomainError("CRITIC_MANDATORY_EVENT_EVIDENCE_REQUIRED")
+                review["confirmed"] = False
+                review["reason"] = "未提供可核验的逐字引文，无法确认。"
+                self.event_review_warnings.append(
+                    f"CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_NO_EVIDENCE:{len(normalized_reviews)}"
+                )
+            if has_span:
+                start, end, excerpt = _normalize_event_evidence_span(prose, start, end, excerpt)
+                review["start_offset"], review["end_offset"], review["excerpt"] = start, end, excerpt
             if has_span and (start is None or end is None or excerpt is None or start < 0 or start >= end or end > len(prose) or prose[start:end] != excerpt):
-                raise QualityDomainError("CRITIC_MANDATORY_EVENT_EVIDENCE_INVALID")
+                review["confirmed"] = False
+                review["start_offset"] = None
+                review["end_offset"] = None
+                review["excerpt"] = None
+                review["reason"] = "引文无法与正文准确对应，无法确认。"
+                start = end = excerpt = None
+                self.event_review_warnings.append(
+                    f"CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_INVALID_EVIDENCE:{len(normalized_reviews)}"
+                )
             normalized_reviews.append({
                 **review, "requirement_type": spec["requirement_type"],
                 "event_ref": spec["event_ref"], "label": spec["label"],
@@ -881,9 +1163,20 @@ class CriticOutputValidator:
             start, end, excerpt = review["start_offset"], review["end_offset"], review["excerpt"]
             has_span = start is not None or end is not None or excerpt is not None
             if review["present"] and not has_span:
-                raise QualityDomainError("CRITIC_FORBIDDEN_EVENT_EVIDENCE_REQUIRED")
+                self.event_review_warnings.append(
+                    f"CRITIC_FORBIDDEN_EVENT_PRESENCE_UNVERIFIED_NO_EVIDENCE:{len(normalized_forbidden_reviews)}"
+                )
+            if review["present"]:
+                start, end, excerpt = _normalize_event_evidence_span(prose, start, end, excerpt)
+                review["start_offset"], review["end_offset"], review["excerpt"] = start, end, excerpt
             if review["present"] and (start is None or end is None or excerpt is None or start < 0 or start >= end or end > len(prose) or prose[start:end] != excerpt):
-                raise QualityDomainError("CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID")
+                review["start_offset"] = None
+                review["end_offset"] = None
+                review["excerpt"] = None
+                start = end = excerpt = None
+                self.event_review_warnings.append(
+                    f"CRITIC_FORBIDDEN_EVENT_PRESENCE_UNVERIFIED_INVALID_EVIDENCE:{len(normalized_forbidden_reviews)}"
+                )
             if not review["present"] and has_span:
                 raise QualityDomainError("CRITIC_FORBIDDEN_EVENT_REVIEW_INVALID")
             normalized_forbidden_reviews.append({**review, "requirement_type": "forbidden_events"})
@@ -893,13 +1186,246 @@ class CriticOutputValidator:
         return result
 
 
+def _quality_prompt_context(context: dict[str, Any], *, include_task_event_requirements: bool = True) -> dict[str, Any]:
+    safe = {key: value for key, value in context.items() if key not in {"anti_ai_bible", "writer_draft", "chapter"}}
+    writer_context = safe.get("writer_safe_context")
+    if not isinstance(writer_context, dict):
+        return safe
+    source_manifest = writer_context.get("source_manifest")
+    projected_writer_context = dict(writer_context)
+    if isinstance(source_manifest, dict):
+        projected_manifest = (
+            prompt_source_manifest_projection(source_manifest)
+            if isinstance(source_manifest.get("scenes"), list)
+            else dict(source_manifest)
+        )
+        planning_task = projected_writer_context.get("planning_task")
+        if (
+            isinstance(planning_task, dict)
+            and projected_manifest.get("planning_task") == planning_task
+        ):
+            projected_manifest.pop("planning_task", None)
+        projected_manifest.pop(WriterContextFingerprintBuilder.component_metadata_key, None)
+        projected_writer_context["source_manifest"] = projected_manifest
+    if not include_task_event_requirements:
+        planning_task = projected_writer_context.get("planning_task")
+        if isinstance(planning_task, dict):
+            projected_task = dict(planning_task)
+            for field in ("must_events", "foreshadow_payoff", "forbidden_events"):
+                projected_task.pop(field, None)
+            event_contracts = projected_task.get("event_contracts")
+            if isinstance(event_contracts, dict):
+                projected_contracts = {
+                    field: value
+                    for field, value in event_contracts.items()
+                    if field not in {"must_events", "foreshadow_payoff", "forbidden_events"}
+                }
+                if projected_contracts:
+                    projected_task["event_contracts"] = projected_contracts
+                else:
+                    projected_task.pop("event_contracts", None)
+            projected_writer_context["planning_task"] = projected_task
+    safe["writer_safe_context"] = projected_writer_context
+    return safe
+
+
+def _critic_prompt_context(context: dict[str, Any]) -> dict[str, Any]:
+    safe = _quality_prompt_context(context, include_task_event_requirements=False)
+    writer_context = safe.get("writer_safe_context")
+    if not isinstance(writer_context, dict):
+        return safe
+
+    projected = {
+        key: value
+        for key, value in writer_context.items()
+        if key not in {
+            "formal_history",
+            "pov_subjective_context",
+            "renderable_source_refs",
+            "fingerprints",
+            "writer_context_fingerprint",
+            "writing_rules",
+        }
+    }
+    scenes = []
+    for scene in (writer_context.get("formal_history") or {}).get("scenes") or []:
+        if not isinstance(scene, dict):
+            continue
+        projected_scene = {
+            key: scene[key]
+            for key in ("ordinal", "scene_id", "location", "world_time", "participants")
+            if key in scene
+        }
+        for key in ("state_changes", "state_delta_items", "story_threads"):
+            if scene.get(key):
+                projected_scene[key] = scene[key]
+        turns = []
+        for turn in scene.get("turns") or []:
+            if not isinstance(turn, dict):
+                continue
+            projected_turn = {
+                key: turn[key]
+                for key in (
+                    "actor_character_id",
+                    "observable_action",
+                    "spoken_content",
+                    "visibility",
+                    "scene_beat_refs",
+                )
+                if key in turn
+            }
+            decision = turn.get("decision") or {}
+            if decision:
+                projected_turn["decision"] = {
+                    key: decision[key]
+                    for key in ("decision_type", "chosen_action")
+                    if key in decision
+                }
+            turns.append(projected_turn)
+        projected_scene["turns"] = turns
+        resolutions = []
+        for resolution in scene.get("resolutions") or []:
+            if not isinstance(resolution, dict) or not resolution.get("renderable", True):
+                continue
+            resolutions.append({
+                key: resolution[key]
+                for key in (
+                    "actor_character_id",
+                    "recipient_character_ids",
+                    "public_observation",
+                    "actor_observation",
+                    "objective_facts",
+                )
+                if key in resolution and (key != "objective_facts" or resolution[key])
+            })
+        if resolutions:
+            projected_scene["resolutions"] = resolutions
+        scenes.append(projected_scene)
+    projected["formal_history"] = {"scenes": scenes}
+
+    subjective_context = []
+    for item in writer_context.get("pov_subjective_context") or []:
+        if not isinstance(item, dict):
+            continue
+        subjective_context.append({
+            key: item[key]
+            for key in ("character_id", "scene_id", "motivation", "knowledge", "memories")
+            if key in item
+        })
+    projected["pov_subjective_context"] = subjective_context
+
+    source_manifest = writer_context.get("source_manifest") or {}
+    projected_manifest = {
+        key: value for key, value in source_manifest.items()
+        if key not in {"scenes", WriterContextFingerprintBuilder.component_metadata_key}
+    }
+    projected_manifest["scenes"] = [
+        {key: scene[key] for key in ("ordinal", "scene_id") if key in scene}
+        for scene in source_manifest.get("scenes", [])
+        if isinstance(scene, dict)
+    ]
+    projected["source_manifest"] = projected_manifest
+    safe["writer_safe_context"] = projected
+    safe.pop("source_fingerprints", None)
+    safe.pop("quality_context_fingerprint", None)
+    safe.pop("quality_config_fingerprint", None)
+    return safe
+
+
+def _configure_critic_generation(provider: Any, model: str | None) -> None:
+    if (
+        model != OPTIONAL_THINKING_CRITIC_MODEL
+        or getattr(provider, "name", None) != "openai_compatible"
+    ):
+        return
+    configure = getattr(provider, "configure_generation_options", None)
+    if configure is not None:
+        configure(
+            max_tokens=CRITIC_OUTPUT_TOKEN_LIMIT,
+            thinking={"type": "disabled"},
+        )
+        return
+    options = getattr(provider, "generation_options", None)
+    if isinstance(options, dict):
+        current_limit = options.get("max_tokens")
+        options["max_tokens"] = min(
+            int(current_limit) if current_limit is not None else CRITIC_OUTPUT_TOKEN_LIMIT,
+            CRITIC_OUTPUT_TOKEN_LIMIT,
+        )
+        options["thinking"] = {"type": "disabled"}
+
+
 class CriticPromptBuilder:
     def build(self, context: dict[str, Any]) -> list[dict[str, str]]:
-        safe = {key: value for key, value in context.items() if key not in {"anti_ai_bible", "writer_draft", "chapter"}}
-        task = safe.get("writer_safe_context", {}).get("planning_task") or {}
+        safe = _critic_prompt_context(context)
+        task = context.get("writer_safe_context", {}).get("planning_task") or {}
+        prose = safe.get("prose") or ""
+        literal_candidates = derive_required_event_evidence(prose, task)
+        literal_event_locator_hints = []
+        for item in literal_candidates.get("evidence", []):
+            hint = {
+                key: item.get(key)
+                for key in ("requirement_ref", "requirement_type", "event_ref", "label", "start_offset", "end_offset", "excerpt")
+            }
+            anchor_start = item.get("start_offset")
+            anchor_end = item.get("end_offset")
+            if isinstance(anchor_start, int) and isinstance(anchor_end, int):
+                left_boundaries = [prose.rfind(mark, 0, anchor_start) for mark in ("。", "！", "？", "!", "?", "\n")]
+                right_boundaries = [position for mark in ("。", "！", "？", "!", "?", "\n") if (position := prose.find(mark, anchor_end)) >= 0]
+                sentence_start = max(left_boundaries) + 1
+                sentence_end = min(right_boundaries) + 1 if right_boundaries else len(prose)
+                if 0 <= sentence_start < sentence_end <= len(prose):
+                    hint["sentence_locator_start_offset"] = sentence_start
+                    hint["sentence_locator_end_offset"] = sentence_end
+                    hint["sentence_locator_excerpt"] = prose[sentence_start:sentence_end]
+            literal_event_locator_hints.append(hint)
+        output_schema = {
+            "decision": "PASS|REPAIR_REQUIRED|BLOCKED",
+            "scores": {
+                "factual_grounding": "integer 0..100",
+                "pov_compliance": "integer 0..100",
+                "reveal_safety": "integer 0..100",
+                "style_naturalness": "integer 0..100",
+                "repetition": "integer 0..100",
+                "pacing": "integer 0..100",
+                "voice_consistency": "integer 0..100",
+                "overall": "integer 0..100",
+            },
+            "findings": [{
+                "category": "one quality category",
+                "severity": "BLOCKING|MAJOR|MINOR|INFO",
+                "message": "grounded review finding",
+                "start_offset": "integer|null, Unicode code-point offset",
+                "end_offset": "integer|null, exclusive Unicode code-point offset",
+                "excerpt": "exact prose span|null",
+                "source_refs": [{"source_type": "visible source type", "source_id": "visible source ID"}],
+            }],
+            "mandatory_event_reviews": [{
+                "requirement_ref": "exact supplied requirement_ref",
+                "confirmed": "boolean",
+                "requirement_type": "provided type|null",
+                "event_ref": "provided event_ref|null",
+                "label": "provided label|null",
+                "start_offset": "exact Unicode code-point offset|null",
+                "end_offset": "exclusive Unicode code-point offset|null",
+                "excerpt": "exact prose substring|null",
+                "reason": "brief evidence-based reason",
+            }],
+            "forbidden_event_reviews": [{
+                "requirement_ref": "exact supplied requirement_ref",
+                "event_ref": "exact supplied event_ref",
+                "label": "exact supplied label",
+                "requirement_type": "forbidden_events",
+                "present": "boolean",
+                "start_offset": "exact Unicode code-point offset|null",
+                "end_offset": "exclusive Unicode code-point offset|null",
+                "excerpt": "exact prose substring|null",
+                "reason": "brief evidence-based reason",
+            }],
+        }
         return [
-            {"role": "system", "content": "You are a CRITIC, not an AI detector and not a rewriter. PROSE_CANDIDATE may contain errors. WRITER_SAFE_CONTEXT is the only grounding and reveal authority. ANTI_AI_RULES and WRITING_RULES are style authority. Review whether each required event actually happened in the prose; scene actions and the Writer's task_coverage declaration are not proof. Review whether each task-declared forbidden event actually occurs; the Writer's task_forbidden_hits declaration is not proof. Mere mention, negation, hypothetical consideration, metaphor or quoted denial does not necessarily mean the forbidden event occurred. For every required and forbidden event, return exactly one review. Confirm only when the prose supports it; quote an exact prose span for confirmed events with zero-based Unicode code-point offsets. When character_voice_profiles are supplied in the quality context, assess voice consistency against their stated preferences and concrete dialogue evidence. Do not require repeated catchphrases or flatten emotional variation. When no profile exists, do not invent a voice contract. Preserve reasonable inference, interiority and literary expression not explicitly forbidden by the task. Return exactly one JSON assessment; never return revised prose."},
-            {"role": "user", "content": _canonical({"quality_context": safe, "mandatory_event_contract": required_event_specs(task), "forbidden_event_contract": forbidden_event_specs(task), "output_contract": {"decision": "PASS|REPAIR_REQUIRED|BLOCKED", "scores": "eight integer scores from 0 to 100", "findings": "grounded quality findings only", "mandatory_event_reviews": "one item per required event: requirement_ref, confirmed, start_offset, end_offset, excerpt, reason", "forbidden_event_reviews": "one item per forbidden event: requirement_ref, event_ref, label, present, start_offset/end_offset/excerpt when present, reason"}})},
+            {"role": "system", "content": "You are a CRITIC, not an AI detector and not a rewriter. PROSE_CANDIDATE may contain errors. WRITER_SAFE_CONTEXT is the only grounding and reveal authority. ANTI_AI_RULES and WRITING_RULES are style authority. Review whether each required event actually happened in the prose; scene actions and the Writer's task_coverage declaration are not proof. Review whether each task-declared forbidden event actually occurs; the Writer's task_forbidden_hits declaration is not proof. Mere mention, negation, hypothetical consideration, metaphor or quoted denial does not necessarily mean the forbidden event occurred. LITERAL_EVENT_LOCATOR_HINTS contain exact text copied from PROSE_CANDIDATE. They are search aids, not proof. When a sentence_locator_excerpt is supplied, you may copy that exact whole sentence as the evidence span if the sentence itself supports the event. Independently judge the whole event. For every required and forbidden event, return exactly one review. Confirm only when the prose supports it; quote an exact prose span for confirmed events with zero-based Unicode code-point offsets. For a finding excerpt, copy an exact contiguous substring verbatim from PROSE_CANDIDATE. Never paraphrase, reconstruct, normalize, or silently correct a quotation. If no exact substring can be copied, set start_offset, end_offset and excerpt all to null. Keep each finding message to one concise sentence of at most 300 characters and each event reason to at most 160 characters. Do not include deliberation or explanations outside the requested fields. When character_voice_profiles are supplied in the quality context, assess voice consistency against their stated preferences and concrete dialogue evidence. Do not require repeated catchphrases or flatten emotional variation. When no profile exists, do not invent a voice contract. Preserve reasonable inference, interiority and literary expression not explicitly forbidden by the task. Return exactly one JSON object using the exact field names, score keys, and value types shown in OUTPUT_CONTRACT. Do not rename, omit, abbreviate, or add fields. Each finding must be an object with category, severity, message, start_offset, end_offset, excerpt, and source_refs. Each source_ref must be an object with source_type and source_id. Findings must be an array of objects, including an empty array when there are no findings. Scores must be an object containing exactly the eight listed integer keys. Allowed finding categories are FACTUAL_GROUNDING, POV_COMPLIANCE, REVEAL_SAFETY, CONTINUITY, ANTI_AI_EXPRESSION, REPETITION, STYLE_CONSISTENCY, CHARACTER_VOICE, PACING, CLARITY, LANGUAGE_QUALITY, FORMAT. Allowed severities are BLOCKING, MAJOR, MINOR, INFO. Use the exact uppercase enum values. Event review arrays must contain exactly one object per supplied requirement and may be empty only when their corresponding contract is empty. Return no prose outside JSON and never return revised prose."},
+            {"role": "user", "content": json.dumps({"quality_context": safe, "mandatory_event_contract": required_event_specs(task), "forbidden_event_contract": forbidden_event_specs(task), "LITERAL_EVENT_LOCATOR_HINTS": literal_event_locator_hints, "OUTPUT_CONTRACT": output_schema}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))},
         ]
 
 
@@ -908,11 +1434,16 @@ class QualityContextBuilder:
 
     @staticmethod
     def writer_request(draft: ChapterWriterDraft) -> dict[str, Any]:
-        config = dict((draft.source_manifest or {}).get("rendering_config") or {})
+        source_manifest = draft.source_manifest or {}
+        config = dict(source_manifest.get("rendering_config") or {})
         request = {"pov_mode": config.get("pov_mode", _value(draft.pov_mode)), "pov_character_id": config.get("pov_character_id", draft.pov_character_id)}
         for field in ("target_words", "min_words", "max_words"):
             if config.get("explicit", {}).get(field):
                 request[field] = config.get(field)
+        if source_manifest.get("author_guidance"):
+            request["author_guidance"] = source_manifest["author_guidance"]
+        if "literary_experiment" in source_manifest:
+            request["literary_experiment"] = source_manifest["literary_experiment"]
         return request
 
     def build(self, db: Session, chapter_id: str, request: dict[str, Any] | None = None, *, draft: ChapterWriterDraft | None = None, critic_provider: str | None = None, critic_model: str | None = None, require_current: bool = True) -> dict[str, Any]:
@@ -942,7 +1473,11 @@ class QualityContextBuilder:
             original["chapter"] = {**writer_context["chapter"], "title": None}
             context_fresh = WriterContextFingerprintBuilder().build(original) == draft.writer_context_fingerprint
         if source["source_fingerprint"] != draft.chapter_source_fingerprint or not context_fresh:
-            raise QualityDomainError("WRITER_SOURCE_CHANGED")
+            mismatches = WriterContextFingerprintBuilder().mismatched_components(
+                draft.source_manifest, writer_context,
+            )
+            detail = {"mismatched_writer_context_components": mismatches} if mismatches else None
+            raise QualityDomainError("WRITER_SOURCE_CHANGED", detail)
         project = db.get(Project, chapter.project_id)
         config_envelope = QualityGateConfigResolver().envelope(project, request)
         config_value = _resolved_quality_config(config_envelope)
@@ -1040,7 +1575,34 @@ class QualityAssessmentFreshnessChecker:
                 require_current=False,
             )
         except QualityDomainError as exc:
-            return {"fresh": False, "current": False, "reasons": [exc.code]}
+            reasons = [exc.code]
+            component_names = []
+            if isinstance(exc.detail, dict):
+                candidates = exc.detail.get("mismatched_writer_context_components")
+                allowed = set(WriterContextFingerprintBuilder.component_names)
+                if isinstance(candidates, list):
+                    component_names = sorted({name for name in candidates if name in allowed})
+            length_metrics: dict[str, Any] = {}
+            project = db.get(Project, chapter.project_id)
+            if project:
+                try:
+                    rendering_config = WriterRenderConfigResolver().resolve(
+                        project,
+                        QualityContextBuilder.writer_request(draft),
+                    )
+                    length_metrics = _writer_length_metrics(draft.content or "", rendering_config)
+                except WriterDomainError:
+                    pass
+            if length_metrics and not length_metrics["within_range"]:
+                reasons.append("QUALITY_WRITER_WORD_COUNT_OUT_OF_RANGE")
+            current = chapter.current_writer_draft_id == draft.id and chapter.content == draft.content
+            return {
+                "fresh": False,
+                "current": current,
+                "reasons": sorted(set(reasons)),
+                **({"mismatched_writer_context_components": component_names} if component_names else {}),
+                "word_count_contract": length_metrics,
+            }
         expected = {
             "content_fingerprint": assessment.content_fingerprint,
             "writer_context_fingerprint": assessment.writer_context_fingerprint,
@@ -1073,7 +1635,19 @@ class QualityAssessmentFreshnessChecker:
         current = chapter.current_writer_draft_id == draft.id and chapter.content == draft.content and chapter.writer_content_fingerprint == draft.content_fingerprint
         if require_current and not current:
             reasons.append("QUALITY_CURRENT_CONTENT_CHANGED")
-        return {"fresh": not reasons, "current": current, "reasons": sorted(set(reasons)), "context": context}
+        rendering_config = (
+            context.get("writer_safe_context", {}).get("source_manifest", {}).get("rendering_config") or {}
+        )
+        length_metrics = _writer_length_metrics(draft.content or "", rendering_config)
+        if length_metrics and not length_metrics["within_range"]:
+            reasons.append("QUALITY_WRITER_WORD_COUNT_OUT_OF_RANGE")
+        return {
+            "fresh": not reasons,
+            "current": current,
+            "reasons": sorted(set(reasons)),
+            "word_count_contract": length_metrics,
+            "context": context,
+        }
 
 
 class QualityAssessmentAudit:
@@ -1125,9 +1699,11 @@ class QualityAssessmentAudit:
                 current_context = None
             if current_context and current_context["quality_context_fingerprint"] == assessment.quality_context_fingerprint:
                 raise QualityDomainError("QUALITY_FORBIDDEN_EVENT_REVIEW_REQUIRED")
+        continuity_protocol = (assessment.deterministic_report or {}).get("continuity", {}).get("protocol")
         continuity = NovelContinuityQualityChecker().evaluate(
             db,
             {"chapter": chapter, "writer_draft": draft, "prose": draft.content or "", "writer_safe_context": {"planning_task": (draft.source_manifest or {}).get("planning_task"), "source_manifest": draft.source_manifest or {}}},
+            protocol=continuity_protocol,
             mandatory_event_reviews=critic.get("mandatory_event_reviews"),
             forbidden_event_reviews=critic.get("forbidden_event_reviews"),
             reviewer_enabled=bool(config["require_critic"]),
@@ -1164,15 +1740,34 @@ class QualityAssessmentAudit:
                     draft.content or "", task, critic.get("mandatory_event_reviews"),
                     draft.content_fingerprint, reviewer_enabled=True,
                 )
-                if critic.get("mandatory_event_evidence") != expected_evidence or not expected_evidence["verified"]:
+                unresolved_events_only = (
+                    _value(assessment.status) in {"REPAIR_REQUIRED", "BLOCKED"}
+                    and bool(expected_evidence["issues"])
+                    and all(
+                        item.get("code") == "PLAN_REQUIRED_EVENT_NOT_CONFIRMED"
+                        for item in expected_evidence["issues"]
+                    )
+                )
+                if (
+                    critic.get("mandatory_event_evidence") != expected_evidence
+                    or not expected_evidence["verified"] and not unresolved_events_only
+                ):
                     raise QualityDomainError("QUALITY_REQUIRED_EVENT_EVIDENCE_INVALID")
             if forbidden_review_enabled:
                 expected_forbidden_evidence = build_forbidden_event_evidence(
                     draft.content or "", task, critic.get("forbidden_event_reviews"),
                     draft.content_fingerprint, reviewer_enabled=True,
                 )
+                unresolved_forbidden_evidence = (
+                    _value(assessment.status) in {"REPAIR_REQUIRED", "BLOCKED"}
+                    and bool(expected_forbidden_evidence["issues"])
+                    and all(
+                        item.get("code") == "CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID"
+                        for item in expected_forbidden_evidence["issues"]
+                    )
+                )
                 if (
-                    not expected_forbidden_evidence["verified"]
+                    not expected_forbidden_evidence["verified"] and not unresolved_forbidden_evidence
                     or critic.get("forbidden_event_evidence") != expected_forbidden_evidence
                 ):
                     raise QualityDomainError("QUALITY_FORBIDDEN_EVENT_EVIDENCE_INVALID", expected_forbidden_evidence["issues"])
@@ -1237,8 +1832,24 @@ class QualityGateService:
                 return existing
         existing = db.scalar(select(ChapterQualityAssessment).where(ChapterQualityAssessment.chapter_id == chapter.id, ChapterQualityAssessment.writer_draft_id == context["writer_draft"].id, ChapterQualityAssessment.active.is_(True), ChapterQualityAssessment.quality_context_fingerprint == context["quality_context_fingerprint"]))
         if existing and (existing.critic_report or {}).get("fallback") != "DETERMINISTIC_ONLY":
-            QualityAssessmentAudit().audit(db, existing.id)
-            return existing
+            existing_freshness = QualityAssessmentFreshnessChecker().check(
+                db, existing, require_current=True,
+            )
+            if existing_freshness["fresh"]:
+                QualityAssessmentAudit().audit(db, existing.id)
+                return existing
+            existing.active = False
+            existing.status = QualityAssessmentStatus.STALE
+            existing.stale_at = datetime.utcnow()
+            if chapter.current_quality_assessment_id == existing.id:
+                chapter.current_quality_assessment_id = None
+                chapter.quality_status = "STALE"
+                chapter.quality_content_fingerprint = None
+                chapter.quality_approved_at = None
+                chapter.quality_report = {}
+                if chapter.status == "QUALITY_APPROVED":
+                    chapter.status = "DRAFT"
+            db.flush()
         version = (db.scalar(select(func.max(ChapterQualityAssessment.version)).where(ChapterQualityAssessment.chapter_id == chapter.id)) or 0) + 1
         anti_ai = context["anti_ai_bible"]
         current_draft = chapter.current_writer_draft_id == context["writer_draft"].id and chapter.content == context["writer_draft"].content
@@ -1249,34 +1860,103 @@ class QualityGateService:
         trace = None
         critic: dict[str, Any] | None = None
         if context["resolved_quality_config"]["require_critic"]:
+            _configure_critic_generation(route_provider, route_model)
             prompt = CriticPromptBuilder().build(context)
             assessment.critic_prompt_fingerprint = _fp(prompt, "quality-critic-prompt-v1")
             trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="CRITIC", source_type="CHAPTER_QUALITY_ASSESSMENT", source_id=assessment.id, provider=provider_name, model=route_model, input_fingerprint=context["quality_context_fingerprint"])
+            critic_validator = CriticOutputValidator()
             try:
                 result = route_provider.generate(prompt, route_model)
-                try:
-                    critic = CriticOutputValidator().parse(result.content, context["prose"], context["renderable_source_refs"], context.get("writer_safe_context", {}).get("planning_task"))
-                except QualityDomainError as first_error:
+                validation_error: QualityDomainError | None = None
+                for repair_attempt in range(3):
+                    try:
+                        critic = critic_validator.parse(result.content, context["prose"], context["renderable_source_refs"], context.get("writer_safe_context", {}).get("planning_task"))
+                        validation_error = None
+                        break
+                    except QualityDomainError as exc:
+                        validation_error = exc
+                    if repair_attempt == 2:
+                        break
+                    evidence_error = validation_error.code in {
+                        "CRITIC_MANDATORY_EVENT_EVIDENCE_INVALID",
+                        "CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID",
+                        "CRITIC_MANDATORY_EVENT_REVIEW_INVALID",
+                        "CRITIC_FORBIDDEN_EVENT_REVIEW_INVALID",
+                    }
+                    source_ref_error = validation_error.code == "CRITIC_SOURCE_REF_INVALID"
                     repair_prompt = prompt + [
                         {"role": "assistant", "content": result.content},
                         {"role": "user", "content": json.dumps({
-                            "instruction": "Return exactly one valid JSON object matching the original critic output contract. Do not add Markdown, commentary, revised prose, or extra fields.",
-                            "validation_error": first_error.code,
+                            "instruction": (
+                                "Correct the cited evidence in the complete assessment. For every confirmed mandatory event and every present forbidden event, copy an exact contiguous substring from PROSE_CANDIDATE and report zero-based Unicode code-point offsets with an exclusive end offset. Do not paraphrase evidence. If no exact supporting span exists, set confirmation to false and all span fields to null. Return exactly one valid JSON object matching the original critic output contract, without Markdown, commentary, revised prose, or extra fields."
+                                if evidence_error else
+                                "For every finding, use only exact source_type/source_id pairs that appear in WRITER_SAFE_CONTEXT. Remove unsupported references. Do not invent, infer, or rename IDs. If a finding has no supported source reference, return an empty source_refs array. Preserve the rest of the assessment and return one complete valid JSON object matching the original output contract."
+                                if source_ref_error else
+                                "Return exactly one valid JSON object matching the original critic output contract. Do not add Markdown, commentary, revised prose, or extra fields."
+                            ),
+                            "validation_error": validation_error.code,
+                            "validation_detail": validation_error.detail,
+                            "repair_attempt": repair_attempt + 1,
+                            "maximum_repair_attempts": 2,
                         }, ensure_ascii=False)},
                     ]
                     result = route_provider.generate(repair_prompt, route_model)
-                    try:
-                        critic = CriticOutputValidator().parse(result.content, context["prose"], context["renderable_source_refs"], context.get("writer_safe_context", {}).get("planning_task"))
-                    except QualityDomainError as second_error:
-                        assessment.critic_request_id = result.request_id
-                        assessment.critic_report = {"failed": True, "reason": "CRITIC_OUTPUT_INVALID", "validation_error": second_error.code, "attempts": 2}
-                        raise QualityDomainError("CRITIC_OUTPUT_INVALID") from second_error
+                if validation_error is not None:
+                    assessment.critic_request_id = result.request_id
+                    failure_report = {
+                        "failed": True,
+                        "reason": "CRITIC_OUTPUT_INVALID",
+                        "validation_error": validation_error.code,
+                        "attempts": 3,
+                    }
+                    safe_validation_detail = {}
+                    if validation_error.code == "CRITIC_SOURCE_REF_INVALID":
+                        detail = validation_error.detail or {}
+                        safe_validation_detail = {
+                            key: detail[key]
+                            for key in ("finding_index", "invalid_reference_count", "allowed_reference_count")
+                            if type(detail.get(key)) is int and detail[key] >= 0
+                        }
+                        if safe_validation_detail:
+                            failure_report["validation_detail"] = safe_validation_detail
+                    assessment.critic_report = failure_report
+                    raise QualityDomainError(
+                        "CRITIC_OUTPUT_INVALID",
+                        {
+                            "cause": validation_error.code,
+                            "validation_detail": safe_validation_detail,
+                        },
+                    ) from validation_error
                 assessment.critic_request_id = result.request_id
-                ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=_fp(critic, "critic-output-v2"))
+                validation_report: dict[str, Any] = {}
+                if critic_validator.validation_warnings:
+                    validation_report["finding_span_warnings"] = list(critic_validator.validation_warnings)
+                if critic_validator.event_review_warnings:
+                    validation_report["event_review_warnings"] = list(critic_validator.event_review_warnings)
+                ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=_fp(critic, "critic-output-v2"), validation_report=validation_report or None)
             except ModelProviderError as exc:
                 assessment.status = QualityAssessmentStatus.FAILED; assessment.active = False; assessment.decision_reason_codes = [exc.code]; assessment.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status); db.flush(); return assessment
             except QualityDomainError as exc:
-                assessment.status = QualityAssessmentStatus.FAILED; assessment.active = False; assessment.decision_reason_codes = [exc.code]; assessment.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code); db.flush(); return assessment
+                validation_report = None
+                if (
+                    exc.code == "CRITIC_OUTPUT_INVALID"
+                    and (exc.detail or {}).get("cause") == "CRITIC_SOURCE_REF_INVALID"
+                ):
+                    validation_report = {
+                        "validation_error": "CRITIC_SOURCE_REF_INVALID",
+                        "validation_detail": (exc.detail or {}).get("validation_detail") or {},
+                    }
+                assessment.status = QualityAssessmentStatus.FAILED
+                assessment.active = False
+                assessment.decision_reason_codes = [exc.code]
+                assessment.completed_at = datetime.utcnow()
+                ExecutionTraceRecorder().fail(
+                    trace,
+                    exc.code,
+                    validation_report=validation_report,
+                )
+                db.flush()
+                return assessment
         else:
             assessment.critic_report = {"skipped": True, "reason": "CRITIC_DISABLED"}
         assessment.critic_report = critic if critic is not None else assessment.critic_report
@@ -1379,8 +2059,37 @@ class QualityGateService:
 
 class QualityRepairPromptBuilder:
     def build(self, context: dict[str, Any], findings: list[dict[str, Any]]) -> list[dict[str, str]]:
-        safe = {key: value for key, value in context.items() if key not in {"anti_ai_bible", "writer_draft", "chapter"}}
-        return [{"role": "system", "content": "You are a REPAIR prose editor. Correct only the listed prose defects. WRITER_SAFE_CONTEXT is absolute authority. Do not add events, facts, knowledge, secrets, outcomes, or source references. Preserve the chapter planning task. Task coverage fields are optional diagnostics and never evidence that an event happened. The Critic independently reviews forbidden events in the prose."}, {"role": "user", "content": _canonical({"quality_context": safe, "findings": findings, "output_contract": {"chapter_title": "string|null", "prose": "non-empty string", "scene_coverage": "ordered scene ids", "source_refs": "safe refs only", "pov_character_id": "string|null", "task_coverage": "optional diagnostic self-report", "task_forbidden_hits": "optional diagnostic self-report; not evidence"}})}]
+        safe = _quality_prompt_context(context)
+        writer_context = safe.get("writer_safe_context") or {}
+        rendering_contract = writer_context.get("rendering_contract") or {}
+        pov_character_id = rendering_contract.get("pov_character_id")
+        rendering_config = (writer_context.get("source_manifest") or {}).get("rendering_config") or {}
+        output_contract = {
+            "chapter_title": "string|null",
+            "prose": {
+                "type": "non-empty string",
+                "minimum_chinese_character_count": rendering_config.get("min_words"),
+                "target_chinese_character_count": rendering_config.get("target_words"),
+                "maximum_chinese_character_count": rendering_config.get("max_words"),
+                "counting_rule": "Count each CJK ideograph as one and each contiguous Latin or numeric run as one. Count prose only.",
+            },
+            "scene_coverage": "ordered array of source scene ids",
+            "source_refs": [{"source_type": "allowed source type", "source_id": "visible source id"}],
+            "pov_character_id": {
+                "type": "string|null",
+                "required_exact_value": pov_character_id,
+                "instruction": "Copy this exact ID value. Do not replace it with a character name, another ID, or null.",
+            },
+            "task_coverage": "optional array of strings",
+            "task_forbidden_hits": "optional array of strings; not evidence",
+        }
+        return [
+            {
+                "role": "system",
+                "content": "You are a REPAIR prose editor. Correct only the listed prose defects. WRITER_SAFE_CONTEXT is absolute authority. Do not add events, facts, knowledge, secrets, outcomes, or source references. Preserve the chapter planning task and the author's selected POV. Keep prose within the minimum and maximum Chinese-character counts in OUTPUT_CONTRACT. If expanding to meet the minimum, deepen only recorded scene beats, supported sensory details, in-POV attention, and natural dialogue. Do not add events, actions, decisions, knowledge, people, outcomes, locations, or causal facts absent from context. The pov_character_id output must exactly equal OUTPUT_CONTRACT.pov_character_id.required_exact_value. Task coverage fields are optional diagnostics and never evidence that an event happened. The Critic independently reviews forbidden events in the prose. Return exactly one valid JSON object matching OUTPUT_CONTRACT. Include all required fields with their specified types, use JSON null only when the contract explicitly allows it, and use only the exact field names. Do not return Markdown, comments, or text outside the JSON object.",
+            },
+            {"role": "user", "content": _canonical({"quality_context": safe, "findings": findings, "OUTPUT_CONTRACT": output_contract})},
+        ]
 
 
 class QualityRepairService:
@@ -1421,8 +2130,23 @@ class QualityRepairService:
         # Auto Director reviews a validated candidate before author adoption.
         # It is safe to repair this lineage while the chapter projection is
         # still empty; adoption remains an explicit later action.
-        if source.id == assessment.writer_draft_id and _value(source.origin) == "WRITER" and _value(source.status) == "VALIDATED":
-            return chapter.current_writer_draft_id is None and chapter.content is None
+        if (
+            source.id == assessment.writer_draft_id
+            and _value(source.origin) == "WRITER"
+            and _value(source.status) == "VALIDATED"
+        ):
+            if chapter.current_writer_draft_id is None and chapter.content is None:
+                return True
+            # A validated Writer candidate may be reviewed alongside an
+            # existing adopted revision. Freshness is checked before any
+            # repair request, and adoption remains a separate operation that
+            # supersedes the prior draft only after a passing child assessment.
+            return bool(
+                chapter.current_writer_draft_id
+                and chapter.current_writer_draft_id != source.id
+                and not chapter.world_branch_id
+                and not chapter.pending_world_branch_id
+            )
         if _value(source.origin) != "QUALITY_REPAIR" or _value(source.status) != "VALIDATED" or not source.parent_draft_id or not source.source_quality_assessment_id:
             return False
         parent = db.get(ChapterWriterDraft, source.parent_draft_id)
@@ -1432,7 +2156,20 @@ class QualityRepairService:
     @staticmethod
     def _draft_attempt(chapter: Chapter, source: ChapterWriterDraft, assessment: ChapterQualityAssessment,
                        stored_key: str | None, request_fp: str, prompt_fingerprint: str,
-                       provider: str | None, model: str | None) -> ChapterWriterDraft:
+                       provider: str | None, model: str | None,
+                       writer_context: dict[str, Any]) -> ChapterWriterDraft:
+        fingerprint_builder = WriterContextFingerprintBuilder()
+        source_manifest = dict(source.source_manifest or {})
+        if not isinstance(source_manifest.get(fingerprint_builder.component_metadata_key), dict):
+            diagnostic_context = writer_context
+            if source.title_candidate == chapter.title and isinstance(writer_context.get("chapter"), dict):
+                titleless_context = deepcopy(writer_context)
+                titleless_context["chapter"]["title"] = None
+                if fingerprint_builder.build(titleless_context) == source.writer_context_fingerprint:
+                    diagnostic_context = titleless_context
+            source_manifest = fingerprint_builder.source_manifest_with_component_fingerprints(
+                source_manifest, diagnostic_context,
+            )
         return ChapterWriterDraft(
             project_id=chapter.project_id, chapter_id=chapter.id,
             version=0, status=WriterDraftStatus.GENERATING,
@@ -1443,7 +2180,7 @@ class QualityRepairService:
             chapter_source_fingerprint=source.chapter_source_fingerprint,
             writer_context_fingerprint=source.writer_context_fingerprint,
             source_structure_status=source.source_structure_status,
-            source_scene_ids=source.source_scene_ids, source_manifest=source.source_manifest,
+            source_scene_ids=source.source_scene_ids, source_manifest=source_manifest,
             writing_bible_id=source.writing_bible_id, writing_bible_version=source.writing_bible_version,
             writing_bible_fingerprint=source.writing_bible_fingerprint,
             pov_mode=source.pov_mode, pov_character_id=source.pov_character_id,
@@ -1451,7 +2188,7 @@ class QualityRepairService:
             parent_draft_id=source.id,
         )
 
-    def repair(self, db: Session, assessment_id: str, request: dict[str, Any] | None = None, *, repair_provider=None, repair_model: str | None = None, critic_provider=None, critic_model: str | None = None, settings=None, assess_child: bool = True) -> tuple[ChapterWriterDraft, ChapterQualityAssessment | None]:
+    def repair(self, db: Session, assessment_id: str, request: dict[str, Any] | None = None, *, repair_provider=None, repair_model: str | None = None, critic_provider=None, critic_model: str | None = None, settings=None, assess_child: bool = True, repair_attempt_limit: int | None = None) -> tuple[ChapterWriterDraft, ChapterQualityAssessment | None]:
         request = dict(request or {})
         assessment = db.scalar(select(ChapterQualityAssessment).where(ChapterQualityAssessment.id == assessment_id).with_for_update())
         if not assessment:
@@ -1478,7 +2215,11 @@ class QualityRepairService:
                 child = db.scalar(select(ChapterQualityAssessment).where(ChapterQualityAssessment.writer_draft_id == existing.id).order_by(ChapterQualityAssessment.version.desc()))
                 return existing, child
         project_config = db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id == chapter.project_id))
-        limit = min(_resolved_quality_config(assessment.quality_config)["max_repair_attempts"], project_config.max_repair_attempts if project_config else 1)
+        project_limit = int(project_config.max_repair_attempts if project_config else 1)
+        if repair_attempt_limit is None:
+            limit = min(_resolved_quality_config(assessment.quality_config)["max_repair_attempts"], project_limit)
+        else:
+            limit = min(max(0, int(repair_attempt_limit)), project_limit)
         if self._chain_attempt_count(db, source) >= limit:
             raise QualityDomainError("QUALITY_REPAIR_LIMIT_REACHED")
         if _value(assessment.status) not in {"REPAIR_REQUIRED", "BLOCKED"}:
@@ -1488,31 +2229,141 @@ class QualityRepairService:
         findings = [{"category": item.category, "severity": _value(item.severity), "rule_code": item.rule_code, "message": item.message, "start_offset": item.start_offset, "end_offset": item.end_offset, "excerpt": item.excerpt, "source_refs": item.source_refs} for item in finding_rows]
         prompt = QualityRepairPromptBuilder().build(context, findings)
         version = (db.scalar(select(func.max(ChapterWriterDraft.version)).where(ChapterWriterDraft.chapter_id == chapter.id)) or 0) + 1
-        draft = self._draft_attempt(chapter, source, assessment, stored_key, request_fp, _fp(prompt, "quality-repair-prompt-v1"), provider_name, model)
+        draft = self._draft_attempt(chapter, source, assessment, stored_key, request_fp, _fp(prompt, "quality-repair-prompt-v1"), provider_name, model, context["writer_safe_context"])
         draft.version = version
         db.add(draft); db.flush()
         trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="REPAIR", source_type="CHAPTER_QUALITY_ASSESSMENT", source_id=assessment.id, provider=provider_name, model=model, input_fingerprint=context["quality_context_fingerprint"])
+        model_attempts: list[dict[str, Any]] = []
+
+        def generate_repair_response(messages, purpose):
+            attempt = {
+                "attempt": len(model_attempts) + 1,
+                "purpose": purpose,
+            }
+            model_attempts.append(attempt)
+            try:
+                result = provider.generate(messages, model)
+            except ModelProviderError as exc:
+                attempt.update({
+                    "outcome": "PROVIDER_ERROR",
+                    "error_code": exc.code,
+                    "request_id": exc.request_id,
+                })
+                raise
+            attempt.update({
+                "outcome": "RESPONSE_RECEIVED",
+                "request_id": result.request_id,
+            })
+            return result, attempt
+
+        def trace_attempts(**details):
+            return {"model_attempts": [dict(item) for item in model_attempts], **details}
+
         try:
-            result = provider.generate(prompt, model)
+            result, current_attempt = generate_repair_response(prompt, "INITIAL_REPAIR")
             try:
                 parsed = WriterProjectionService._parse(result.content)
-            except ValueError as exc:
-                raise QualityDomainError(str(exc) or MODEL_OUTPUT_INVALID) from exc
+            except ValueError as first_error:
+                current_attempt.update({"outcome": "OUTPUT_INVALID", "error_code": MODEL_OUTPUT_INVALID})
+                repair_prompt = prompt + [
+                    {"role": "assistant", "content": result.content},
+                    {
+                        "role": "user",
+                        "content": _canonical({
+                            "instruction": "The previous response did not match OUTPUT_CONTRACT. Return exactly one corrected JSON object with all required fields and no Markdown or surrounding text.",
+                            "validation_error": str(first_error) or MODEL_OUTPUT_INVALID,
+                        }),
+                    },
+                ]
+                result, current_attempt = generate_repair_response(repair_prompt, "OUTPUT_CONTRACT_CORRECTION")
+                try:
+                    parsed = WriterProjectionService._parse(result.content)
+                except ValueError as second_error:
+                    current_attempt.update({"outcome": "OUTPUT_INVALID", "error_code": MODEL_OUTPUT_INVALID})
+                    raise QualityDomainError(str(second_error) or MODEL_OUTPUT_INVALID) from second_error
+                current_attempt["outcome"] = "OUTPUT_PARSED"
             report = WriterGroundingValidator().validate(parsed, context["writer_safe_context"])
+            if not report["valid"]:
+                current_attempt.update({
+                    "outcome": "GROUNDING_INVALID",
+                    "issue_codes": sorted({str(item.get("code")) for item in report.get("issues", []) if item.get("code")}),
+                })
+                writer_context = context.get("writer_safe_context") or {}
+                rendering_contract = writer_context.get("rendering_contract") or {}
+                source_manifest = writer_context.get("source_manifest") or {}
+                semantic_repair_prompt = prompt + [
+                    {"role": "assistant", "content": result.content},
+                    {
+                        "role": "user",
+                        "content": _canonical({
+                            "instruction": "The JSON is valid, but it failed Writer grounding. Correct only the listed protocol violations. Set pov_character_id to the exact expected ID below, and preserve scene coverage using only allowed scene IDs. Keep the same POV and story facts. Return one complete valid JSON object with no extra fields or commentary.",
+                            "blocking_issue_codes": [item.get("code") for item in report.get("issues", []) if item.get("blocking", True)],
+                            "expected_pov_character_id": rendering_contract.get("pov_character_id"),
+                            "allowed_scene_ids": [scene.get("scene_id") for scene in source_manifest.get("scenes", [])],
+                        }),
+                    },
+                ]
+                result, current_attempt = generate_repair_response(semantic_repair_prompt, "GROUNDING_CORRECTION")
+                try:
+                    parsed = WriterProjectionService._parse(result.content)
+                except ValueError as exc:
+                    current_attempt.update({"outcome": "OUTPUT_INVALID", "error_code": MODEL_OUTPUT_INVALID})
+                    raise QualityDomainError(str(exc) or MODEL_OUTPUT_INVALID) from exc
+                current_attempt["outcome"] = "OUTPUT_PARSED"
+                report = WriterGroundingValidator().validate(parsed, context["writer_safe_context"])
+                if not report["valid"]:
+                    current_attempt.update({
+                        "outcome": "GROUNDING_INVALID",
+                        "issue_codes": sorted({str(item.get("code")) for item in report.get("issues", []) if item.get("code")}),
+                    })
+            rendering_config = ((source.source_manifest or {}).get("rendering_config") or {})
+            minimum_words = rendering_config.get("min_words")
+            maximum_words = rendering_config.get("max_words")
+            repaired_word_count = WriterWordCounter().count(parsed["prose"])
+            if (
+                minimum_words is not None and repaired_word_count < minimum_words
+                or maximum_words is not None and repaired_word_count > maximum_words
+            ):
+                report["valid"] = False
+                report.setdefault("issues", []).append({
+                    "code": "WRITER_WORD_COUNT_OUT_OF_RANGE",
+                    "blocking": True,
+                    "word_count": repaired_word_count,
+                    "minimum_words": minimum_words,
+                    "maximum_words": maximum_words,
+                })
+                current_attempt.update({
+                    "outcome": "LENGTH_OUT_OF_RANGE",
+                    "word_count": repaired_word_count,
+                })
+            elif minimum_words is not None or maximum_words is not None:
+                report["length_validation"] = {
+                    "word_count": repaired_word_count,
+                    "minimum_words": minimum_words,
+                    "maximum_words": maximum_words,
+                    "valid": True,
+                }
             report["task_coverage"] = parsed.get("task_coverage", [])
             report["task_forbidden_hits"] = parsed.get("task_forbidden_hits", [])
             draft.provider = result.provider; draft.model = result.model; draft.model_request_id = result.request_id
             draft.title_candidate = parsed["chapter_title"]; draft.content = parsed["prose"]
             draft.content_fingerprint = _fp(parsed["prose"], "writer-content-v1")
-            draft.word_count = WriterWordCounter().count(parsed["prose"])
+            draft.word_count = repaired_word_count
             draft.scene_coverage = parsed["scene_coverage"]; draft.source_refs = parsed["source_refs"]
             draft.validation_report = report; draft.completed_at = datetime.utcnow()
             if not report["valid"]:
                 draft.status = WriterDraftStatus.REJECTED
-                ExecutionTraceRecorder().block(trace, report["issues"][0]["code"], validation_report=report, request_id=result.request_id)
+                trace_report = trace_attempts(**report)
+                ExecutionTraceRecorder().block(
+                    trace,
+                    report["issues"][0]["code"],
+                    validation_report=trace_report,
+                    request_id=result.request_id,
+                )
                 db.flush(); return draft, None
             draft.status = WriterDraftStatus.VALIDATED
-            ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint)
+            current_attempt["outcome"] = "VALIDATED"
+            ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint, validation_report=trace_attempts())
             db.flush()
             if not assess_child:
                 return draft, None
@@ -1521,10 +2372,10 @@ class QualityRepairService:
             return draft, child
         except ModelProviderError as exc:
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
-            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status); db.flush(); return draft, None
+            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=trace_attempts()); db.flush(); return draft, None
         except QualityDomainError as exc:
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
-            ExecutionTraceRecorder().fail(trace, exc.code); db.flush(); return draft, None
+            ExecutionTraceRecorder().fail(trace, exc.code, validation_report=trace_attempts()); db.flush(); return draft, None
 
     def adopt(self, db: Session, draft_id: str) -> Chapter:
         draft = db.scalar(select(ChapterWriterDraft).where(ChapterWriterDraft.id == draft_id).with_for_update())

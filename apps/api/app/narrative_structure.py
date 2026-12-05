@@ -94,8 +94,98 @@ class NarrativeStructureSourceFingerprintBuilder:
         sequences = [scene.sequence for scene in scenes]
         if sequences and (sequences[0] != 1 or any(right != left + 1 for left, right in zip(sequences, sequences[1:]))):
             raise ValueError("NARRATIVE_STRUCTURE_HISTORY_INVALID")
-        rows = [self._scene(db, scene) for scene in scenes]
+        rows = self.build_for_scenes(db, scenes)
         return rows, stable_fingerprint(rows, self.protocol)
+
+    def build_for_scenes(self, db: Session, scenes: list[Scene]) -> list[dict[str, Any]]:
+        """Build identical source rows with bounded queries for a contiguous scene range."""
+        if not scenes:
+            return []
+
+        project_id = scenes[0].project_id
+        start_sequence = scenes[0].sequence
+        end_sequence = scenes[-1].sequence
+        scene_range = (
+            Scene.project_id == project_id,
+            Scene.status == "OCCURRED",
+            Scene.history_status == "ACTIVE",
+            Scene.sequence >= start_sequence,
+            Scene.sequence <= end_sequence,
+        )
+
+        checkpoints_by_scene: dict[str, list[SceneStateCheckpoint]] = {}
+        checkpoints = db.scalars(
+            select(SceneStateCheckpoint)
+            .join(Scene, Scene.id == SceneStateCheckpoint.scene_id)
+            .where(
+                *scene_range,
+                SceneStateCheckpoint.project_id == project_id,
+                SceneStateCheckpoint.active.is_(True),
+                SceneStateCheckpoint.capture_protocol_version == 3,
+            )
+            .order_by(
+                SceneStateCheckpoint.scene_id,
+                SceneStateCheckpoint.version.desc(),
+                SceneStateCheckpoint.id,
+            )
+        ).all()
+        for checkpoint in checkpoints:
+            checkpoints_by_scene.setdefault(checkpoint.scene_id, []).append(checkpoint)
+
+        execution_by_scene: dict[str, tuple[SceneExecutionBinding, ScenePerformance | None, SceneProposal | None]] = {}
+        executions = db.execute(
+            select(SceneExecutionBinding, ScenePerformance, SceneProposal)
+            .join(Scene, Scene.id == SceneExecutionBinding.scene_id)
+            .outerjoin(ScenePerformance, ScenePerformance.id == SceneExecutionBinding.performance_id)
+            .outerjoin(SceneProposal, SceneProposal.id == ScenePerformance.scene_proposal_id)
+            .where(
+                *scene_range,
+                SceneExecutionBinding.project_id == project_id,
+                SceneExecutionBinding.active.is_(True),
+            )
+        ).all()
+        for binding, performance, proposal in executions:
+            execution_by_scene[binding.scene_id] = (binding, performance, proposal)
+
+        events_by_scene: dict[str, list[TimelineEvent]] = {}
+        events = db.scalars(
+            select(TimelineEvent)
+            .join(Scene, Scene.id == TimelineEvent.scene_id)
+            .where(
+                *scene_range,
+                TimelineEvent.project_id == project_id,
+                TimelineEvent.active.is_(True),
+            )
+            .order_by(
+                Scene.sequence,
+                TimelineEvent.sequence,
+                TimelineEvent.ordinal,
+                TimelineEvent.event_type,
+                TimelineEvent.target_type,
+                TimelineEvent.target_id,
+                TimelineEvent.path,
+                TimelineEvent.event_fingerprint,
+            )
+        ).all()
+        for event in events:
+            if event.scene_id:
+                events_by_scene.setdefault(event.scene_id, []).append(event)
+
+        rows = []
+        for scene in scenes:
+            checkpoints = checkpoints_by_scene.get(scene.id, [])
+            if len(checkpoints) > 1:
+                raise ValueError("SCENE_CHECKPOINT_CURRENT_AMBIGUOUS")
+            binding, performance, proposal = execution_by_scene.get(scene.id, (None, None, None))
+            rows.append(self._scene_payload(
+                scene,
+                checkpoints[0] if checkpoints else None,
+                binding,
+                performance,
+                proposal,
+                events_by_scene.get(scene.id, []),
+            ))
+        return rows
 
     def _scene(self, db: Session, scene: Scene) -> dict[str, Any]:
         checkpoints = db.scalars(select(SceneStateCheckpoint).where(
@@ -119,6 +209,17 @@ class NarrativeStructureSourceFingerprintBuilder:
             TimelineEvent.scene_id == scene.id,
             TimelineEvent.active.is_(True),
         ).order_by(TimelineEvent.sequence, TimelineEvent.ordinal, TimelineEvent.event_type, TimelineEvent.target_type, TimelineEvent.target_id, TimelineEvent.path, TimelineEvent.event_fingerprint)).all()
+        return self._scene_payload(scene, checkpoint, binding, performance, proposal, events)
+
+    @staticmethod
+    def _scene_payload(
+        scene: Scene,
+        checkpoint: SceneStateCheckpoint | None,
+        binding: SceneExecutionBinding | None,
+        performance: ScenePerformance | None,
+        proposal: SceneProposal | None,
+        events: list[TimelineEvent],
+    ) -> dict[str, Any]:
         return {
             "scene_id": scene.id,
             "chapter_boundary_id": (scene.result or {}).get("chapter_boundary_id") or (scene.result or {}).get("world_branch_id"),

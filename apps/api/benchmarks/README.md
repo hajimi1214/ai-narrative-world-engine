@@ -32,6 +32,11 @@ turn on one Project and goes through the production commit service. Report
 matrices remain fail-closed: an unexecuted route, audit, fault, or concurrency
 case is `PENDING`, never an implied `PASS`.
 
+To persist the continuous SceneCommit metrics as stable JSON, set
+`PHASE16D3_ARTIFACT_DIRECTORY` to an existing output directory before running
+the certification. Each requested scale writes its own
+`continuous-scene-commit-<scene-count>.json` file after the sequence checks pass.
+
 Run the PostgreSQL append/rebuild certification only against the real PG
 service:
 

@@ -647,7 +647,10 @@ class ProjectBackupService:
     def _rebase_current_drafts(db: Session, project_id: str, chapters: list[Any], assessments: list[Any]) -> None:
         from .models import ChapterWriterDraft, NarrativeStructureRevision
         from .quality import QualityContextBuilder
-        from .writer import WriterChapterSourceBuilder, WriterContextBuilder, WriterProjectionAudit
+        from .writer import (
+            WriterChapterSourceBuilder, WriterContextBuilder,
+            WriterContextFingerprintBuilder, WriterProjectionAudit,
+        )
         if not db.scalar(select(NarrativeStructureRevision.id).where(NarrativeStructureRevision.project_id == project_id, NarrativeStructureRevision.active.is_(True))):
             return
         for chapter in chapters:
@@ -662,7 +665,12 @@ class ProjectBackupService:
             draft.chapter_structure_fingerprint = source["structure_fingerprint"]
             draft.chapter_source_fingerprint = source["source_fingerprint"]
             draft.writer_context_fingerprint = context["writer_context_fingerprint"]
-            draft.source_manifest = {**context["source_manifest"], "planning_task": context.get("planning_task")}
+            draft.source_manifest = {
+                **WriterContextFingerprintBuilder().source_manifest_with_component_fingerprints(
+                    context["source_manifest"], context,
+                ),
+                "planning_task": context.get("planning_task"),
+            }
             draft.writing_bible_fingerprint = context["fingerprints"]["writing_bible"]
             chapter.writer_context_fingerprint = draft.writer_context_fingerprint
             # Historical decisions stay inactive/stale. Keep their linkage to

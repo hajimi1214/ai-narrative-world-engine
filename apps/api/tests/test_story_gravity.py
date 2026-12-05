@@ -50,6 +50,109 @@ def test_context_protocol_and_sequence(session, world):
     assert context["protocol_version"] == "story-gravity-context-v1" and context["current_sequence"] == 0
 
 
+def test_planning_task_limits_scene_cast_and_resolves_named_character_location(session, world):
+    world.lead.current_state = {"location": world.a.name}
+    world.support.current_state = {"location": world.a.name}
+    out_of_cast = Character(
+        project_id=world.project.id,
+        name="Out of Cast",
+        current_state={"location_id": world.b.id},
+        goals={"current": "Take over the scene"},
+        narrative_relevance={"score": 100},
+    )
+    session.add(out_of_cast)
+    session.commit()
+    planning_task = {
+        "pov_character_ref": world.lead.id,
+        "cast_refs": [world.lead.id, world.support.id],
+        "location": world.a.name,
+    }
+
+    context = StoryGravityContextBuilder().build(
+        session,
+        world.project.id,
+        planning_task=planning_task,
+    )
+    report = StoryGravityEngine().build(context)
+    candidates = DirectorCandidateEngine().generate(
+        context,
+        report,
+        planning_task=planning_task,
+    )
+
+    scoped_characters = {item["id"]: item for item in context["characters"]}
+    assert set(scoped_characters) == {world.lead.id, world.support.id}
+    assert scoped_characters[world.lead.id]["location_id"] == world.a.id
+    assert candidates
+    assert all(set(item.participant_ids) == {world.lead.id, world.support.id} for item in candidates)
+    assert all(item.location_id == world.a.id for item in candidates)
+
+
+def test_author_required_participant_is_added_to_a_chapter_scene(session, world):
+    world.lead.current_state = {"location_id": world.b.id}
+    world.support.current_state = {"location_id": world.b.id}
+    session.commit()
+    planning_task = {
+        "pov_character_ref": world.lead.id,
+        "cast_refs": [world.lead.id, world.support.id],
+        "author_required_participant_refs": [world.support.id],
+        "location": world.a.name,
+    }
+
+    context = StoryGravityContextBuilder().build(
+        session,
+        world.project.id,
+        planning_task=planning_task,
+    )
+    report = StoryGravityEngine().build(context)
+    candidates = DirectorCandidateEngine().generate(
+        context,
+        report,
+        planning_task=planning_task,
+    )
+
+    assert candidates
+    assert all(set(item.participant_ids) == {world.lead.id, world.support.id} for item in candidates)
+    assert all(item.location_id == world.a.id for item in candidates)
+    assert all(item.proposal_type == ProposalType.TRANSITION.value for item in candidates)
+    assert all(
+        set(item.expected_progress["transition"]["participant_ids"]) == set(item.participant_ids)
+        and item.expected_progress["transition"]["destination_location_id"] == world.a.id
+        for item in candidates
+    )
+
+
+def test_planned_location_description_resolves_to_a_transition(session, world):
+    world.lead.current_state = {"location_id": world.b.id}
+    session.commit()
+    planning_task = {
+        "pov_character_ref": world.lead.id,
+        "cast_refs": [world.lead.id, world.support.id],
+        "location": f"Transfer the investigation to {world.a.name} after leaving the current office.",
+    }
+
+    context = StoryGravityContextBuilder().build(
+        session,
+        world.project.id,
+        planning_task=planning_task,
+    )
+    report = StoryGravityEngine().build(context)
+    candidates = DirectorCandidateEngine().generate(
+        context,
+        report,
+        planning_task=planning_task,
+    )
+
+    assert candidates
+    assert all(item.proposal_type == ProposalType.TRANSITION.value for item in candidates)
+    assert all(item.location_id == world.a.id for item in candidates)
+    assert all(world.lead.id in item.participant_ids for item in candidates)
+    assert all(
+        item.expected_progress["transition"]["destination_location_id"] == world.a.id
+        for item in candidates
+    )
+
+
 def test_current_history_excludes_planned_and_superseded(session, world):
     session.add_all([Scene(project_id=world.project.id, sequence=1, status=SceneStatus.PLANNED), Scene(project_id=world.project.id, sequence=2, status=SceneStatus.OCCURRED, history_status="SUPERSEDED")]); session.commit()
     assert StoryGravityContextBuilder().build(session, world.project.id)["scenes"] == []
@@ -174,6 +277,34 @@ def test_locked_reveal_is_not_candidate(session, world):
 def test_factory_preserves_autonomy(session, world):
     context = StoryGravityContextBuilder().build(session, world.project.id); report = StoryGravityEngine().build(context); candidate = DirectorCandidateEngine().select(DirectorCandidateEngine().generate(context, report)); payload = DirectorProposalFactory().create(world.project.id, context, report, candidate)
     assert "required_action" not in json.dumps(payload) and len(payload["possible_outcomes"]) >= 2
+
+
+def test_factory_does_not_attach_every_chapter_reveal_to_each_scene(session, world):
+    from app.director import StoryGravityCandidate
+
+    context = DirectorContextBuilder().build(session, world.project.id)
+    context["planning_chapter_tasks"] = [{"allowed_reveals": ["authorized-for-chapter"]}]
+    report = globals()["gravity"](session, world)
+    candidate = StoryGravityCandidate(
+        candidate_key="continue-thread",
+        proposal_type=ProposalType.CONTINUE_THREAD.value,
+        primary_thread_id=world.thread.id,
+        participant_ids=(world.lead.id,),
+        location_id=world.a.id,
+        focus_type="THREAD",
+        focus_ids=(world.thread.id,),
+        pressure_kind="thread",
+        score_components={},
+        score=1.0,
+        reason_codes=(),
+        expected_progress={"thread": world.thread.id},
+        reveal_ids=(),
+        evidence={},
+    )
+
+    proposal = DirectorProposalFactory().create(world.project.id, context, report, candidate)
+
+    assert proposal["allowed_reveals"] == []
 
 
 def test_factory_writes_gravity_metadata(session, world):

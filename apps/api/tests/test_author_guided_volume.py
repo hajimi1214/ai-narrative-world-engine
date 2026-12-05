@@ -15,7 +15,7 @@ import app.runtime as runtime_module
 from app.auto_director_worker import AutoDirectorWorker
 from app.db import Base
 from app.main import app
-from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterQualityAssessment, ChapterWriterDraft, ChapterWorldBranch, Character, CharacterKnowledge, ChapterWindowStatus, EntityType, ForeshadowingLedger, ForeshadowingStatus, KnowledgeStatus, Project, StoryPlan, StoryPlanChapter, StoryPlanVolume, VolumeContinuitySnapshot, VolumeContract, VolumeContractStatus, WorldEntity
+from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterQualityAssessment, ChapterWriterDraft, ChapterWorldBranch, Character, CharacterKnowledge, ChapterWindowStatus, EntityType, ForeshadowingLedger, ForeshadowingStatus, KnowledgeStatus, Project, StoryPlan, StoryPlanChapter, StoryPlanStatus, StoryPlanVolume, VolumeContinuitySnapshot, VolumeContract, VolumeContractStatus, WorldEntity
 
 
 def _setup(monkeypatch):
@@ -97,6 +97,370 @@ def test_author_guided_run_creates_contract_and_bounded_window(monkeypatch):
         tasks = db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.id.in_(db.get(AutoDirectorRun, run_id).context["window_task_ids"])).order_by(StoryPlanChapter.number)).all()
         assert len(tasks) == 5 and [item.number for item in tasks] == [1, 2, 3, 4, 5]
         assert db.get(AutoDirectorRun, run_id).status.value == "PAUSED"
+
+
+def test_author_guided_provider_preflight_failure_is_recorded_as_not_sent(monkeypatch):
+    from app.ai.errors import MODEL_PROVIDER_NOT_CONFIGURED, ModelProviderError
+
+    client, Session, project_id = _setup(monkeypatch)
+
+    def provider_not_configured(*args, **kwargs):
+        raise ModelProviderError(MODEL_PROVIDER_NOT_CONFIGURED, accounted_calls=0)
+
+    monkeypatch.setattr(auto_module, "generate_plan", provider_not_configured)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={
+            "title": "隔离 provider 预检测试",
+            "premise": "仅验证调用前错误的账本状态。",
+            "estimated_chapters": 3,
+            "window_size": 3,
+            "continuous_chapter_progression": True,
+            "idempotency_key": "disabled-provider-not-sent",
+        },
+    )
+    assert response.status_code == 201, response.text
+    run_id = response.json()["id"]
+
+    assert AutoDirectorWorker(Session, poll_seconds=0).run_once() is True
+
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status != AutoDirectorRunStatus.FAILED, (run.context or {}).get("worker_error")
+        assert run.status in {AutoDirectorRunStatus.BLOCKED, AutoDirectorRunStatus.PAUSED}, (run.pause_reason, run.context)
+        assert run.pause_reason == MODEL_PROVIDER_NOT_CONFIGURED
+        assert run.total_calls == 0
+        assert run.total_tokens == 0
+        assert run.token_usage["usage_status"] == "NOT_SENT"
+        assert run.token_usage.get("unknown_usage_calls", 0) == 0
+        assert run.token_usage.get("reserved_tokens", 0) == 0
+        step = db.scalar(select(AutoDirectorStep).where(AutoDirectorStep.run_id == run_id))
+        assert step.calls == 0
+        assert step.token_usage["usage_status"] == "NOT_SENT"
+        assert step.token_usage.get("unknown_usage_calls", 0) == 0
+        assert step.total_tokens == 0
+
+
+def test_tidal_echo_author_window_reuses_approved_foundation_chapter_contract(monkeypatch):
+    from app.author_guided_volume import AuthorGuidedVolumeService
+    from app.planning import persist_plan
+
+    _client, Session, project_id = _setup(monkeypatch)
+    with Session() as db:
+        project = db.get(Project, project_id)
+        protagonist = Character(project_id=project_id, name="林遥")
+        db.add(protagonist)
+        db.flush()
+        service = AuthorGuidedVolumeService()
+        contract = service.ensure_contract(db, project, {
+            "title": "《潮汐回声》",
+            "premise": "海上城市的预警系统给出互相矛盾的风暴警报。",
+            "protagonist_contract": {"name": "林遥", "role": "主角", "desire": "查明警报来源", "cost": "公开证据会伤及家庭信任"},
+            "style_contract": {"pov": "THIRD_PERSON_LIMITED"},
+            "length_policy": {"estimated_chapters": 12},
+        })
+        volume = service.ensure_volume(db, project, contract, {"estimated_chapter_start": 1})
+        window = service.ensure_window(db, project, volume, size=1)
+        plan = persist_plan(
+            db,
+            project,
+            {
+                "framing": {"target_chapters": 12, "target_words_per_chapter": 3200, "pov": "THIRD_PERSON_LIMITED"},
+                "premise": contract.premise,
+                "chapters": [{
+                    "number": number,
+                    "volume_number": 1,
+                    "arc_number": 1,
+                    "title": f"潮汐回声第{number}章",
+                    "summary": "按批准的全书计划推进因果链",
+                    "pov_mode": "THIRD_PERSON_LIMITED",
+                    "pov_character_ref": protagonist.id,
+                    "cast_refs": [protagonist.id],
+                    "objective": "核验一条可追溯的线索并形成选择",
+                    "conflict": "有限时间与证据完整性冲突",
+                    "start_state": {"chapter": number},
+                    "end_state": {"verified": True},
+                    "must_events": [],
+                    "forbidden_events": [],
+                    "scene_beats": ["建立现场", "核对证据", "形成选择", "记录后果"],
+                    "target_words": 3200,
+                    "locked": True,
+                } for number in range(1, 13)],
+            },
+            provider="author-planned-foundation",
+            model="none",
+            report={"tidal_echo_foundation": "tidal-echo-foundation-v4"},
+        )
+        plan.status = StoryPlanStatus.APPROVED
+        db.flush()
+        expected = db.scalar(select(StoryPlanChapter).where(
+            StoryPlanChapter.plan_id == plan.id,
+            StoryPlanChapter.number == window.start_chapter_number,
+        ))
+
+        task_ids = service.ensure_window_tasks(db, project, volume, window, contract)
+
+        assert task_ids == [expected.id]
+        assert window.plan_fingerprint == plan.source_fingerprint
+        assert window.status == ChapterWindowStatus.ACTIVE
+        assert db.query(StoryPlan).filter(StoryPlan.project_id == project_id).count() == 1
+
+
+def test_author_window_reuses_locked_author_plan_over_incomplete_window_stub(monkeypatch):
+    from app.author_guided_volume import AuthorGuidedVolumeService
+    from app.auto_director import AutoDirectorOrchestrator
+    from app.planning import persist_plan
+
+    _client, Session, project_id = _setup(monkeypatch)
+    monkeypatch.setattr(
+        auto_module,
+        "generate_plan",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("locked author plan should be reused")),
+    )
+    monkeypatch.setattr(AutoDirectorOrchestrator, "advance_to_pause", lambda self, db, run: None)
+
+    request = {
+        "title": "《潮汐回声》",
+        "theme": "证据与信任",
+        "premise": "海上城市的预警系统给出互相矛盾的风暴警报。",
+        "protagonist_contract": {"name": "林遥", "role": "主角", "desire": "查明警报来源", "cost": "公开证据会伤及家庭信任"},
+        "style_contract": {"pov": "THIRD_PERSON_LIMITED"},
+        "length_policy": {"estimated_chapters": 12, "window_size": 1, "operational_run_chapter_budget": 1},
+        "pov": "THIRD_PERSON_LIMITED",
+        "target_chapters": 6,
+        "target_words_per_chapter": 3200,
+        "window_size": 1,
+        "operational_run_chapter_budget": 1,
+        "max_tokens": 1_000_000,
+        "max_repairs": 2,
+        "max_retries": 3,
+        "idempotency_key": "locked-author-plan-window-reuse",
+    }
+
+    with Session() as db:
+        project = db.get(Project, project_id)
+        protagonist = Character(project_id=project_id, name="林遥")
+        db.add(protagonist)
+        db.flush()
+        request["pov_character_id"] = protagonist.id
+
+        service = AuthorGuidedVolumeService()
+        contract = service.ensure_contract(db, project, request)
+        volume = service.ensure_volume(db, project, contract, {"estimated_chapter_start": 1, "estimated_chapter_end": 12})
+        window = ChapterPlanningWindow(
+            project_id=project_id,
+            volume_id=volume.id,
+            start_chapter_number=6,
+            end_chapter_number=6,
+            status=ChapterWindowStatus.ACTIVE,
+            author_note="沿用锁定的作者计划，只生成第六章。",
+            plan_fingerprint="incomplete-window-fingerprint",
+        )
+        db.add(window)
+        db.flush()
+
+        locked_plan = persist_plan(
+            db,
+            project,
+            {
+                "framing": {"target_chapters": 12, "target_words_per_chapter": 3200, "pov": "THIRD_PERSON_LIMITED"},
+                "premise": contract.premise,
+                "chapters": [{
+                    "number": number,
+                    "volume_number": 1,
+                    "arc_number": 1,
+                    "title": f"作者锁定第{number}章",
+                    "summary": "遵循作者批准的章节因果关系",
+                    "pov_mode": "THIRD_PERSON_LIMITED",
+                    "pov_character_ref": protagonist.id,
+                    "cast_refs": [protagonist.id],
+                    "objective": "核验线索并形成选择",
+                    "conflict": "有限时间与证据完整性冲突",
+                    "scene_beats": ["建立现场", "核对证据", "形成选择"],
+                    "target_words": 3200,
+                    "locked": True,
+                } for number in range(1, 13)],
+            },
+            provider="AUTHOR_DIRECTED_PLAN_REVISION",
+            model=None,
+            report={"author_directed": True},
+            archive_latest=False,
+        )
+        locked_plan.status = StoryPlanStatus.APPROVED
+        locked_task = db.scalar(select(StoryPlanChapter).where(
+            StoryPlanChapter.plan_id == locked_plan.id,
+            StoryPlanChapter.number == 6,
+        ))
+
+        incomplete_plan = persist_plan(
+            db,
+            project,
+            {
+                "framing": {"target_chapters": 1, "target_words_per_chapter": 3200, "pov": "THIRD_PERSON_LIMITED"},
+                "premise": contract.premise,
+                "chapters": [{
+                    "number": 6,
+                    "volume_number": 1,
+                    "arc_number": 1,
+                    "title": "第六章",
+                    "summary": "窗口草案",
+                    "objective": "继续调查",
+                    "conflict": "时间有限",
+                    "scene_beats": ["检查线索"],
+                    "locked": False,
+                }],
+            },
+            provider="author-guided-window",
+            model=None,
+            report={"author_guided": True, "author_window_id": window.id, "author_window_source_snapshot_id": None},
+            archive_latest=False,
+        )
+        incomplete_plan.status = StoryPlanStatus.APPROVED
+
+        run = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key=request["idempotency_key"],
+            status=AutoDirectorRunStatus.FAILED,
+            current_stage=AutoDirectorStage.CHAPTER_WINDOW_PLANNING,
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            settings=dict(request),
+            context={
+                "request": dict(request),
+                "book_contract_id": contract.id,
+                "volume_id": volume.id,
+                "current_volume_number": 1,
+                "execute_window": True,
+                "window_id": window.id,
+                "current_chapter_number": 6,
+                "plan_id": incomplete_plan.id,
+            },
+        )
+        db.add(run)
+        db.commit()
+
+        result = service.advance_run(db, run)
+
+        assert result.context["plan_id"] == locked_plan.id
+        assert result.context["window_task_ids"] == [locked_task.id]
+        assert locked_plan.status == StoryPlanStatus.APPROVED
+        assert incomplete_plan.status == StoryPlanStatus.ARCHIVED
+        assert window.plan_fingerprint == locked_plan.source_fingerprint
+
+
+def test_author_window_reuses_successfully_refined_window_plan(monkeypatch):
+    from app.author_guided_volume import AuthorGuidedVolumeService, _fingerprint
+    from app.planning import persist_plan
+
+    _client, Session, project_id = _setup(monkeypatch)
+    monkeypatch.setattr(
+        auto_module,
+        "generate_plan",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("matching semantic plan should be reused")),
+    )
+    request = {
+        "title": "《潮汐回声》",
+        "theme": "证据与信任",
+        "premise": "海上城市的预警系统给出互相矛盾的风暴警报。",
+        "protagonist_contract": {"name": "林遥", "role": "主角", "desire": "查明警报来源", "cost": "公开证据会伤及家庭信任"},
+        "style_contract": {"pov": "THIRD_PERSON_LIMITED"},
+        "length_policy": {"estimated_chapters": 12, "window_size": 1},
+    }
+
+    with Session() as db:
+        project = db.get(Project, project_id)
+        protagonist = Character(project_id=project_id, name="林遥")
+        db.add(protagonist)
+        db.flush()
+        request["pov_character_id"] = protagonist.id
+        service = AuthorGuidedVolumeService()
+        contract = service.ensure_contract(db, project, request)
+        volume = service.ensure_volume(db, project, contract, {"estimated_chapter_start": 1, "estimated_chapter_end": 12})
+        window = ChapterPlanningWindow(
+            project_id=project_id,
+            volume_id=volume.id,
+            start_chapter_number=6,
+            end_chapter_number=6,
+            status=ChapterWindowStatus.ACTIVE,
+            author_note="沿用已经细化并批准的窗口计划。",
+        )
+        db.add(window)
+        db.flush()
+        identity_fingerprint = _fingerprint({
+            "window_id": window.id,
+            "contract": contract.fingerprint,
+            "volume": volume.fingerprint,
+            "author_note": window.author_note,
+        })
+
+        locked_source = persist_plan(
+            db,
+            project,
+            {
+                "framing": {"target_chapters": 12, "target_words_per_chapter": 3200, "pov": "THIRD_PERSON_LIMITED"},
+                "premise": contract.premise,
+                "chapters": [{
+                    "number": number,
+                    "volume_number": 1,
+                    "arc_number": 1,
+                    "title": f"作者锁定第{number}章",
+                    "summary": "遵循作者批准的章节因果关系",
+                    "pov_mode": "THIRD_PERSON_LIMITED",
+                    "pov_character_ref": protagonist.id,
+                    "cast_refs": [protagonist.id],
+                    "objective": "核验线索并形成选择",
+                    "conflict": "有限时间与证据完整性冲突",
+                    "scene_beats": ["建立现场", "核对证据", "形成选择"],
+                    "target_words": 3200,
+                    "locked": True,
+                } for number in range(1, 13)],
+            },
+            provider="AUTHOR_DIRECTED_PLAN_REVISION",
+            model=None,
+            report={"author_directed": True},
+            archive_latest=False,
+        )
+        locked_source.status = StoryPlanStatus.APPROVED
+        refined_plan = persist_plan(
+            db,
+            project,
+            {
+                "framing": {"target_chapters": 1, "target_words_per_chapter": 3200, "pov": "THIRD_PERSON_LIMITED"},
+                "premise": contract.premise,
+                "chapters": [{
+                    "number": 6,
+                    "volume_number": 1,
+                    "arc_number": 1,
+                    "title": "已细化第六章",
+                    "summary": "按窗口约束细化已批准任务",
+                    "objective": "核验线索并形成选择",
+                    "conflict": "有限时间与证据完整性冲突",
+                    "scene_beats": ["建立现场", "核对证据", "形成选择"],
+                    "locked": False,
+                }],
+            },
+            provider="author-guided-window",
+            model="fake",
+            report={
+                "author_guided": True,
+                "author_window_id": window.id,
+                "author_window_source_snapshot_id": None,
+                "semantic_planning": {"input_fingerprint": identity_fingerprint, "updated_chapters": [6]},
+            },
+            archive_latest=False,
+        )
+        refined_plan.status = StoryPlanStatus.APPROVED
+        expected = db.scalar(select(StoryPlanChapter).where(
+            StoryPlanChapter.plan_id == refined_plan.id,
+            StoryPlanChapter.number == 6,
+        ))
+
+        task_ids = service.ensure_window_tasks(db, project, volume, window, contract)
+        run = AutoDirectorRun(project_id=project_id, run_mode="AUTHOR_GUIDED_VOLUME")
+        plan = db.get(StoryPlan, refined_plan.id)
+
+        assert task_ids == [expected.id]
+        assert service.refine_window_plan(db, run, project, contract, volume, window, plan) == "READY"
 
 
 def test_author_guided_run_rejects_pov_character_from_another_project(monkeypatch):
@@ -244,6 +608,39 @@ def test_author_guidance_returns_unwritten_impact_and_protects_adopted_chapters(
     assert any(item["chapter_number"] == 2 for item in analysis["affected_chapters"])
     assert {item["chapter_number"] for item in analysis["protected_chapters"]} == {1}
     assert response.json()["requires_replan"] is True
+
+
+def test_window_guidance_is_attached_to_blocked_chapter_branch(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    created = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={"idempotency_key": "world-context-guidance"},
+    )
+    assert created.status_code == 201, created.text
+    run_id = created.json()["id"]
+    assert AutoDirectorWorker(Session, poll_seconds=0).run_once() is True
+
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        volume_id = run.context["volume_id"]
+        run.status = AutoDirectorRunStatus.FAILED
+        run.current_stage = AutoDirectorStage.FAILED
+        run.pause_reason = "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        run.context = {**run.context, "current_chapter_number": 1}
+        db.commit()
+
+    note = "不要推断未登记实体或其内容。改用已确认的场景观察推进调查，并将未知信息保留为未知。"
+    response = client.post(
+        f"/projects/{project_id}/volumes/{volume_id}/guidance",
+        json={"author_note": note, "affected_scope": "WINDOW", "requires_replan": False},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["continuation_guidance_applied"] is True
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.context["chapter_continuation_guidance"] == note
+        assert run.context["chapter_continuation_guidance_chapter"] == 1
 
 
 def test_author_can_add_character_and_change_plot_direction_without_touching_sealed_volume(monkeypatch):
@@ -961,6 +1358,8 @@ def test_operational_token_budget_pauses_author_run_at_checkpoint(monkeypatch):
     with Session() as db:
         run = db.get(AutoDirectorRun, created["id"])
         assert run.settings.get("max_tokens") == 1
+        assert run.status == AutoDirectorRunStatus.PAUSED
+        assert run.pause_reason == "AUTHOR_WINDOW_READY"
     import app.auto_director as auto_module
     from app.auto_director import AutoDirectorError
     observed_budgets = []
@@ -974,10 +1373,14 @@ def test_operational_token_budget_pauses_author_run_at_checkpoint(monkeypatch):
         run.next_action = "test checkpoint retained"
         return run
     monkeypatch.setattr(auto_module.AutoDirectorOrchestrator, "advance_to_pause", budget_error)
-    client.post(f"/projects/{project_id}/author-guided-volume/runs/{created['id']}/continue")
+    continued = client.post(f"/projects/{project_id}/author-guided-volume/runs/{created['id']}/continue")
+    assert continued.status_code == 200, continued.text
     assert worker.run_once() is True
     state = client.get(f"/projects/{project_id}/author-guided-volume/runs/{created['id']}").json()
-    assert state["status"] == "PAUSED" and state["pause_reason"] == "TOKEN_BUDGET_EXCEEDED"
+    assert state["status"] == "PAUSED" and state["pause_reason"] == "TOKEN_BUDGET_EXCEEDED", (
+        f"status={state['status']} pause_reason={state['pause_reason']} current_stage={state['current_stage']} "
+        f"worker_error={state['context'].get('worker_error_code')} observed_budgets={observed_budgets}"
+    )
     assert worker.run_once() is False  # A paused budget checkpoint is no longer claimable.
     denied = client.post(f"/projects/{project_id}/volumes/{state['context']['volume_id']}/continue", json={})
     assert denied.status_code == 409 and denied.json()["detail"]["code"] == "TOKEN_BUDGET_INCREASE_REQUIRED"
@@ -1225,7 +1628,7 @@ def test_author_guided_fake_provider_executes_writer_quality_and_adoption(monkey
 
         def __init__(self):
             self.calls = 0
-            self.invalid_critic_responses = 2 if critic_mode == "invalid_then_valid" else 0
+            self.invalid_critic_responses = 3 if critic_mode == "invalid_then_valid" else 0
 
         def generate(self, messages, model):
             from app.ai.provider import ModelResult

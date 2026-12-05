@@ -10,6 +10,7 @@ from .ai.provider import ModelProvider, ModelResult
 from .character_mind import ActorPerceptionSanitizer, CharacterContextBuilder, CharacterDecisionConstraintChecker, character_context_fingerprint, context_knowledge_id
 from .llm_actor import CHARACTER_SYSTEM_PROMPT, CharacterDecisionPayload, DecisionPayloadParseError, build_character_decision_contract
 from .models import ActionVisibility, CanonFact, Character, CharacterDecision, CharacterDecisionStatus, CharacterKnowledge, PerformanceStatus, RevealConstraint, RevealStatus, SceneProposal, ScenePerformance, WorldResolution, ResolutionStatus
+from .planning import task_event_specs
 
 
 class WorldResolutionRequest(BaseModel):
@@ -32,6 +33,25 @@ class PerformanceActionPayload(BaseModel):
     target_character_id: str | None = None
 
 
+def visible_nested_entity_aliases(profile: dict[str, Any] | None, entity_id: str) -> dict[str, str]:
+    """Map explicit child-record identifiers to their visible owning entity."""
+    aliases: dict[str, str] = {}
+    identifier_fields = {"alarm_id", "record_id", "document_id", "item_id", "entry_id"}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in identifier_fields and isinstance(child, str) and child.strip():
+                    aliases[child.strip()] = entity_id
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(profile or {})
+    return aliases
+
+
 class CharacterPerformancePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: CharacterDecisionPayload
@@ -40,7 +60,7 @@ class CharacterPerformancePayload(BaseModel):
 
 def performance_contract() -> dict[str, Any]:
     schema = CharacterPerformancePayload.model_json_schema()
-    return {"required_fields": schema["required"], "decision": build_character_decision_contract(), "action": {"required_fields": ["visibility", "observable_action", "spoken_content", "requires_world_resolution", "world_resolution_request", "disclosure_knowledge_ids", "scene_beat_refs", "target_character_id"], "visibility_values": [item.value for item in ActionVisibility], "fields": {"visibility": "enum string", "observable_action": "string | null", "spoken_content": "string | null", "requires_world_resolution": "boolean", "world_resolution_request": {"kind": ["INTERACT", "INSPECT", "MOVE", "USE_ABILITY", "USE_ITEM", "ENVIRONMENT", "OTHER"], "description": "string", "target_entity_id": "string | null", "target_character_id": "string | null"}, "disclosure_knowledge_ids": "string[]", "scene_beat_refs": "string[] from PLANNING_TASK.scene_beats", "target_character_id": "string | null"}, "rules": ["world_resolution_request must be null when requires_world_resolution is false", "world_resolution_request must be present when requires_world_resolution is true", "scene_beat_refs must cite only the current chapter task scene beats"]}}
+    return {"required_fields": schema["required"], "decision": build_character_decision_contract(), "action": {"required_fields": ["visibility", "observable_action", "spoken_content", "requires_world_resolution", "world_resolution_request", "disclosure_knowledge_ids", "scene_beat_refs", "target_character_id"], "visibility_values": [item.value for item in ActionVisibility], "fields": {"visibility": "enum string", "observable_action": "string | null", "spoken_content": "string | null", "requires_world_resolution": "boolean", "world_resolution_request": {"kind": ["INTERACT", "INSPECT", "MOVE", "USE_ABILITY", "USE_ITEM", "ENVIRONMENT", "OTHER"], "description": "string", "target_entity_id": "string | null", "target_character_id": "string | null"}, "disclosure_knowledge_ids": "string[]", "scene_beat_refs": "string[] matching PLANNING_TASK.event_contracts.scene_beats event_ref, label, or alias", "target_character_id": "string | null"}, "rules": ["world_resolution_request must be null when requires_world_resolution is false", "world_resolution_request must be present when requires_world_resolution is true", "scene_beat_refs must cite a stable reference, label, or alias from the current chapter task"]}}
 
 
 def _parse_performance(content: str) -> CharacterPerformancePayload:
@@ -76,22 +96,63 @@ class HeuristicCharacterPerformer:
 class LLMCharacterPerformer:
     def __init__(self, provider: ModelProvider, model: str): self.provider, self.model, self.results = provider, model, []
     def perform(self, actor_view: dict[str, Any]) -> tuple[dict[str, Any], ModelResult]:
-        messages = [{"role": "system", "content": CHARACTER_SYSTEM_PROMPT + "\nYou control only yourself. Describe attempts, not world outcomes or another character's reaction. Separate private decision from observable action. If the environment, object, uncertain information, combat, travel, or ability resolution must answer, set requires_world_resolution=true and provide a request."}, {"role": "user", "content": json.dumps({"actor_view": actor_view, "output_contract": performance_contract(), "instruction": "Return exactly one JSON object conforming to the contract. Do not add or omit fields."}, ensure_ascii=True, sort_keys=True)}]
+        messages = [{"role": "system", "content": CHARACTER_SYSTEM_PROMPT + "\nYou control only yourself. Describe attempts, not world outcomes or another character's reaction. Separate private decision from observable action. If the environment, object, uncertain information, combat, travel, or ability resolution must answer, set requires_world_resolution=true and provide a request. Cite visible WORLD observations only with the exact world_observation knowledge_id supplied in the KNOWN view. For a nested record shown in scene.visible_entity_aliases, target its mapped owning entity ID and put the record ID in the request description."}, {"role": "user", "content": json.dumps({"actor_view": actor_view, "output_contract": performance_contract(), "instruction": "Return exactly one JSON object conforming to the contract. Do not add or omit fields."}, ensure_ascii=True, sort_keys=True)}]
         first = self.provider.generate(messages, self.model)
         self.results.append(first)
-        try: return _parse_performance(first.content).model_dump(mode="json"), first
+        response = first
+        try: parsed = _parse_performance(first.content)
         except ModelProviderError as error:
             diagnostics = getattr(error, "diagnostics", [{"path": "$", "type": "invalid_output", "message": "Output does not match the contract."}])
-        repair = messages + [{"role": "assistant", "content": first.content}, {"role": "user", "content": json.dumps({"validation_errors": diagnostics, "instruction": "Repair into exactly one valid performance JSON object. Preserve meaning and do not add facts."}, ensure_ascii=True)}]
-        second = self.provider.generate(repair, self.model)
-        self.results.append(second)
-        return _parse_performance(second.content).model_dump(mode="json"), second
+            repair = messages + [{"role": "assistant", "content": first.content}, {"role": "user", "content": json.dumps({"validation_errors": diagnostics, "instruction": "Repair into exactly one valid performance JSON object. Preserve meaning and do not add facts."}, ensure_ascii=True)}]
+            response = self.provider.generate(repair, self.model)
+            self.results.append(response)
+            parsed = _parse_performance(response.content)
+
+        task = actor_view.get("planning_task") or {}
+        beat_specs = task_event_specs(task, "scene_beats")
+        allowed_refs = [str(spec["event_ref"]) for spec in beat_specs if spec.get("event_ref")]
+        declared_refs = {str(value) for value in parsed.action.scene_beat_refs or []}
+        invalid_refs = sorted(declared_refs - {
+            str(reference)
+            for spec in beat_specs
+            for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+            if isinstance(reference, str) and reference
+        })
+        focus_is_explicit = "focus_scene_beat_refs" in task
+        missing_refs = bool(allowed_refs) and not declared_refs and not focus_is_explicit
+        required_refs = {str(value) for value in (task.get("focus_scene_beat_refs") or [])}
+        missing_focus_refs = bool(required_refs) and not (declared_refs & required_refs)
+        if invalid_refs or missing_refs or missing_focus_refs:
+            correction = messages + [
+                {"role": "assistant", "content": response.content},
+                {
+                    "role": "user",
+                    "content": json.dumps({
+                        "validation_error": "SCENE_BEAT_REFERENCE_INVALID" if invalid_refs else "SCENE_BEAT_REFERENCE_MISSING",
+                        "invalid_scene_beat_refs": invalid_refs,
+                        "allowed_scene_beat_refs": allowed_refs,
+                        "required_focused_scene_beat_refs": sorted(required_refs),
+                        "instruction": "Correct scene_beat_refs by copying exact event_ref, label, or alias strings from the allowed references. Include at least one reference from required_focused_scene_beat_refs when that list is non-empty. Choose only references that match this observable action. Do not invent or paraphrase references. Preserve the decision and action meaning and return one complete performance JSON object.",
+                    }, ensure_ascii=True, sort_keys=True),
+                },
+            ]
+            response = self.provider.generate(correction, self.model)
+            self.results.append(response)
+            parsed = _parse_performance(response.content)
+        return parsed.model_dump(mode="json"), response
 
 
 class PerformanceCharacterContextBuilder:
     def build(self, session: Session, project_id: str, character_id: str, proposal: SceneProposal, performance_id: str, turns: list[Any]) -> dict[str, Any]:
         context = CharacterContextBuilder().build(session, project_id, character_id, proposal)
         performance = session.get(__import__("app.models", fromlist=["ScenePerformance"]).ScenePerformance, performance_id)
+        from .chapter_world_branch import ChapterWorldBranchService
+        from .models import WorldEntity
+        branch_view = ChapterWorldBranchService()
+        location_id = (context.get("scene", {}).get("location") or {}).get("id")
+        location = branch_view.effective_object(session, session.get(WorldEntity, location_id)) if location_id else None
+        if location:
+            context["scene"]["visible_entity_aliases"] = visible_nested_entity_aliases(location.profile, location.id)
         active_ids = set((performance.active_participant_ids if performance else proposal.participants) or [])
         context["scene"]["other_participants"] = [item for item in context["scene"]["other_participants"] if item["id"] in active_ids]
         context["scene"]["active_participant_ids"] = sorted(active_ids)
@@ -112,9 +173,29 @@ class PerformanceCharacterContextBuilder:
                 continue
             source_turn = session.get(__import__("app.models", fromlist=["ScenePerformanceTurn"]).ScenePerformanceTurn, resolution.performance_turn_id)
             if source_turn and source_turn.actor_character_id == character_id and resolution.actor_observation:
-                world_observations.append({"source": "WORLD", "resolution_id": resolution.id, "source_turn": source_turn.sequence, "observation": resolution.actor_observation})
+                observation = {"source": "WORLD", "resolution_id": resolution.id, "visibility": "ACTOR", "source_turn": source_turn.sequence, "observation": resolution.actor_observation}
+                world_observations.append(observation)
+                context["knowledge"].setdefault("KNOWN", []).append({
+                    "id": f"world_observation:{resolution.id}:actor",
+                    "knowledge_id": f"world_observation:{resolution.id}:actor",
+                    "character_id": character_id,
+                    "proposition": resolution.actor_observation,
+                    "status": "KNOWN",
+                    "confidence": 1.0,
+                    "source": "WORLD_OBSERVATION",
+                })
             if resolution.public_observation:
-                world_observations.append({"source": "WORLD", "resolution_id": resolution.id, "source_turn": source_turn.sequence if source_turn else None, "observation": resolution.public_observation})
+                observation = {"source": "WORLD", "resolution_id": resolution.id, "visibility": "PUBLIC", "source_turn": source_turn.sequence if source_turn else None, "observation": resolution.public_observation}
+                world_observations.append(observation)
+                context["knowledge"].setdefault("KNOWN", []).append({
+                    "id": f"world_observation:{resolution.id}:public",
+                    "knowledge_id": f"world_observation:{resolution.id}:public",
+                    "character_id": character_id,
+                    "proposition": resolution.public_observation,
+                    "status": "KNOWN",
+                    "confidence": 1.0,
+                    "source": "WORLD_OBSERVATION",
+                })
         context["scene"]["world_observations"] = world_observations[-12:]
         context["scene"]["self_turn_history"] = own[-12:]
         context["fingerprint"] = character_context_fingerprint({key: value for key, value in context.items() if key not in {"fingerprint", "version"}})
@@ -147,13 +228,23 @@ class PerformanceActionConstraintChecker:
         def add(code, message, ids=None): issues.append(PerformanceIssue(code, "BLOCKING", message, ids or [], "Correct the performance action and try the turn again."))
         participants = set(active_participant_ids or ({item["id"] for item in context["scene"]["other_participants"]} | {context["character"]["id"]}))
         task = context.get("planning_task") or {}
-        planned_beats = {str(item) for item in task.get("scene_beats", []) if str(item).strip()}
+        from .planning import task_event_specs
+        planned_beats = {
+            reference
+            for spec in task_event_specs(task, "scene_beats")
+            for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+            if isinstance(reference, str) and reference.strip()
+        }
         beat_refs = {str(item) for item in (action.scene_beat_refs or [])}
-        if planned_beats and not beat_refs:
+        focus_is_explicit = "focus_scene_beat_refs" in task
+        if planned_beats and not beat_refs and not focus_is_explicit:
             add("SCENE_BEAT_REFERENCE_MISSING", "Character action must declare which current planning scene beat it attempts.")
         invalid_beats = sorted(beat_refs - planned_beats)
         if invalid_beats:
             add("SCENE_BEAT_REFERENCE_INVALID", "Character action cites a scene beat outside the locked planning task.", invalid_beats)
+        focused_beats = {str(item) for item in (task.get("focus_scene_beat_refs") or [])}
+        if focused_beats and not (beat_refs & focused_beats):
+            add("SCENE_BEAT_REFERENCE_MISSING", "Character action does not cite any scene beat currently in focus.", sorted(focused_beats))
         if action.target_character_id != decision.target_character_id: add("TARGET_MISMATCH", "Action and CharacterDecision target_character_id must match.", [item for item in (action.target_character_id, decision.target_character_id) if item])
         if action.visibility == ActionVisibility.TARGETED and (not action.target_character_id or action.target_character_id not in participants or action.target_character_id == decision.character_id): add("INVALID_TARGET", "TARGETED action must name another active Scene participant.")
         if action.visibility in {ActionVisibility.COVERT, ActionVisibility.PRIVATE} and action.target_character_id: add("INVALID_TARGET", "COVERT and PRIVATE actions cannot route to a recipient.", [action.target_character_id])

@@ -38,6 +38,7 @@ from .scaling import ProjectHistoryProjectionService
 from .formal_state import FormalStateIdentityService
 from .retrieval_index import CognitionRetrievalProjectionService
 from .chapter_world_branch import ChapterWorldBranchService
+from .world_resolution import is_author_accepted_unresolved_noop
 
 
 @dataclass
@@ -291,6 +292,7 @@ class SceneCommitService:
         if not performance or performance.project_id != project_id:
             raise LookupError("SCENE_COMMIT_PERFORMANCE_NOT_FOUND")
         publishing_branch = db.info.get("publishing_chapter_world_branch")
+        candidate_branch = ChapterWorldBranchService.active(db)
         branch_publish = bool(
             publishing_branch
             and publishing_branch.project_id == project_id
@@ -334,7 +336,23 @@ class SceneCommitService:
             decisions.append(decision)
             matching = db.scalars(select(WorldResolution).where(WorldResolution.performance_turn_id == turn.id).order_by(WorldResolution.id)).all()
             if turn.requires_world_resolution:
-                if len(matching) != 1 or matching[0].project_id != project_id or matching[0].performance_id != performance.id or matching[0].status != ResolutionStatus.VALID:
+                if len(matching) != 1 or matching[0].project_id != project_id or matching[0].performance_id != performance.id:
+                    raise ValueError("SCENE_COMMIT_RESOLUTION_INVALID")
+                resolution_status = getattr(matching[0].status, "value", matching[0].status)
+                marker = (turn.validation_result or {}).get("author_accepted_unresolved_world_resolution") if isinstance(turn.validation_result, dict) else None
+                authorization_branch = publishing_branch if branch_publish else candidate_branch
+                accepted_unresolved = (
+                    resolution_status == ResolutionStatus.UNRESOLVED.value
+                    and authorization_branch is not None
+                    and marker.get("auto_director_run_id") == authorization_branch.run_id
+                    and marker.get("branch_id") == authorization_branch.id
+                    and is_author_accepted_unresolved_noop(
+                        turn,
+                        matching[0],
+                        allow_legacy_missing_reason=True,
+                    )
+                ) if isinstance(marker, dict) else False
+                if resolution_status != ResolutionStatus.VALID.value and not accepted_unresolved:
                     raise ValueError("SCENE_COMMIT_RESOLUTION_INVALID")
                 resolutions.append(matching[0])
             elif matching:
@@ -349,6 +367,14 @@ class SceneCommitService:
         for resolution in resolutions:
             resolution_turn = next(turn for turn in turns if turn.id == resolution.performance_turn_id)
             all_batches = db.scalars(select(StateDeltaBatch).where(StateDeltaBatch.project_id == project_id, StateDeltaBatch.source_resolution_id == resolution.id).order_by(StateDeltaBatch.id)).all()
+            if getattr(resolution.status, "value", resolution.status) == ResolutionStatus.UNRESOLVED.value:
+                if all_batches or not is_author_accepted_unresolved_noop(
+                    resolution_turn,
+                    resolution,
+                    allow_legacy_missing_reason=True,
+                ):
+                    raise ValueError("SCENE_COMMIT_UNRESOLVED_RESOLUTION_NOT_A_NOOP")
+                continue
             if branch_publish:
                 current_batches = [batch for batch in all_batches if StateDeltaInputFingerprintBuilder().build(
                     resolution, resolution_turn, performance, batch.base_world_fingerprint,

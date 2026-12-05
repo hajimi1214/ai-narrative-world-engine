@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,9 +24,9 @@ from app.models import (
 from app.narrative_structure import NarrativeStructureService
 from app.writer import (
     WriterChapterSourceBuilder, WriterContextBuilder, WriterDomainError,
-    WriterGroundingValidator, WriterPOVResolver, WriterProjectionAudit,
+    WriterContextFingerprintBuilder, WriterGroundingValidator, WriterPOVResolver, WriterProjectionAudit,
     WriterProjectionService, WriterPromptBuilder, WriterRenderConfigResolver,
-    WriterVisibilityProjector, WriterWordCounter,
+    WriterVisibilityProjector, WriterWordCounter, _fp,
 )
 
 
@@ -290,6 +291,100 @@ def test_writer_context_uses_explicit_participant_voice_profiles_without_unappro
     assert payload["context"]["character_voice_profiles"][actor.id]["voice"]["dialogue_habits"] == ["先确认事实再回答"]
 
 
+def test_literary_experiment_writer_conditions_change_only_the_declared_context(formal_writer_project, session):
+    from app.literary_experiment_runner import create_legacy_baseline_project, ensure_legacy_baseline_chapter, normalize_writer_experiment
+
+    task = json.loads((Path(__file__).parents[3] / "research/evaluation/pilot-manifest.json").read_text(encoding="utf-8"))["tasks"][0]
+    project, _ = create_legacy_baseline_project(session, task, "A_BASELINE", run_id="condition-prompt-test")
+    chapter = ensure_legacy_baseline_chapter(session, project.id, task, 2)
+    actor = session.scalar(select(Character).where(Character.project_id == project.id, Character.name == "修复师"))
+    source = WriterChapterSourceBuilder().build(session, chapter.id, run_audit=False)
+    shared = {
+        "pov_mode": "THIRD_PERSON_LIMITED",
+        "pov_character_id": actor.id,
+    }
+    baseline_context = WriterContextBuilder().build(session, source, {
+        **shared,
+        "literary_experiment": normalize_writer_experiment({
+            "condition": "A_BASELINE",
+            "chapter_number": 2,
+            "prior_chapter_texts": [{"chapter_number": 1, "text": "她记得上一夜的雨。"}],
+            "prior_chapter_summaries": [],
+            "character_memories": [],
+        }),
+    })
+    memory_context = WriterContextBuilder().build(session, source, {
+        **shared,
+        "literary_experiment": normalize_writer_experiment({
+            "condition": "B_MEMORY",
+            "chapter_number": 2,
+            "prior_chapter_texts": [{"chapter_number": 1, "text": "她记得上一夜的雨。"}],
+            "prior_chapter_summaries": [{"chapter_number": 1, "summary": "她在雨中保住了那页信。"}],
+            "character_memories": [{"character_id": actor.id, "memory": "她在雨中保住了那页信。"}],
+        }),
+    })
+
+    baseline_messages = WriterPromptBuilder().build(baseline_context)
+    memory_messages = WriterPromptBuilder().build(memory_context)
+    baseline_payload = json.loads(baseline_messages[-1]["content"])
+    memory_payload = json.loads(memory_messages[-1]["content"])
+    assert baseline_messages[0]["content"] == memory_messages[0]["content"]
+    assert "character_memories" not in baseline_payload["context"]["literary_experiment_context"]
+    assert baseline_payload["context"]["literary_experiment_context"]["prior_chapter_summaries"] == []
+    assert memory_payload["context"]["literary_experiment_context"]["character_memories"][0]["character_id"] == actor.id
+    assert "她记得上一夜的雨。" in json.dumps(baseline_payload["context"], ensure_ascii=False)
+    assert "她在雨中保住了那页信。" not in json.dumps(baseline_payload["context"], ensure_ascii=False)
+    assert "她记得上一夜的雨。" in json.dumps(memory_payload["context"], ensure_ascii=False)
+    assert "正式世界状态" not in json.dumps(memory_payload["context"], ensure_ascii=False)
+    assert baseline_context["writer_context_fingerprint"] != memory_context["writer_context_fingerprint"]
+
+    engine_values = formal_writer_project
+    engine_project, engine_actor, _scene, engine_chapter = (
+        engine_values[key] for key in ("project", "actor", "scene", "chapter")
+    )
+    engine_source = WriterChapterSourceBuilder().build(session, engine_chapter.id, run_audit=False)
+    engine_context = WriterContextBuilder().build(session, engine_source, {
+        "pov_mode": "THIRD_PERSON_LIMITED",
+        "pov_character_id": engine_actor.id,
+        "literary_experiment": normalize_writer_experiment({
+            "condition": "C_ENGINE",
+            "chapter_number": 1,
+            "prior_chapter_texts": [],
+            "prior_chapter_summaries": [],
+            "character_memories": [],
+        }),
+    })
+    engine_payload = json.loads(WriterPromptBuilder().build(engine_context)[-1]["content"])
+    assert engine_payload["context"]["formal_history"]["scenes"][0]["turns"]
+
+
+def test_literary_experiment_writer_rejects_formal_world_input_for_ab(formal_writer_project, session):
+    from app.literary_experiment_runner import normalize_writer_experiment
+
+    values = formal_writer_project
+    actor, chapter = values["actor"], values["chapter"]
+    chapter.active = True
+    chapter.structure_status = "PROVISIONAL"
+    context = WriterContextBuilder().build(
+        session,
+        WriterChapterSourceBuilder().build(session, chapter.id, run_audit=False),
+        {
+            "pov_mode": "THIRD_PERSON_LIMITED",
+            "pov_character_id": actor.id,
+            "literary_experiment": normalize_writer_experiment({
+                "condition": "A_BASELINE",
+                "chapter_number": 1,
+                "prior_chapter_texts": [],
+                "prior_chapter_summaries": [],
+                "character_memories": [],
+            }),
+        },
+    )
+
+    with pytest.raises(ValueError, match="LITERARY_EXPERIMENT_AB_REQUIRES_LEGACY_SCENES"):
+        WriterPromptBuilder().build(context)
+
+
 def test_character_voice_profile_changes_writer_context_fingerprint(writer_project, session):
     project, actor, _scene, chapter = writer_project
     source = WriterChapterSourceBuilder().build(session, chapter.id)
@@ -316,8 +411,47 @@ def test_grounding_accepts_empty_structured_claims(writer_project, session):
 
 
 def test_render_creates_validated_draft(writer_project, session):
-    draft = render(session, writer_project[3])
+    chapter = writer_project[3]
+    draft = render(session, chapter)
     assert draft.status == WriterDraftStatus.VALIDATED and draft.content == "The hall remains quiet."
+    source = WriterChapterSourceBuilder().build(session, chapter.id)
+    context = WriterContextBuilder().build(session, source, {"pov_mode": "OBJECTIVE"})
+    fingerprint_builder = WriterContextFingerprintBuilder()
+    legacy_semantic = {
+        "writing_rules": context.get("writing_rules"),
+        "author_guidance": context.get("author_guidance"),
+        "chapter": context.get("chapter"),
+        "formal_history": context.get("formal_history"),
+        "pov_subjective_context": context.get("pov_subjective_context"),
+        "entity_labels": context.get("entity_labels"),
+        "rendering_contract": context.get("rendering_contract"),
+        "source_manifest": context.get("source_manifest"),
+        "renderable_source_refs": context.get("renderable_source_refs"),
+        "planning_task": context.get("planning_task"),
+        "fingerprints": context.get("fingerprints"),
+    }
+    if context.get("character_voice_profiles"):
+        legacy_semantic["character_voice_profiles"] = context["character_voice_profiles"]
+    if context.get("literary_experiment"):
+        legacy_semantic["literary_experiment"] = context["literary_experiment"]
+    assert _fp(legacy_semantic, fingerprint_builder.protocol) == context["writer_context_fingerprint"]
+    component_key = fingerprint_builder.component_metadata_key
+    stored_components = draft.source_manifest[component_key]
+    assert draft.writer_context_fingerprint == context["writer_context_fingerprint"]
+    assert stored_components == fingerprint_builder.component_fingerprints(context)
+
+    context_with_diagnostics = {
+        **context,
+        "source_manifest": fingerprint_builder.source_manifest_with_component_fingerprints(
+            context["source_manifest"], context,
+        ),
+    }
+    assert fingerprint_builder.build(context_with_diagnostics) == draft.writer_context_fingerprint
+
+    changed_context = {**context, "writing_rules": {**context["writing_rules"], "test_change": True}}
+    assert fingerprint_builder.mismatched_components(draft.source_manifest, changed_context) == ["writing_rules"]
+    legacy_manifest = {key: value for key, value in draft.source_manifest.items() if key != component_key}
+    assert fingerprint_builder.mismatched_components(legacy_manifest, changed_context) == []
 
 
 def test_render_does_not_mutate_chapter(writer_project, session):
@@ -353,6 +487,149 @@ def test_render_malformed_output_marks_failed(writer_project, session):
     assert draft.status == WriterDraftStatus.FAILED and draft.validation_report["issues"][0]["code"] == "MODEL_OUTPUT_INVALID"
 
 
+def test_render_repairs_underlength_valid_json_once(writer_project, session):
+    from app.writer import WriterWordCounter
+
+    chapter = writer_project[3]
+    first = json.loads(response(content="短句。", scene_ids=chapter.source_scene_ids, pov_character_id=None))
+    expanded = "大厅静得只剩记录仪的齿轮声。林遥把记录本放在桌边，逐项核对三次读数，再询问方岑每个时间码的来源。"
+    second = json.loads(response(content=expanded, scene_ids=chapter.source_scene_ids, pov_character_id=None))
+    complete = expanded * 3
+    third = json.loads(response(content=complete, scene_ids=chapter.source_scene_ids, pov_character_id=None))
+    provider = FakeModelProvider([json.dumps(first, ensure_ascii=False), json.dumps(second, ensure_ascii=False), json.dumps(third, ensure_ascii=False)])
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {
+            "pov_mode": "OBJECTIVE",
+            "target_words": 100,
+            "min_words": 80,
+            "max_words": 150,
+            "client_request_id": "writer-underlength-repair-1",
+        },
+        provider=provider,
+        model="fake-writer",
+    )
+
+    assert provider.calls == 3
+    assert draft.status == WriterDraftStatus.VALIDATED
+    assert draft.content == complete
+    assert draft.validation_report["length_repair"] == {
+        "attempts": 2,
+        "initial_length": WriterWordCounter().count("短句。"),
+        "final_length": WriterWordCounter().count(complete),
+        "minimum_length_met": True,
+        "maximum_length_met": True,
+    }
+
+
+def test_render_repairs_overlength_valid_json(writer_project, session):
+    from app.writer import WriterWordCounter
+
+    chapter = writer_project[3]
+    first = response(content="超" * 170, scene_ids=chapter.source_scene_ids)
+    shorter_content = "删减后的正文。" * 18
+    shorter = response(content=shorter_content, scene_ids=chapter.source_scene_ids)
+    provider = FakeModelProvider([first, shorter])
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {
+            "pov_mode": "OBJECTIVE",
+            "target_words": 100,
+            "min_words": 80,
+            "max_words": 150,
+            "client_request_id": "writer-overlength-repair-1",
+        },
+        provider=provider,
+        model="fake-writer",
+    )
+
+    assert provider.calls == 2
+    assert draft.status == WriterDraftStatus.VALIDATED
+    assert WriterWordCounter().count(draft.content) <= 150
+    assert draft.validation_report["length_repair"] == {
+        "attempts": 1,
+        "initial_length": 170,
+        "final_length": WriterWordCounter().count(shorter_content),
+        "minimum_length_met": True,
+        "maximum_length_met": True,
+    }
+
+
+def test_render_keeps_repairing_until_prose_is_inside_both_length_bounds(writer_project, session):
+    from app.writer import WriterWordCounter
+
+    chapter = writer_project[3]
+    responses = [
+        "超" * 170,
+        "短" * 60,
+        "仍短" * 24,
+        "合格" * 48,
+    ]
+    provider = FakeModelProvider([
+        response(content=prose, scene_ids=chapter.source_scene_ids)
+        for prose in responses
+    ])
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {
+            "pov_mode": "OBJECTIVE",
+            "target_words": 100,
+            "min_words": 80,
+            "max_words": 150,
+            "client_request_id": "writer-length-range-repair-1",
+        },
+        provider=provider,
+        model="fake-writer",
+    )
+
+    assert provider.calls == 4
+    assert draft.status == WriterDraftStatus.VALIDATED
+    assert 80 <= WriterWordCounter().count(draft.content) <= 150
+    assert draft.validation_report["length_repair"] == {
+        "attempts": 3,
+        "initial_length": 170,
+        "final_length": 96,
+        "minimum_length_met": True,
+        "maximum_length_met": True,
+    }
+
+
+def test_render_repairs_json_format_after_overlength_correction(writer_project, session):
+    from app.writer import WriterWordCounter
+
+    chapter = writer_project[3]
+    overlength = response(content="超" * 170, scene_ids=chapter.source_scene_ids)
+    corrected_content = "压缩后的完整正文。" * 15
+    corrected = response(content=corrected_content, scene_ids=chapter.source_scene_ids)
+    provider = FakeModelProvider([overlength, "not json", corrected])
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {
+            "pov_mode": "OBJECTIVE",
+            "target_words": 100,
+            "min_words": 80,
+            "max_words": 150,
+            "client_request_id": "writer-overlength-format-repair-1",
+        },
+        provider=provider,
+        model="fake-writer",
+    )
+
+    assert provider.calls == 3
+    assert draft.status == WriterDraftStatus.VALIDATED
+    assert draft.content == corrected_content
+    assert WriterWordCounter().count(draft.content) <= 150
+    assert "Return exactly one complete JSON object" in provider.messages[2][-1]["content"]
+
+
 def test_new_request_key_can_retry_a_failed_writer_draft(writer_project, session):
     chapter = writer_project[3]
     failed = WriterProjectionService().render(
@@ -378,6 +655,24 @@ def test_writer_repairs_one_invalid_structured_response(writer_project, session)
     assert provider.calls == 2
 
 
+def test_writer_uses_strict_output_contract_repair_after_two_invalid_responses(writer_project, session):
+    chapter = writer_project[3]
+    provider = FakeModelProvider(["not-json", "still-not-json", response(scene_ids=chapter.source_scene_ids)])
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {"pov_mode": "OBJECTIVE", "client_request_id": "writer-strict-output-repair"},
+        provider=provider,
+        model="fake",
+    )
+
+    assert draft.status == WriterDraftStatus.VALIDATED
+    assert provider.calls == 3
+    correction = json.loads(provider.messages[2][-1]["content"])
+    assert correction["required_fields"]["source_refs"].startswith("array of objects")
+
+
 def test_render_provider_failure_marks_failed(writer_project, session):
     provider = FakeModelProvider(error=ModelProviderError(MODEL_TIMEOUT))
     draft = WriterProjectionService().render(session, writer_project[3].id, {"pov_mode": "OBJECTIVE"}, provider=provider, model="fake")
@@ -388,6 +683,29 @@ def test_render_rejects_grounding_issue(writer_project, session):
     output = response(scene_ids=writer_project[3].source_scene_ids, source_refs=[{"source_type": "SCENE", "source_id": "fabricated"}])
     draft = WriterProjectionService().render(session, writer_project[3].id, {"pov_mode": "OBJECTIVE"}, provider=FakeModelProvider(output), model="fake")
     assert draft.status == WriterDraftStatus.REJECTED
+
+
+def test_writer_grounding_uses_locked_pov_id_from_safe_rendering_contract():
+    from app.writer import WriterGroundingValidator
+
+    context = {
+        "pov_character_id": None,
+        "rendering_contract": {"pov_mode": "THIRD_PERSON_LIMITED", "pov_character_id": "character-lin"},
+        "source_manifest": {"scenes": [{"scene_id": "scene-1", "participants": ["character-lin"]}]},
+        "renderable_source_refs": [{"source_type": "SCENE", "source_id": "scene-1"}],
+    }
+    output = {
+        "chapter_title": "回声",
+        "prose": "林岚听见墙后的回声。",
+        "scene_coverage": ["scene-1"],
+        "source_refs": [{"source_type": "SCENE", "source_id": "scene-1"}],
+        "pov_character_id": "character-lin",
+    }
+
+    report = WriterGroundingValidator().validate(output, context)
+
+    assert report["valid"]
+    assert "WRITER_POV_MISMATCH" not in {item["code"] for item in report["issues"]}
 
 
 def test_min_word_count_rejects_short_draft(writer_project, session):
@@ -568,9 +886,23 @@ def test_parser_rejects_missing_required_output_fields():
 
 
 def test_prompt_labels_fact_and_subjective_authority(writer_project, session):
-    context = WriterContextBuilder().build(session, WriterChapterSourceBuilder().build(session, writer_project[3].id), {"pov_mode": "OBJECTIVE"})
-    system = WriterPromptBuilder().build(context)[0]["content"]
+    context = WriterContextBuilder().build(session, WriterChapterSourceBuilder().build(session, writer_project[3].id), {"pov_mode": "OBJECTIVE", "target_words": 3000, "min_words": 2500, "max_words": 3500})
+    messages = WriterPromptBuilder().build(context)
+    system = messages[0]["content"]
+    output_contract = json.loads(messages[1]["content"])["output_contract"]
     assert "FORMAL_HISTORY" in system and "SUBJECTIVE_POV" in system and "prose renderer" in system
+    assert "Do not rename fields" in system
+    assert "Do not reuse the same short speech attribution" in system
+    assert output_contract["scene_coverage"]["type"] == "array<string>"
+    assert output_contract["scene_coverage"]["required_exact_ordered_values"] == [
+        item["scene_id"] for item in context["source_manifest"]["scenes"]
+    ]
+    assert "array<{source_type: string, source_id: string}>" in output_contract["source_refs"]
+    assert output_contract["task_coverage"].startswith("array<string>")
+    assert output_contract["prose"]["minimum_chinese_character_count"] == 2500
+    assert output_contract["prose"]["target_chinese_character_count"] == 3000
+    assert output_contract["prose"]["maximum_chinese_character_count"] == 3500
+    assert "complete, developed novel scene" in system
 
 
 def test_adopt_retry_is_idempotent(writer_project, session):
@@ -746,6 +1078,66 @@ def test_preview_and_render_prompt_fingerprint_match(writer_project, session):
     preview = WriterProjectionService().preview(session, chapter.id, {"pov_mode": "OBJECTIVE"})
     draft = render(session, chapter)
     assert preview["prompt_fingerprint"] == draft.prompt_fingerprint
+
+
+def test_author_guidance_is_preserved_in_writer_and_quality_context(writer_project, session):
+    from app.quality import QualityContextBuilder
+
+    chapter = writer_project[3]
+    source = WriterChapterSourceBuilder().build(session, chapter.id)
+    guidance = "尚未获事实确认的字段保持未知，只扩展已记录场景中的可观察细节。"
+    request = {"pov_mode": "OBJECTIVE", "author_guidance": guidance}
+    context = WriterContextBuilder().build(session, source, request)
+    prompt = WriterPromptBuilder().build(context)
+    payload = json.loads(prompt[1]["content"])
+
+    assert context["author_guidance"] == guidance
+    assert context["source_manifest"]["author_guidance"] == guidance
+    assert payload["context"]["author_guidance"] == guidance
+    assert "AUTHOR_GUIDANCE" in prompt[0]["content"]
+
+    draft = WriterProjectionService().render(
+        session,
+        chapter.id,
+        request,
+        provider=FakeModelProvider(response(scene_ids=chapter.source_scene_ids)),
+        model="fake-writer",
+    )
+    restored_request = QualityContextBuilder.writer_request(draft)
+    restored_context = WriterContextBuilder().build(session, source, restored_request)
+
+    assert restored_request["author_guidance"] == guidance
+    assert restored_context["author_guidance"] == guidance
+    assert restored_context["writer_context_fingerprint"] == draft.writer_context_fingerprint
+
+
+def test_writer_prompt_does_not_duplicate_formal_scenes_in_source_manifest(writer_project, session):
+    chapter = writer_project[3]
+    source = WriterChapterSourceBuilder().build(session, chapter.id)
+    context = WriterContextBuilder().build(session, source, {"pov_mode": "OBJECTIVE"})
+    messages = WriterPromptBuilder().build(context)
+    prompt_context = json.loads(messages[1]["content"])["context"]
+
+    assert "scenes" in prompt_context["formal_history"]
+    assert [scene["scene_id"] for scene in prompt_context["source_manifest"]["scenes"]] == source["source_scene_ids"]
+    assert all(set(scene).issubset({"ordinal", "scene_id", "location", "participants"}) for scene in prompt_context["source_manifest"]["scenes"])
+    assert context["source_manifest"]["scenes"]
+
+
+def test_writer_prompt_keeps_chinese_unicode_unescaped(writer_project, session):
+    chapter = writer_project[3]
+    context = WriterContextBuilder().build(
+        session,
+        WriterChapterSourceBuilder().build(session, chapter.id),
+        {"pov_mode": "OBJECTIVE"},
+    )
+    context["planning_task"] = {"objective": "中文提示"}
+
+    prompt = WriterPromptBuilder().build(context)[1]["content"]
+
+    assert "中文提示" in prompt
+    assert "\\u4e2d\\u6587" not in prompt
+    assert json.loads(prompt)["context"]["formal_history"]["scenes"]
 
 
 def test_subjective_memory_is_conservatively_redacted_when_secret_exists(writer_project, session):

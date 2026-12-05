@@ -1,6 +1,7 @@
 from datetime import datetime
 import json
 from enum import Enum
+from pathlib import Path
 from typing import Any, Type
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
@@ -13,10 +14,11 @@ from .director import DirectorCandidateEngine, DirectorConstraintChecker, Direct
 from .character_mind import ActiveCharacterCognitionReader, ActorPerceptionSanitizer, CharacterContextBuilder, CharacterDecisionConstraintChecker, CharacterMindViewBuilder, HeuristicCharacterActor
 from .ai.errors import MODEL_AUTH_FAILED, MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_OUTPUT_INVALID, ModelProviderError
 from .ai.factory import get_model_provider
-from .llm_actor import LLMCharacterActor, _extract_single_json_object
+from .ai.provider import classify_usage
+from .llm_actor import CharacterDecisionPayload, LLMCharacterActor, _extract_single_json_object
 from .settings import get_settings
 from .models import ActionVisibility, AntiAIBible, CanonFact, Character, CharacterDecision, CharacterDecisionStatus, CharacterKnowledge, CharacterMemory, Chapter, ChapterWriterDraft, ChapterQualityAssessment, WriterDraftStatus, WriterPOVMode, DecisionType, DirectorDecisionLog, PerformanceMode, PerformanceStatus, Project, ProjectTemplate, ProposalStatus, RevealConstraint, Scene, SceneProposal, ScenePerformance, ScenePerformanceTurn, SceneCommit, SceneStateCheckpoint, StoryArc, StoryThread, WorldEntity, WritingBible, WorldResolution, ResolutionStatus, ResolutionOutcome, ResolverMode, WorldRevision, RevisionStatus, WorldSnapshot, SnapshotType, RevisionApplication, ProjectModelConfig, ProjectWorldSnapshotHead, ExecutionTrace, ExecutionStage, ExecutionStatus, RecoveryCandidate, RecoveryCandidateVersion, RecoveryCandidateStatus, RecoveryCandidateType, RecoveryVersionOrigin, RetconRequest, RetconImpactPlan, RetconImpactItem, RetconApplication, RetconApplicationStatus, RetconCognitionInvalidation, RetconCognitionInvalidationStatus, RetconReplaySession, ReplaySceneRun, ReplaySessionStatus, StateDeltaBatch, StateDeltaBatchStatus, StateDeltaItem, TimelineEvent, TimelineEventType, AutonomousWorldRun, AutonomousWorldStep, NarrativeStructureRevision, ResearchDocument, ResearchDocumentRevision, ProjectProviderCredential, ProviderCredentialPurpose, CharacterMemoryEmbedding
-from .performance import CharacterPerformancePayload, HeuristicCharacterPerformer, LLMCharacterPerformer, PerformanceActionConstraintChecker, PerformanceCharacterContextBuilder, PerformanceObservationRouter, PerformancePostTurnStateResolver, TurnScheduler, is_quiescent_cycle
+from .performance import CharacterPerformancePayload, HeuristicCharacterPerformer, LLMCharacterPerformer, PerformanceActionConstraintChecker, PerformanceActionPayload, PerformanceCharacterContextBuilder, PerformanceObservationRouter, PerformancePostTurnStateResolver, TurnScheduler, is_quiescent_cycle
 from .world_resolution import HeuristicWorldResolver, LLMWorldResolver, WorldResolutionContextBuilder, WorldResolutionConstraintChecker, WorldObservationRouter, WorldResolutionPayload
 from .revision import RevisionChangeNormalizer, RevisionCreatePayload, RevisionImpactAnalyzer, RevisionStateFingerprintBuilder, target_fingerprint
 from .versioning import WorldSnapshotBuilder, RevisionApplyService
@@ -24,6 +26,7 @@ from .model_router import ModelRouter, ProjectModelConfigPayload, ProviderCreden
 from .execution_trace import ExecutionTraceRecorder, RecoveryPolicy, stable_fingerprint
 from .live_execution import live_execution_broker
 from .recovery import CandidateRepairAgent, RecoveryActionResolver, RecoveryCandidateService, RecoveryContextStaleError, RecoveryEditPayload
+from .candidate_authoring import AuthorCandidateTurnEditService, CandidateTurnEditError
 from .services import DomainRuleError, activate_anti_ai_bible, activate_writing_bible, update_canon
 from .retcon import RetconImpactPlanner, RetconPlanStalenessChecker, CLASSIFICATION_LABELS, semantic_fingerprint
 from .retcon_apply import RetconApplyService, RetconPendingReplayGuard, RetconAuthorOverrideResolver, has_pending_replay
@@ -41,7 +44,7 @@ from .quality import QualityAssessmentFreshnessChecker, QualityDomainError, Qual
 from .embeddings import CredentialVault, EmbeddingRoute, EmbeddingRouter, MemoryEmbeddingIndexService, OpenAICompatibleEmbeddingProvider, embedding_error_code
 from .backup import ProjectBackupService, MAX_ARCHIVE_BYTES
 from .research import KnowledgePacketBuilder, ResearchCorpusFingerprintBuilder, ResearchDomainError, ResearchIngestionService
-from .planning import ChapterPlanPatchPayload, PlanCreatePayload, PlanFraming, PlanPatchPayload, chapter_task_context, generate_plan, persist_plan, plan_payload, validate_plan_references
+from .planning import ChapterPlanPatchPayload, PlanCreatePayload, PlanFraming, PlanPatchPayload, chapter_task_context, generate_plan, persist_plan, plan_payload, refresh_plan_state_boundary_audit, validate_plan_references
 from .long_form import LongFormEvaluationService, LongFormWorkflowError
 from .creation import generate_creation_directions
 from .models import StoryPlan, StoryPlanArc, StoryPlanChapter, StoryPlanStatus, StoryPlanVolume
@@ -113,6 +116,14 @@ class RetconApplyPayload(BaseModel):
 class StateDeltaDerivePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_resolution_id: str
+
+class CandidateTurnAuthorEditPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_branch_fingerprint: str = Field(min_length=1, max_length=120)
+    expected_source_fingerprint: str = Field(min_length=1, max_length=120)
+    expected_decision_id: str = Field(min_length=1, max_length=36)
+    decision: CharacterDecisionPayload
+    action: PerformanceActionPayload
 
 def retcon_actions(status: str) -> list[str]:
     return {"DRAFT": ["ANALYZE", "ABORT"], "PLANNED": ["REANALYZE", "ABORT", "APPLY"], "STALE": ["REANALYZE", "ABORT"], "APPLIED_PENDING_REPLAY": [], "ROLLED_BACK": [], "ABORTED": []}.get(status, [])
@@ -500,7 +511,37 @@ def quality_current(project_id: str, chapter_id: str, db: Session = Depends(get_
     freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True) if assessment else {"fresh": False, "current": False, "reasons": ["QUALITY_NOT_ASSESSED"]}
     stored_status = serialize(assessment.status) if assessment else (chapter.quality_status or "NOT_ASSESSED")
     effective_status = stored_status if assessment and freshness["fresh"] else "STALE" if assessment else "NOT_ASSESSED"
-    return {"chapter_id": chapter.id, "chapter_status": chapter.status, "quality_status": chapter.quality_status, "stored_status": stored_status, "effective_status": effective_status, "quality_content_fingerprint": chapter.quality_content_fingerprint, "quality_approved_at": serialize(chapter.quality_approved_at), "current_assessment": assessment_payload(db, assessment) if assessment else None, "stale": bool(assessment and not freshness["fresh"]), "freshness_reasons": freshness["reasons"], "repair_available": bool(assessment and serialize(assessment.status) in {"REPAIR_REQUIRED", "BLOCKED"})}
+    return {"chapter_id": chapter.id, "chapter_status": chapter.status, "quality_status": chapter.quality_status, "stored_status": stored_status, "effective_status": effective_status, "quality_content_fingerprint": chapter.quality_content_fingerprint, "quality_approved_at": serialize(chapter.quality_approved_at), "current_assessment": assessment_payload(db, assessment) if assessment else None, "stale": bool(assessment and not freshness["fresh"]), "freshness_reasons": freshness["reasons"], "freshness_component_mismatches": freshness.get("mismatched_writer_context_components", []), "repair_available": bool(assessment and serialize(assessment.status) in {"REPAIR_REQUIRED", "BLOCKED"})}
+
+
+@router.post("/projects/{project_id}/chapter-world-branches/{branch_id}/scenes/{scene_id}/turns/{turn_id}/author-edit")
+def author_edit_candidate_turn(
+    project_id: str,
+    branch_id: str,
+    scene_id: str,
+    turn_id: str,
+    payload: CandidateTurnAuthorEditPayload,
+    db: Session = Depends(get_db),
+):
+    require_project(db, project_id)
+    try:
+        result = AuthorCandidateTurnEditService().edit(
+            db,
+            project_id,
+            branch_id,
+            scene_id,
+            turn_id,
+            expected_branch_fingerprint=payload.expected_branch_fingerprint,
+            expected_source_fingerprint=payload.expected_source_fingerprint,
+            expected_decision_id=payload.expected_decision_id,
+            decision_payload=payload.decision.model_dump(mode="json"),
+            action_payload=payload.action.model_dump(mode="json"),
+        )
+        db.commit()
+        return result
+    except CandidateTurnEditError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
 
 
 @router.post("/projects/{project_id}/chapters/{chapter_id}/quality/assessments/{assessment_id}/approve")
@@ -791,6 +832,7 @@ def patch_story_plan_chapter(project_id: str, plan_id: str, chapter_id: str, pay
     for key, value in payload.model_dump(exclude_unset=True).items():
         if value is not None:
             setattr(chapter, key, value)
+    refresh_plan_state_boundary_audit(db, db.get(StoryPlan, plan_id))
     db.commit(); db.refresh(chapter)
     return {column.name: getattr(chapter, column.name).value if hasattr(getattr(chapter, column.name), "value") else getattr(chapter, column.name) for column in chapter.__table__.columns}
 
@@ -938,6 +980,7 @@ def activate_anti_ai_bible_endpoint(bible_id: str, db: Session = Depends(get_db)
 @router.get("/project-templates")
 def list_templates(db: Session = Depends(get_db)):
     return [record_dict(item) for item in db.scalars(select(ProjectTemplate)).all()]
+
 
 @router.post("/project-templates", status_code=status.HTTP_201_CREATED)
 def create_template(payload: Payload, db: Session = Depends(get_db)):
@@ -1395,7 +1438,52 @@ def rollback_revision(project_id:str,application_id:str,db:Session=Depends(get_d
         raise HTTPException(status_code=409,detail={"code":str(exc)}) from exc
 @router.get("/projects/{project_id}/model-config")
 def get_model_config(project_id:str,db:Session=Depends(get_db)):
-    require_project(db,project_id); item=db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id==project_id)); return _model_config_payload(db, item)
+    require_project(db,project_id)
+    item=db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id==project_id))
+    payload = _model_config_payload(db, item)
+    import os
+    experiment_root = os.getenv("LITERARY_EXPERIMENT_ROOT")
+    tidal_echo_root = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if payload is not None and experiment_root:
+        try:
+            from .literary_experiment_runner import connection_test_status
+            payload["literary_experiment_connection_test"] = connection_test_status(
+                Path(experiment_root), project_id,
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            payload["literary_experiment_connection_test"] = {
+                "status": "LEDGER_UNAVAILABLE",
+                "attempt_count": 1,
+                "max_requests": 1,
+                "usage_status": "UNKNOWN",
+                "provider_cost_status": "UNKNOWN",
+            }
+    if payload is not None and tidal_echo_root:
+        try:
+            from .tidal_echo_connection import connection_attempt_status
+            credential = db.scalar(select(ProjectProviderCredential).where(
+                ProjectProviderCredential.project_id == project_id,
+                ProjectProviderCredential.purpose == ProviderCredentialPurpose.GENERATION,
+            ))
+            payload["tidal_echo_workspace"] = True
+            payload["tidal_echo_connection_test"] = connection_attempt_status(
+                Path(tidal_echo_root),
+                project_id=project_id,
+                provider=item.provider if item else "disabled",
+                base_url=item.base_url if item else "",
+                model=(item.shared_model or item.writer_model) if item else "",
+                credential_fingerprint=credential.secret_fingerprint if credential else None,
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            payload["tidal_echo_workspace"] = True
+            payload["tidal_echo_connection_test"] = {
+                "status": "LEDGER_UNAVAILABLE",
+                "attempt_count": 0,
+                "can_test_current_configuration": False,
+                "usage_status": "UNKNOWN",
+                "provider_cost_status": "UNKNOWN",
+            }
+    return payload
 
 @router.get("/projects/{project_id}/model-config/usage")
 def get_model_config_usage(project_id: str, limit: int = Query(default=40, ge=1, le=200), db: Session = Depends(get_db)):
@@ -1430,8 +1518,8 @@ def put_model_config(project_id:str,payload:Payload,db:Session=Depends(get_db)):
     else:
         item = ProjectModelConfig(project_id=project_id, **values); db.add(item)
     db.flush()
-    import os
-    vault_key = os.getenv("AI_CREDENTIAL_MASTER_KEY")
+    from .settings import get_credential_master_key
+    vault_key = get_credential_master_key()
     if api_key is not None or clear_api: _update_provider_credential(db, project_id, ProviderCredentialPurpose.GENERATION, api_key, clear_api, vault_key)
     if embedding_key is not None or clear_embedding: _update_provider_credential(db, project_id, ProviderCredentialPurpose.EMBEDDING, embedding_key, clear_embedding, vault_key)
     db.commit(); db.refresh(item); return _model_config_payload(db, item)
@@ -1485,8 +1573,8 @@ def test_embedding_config(project_id: str, payload: Payload, db: Session = Depen
             else:
                 credential = db.scalar(select(ProjectProviderCredential).where(ProjectProviderCredential.project_id == project_id, ProjectProviderCredential.purpose == ProviderCredentialPurpose.EMBEDDING))
                 if credential:
-                    import os
-                    draft_key = CredentialVault(os.getenv("AI_CREDENTIAL_MASTER_KEY")).decrypt(credential.secret_ciphertext)
+                    from .settings import get_credential_master_key
+                    draft_key = CredentialVault(get_credential_master_key(settings)).decrypt(credential.secret_ciphertext)
                 elif settings.ai_embedding_api_key:
                     draft_key = settings.ai_embedding_api_key.get_secret_value()
         if draft_provider and draft_url and draft_model:
@@ -1497,13 +1585,16 @@ def test_embedding_config(project_id: str, payload: Payload, db: Session = Depen
             route = EmbeddingRouter().resolve(db, project_id, settings)
         if values.get("model"): route = route.__class__(route.enabled, route.provider, route.base_url, values["model"], route.dimension, values.get("api_key") or route.api_key, "REQUEST" if values.get("api_key") else route.credential_source, route.embedding_config_fingerprint)
         if not route.api_key: raise ValueError("EMBEDDING_CONFIG_INCOMPLETE")
+        from .tidal_echo_connection import assert_tidal_echo_spend_active, wrap_tidal_echo_embedding_provider
+        assert_tidal_echo_spend_active(project_id)
         provider = OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key or "")
+        provider = wrap_tidal_echo_embedding_provider(provider, project_id)
         result = provider.embed([values.get("test_text") or values.get("text") or "AI Narrative World Engine embedding test"], route.model)
         if route.dimension and result.dimension != route.dimension: raise ValueError("EMBEDDING_DIMENSION_MISMATCH")
         return {"ok": True, "provider": result.provider, "model": result.model, "dimension": result.dimension, "latency_ms": result.latency_ms, "request_id": result.request_id}
     except Exception as exc:
         code = embedding_error_code(exc, "EMBEDDING_TEST_FAILED")
-        safe_codes = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_UPSTREAM_ERROR", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_TEST_FAILED"}
+        safe_codes = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_UPSTREAM_ERROR", "COST_BUDGET_EXCEEDED", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_TEST_FAILED"}
         if code not in safe_codes: code = "EMBEDDING_TEST_FAILED"
         raise HTTPException(status_code=409, detail={"code": code}) from exc
 
@@ -1517,6 +1608,10 @@ def test_generation_config(project_id: str, payload: Payload, db: Session = Depe
     provider_name = values.get("provider") or settings.ai_provider
     base_url = values.get("base_url") or settings.ai_base_url
     model = values.get("model") or values.get("writer_model") or settings.ai_writer_model
+    literary_experiment_root = None
+    literary_connection_attempt = None
+    tidal_echo_root = None
+    tidal_echo_attempt = None
     try:
         if values.get("api_key") and not _credential_storage_available():
             raise ValueError("MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED")
@@ -1524,32 +1619,184 @@ def test_generation_config(project_id: str, payload: Payload, db: Session = Depe
         if not provider_name or not base_url or not model or not api_key:
             raise ValueError("MODEL_PROVIDER_NOT_CONFIGURED")
         config = db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id == project_id))
+        import os
+        tidal_echo_root = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+        configured_experiment_root = os.getenv("LITERARY_EXPERIMENT_ROOT")
+        if tidal_echo_root and configured_experiment_root:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TIDAL_ECHO_LEDGER_CONFIGURATION_CONFLICT"},
+            )
         provider = get_model_provider(
             settings, provider_name, base_url, api_key,
             timeout_seconds=config.request_timeout_seconds if config else None,
-            max_retries=config.max_retries if config else 0,
+            max_retries=0,
             rate_limit_per_minute=config.rate_limit_per_minute if config else 0,
+            include_sampling=False,
+            max_tokens=64,
+            record_tidal_echo=False,
         )
-        result = provider.generate(
-            [
-                {"role": "system", "content": "Return only a compact JSON object with the key ok set to true."},
-                {"role": "user", "content": values.get("test_prompt") or '{"phase":"model_gateway","ok":true}'},
-            ],
-            model,
-        )
-        return {"ok": True, "provider": result.provider, "model": result.model, "chars": len(result.content), "latency_ms": result.latency_ms, "request_id": result.request_id}
+        connection_messages = [
+            {"role": "system", "content": "请严格按用户要求回复，不添加解释或格式。"},
+            {"role": "user", "content": "请只回复：连接成功。"},
+        ]
+        connection_input_estimate = None
+        if tidal_echo_root:
+            from .character_mind import ContextBudgetController
+
+            connection_input_estimate = ContextBudgetController.estimate_tokens(connection_messages)
+        if configured_experiment_root:
+            from .literary_experiment_runner import reserve_connection_test
+            literary_experiment_root = configured_experiment_root
+            literary_connection_attempt = reserve_connection_test(
+                __import__("pathlib").Path(configured_experiment_root),
+                project_id=project_id,
+                provider=provider_name,
+                base_url=base_url,
+                model=model,
+                confirm_provider_cap=values.get("confirm_provider_account_cap") is True,
+            )
+        elif tidal_echo_root:
+            from .tidal_echo_connection import reserve_connection_attempt
+            credential = db.scalar(select(ProjectProviderCredential).where(
+                ProjectProviderCredential.project_id == project_id,
+                ProjectProviderCredential.purpose == ProviderCredentialPurpose.GENERATION,
+            ))
+            from .embeddings import credential_fingerprint
+            tidal_echo_attempt = reserve_connection_attempt(
+                Path(tidal_echo_root),
+                project_id=project_id,
+                provider=provider_name,
+                base_url=base_url,
+                model=model,
+                credential_fingerprint=(credential.secret_fingerprint if credential else credential_fingerprint(api_key)),
+                estimated_input_tokens=connection_input_estimate,
+                max_output_tokens=64,
+            )
+        result = provider.generate(connection_messages, model)
+        usage = classify_usage(result.usage, result.attempts)
+        response_matches_expected = result.content.strip() == "连接成功。"
+        reported_model = getattr(result, "reported_model", None)
+        model_id_status = "NOT_REPORTED" if not reported_model else "MATCHED" if reported_model == model else "MISMATCH"
+        connection_result = {
+            "status": "SUCCEEDED" if response_matches_expected else "FAILED",
+            "usage": usage,
+            "elapsed_ms": result.latency_ms,
+            "request_id": result.request_id,
+            "response_text": result.content,
+            "response_matches_expected": response_matches_expected,
+            "reported_model": reported_model,
+            "model_id_status": model_id_status,
+            "error_code": None if response_matches_expected else "CONNECTION_RESPONSE_MISMATCH",
+            "accounted_calls": result.attempts,
+        }
+        if literary_connection_attempt:
+            from .literary_experiment_runner import finish_connection_test
+            finish_connection_test(__import__("pathlib").Path(literary_experiment_root), **connection_result)
+        if tidal_echo_attempt:
+            from .tidal_echo_connection import finish_connection_attempt
+            connection_status = (
+                "SUCCEEDED"
+                if response_matches_expected and model_id_status == "MATCHED"
+                else "FAILED"
+            )
+            finish_connection_attempt(
+                Path(tidal_echo_root),
+                project_id=project_id,
+                attempt_number=tidal_echo_attempt["attempt_number"],
+                status=connection_status,
+                provider_calls=result.attempts,
+                usage=usage,
+                elapsed_ms=result.latency_ms,
+                request_id=result.request_id,
+                error_code=None if connection_status == "SUCCEEDED" else "CONNECTION_IDENTITY_UNVERIFIED",
+                reported_model=reported_model,
+                model_id_status=model_id_status,
+                response_matches_expected=response_matches_expected,
+                response_text=result.content,
+            )
+        return {
+            "provider": result.provider,
+            "model": result.model,
+            "reported_model": reported_model,
+            "model_id_status": model_id_status,
+            "ok": response_matches_expected,
+            "response": result.content,
+            "chars": len(result.content),
+            "latency_ms": result.latency_ms,
+            "request_id": result.request_id,
+            "attempts": result.attempts,
+            "response_matches_expected": result.content.strip() == "连接成功。",
+            "usage": usage,
+            "provider_cost_status": "UNKNOWN",
+            "max_output_tokens": 64,
+        }
     except ModelProviderError as exc:
-        safe_codes = {MODEL_TIMEOUT, MODEL_RATE_LIMITED, MODEL_AUTH_FAILED, "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "MODEL_UPSTREAM_ERROR", MODEL_OUTPUT_INVALID}
+        if literary_connection_attempt:
+            from .literary_experiment_runner import finish_connection_test
+            finish_connection_test(
+                __import__("pathlib").Path(literary_experiment_root),
+                status="FAILED",
+                usage=classify_usage(exc.usage, exc.accounted_calls),
+                elapsed_ms=exc.latency_ms,
+                request_id=exc.request_id,
+                upstream_status=exc.upstream_status,
+                error_code=exc.code,
+                provider_error_code=exc.provider_error_code,
+                provider_error_type=exc.provider_error_type,
+                provider_error_message=exc.provider_error_message,
+                accounted_calls=exc.accounted_calls,
+            )
+        if tidal_echo_attempt:
+            from .tidal_echo_connection import finish_connection_attempt
+            finish_connection_attempt(
+                Path(tidal_echo_root),
+                project_id=project_id,
+                attempt_number=tidal_echo_attempt["attempt_number"],
+                status="FAILED",
+                provider_calls=exc.accounted_calls,
+                usage=classify_usage(exc.usage, exc.accounted_calls),
+                elapsed_ms=exc.latency_ms,
+                request_id=exc.request_id,
+                upstream_status=exc.upstream_status,
+                error_code=exc.code,
+                provider_error_code=exc.provider_error_code,
+                provider_error_type=exc.provider_error_type,
+                provider_error_message=exc.provider_error_message,
+            )
+        safe_codes = {MODEL_TIMEOUT, MODEL_RATE_LIMITED, MODEL_AUTH_FAILED, "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "MODEL_UPSTREAM_ERROR", MODEL_OUTPUT_INVALID, "COST_BUDGET_EXCEEDED"}
         code = exc.code if exc.code in safe_codes else "MODEL_UPSTREAM_ERROR"
-        raise HTTPException(status_code=409, detail={"code": code}) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": code,
+                "message": exc.provider_error_message or code,
+                "provider_error_code": exc.provider_error_code,
+                "provider_error_type": exc.provider_error_type,
+                "request_id": exc.request_id,
+                "latency_ms": exc.latency_ms,
+                "attempts": exc.accounted_calls,
+                "upstream_status": exc.upstream_status,
+                "provider_cost_status": "UNKNOWN",
+            },
+        ) from exc
     except ValueError as exc:
-        safe_codes = {"MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID"}
+        safe_codes = {
+            "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED",
+            "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID",
+            "EXPERIMENT_PROVIDER_CAP_CONFIRMATION_REQUIRED", "EXPERIMENT_PROVIDER_CAP_CONFIRMATION_INVALID",
+            "EXPERIMENT_CONNECTION_ROUTE_MISMATCH", "EXPERIMENT_CONNECTION_TEST_ALREADY_USED",
+            "TIDAL_ECHO_CONNECTION_ALREADY_RUNNING", "TIDAL_ECHO_CONNECTION_CONFIGURATION_ALREADY_TESTED",
+        }
         code = str(exc) if str(exc) in safe_codes else "MODEL_PROVIDER_NOT_CONFIGURED"
         raise HTTPException(status_code=409, detail={"code": code}) from exc
 
 @router.post("/model-config/test-generation")
 def test_generation_config_preview(payload: Payload):
     """Test a model connection before an author creates a project."""
+    import os
+    if os.getenv("LITERARY_EXPERIMENT_ROOT") or os.getenv("TIDAL_ECHO_WORKSPACE_ROOT"):
+        raise HTTPException(status_code=409, detail={"code": "EXPERIMENT_PROJECT_SCOPED_CONNECTION_TEST_REQUIRED"})
     values = payload.model_dump()
     settings = get_settings()
     provider_name = values.get("provider") or settings.ai_provider
@@ -1561,17 +1808,40 @@ def test_generation_config_preview(payload: Payload):
             raise ValueError("MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED")
         if not provider_name or not base_url or not model or not api_key:
             raise ValueError("MODEL_PROVIDER_NOT_CONFIGURED")
-        provider = get_model_provider(settings, provider_name, base_url, api_key)
+        provider = get_model_provider(
+            settings,
+            provider_name,
+            base_url,
+            api_key,
+            max_retries=0,
+            include_sampling=False,
+            max_tokens=64,
+            record_tidal_echo=False,
+        )
         result = provider.generate(
             [
-                {"role": "system", "content": "Return only a compact JSON object with the key ok set to true."},
-                {"role": "user", "content": values.get("test_prompt") or '{"phase":"model_gateway_preview","ok":true}'},
+                {"role": "system", "content": "请严格按用户要求回复，不添加解释或格式。"},
+                {"role": "user", "content": "请只回复：连接成功。"},
             ],
             model,
         )
-        return {"ok": True, "provider": result.provider, "model": result.model, "chars": len(result.content), "latency_ms": result.latency_ms, "request_id": result.request_id, "credential_storage_ready": not bool(values.get("api_key")) or _credential_storage_available()}
+        usage = classify_usage(result.usage, result.attempts)
+        return {
+            "ok": True,
+            "provider": result.provider,
+            "model": result.model,
+            "response": result.content,
+            "chars": len(result.content),
+            "latency_ms": result.latency_ms,
+            "request_id": result.request_id,
+            "attempts": result.attempts,
+            "usage": usage,
+            "provider_cost_status": "UNKNOWN",
+            "max_output_tokens": 64,
+            "credential_storage_ready": not bool(values.get("api_key")) or _credential_storage_available(),
+        }
     except ModelProviderError as exc:
-        safe_codes = {MODEL_TIMEOUT, MODEL_RATE_LIMITED, MODEL_AUTH_FAILED, "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "MODEL_UPSTREAM_ERROR", MODEL_OUTPUT_INVALID}
+        safe_codes = {MODEL_TIMEOUT, MODEL_RATE_LIMITED, MODEL_AUTH_FAILED, "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "MODEL_UPSTREAM_ERROR", MODEL_OUTPUT_INVALID, "COST_BUDGET_EXCEEDED"}
         code = exc.code if exc.code in safe_codes else "MODEL_UPSTREAM_ERROR"
         raise HTTPException(status_code=409, detail={"code": code}) from exc
     except ValueError as exc:
@@ -1581,9 +1851,9 @@ def test_generation_config_preview(payload: Payload):
 
 
 def _credential_storage_available() -> bool:
-    import os
+    from .settings import get_credential_master_key
     try:
-        CredentialVault(os.getenv("AI_CREDENTIAL_MASTER_KEY")).encrypt("local-credential-preflight")
+        CredentialVault(get_credential_master_key(get_settings())).encrypt("local-credential-preflight")
     except ValueError:
         return False
     return True
@@ -1591,7 +1861,7 @@ def _credential_storage_available() -> bool:
 
 def _safe_embedding_error(exc: Exception) -> str:
     code = embedding_error_code(exc, "EMBEDDING_INDEX_FAILED")
-    allowed = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_UPSTREAM_ERROR", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_INDEX_FAILED"}
+    allowed = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_UPSTREAM_ERROR", "COST_BUDGET_EXCEEDED", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_INDEX_FAILED"}
     return code if code in allowed else "EMBEDDING_INDEX_FAILED"
 
 
@@ -1620,6 +1890,20 @@ def memory_embedding_status(project_id: str, db: Session = Depends(get_db)):
         return result
     except Exception as exc:
         raise HTTPException(status_code=409, detail={"code": _safe_embedding_error(exc)}) from exc
+def _recovery_candidate_actions(db, candidate, error_code, attempts, max_repair_attempts):
+    available_actions = RecoveryActionResolver.resolve(
+        error_code,
+        candidate,
+        attempts,
+        max_repair_attempts,
+    )
+    if db and candidate and candidate.candidate_type == RecoveryCandidateType.WORLD_RESOLUTION.value:
+        version = RecoveryCandidateService().current_version(db, candidate)
+        if isinstance(version.payload, dict) and version.payload.get("outcome") == ResolutionOutcome.UNRESOLVED.value:
+            available_actions = [action for action in available_actions if action != "ADOPT"]
+    return available_actions
+
+
 def _trace_payload(trace, db=None):
     value = record_dict(trace)
     candidate = db.scalar(select(RecoveryCandidate).where(RecoveryCandidate.source_trace_id == trace.id)) if db else None
@@ -1627,7 +1911,13 @@ def _trace_payload(trace, db=None):
     value["candidate_status"] = candidate.status if candidate else None
     config = db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id == trace.project_id)) if db else None
     attempts = db.scalar(select(func.count(ExecutionTrace.id)).where(ExecutionTrace.stage == ExecutionStage.REPAIR, ExecutionTrace.source_id == (candidate.id if candidate else ""))) if db else 0
-    value["available_actions"] = RecoveryActionResolver.resolve(trace.error_code, candidate, attempts or 0, config.max_repair_attempts if config else 1)
+    value["available_actions"] = _recovery_candidate_actions(
+        db,
+        candidate,
+        trace.error_code,
+        attempts or 0,
+        config.max_repair_attempts if config else 1,
+    )
     return value
 
 @router.get("/projects/{project_id}/execution-traces")
@@ -1680,7 +1970,14 @@ def _candidate_payload(db, candidate):
     version = RecoveryCandidateService().current_version(db, candidate)
     source_trace = db.get(ExecutionTrace, candidate.source_trace_id)
     config = db.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id == candidate.project_id)); attempts = db.scalar(select(func.count(ExecutionTrace.id)).where(ExecutionTrace.stage == ExecutionStage.REPAIR, ExecutionTrace.source_id == candidate.id)) or 0
-    value = {"candidate": record_dict(candidate), "current_version": record_dict(version), "validation_report": version.validation_report, "available_actions": RecoveryActionResolver.resolve(source_trace.error_code if source_trace else candidate.initial_error_code, candidate, attempts, config.max_repair_attempts if config else 1), "recovery_candidate_id": candidate.id}
+    available_actions = _recovery_candidate_actions(
+        db,
+        candidate,
+        source_trace.error_code if source_trace else candidate.initial_error_code,
+        attempts,
+        config.max_repair_attempts if config else 1,
+    )
+    value = {"candidate": record_dict(candidate), "current_version": record_dict(version), "validation_report": version.validation_report, "available_actions": available_actions, "recovery_candidate_id": candidate.id}
     return value
 
 @router.get("/projects/{project_id}/recovery-candidates")
@@ -1760,6 +2057,12 @@ def adopt_recovery_candidate(project_id: str, candidate_id: str, db: Session = D
     if candidate.initial_error_code == "WORLD_INFORMATION_MISSING": raise HTTPException(status_code=409, detail={"code": "WORLD_FACT_REQUIRED"})
     if candidate.status != RecoveryCandidateStatus.VALIDATED.value: raise HTTPException(status_code=409, detail={"code": "RECOVERY_CANDIDATE_NOT_VALIDATED"})
     service = RecoveryCandidateService(); version = service.current_version(db, candidate)
+    if (
+        candidate.candidate_type == RecoveryCandidateType.WORLD_RESOLUTION.value
+        and isinstance(version.payload, dict)
+        and version.payload.get("outcome") == ResolutionOutcome.UNRESOLVED.value
+    ):
+        raise HTTPException(status_code=409, detail={"code": "UNRESOLVED_REQUIRES_SCOPED_AUTHORIZATION"})
     loc = candidate.context_locator
     if candidate.candidate_type == RecoveryCandidateType.CHARACTER_DECISION.value:
         proposal = db.get(SceneProposal, loc.get("proposal_id")); character = db.get(Character, loc.get("character_id"))

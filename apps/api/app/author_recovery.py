@@ -23,7 +23,7 @@ def guarded_provider(provider, guard):
 
         def generate(self, messages, model):
             try:
-                guard()
+                guard(messages, model)
             except ModelProviderError as exc:
                 exc.accounted_calls = 0
                 raise
@@ -31,7 +31,7 @@ def guarded_provider(provider, guard):
 
         def generate_stream(self, messages, model, on_delta):
             try:
-                guard()
+                guard(messages, model)
             except ModelProviderError as exc:
                 exc.accounted_calls = 0
                 raise
@@ -75,7 +75,13 @@ def retry_limit(run: AutoDirectorRun) -> int:
 def configured_token_budget(run: AutoDirectorRun) -> int:
     settings = run.settings or {}
     request = (run.context or {}).get("request") or {}
-    return int(settings.get("operational_token_budget") or request.get("operational_token_budget") or settings.get("max_tokens") or 0)
+    operational_budget = settings.get("operational_token_budget") or request.get("operational_token_budget")
+    if operational_budget:
+        return int(operational_budget)
+    for source in (settings, request):
+        if source.get("max_tokens") is not None:
+            return int(source["max_tokens"])
+    return 100_000
 
 
 def unknown_call_reserve(run_or_settings, context: dict | None = None) -> int:

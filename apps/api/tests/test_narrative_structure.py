@@ -292,6 +292,86 @@ def test_only_protocol_v3_checkpoint_is_source_authority(session, project):
     assert first["checkpoint_id"] is None and second["checkpoint_id"] == current.id and second["checkpoint_fingerprint"] == "v3"
 
 
+def test_batched_source_builder_matches_per_scene_sources(session, project):
+    from app.models import (
+        PerformanceMode,
+        ProposalType,
+        SceneExecutionBinding,
+        ScenePerformance,
+        SceneProposal,
+    )
+
+    first = scene(session, project, 1)
+    second = scene(session, project, 2)
+    checkpoint = SceneStateCheckpoint(
+        project_id=project.id,
+        scene_id=first.id,
+        sequence=1,
+        pre_snapshot_id="pre-v3",
+        post_snapshot_id="post-v3",
+        current_scene_id=first.id,
+        capture_protocol_version=3,
+        version=1,
+        active=True,
+        checkpoint_fingerprint="checkpoint-v3",
+    )
+    proposal = SceneProposal(
+        project_id=project.id,
+        context_fingerprint="source-context",
+        proposal_type=ProposalType.CONTINUE_THREAD,
+        participants=[],
+        scene_goal="Verify source row batching",
+        director_reasoning_summary="Isolated source builder fixture",
+    )
+    session.add_all([checkpoint, proposal])
+    session.flush()
+    performance = ScenePerformance(
+        project_id=project.id,
+        scene_proposal_id=proposal.id,
+        take_number=1,
+        proposal_context_fingerprint="source-context",
+        mode=PerformanceMode.HEURISTIC,
+        participant_order=[],
+        active_participant_ids=[],
+        max_turns=1,
+    )
+    session.add(performance)
+    session.flush()
+    session.add(SceneExecutionBinding(
+        project_id=project.id,
+        scene_id=second.id,
+        performance_id=performance.id,
+        active=True,
+    ))
+    session.add(TimelineEvent(
+        project_id=project.id,
+        event_type="STATE_CHANGE",
+        source_type="STATE_DELTA_ITEM",
+        source_id="source-fixture",
+        source_key="batched-source-event",
+        scene_id=second.id,
+        sequence=2,
+        ordinal=1,
+        origin="NORMAL_COMMIT",
+        active=True,
+        target_type="WORLD_ENTITY",
+        target_id="fixture-door",
+        path="/profile/opened",
+        before_value=False,
+        after_value=True,
+        structured_payload={},
+        event_fingerprint="source-event-fingerprint",
+    ))
+    session.flush()
+
+    builder = NarrativeStructureSourceFingerprintBuilder()
+    scenes = [first, second]
+    batched = builder.build_for_scenes(session, scenes)
+    per_scene = [builder._scene(session, item) for item in scenes]
+
+    assert batched == per_scene
+
+
 def test_active_timeline_event_changes_source_fingerprint(session, project):
     item = scene(session, project, 1)
     before = NarrativeStructureService().preview(session, project.id)["source_fingerprint"]

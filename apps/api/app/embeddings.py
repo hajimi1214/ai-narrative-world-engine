@@ -38,6 +38,7 @@ def credential_fingerprint(secret: str) -> str:
 
 _EMBEDDING_ERROR_CODES = {
     MODEL_TIMEOUT, MODEL_AUTH_FAILED, MODEL_RATE_LIMITED, MODEL_UPSTREAM_ERROR,
+    "COST_BUDGET_EXCEEDED",
     "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_DIMENSION_MISMATCH",
     "EMBEDDING_CONFIG_INCOMPLETE", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED",
     "MODEL_CREDENTIAL_INVALID",
@@ -151,8 +152,8 @@ class EmbeddingRouter:
         credential = db.scalar(select(ProjectProviderCredential).where(ProjectProviderCredential.project_id == project_id, ProjectProviderCredential.purpose == purpose))
         key, source = fallback, "ENV" if fallback else "NONE"
         if credential:
-            import os
-            key = CredentialVault(os.getenv("AI_CREDENTIAL_MASTER_KEY")).decrypt(credential.secret_ciphertext); source = "PROJECT"
+            from .settings import get_credential_master_key
+            key = CredentialVault(get_credential_master_key(settings)).decrypt(credential.secret_ciphertext); source = "PROJECT"
         if not key:
             raise ValueError("EMBEDDING_CONFIG_INCOMPLETE")
         identity = (provider, (base_url or "").rstrip("/").casefold(), config.embedding_model, config.embedding_dimension, "character-memory-embedding-v1")
@@ -174,7 +175,9 @@ class MemoryEmbeddingIndexService:
     def __init__(self, provider_factory=None): self.provider_factory = provider_factory
     def _provider(self, route: EmbeddingRoute):
         if not route.api_key: raise ValueError("EMBEDDING_CONFIG_INCOMPLETE")
-        return self.provider_factory(route) if self.provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key)
+        provider = self.provider_factory(route) if self.provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key)
+        from .tidal_echo_connection import wrap_tidal_echo_embedding_provider
+        return wrap_tidal_echo_embedding_provider(provider)
     def index_memories(self, db: Session, project_id: str, memory_ids: list[str] | None = None, *, rebuild: bool = False, settings=None) -> dict:
         from .settings import get_settings
         route = EmbeddingRouter().resolve(db, project_id, settings or get_settings())
@@ -193,6 +196,8 @@ class MemoryEmbeddingIndexService:
             if existing and not rebuild and existing.status == EmbeddingStatus.READY and existing.content_fingerprint == fp: continue
             candidates.append((memory, existing, fp))
         if not candidates: return {"indexed": 0, "skipped": len(memories), "config_fingerprint": route.embedding_config_fingerprint}
+        from .tidal_echo_connection import assert_tidal_echo_spend_active
+        assert_tidal_echo_spend_active(project_id)
         rows = []
         for memory, existing, fp in candidates:
             row = existing or CharacterMemoryEmbedding(project_id=project_id, character_id=memory.character_id, memory_id=memory.id, embedding_config_fingerprint=route.embedding_config_fingerprint, provider=route.provider, model=route.model, dimension=route.dimension, content_fingerprint=fp)
@@ -204,6 +209,8 @@ class MemoryEmbeddingIndexService:
             result = self._provider(route).embed([memory.content for memory, _, _ in candidates], route.model)
             if result.dimension != route.dimension: raise ValueError("EMBEDDING_DIMENSION_MISMATCH")
         except Exception as exc:
+            if getattr(exc, "code", None) == "COST_BUDGET_EXCEEDED":
+                raise
             safe_code = embedding_error_code(exc, "EMBEDDING_OUTPUT_INVALID")
             for row in rows: row.status = EmbeddingStatus.FAILED; row.last_error_code = safe_code
             db.flush()
@@ -239,7 +246,9 @@ class ResearchChunkEmbeddingIndexService:
     def _provider(self, route: EmbeddingRoute):
         if not route.api_key:
             raise ValueError("EMBEDDING_CONFIG_INCOMPLETE")
-        return self.provider_factory(route) if self.provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key)
+        provider = self.provider_factory(route) if self.provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key)
+        from .tidal_echo_connection import wrap_tidal_echo_embedding_provider
+        return wrap_tidal_echo_embedding_provider(provider)
 
     @staticmethod
     def _content_fingerprint(content: str) -> str:
@@ -265,6 +274,8 @@ class ResearchChunkEmbeddingIndexService:
             candidates.append((chunk, existing, fp))
         if not candidates:
             return {"indexed": 0, "failed": 0, "skipped": len(chunks), "config_fingerprint": route.embedding_config_fingerprint}
+        from .tidal_echo_connection import assert_tidal_echo_spend_active
+        assert_tidal_echo_spend_active(project_id)
         rows = []
         for chunk, existing, fp in candidates:
             row = existing or ResearchChunkEmbedding(project_id=project_id, document_id=chunk.document_id, revision_id=chunk.revision_id, chunk_id=chunk.id, embedding_config_fingerprint=route.embedding_config_fingerprint, provider=route.provider, model=route.model, dimension=route.dimension, content_fingerprint=fp)
@@ -283,6 +294,8 @@ class ResearchChunkEmbeddingIndexService:
             ):
                 raise ValueError("EMBEDDING_OUTPUT_INVALID")
         except Exception as exc:
+            if getattr(exc, "code", None) == "COST_BUDGET_EXCEEDED":
+                raise
             safe_code = embedding_error_code(exc, "EMBEDDING_OUTPUT_INVALID")
             for row in rows:
                 row.status = EmbeddingStatus.FAILED; row.last_error_code = safe_code

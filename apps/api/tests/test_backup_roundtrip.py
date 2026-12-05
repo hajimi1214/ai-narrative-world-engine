@@ -22,7 +22,7 @@ from app.models import (
 )
 from app.narrative_structure import NarrativeStructureAudit, NarrativeStructureService
 from app.quality import QualityContextBuilder, QualityGateService, QualityAssessmentAudit
-from app.writer import WriterProjectionAudit, WriterProjectionService
+from app.writer import WriterContextFingerprintBuilder, WriterProjectionAudit, WriterProjectionService
 
 
 @pytest.fixture()
@@ -190,6 +190,8 @@ def test_writer_quality_cycles_restore_history_and_allow_fresh_review(db):
     db.commit()
     new_chapter = db.scalar(select(Chapter).where(Chapter.project_id == restored.id, Chapter.active.is_(True)))
     new_draft = db.get(ChapterWriterDraft, new_chapter.current_writer_draft_id)
+    component_key = WriterContextFingerprintBuilder.component_metadata_key
+    assert component_key in new_draft.source_manifest and new_draft.source_manifest[component_key]
     new_assessment = db.scalar(select(ChapterQualityAssessment).where(ChapterQualityAssessment.project_id == restored.id))
     finding = db.scalar(select(ChapterQualityFinding).where(ChapterQualityFinding.assessment_id == new_assessment.id))
     assert finding.finding_metadata == {"expression": "林舟"}

@@ -22,7 +22,7 @@ class ProjectModelConfigPayload(BaseModel):
     critic_model: str | None = None
     fallback_model: str | None = None
     auto_failover: bool = False
-    max_repair_attempts: int = Field(default=1, ge=0, le=3)
+    max_repair_attempts: int = Field(default=1, ge=0, le=50)
     request_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
     max_retries: int = Field(default=1, ge=0, le=3)
     rate_limit_per_minute: int = Field(default=0, ge=0, le=10000)
@@ -110,15 +110,15 @@ class ProviderCredentialResolver:
     """Resolve a project credential without putting it into route metadata."""
 
     def generation_key(self, db, project_id: str, settings) -> str | None:
-        import os
         credential = db.scalar(select(ProjectProviderCredential).where(ProjectProviderCredential.project_id == project_id, ProjectProviderCredential.purpose == ProviderCredentialPurpose.GENERATION))
         if credential:
             from .embeddings import CredentialVault
+            from .settings import get_credential_master_key
             try:
-                return CredentialVault(os.getenv("AI_CREDENTIAL_MASTER_KEY")).decrypt(credential.secret_ciphertext)
+                return CredentialVault(get_credential_master_key(settings)).decrypt(credential.secret_ciphertext)
             except ValueError as exc:
                 code = str(exc)
                 if code not in {MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED, MODEL_CREDENTIAL_INVALID}:
                     code = MODEL_CREDENTIAL_INVALID
-                raise ModelProviderError(code) from exc
+                raise ModelProviderError(code, accounted_calls=0) from exc
         return settings.ai_api_key.get_secret_value() if settings.ai_api_key else None

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -12,13 +13,21 @@ import app.api as api_module
 import app.auto_director as auto_module
 import app.runtime as runtime_module
 from app.ai.fake import FakeModelProvider
-from app.ai.errors import MODEL_RATE_LIMITED, ModelProviderError
+from app.ai.errors import (
+    MODEL_CREDENTIAL_INVALID,
+    MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+    MODEL_RATE_LIMITED,
+    ModelProviderError,
+)
+from app.api_types import AutoDirectorResumePayload, AutoDirectorRunCreatePayload
 from app.db import Base
 from app.main import app
 from app.models import (
-    AutoDirectorRun, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousWorldRun, Chapter, ChapterQualityAssessment,
-    ChapterWriterDraft, Character, Project, Scene, SceneProposal, StoryPlanStatus, VolumeContract,
-    VolumeContractStatus,
+    AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, CanonFact,
+    AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, Chapter, ChapterQualityAssessment, ChapterWorldBranch, ChapterWriterDraft,
+    Character, CharacterDecision, CharacterDecisionStatus, EntityType, PerformanceMode, PerformanceStatus,
+    ProposalStatus, ProposalType, Project, ResolverMode, Scene, ScenePerformance, SceneProposal, SceneStatus,
+    StoryPlanStatus, VolumeContract, VolumeContractStatus, WorldEntity,
 )
 from app.auto_director_worker import AutoDirectorWorker
 from app.author_recovery import utc_now
@@ -42,6 +51,65 @@ def _client(monkeypatch, directions):
     return TestClient(app), project_id
 
 
+@pytest.mark.parametrize(
+    "payload_type",
+    [AutoDirectorRunCreatePayload, AutoDirectorResumePayload],
+)
+def test_run_payloads_reject_more_than_two_repair_attempts(payload_type):
+    with pytest.raises(ValidationError):
+        payload_type(max_repairs=3)
+
+
+def test_unresolved_world_policy_requires_scoped_chapter_guidance():
+    from fastapi import HTTPException
+    from app.routes.auto_director import _apply_author_unresolved_world_policy
+
+    run = AutoDirectorRun(
+        project_id="unresolved-policy-project",
+        idempotency_key="unresolved-policy",
+        status=AutoDirectorRunStatus.RUNNING,
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        context={
+            "current_chapter_number": 6,
+            "plan_id": "approved-plan-v8",
+            "chapter_world_branch_id": "candidate-branch-6",
+        },
+    )
+    context = dict(run.context)
+
+    with pytest.raises(HTTPException) as error:
+        _apply_author_unresolved_world_policy(
+            run,
+            AutoDirectorResumePayload(allow_unresolved_world_resolution=True),
+            context,
+        )
+    assert error.value.status_code == 422
+    assert error.value.detail["code"] == "UNRESOLVED_WORLD_POLICY_REQUIRES_CHAPTER_GUIDANCE"
+    assert "author_unresolved_world_resolution_policy" not in context
+
+    context["chapter_continuation_guidance_chapter"] = 6
+    _apply_author_unresolved_world_policy(
+        run,
+        AutoDirectorResumePayload(
+            allow_unresolved_world_resolution=True,
+            chapter_continuation_guidance="保留未决信息并继续可观察调查。",
+        ),
+        context,
+    )
+    policy = context["author_unresolved_world_resolution_policy"]
+    assert policy["chapter_number"] == 6
+    assert policy["plan_id"] == "approved-plan-v8"
+    assert policy["branch_id"] == "candidate-branch-6"
+    assert policy["mode"] == "NO_OP_WHEN_NO_FACTS_OR_EFFECTS"
+
+    _apply_author_unresolved_world_policy(
+        run,
+        AutoDirectorResumePayload(allow_unresolved_world_resolution=False),
+        context,
+    )
+    assert "author_unresolved_world_resolution_policy" not in context
+
+
 def test_auto_director_creates_and_pauses_for_direction(monkeypatch):
     directions = [{"title": f"方向 {i}", "premise": "可兑现的主线", "core_conflict": "目标与代价"} for i in range(3)]
     client, project_id = _client(monkeypatch, directions)
@@ -59,6 +127,1286 @@ def test_auto_director_creates_and_pauses_for_direction(monkeypatch):
     duplicate = client.post(f"/projects/{project_id}/auto-director/runs", json={"inspiration": "不同输入", "idempotency_key": "same-run"})
     assert duplicate.status_code == 201
     assert duplicate.json()["id"] == body["id"]
+
+
+def test_author_confirmed_chapter_continuation_guidance_is_runtime_only():
+    from app.auto_director import AutoDirectorOrchestrator
+
+    guidance = "授权请求尚未答复；未知档案字段保持未知，改由纸带核验时间码并呈现林静的反应。"
+    required_character_id = "mother-character-id"
+    task = {"chapter_number": 6, "scene_beats": ["核对纸带时间码"], "locked": True}
+    run = SimpleNamespace(context={
+        "chapter_continuation_guidance": guidance,
+        "chapter_continuation_guidance_chapter": 6,
+        "chapter_continuation_required_participant_ids": [required_character_id],
+    })
+
+    runtime_task = AutoDirectorOrchestrator._runtime_chapter_task(run, task)
+
+    assert runtime_task["author_guidance"] == guidance
+    assert runtime_task["scene_beats"] == task["scene_beats"]
+    assert runtime_task["author_required_participant_refs"] == [required_character_id]
+    assert required_character_id in runtime_task["cast_refs"]
+    assert "author_guidance" not in task
+
+    other_chapter_task = {**task, "chapter_number": 7}
+    other_chapter_runtime_task = AutoDirectorOrchestrator._runtime_chapter_task(run, other_chapter_task)
+    assert "author_guidance" not in other_chapter_runtime_task
+
+
+def test_author_resolved_world_information_can_resume_the_same_pending_step():
+    from app.models import (
+        ActionVisibility,
+        CharacterDecisionType,
+        ResolutionStatus,
+        ResolutionOutcome,
+        ScenePerformanceTurn,
+        WorldResolution,
+    )
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+
+    with Session() as db:
+        project = Project(name="Pending world resolution")
+        db.add(project)
+        db.flush()
+        character = Character(project_id=project.id, name="Resolver test character")
+        db.add(character)
+        db.flush()
+
+        proposal = SceneProposal(
+            project_id=project.id,
+            context_fingerprint="proposal-context",
+            proposal_type=ProposalType.CONTINUE_THREAD,
+            participants=[character.id],
+            scene_goal="Resolve a world request",
+            director_reasoning_summary="Isolated resume test",
+        )
+        db.add(proposal)
+        db.flush()
+
+        performance = ScenePerformance(
+            project_id=project.id,
+            scene_proposal_id=proposal.id,
+            take_number=1,
+            proposal_context_fingerprint="proposal-context",
+            mode=PerformanceMode.LLM,
+            status=PerformanceStatus.AWAITING_WORLD,
+            participant_order=[character.id],
+            active_participant_ids=[character.id],
+            max_turns=2,
+            turn_count=2,
+        )
+        db.add(performance)
+        db.flush()
+
+        turns = []
+        for sequence in (1, 2):
+            decision = CharacterDecision(
+                project_id=project.id,
+                scene_proposal_id=proposal.id,
+                character_id=character.id,
+                context_fingerprint=f"turn-{sequence}",
+                decision_type=CharacterDecisionType.ACT,
+                intent="Investigate",
+                chosen_action="MOVE",
+                motivation="Test persisted world-resume state",
+                decision_summary="A world request is needed",
+            )
+            db.add(decision)
+            db.flush()
+            turn = ScenePerformanceTurn(
+                project_id=project.id,
+                performance_id=performance.id,
+                sequence=sequence,
+                actor_character_id=character.id,
+                actor_context_fingerprint=f"turn-{sequence}",
+                character_decision_id=decision.id,
+                action_visibility=ActionVisibility.PUBLIC,
+                observable_action="Moves through the location",
+                requires_world_resolution=True,
+                world_resolution_request={"kind": "MOVE"},
+            )
+            db.add(turn)
+            db.flush()
+            turns.append(turn)
+
+        prior_resolution = WorldResolution(
+            project_id=project.id,
+            performance_id=performance.id,
+            performance_turn_id=turns[0].id,
+            resolver_mode=ResolverMode.HEURISTIC,
+            world_context_fingerprint="prior-context",
+            status=ResolutionStatus.VALID,
+            outcome=ResolutionOutcome.SUCCESS,
+            outcome_summary="The first movement is established.",
+        )
+        pending_resolution = WorldResolution(
+            project_id=project.id,
+            performance_id=performance.id,
+            performance_turn_id=turns[1].id,
+            resolver_mode=ResolverMode.HEURISTIC,
+            world_context_fingerprint="pending-context",
+            status=ResolutionStatus.UNRESOLVED,
+            outcome=ResolutionOutcome.UNRESOLVED,
+            outcome_summary="The second movement needs missing information.",
+            missing_information=["the requested route"],
+        )
+        db.add_all([prior_resolution, pending_resolution])
+        db.commit()
+
+        pending_step = SimpleNamespace(performance_id=performance.id)
+        assert not AutoDirectorOrchestrator._pending_world_information_resolved(db, pending_step)
+
+        pending_resolution.status = ResolutionStatus.VALID
+        pending_resolution.outcome = ResolutionOutcome.SUCCESS
+        pending_resolution.outcome_summary = "The author confirmed the second movement."
+        db.commit()
+
+        assert AutoDirectorOrchestrator._pending_world_information_resolved(db, pending_step)
+        assert not AutoDirectorOrchestrator._pending_world_information_resolved(
+            db, SimpleNamespace(performance_id=None),
+        )
+
+    engine.dispose()
+
+
+def test_author_confirmed_branch_context_is_fingerprint_bound():
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+
+    with Session() as db:
+        project = Project(name="Branch world context confirmation")
+        db.add(project)
+        db.flush()
+        location = WorldEntity(
+            project_id=project.id,
+            entity_type=EntityType.LOCATION,
+            name="Archive reading room",
+            profile={"access_rules": {"supervised_review": True}},
+        )
+        db.add(location)
+        db.flush()
+
+        history_fingerprint = DirectorContextBuilder().build(
+            db,
+            project.id,
+        )["current_history_fingerprint"]
+        service = ChapterWorldBranchService()
+        branch = service.get_or_create(
+            db,
+            project.id,
+            "author-confirmed-context-run",
+            4,
+            history_fingerprint=history_fingerprint,
+        )
+        overrides = dict(branch.state_overrides)
+        overrides["world_entities"] = {
+            location.id: {
+                "profile": {
+                    **location.profile,
+                    "access_rules": {"supervised_review": True},
+                },
+            },
+        }
+        branch.state_overrides = overrides
+        branch.current_fingerprint = service.fingerprint(branch)
+        performance_id = "pending-archive-performance"
+        service.confirm_world_resolution_context(branch, performance_id)
+        db.flush()
+
+        assert service.has_confirmed_world_resolution_context(branch, performance_id)
+
+        updated_overrides = dict(branch.state_overrides)
+        world_overrides = dict(updated_overrides["world_entities"])
+        archive_override = dict(world_overrides[location.id])
+        profile = dict(archive_override["profile"])
+        profile["access_rules"] = {"supervised_review": False}
+        archive_override["profile"] = profile
+        world_overrides[location.id] = archive_override
+        updated_overrides["world_entities"] = world_overrides
+        branch.state_overrides = updated_overrides
+        branch.current_fingerprint = service.fingerprint(branch)
+
+        assert not service.has_confirmed_world_resolution_context(branch, performance_id)
+
+    engine.dispose()
+
+
+def test_failed_stage_records_exception_type_without_exception_text():
+    run = AutoDirectorRun(
+        project_id="diagnostic-project",
+        idempotency_key="safe-failure-diagnostic",
+        context={},
+    )
+    step = AutoDirectorStep(
+        run_id=run.id,
+        stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+        input_fingerprint="safe-failure-diagnostic",
+    )
+    try:
+        raise RuntimeError("private chapter text must not enter diagnostic metadata")
+    except RuntimeError as error:
+        captured_exception = error
+
+    AutoDirectorOrchestrator()._fail(run, step, captured_exception)
+
+    assert step.output_payload["safe_exception_type"] == "builtins.RuntimeError"
+    assert "private chapter text" not in json.dumps(step.output_payload)
+    assert step.output_payload["safe_exception_frames"][-1]["function"] == (
+        "test_failed_stage_records_exception_type_without_exception_text"
+    )
+
+
+def test_candidate_restart_request_key_does_not_accumulate_suffixes():
+    restart_id = AutoDirectorOrchestrator._candidate_restart_request_id
+
+    assert restart_id("run-chapter-4-candidate-restart-1", 2) == (
+        "run-chapter-4-candidate-restart-2"
+    )
+    assert restart_id("run-chapter-4-author-extension-abc-candidate-restart-2", 3) == (
+        "run-chapter-4-author-extension-abc-candidate-restart-3"
+    )
+
+
+def test_partial_stagnated_chapter_world_pauses_with_resumable_metadata():
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(
+        status=AutoDirectorRunStatus.RUNNING,
+        current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+        pause_reason=None,
+        next_action="",
+        context={"autonomous_run_ids": ["previous-world-run"]},
+    )
+    branch = SimpleNamespace(id="chapter-4-branch", status="OPEN")
+
+    paused = AutoDirectorOrchestrator._pause_after_partial_chapter_world(
+        run,
+        branch,
+        "chapter-4-world-run",
+        4,
+        8,
+        4,
+        "STAGNATION_GUARD",
+    )
+
+    assert paused is True
+    assert run.status == AutoDirectorRunStatus.PAUSED
+    assert run.current_stage == AutoDirectorStage.PAUSED
+    assert run.pause_reason == "CHAPTER_SCENES_PARTIALLY_COMMITTED"
+    assert run.context["resume_stage"] == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+    assert run.context["autonomous_run_ids"] == ["previous-world-run", "chapter-4-world-run"]
+    assert run.context["chapter_world_branch_id"] == branch.id
+    assert run.context["chapter_world_partial_progress"] == {
+        "chapter_number": 4,
+        "requested_scenes": 8,
+        "committed_scenes": 4,
+        "stop_reason": "STAGNATION_GUARD",
+    }
+
+
+def test_partial_nonstagnated_chapter_world_still_fails_normally():
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(
+        status=AutoDirectorRunStatus.RUNNING,
+        current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+        context={},
+    )
+
+    paused = AutoDirectorOrchestrator._pause_after_partial_chapter_world(
+        run,
+        None,
+        "chapter-4-world-run",
+        4,
+        8,
+        4,
+        "WORLD_RESOLUTION_REJECTED",
+    )
+
+    assert paused is False
+    assert run.status == AutoDirectorRunStatus.RUNNING
+    assert run.context == {}
+
+
+def test_chapter_world_stage_pauses_after_partial_stagnation_without_creating_chapter(monkeypatch):
+    from types import SimpleNamespace
+    from sqlalchemy import func
+
+    import app.chapter_world_branch as branch_module
+    import app.director as director_module
+
+    _client_instance, project_id = _client(monkeypatch, [])
+    branch = SimpleNamespace(id="chapter-4-branch", status="OPEN", scene_ids=[], performance_ids=[])
+
+    class FakeBranchService:
+        def get_or_create(self, *_args, **_kwargs):
+            return branch
+
+        def activate(self, *_args, **_kwargs):
+            return None
+
+        def has_confirmed_world_resolution_context(self, *_args, **_kwargs):
+            return False
+
+    class FakeRuntime:
+        def create_run(self, _db, _project_id, **kwargs):
+            return SimpleNamespace(
+                id="chapter-4-world-run",
+                status="RUNNING",
+                scene_budget=kwargs["scene_budget"],
+                last_error_code=None,
+                last_error_detail=None,
+            )
+
+        def advance(self, *_args, **_kwargs):
+            return {
+                "run": {"status": "PAUSED", "stop_reason": "STAGNATION_GUARD", "last_error_code": None},
+                "steps": [{"scene_id": f"scene-{index}"} for index in range(4)],
+            }
+
+    monkeypatch.setattr(branch_module, "ChapterWorldBranchService", FakeBranchService)
+    monkeypatch.setattr(
+        director_module.DirectorContextBuilder,
+        "build",
+        lambda *_args, **_kwargs: {"current_history_fingerprint": "history-fingerprint"},
+    )
+    monkeypatch.setattr(auto_module, "AutonomousWorldLoopService", FakeRuntime)
+    monkeypatch.setattr(
+        auto_module.NarrativeStructureConfig,
+        "resolve",
+        lambda _project: SimpleNamespace(chapter_max_scenes=9),
+    )
+    monkeypatch.setattr(auto_module, "chapter_task_context", lambda *_args, **_kwargs: {"scene_beats": ["beat"]})
+    monkeypatch.setattr(
+        AutoDirectorOrchestrator,
+        "_runtime_chapter_task",
+        staticmethod(lambda _run, task: task),
+    )
+
+    with api_module.SessionLocal() as db:
+        project = db.get(Project, project_id)
+        run = AutoDirectorRun(
+            project_id=project_id,
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            run_mode="FULL_AUTO",
+            idempotency_key="partial-stagnation-checkpoint",
+            settings={},
+            context={},
+        )
+        db.add(run)
+        db.flush()
+
+        chapter = AutoDirectorOrchestrator()._advance_chapter_world(
+            db,
+            run,
+            project,
+            "plan-id",
+            SimpleNamespace(id="chapter-task-id"),
+            SimpleNamespace(id="chapter-detail-step"),
+            4,
+            durable_stages=True,
+        )
+
+        assert chapter is None
+        assert run.status == AutoDirectorRunStatus.PAUSED
+        assert run.current_stage == AutoDirectorStage.PAUSED
+        assert run.pause_reason == "CHAPTER_SCENES_PARTIALLY_COMMITTED"
+        assert run.context["resume_stage"] == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+        assert run.context["chapter_world_branch_id"] == branch.id
+        assert run.context["autonomous_run_ids"] == ["chapter-4-world-run"]
+        assert run.context["chapter_world_partial_progress"]["committed_scenes"] == 4
+        assert db.info["author_checkpoint_stage"] == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+        assert db.scalar(select(func.count(Chapter.id)).where(Chapter.project_id == project_id)) == 0
+
+
+def test_adopted_character_decision_resumes_the_existing_performance():
+    from app.auto_director import AutoDirectorOrchestrator
+    from app.models import CharacterDecisionStatus, PerformanceStatus, RecoveryCandidateStatus
+
+    class ResolvedSession:
+        def get(self, _model, _resource_id):
+            return SimpleNamespace(status=PerformanceStatus.RUNNING, stop_reason=None)
+
+    class AwaitingWorldSession:
+        def get(self, _model, _resource_id):
+            return SimpleNamespace(status=PerformanceStatus.AWAITING_WORLD, stop_reason=None)
+
+    class UnresolvedSession:
+        def get(self, _model, _resource_id):
+            return SimpleNamespace(status=PerformanceStatus.PAUSED, stop_reason="CHARACTER_DECISION_REJECTED")
+
+    class AdoptedTurnLimitSession:
+        def get(self, model, resource_id):
+            if model is auto_module.RecoveryCandidate:
+                return SimpleNamespace(
+                    status=RecoveryCandidateStatus.ADOPTED.value,
+                    adopted_resource_type="SCENE_PERFORMANCE_TURN",
+                    adopted_resource_id="turn-id",
+                )
+            if model.__name__ == "ScenePerformance":
+                return SimpleNamespace(id="performance-id", status=PerformanceStatus.PAUSED, stop_reason="TURN_LIMIT")
+            if model.__name__ == "ScenePerformanceTurn":
+                return SimpleNamespace(id="turn-id", performance_id="performance-id", character_decision_id="decision-id", validation_result={"decision": {"valid": True}, "action": {"valid": True}})
+            if model.__name__ == "CharacterDecision":
+                return SimpleNamespace(status=CharacterDecisionStatus.VALID)
+            return None
+
+    step = SimpleNamespace(performance_id="performance-id")
+    assert AutoDirectorOrchestrator._pending_character_decision_resolved(ResolvedSession(), step)
+    assert AutoDirectorOrchestrator._pending_character_decision_resolved(AwaitingWorldSession(), step)
+    assert not AutoDirectorOrchestrator._pending_character_decision_resolved(UnresolvedSession(), step)
+    assert not AutoDirectorOrchestrator._pending_character_decision_resolved(ResolvedSession(), None)
+    adopted_step = SimpleNamespace(performance_id="performance-id", recovery_candidate_ids=["candidate-id"])
+    assert AutoDirectorOrchestrator._pending_character_decision_resolved(AdoptedTurnLimitSession(), adopted_step)
+
+
+@pytest.mark.parametrize(
+    "stop_reason",
+    [
+        "AUTONOMY_SCENE_FAILED",
+        "MODEL_AUTH_FAILED",
+        MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+        MODEL_CREDENTIAL_INVALID,
+        "MODEL_PROVIDER_NOT_CONFIGURED",
+        "MODEL_PROVIDER_UNSUPPORTED",
+        "MODEL_OUTPUT_INVALID",
+        "COST_BUDGET_EXCEEDED",
+        "TOKEN_BUDGET_EXCEEDED",
+    ],
+)
+def test_paused_autonomy_provider_failure_resumes_only_with_saved_uncommitted_performance(stop_reason):
+    run = SimpleNamespace(status=AutonomousRunStatus.PAUSED, stop_reason=stop_reason)
+    resumable_step = SimpleNamespace(
+        performance_id="performance-id",
+        scene_id=None,
+        status=AutonomousStepStatus.PAUSED,
+    )
+    committed_step = SimpleNamespace(
+        performance_id="performance-id",
+        scene_id="scene-id",
+        status=AutonomousStepStatus.PAUSED,
+    )
+
+    assert AutoDirectorOrchestrator._resumable_autonomy_scene_failure(run, resumable_step)
+    assert not AutoDirectorOrchestrator._resumable_autonomy_scene_failure(run, committed_step)
+    assert not AutoDirectorOrchestrator._resumable_autonomy_scene_failure(
+        SimpleNamespace(status=AutonomousRunStatus.BLOCKED, stop_reason=stop_reason),
+        resumable_step,
+    )
+
+
+def test_writer_request_key_changes_when_semantic_context_changes():
+    first = AutoDirectorOrchestrator._writer_request_key(
+        "run-1", 3, "scene-source", "plan-context-v1", 1,
+    )
+    repeated = AutoDirectorOrchestrator._writer_request_key(
+        "run-1", 3, "scene-source", "plan-context-v1", 1,
+    )
+    revised = AutoDirectorOrchestrator._writer_request_key(
+        "run-1", 3, "scene-source", "plan-context-v2", 1,
+    )
+
+    assert first == repeated
+    assert first != revised
+
+
+def test_writer_pov_defers_to_plan_reference_before_foundation_default():
+    stale_foundation_character_id = "stale-foundation-character"
+
+    assert AutoDirectorOrchestrator._writer_pov_character_override(
+        {},
+        {"pov_character_ref": "planned-character-name-or-id"},
+        {"character_ids": [stale_foundation_character_id]},
+    ) is None
+    assert AutoDirectorOrchestrator._writer_pov_character_override(
+        {"pov_character_id": "author-selected-character"},
+        {"pov_character_ref": "planned-character-name-or-id"},
+        {"character_ids": [stale_foundation_character_id]},
+    ) == "author-selected-character"
+    assert AutoDirectorOrchestrator._writer_pov_character_override(
+        {},
+        {},
+        {"character_ids": [stale_foundation_character_id]},
+    ) == stale_foundation_character_id
+
+
+def test_literary_experiment_full_engine_uses_frozen_task_plan_without_director_generation(monkeypatch):
+    from app.api_types import AutoDirectorRunCreatePayload
+    from app.literary_experiment_runner import experiment_configuration_from_task
+
+    manifest = json.loads((__import__("pathlib").Path(__file__).parents[3] / "research/evaluation/pilot-manifest.json").read_text(encoding="utf-8"))
+    task = manifest["tasks"][0]
+    client, project_id = _client(monkeypatch, [])
+    monkeypatch.setattr(auto_module.AutoDirectorOrchestrator, "_advance_chapter_world", lambda *args, **kwargs: None)
+    with api_module.SessionLocal() as db:
+        project = db.get(Project, project_id)
+        experiment = {
+            **experiment_configuration_from_task(task, "C_ENGINE"),
+            "experiment_id": "phase-07-offline-test",
+        }
+        payload = AutoDirectorRunCreatePayload(
+            inspiration=task["premise"],
+            genre=task["genre"],
+            target_chapters=3,
+            target_words_per_chapter=1800,
+            max_chapters=1,
+            max_tokens=100000,
+            max_retries=0,
+            require_direction_confirmation=False,
+            idempotency_key="phase-07-c-engine-task",
+            literary_experiment=experiment,
+        )
+        run = AutoDirectorOrchestrator().create(db, project, payload)
+        db.commit()
+        run_id = run.id
+        assert run.current_stage == AutoDirectorStage.CAST_PREPARATION
+        assert run.context["selected_direction"]["title"] == task["id"]
+        assert run.settings["literary_experiment"]["condition"] == "C_ENGINE"
+
+        AutoDirectorOrchestrator().advance_to_pause(db, run)
+        assert run.context.get("foundation")
+        assert run.current_stage == AutoDirectorStage.STORY_MACRO
+
+        AutoDirectorOrchestrator().advance_to_pause(db, run)
+        steps = db.scalars(select(AutoDirectorStep).where(AutoDirectorStep.run_id == run.id)).all()
+        assert run.context.get("plan_id"), (
+            f"status={run.status}, stage={run.current_stage}, pause_reason={run.pause_reason}, "
+            f"next_action={run.next_action}, context_keys={sorted(run.context)}, "
+            f"steps={[(step.stage, step.status, step.error_code, step.error_summary) for step in steps]}"
+        )
+        from app.models import StoryPlan
+        assert db.get(StoryPlan, run.context["plan_id"]) is not None
+        assert run.context["current_chapter_number"] == 1
+        assert not run.total_calls
+
+    response = client.get(f"/projects/{project_id}/auto-director/runs/{run_id}")
+    assert response.status_code == 200
+    assert response.json()["settings"]["literary_experiment"]["condition"] == "C_ENGINE"
+
+
+def test_c_engine_worker_resumes_and_adopts_three_frozen_chapters(monkeypatch):
+    from app.api_types import AutoDirectorRunCreatePayload
+    from app.ai.provider import ModelResult
+    from app.literary_experiment_runner import experiment_configuration_from_task
+
+    manifest = json.loads((__import__("pathlib").Path(__file__).parents[3] / "research/evaluation/pilot-manifest.json").read_text(encoding="utf-8"))
+    task = dict(manifest["tasks"][0])
+    task["chapters"] = [
+        {**chapter, "must_events": [], "forbidden_reveals": []}
+        for chapter in task["chapters"]
+    ]
+    client, project_id = _client(monkeypatch, [])
+    experiment = {
+        **experiment_configuration_from_task(task, "C_ENGINE"),
+        "experiment_id": "phase-07-c-engine-worker-e2e",
+    }
+
+    with api_module.SessionLocal() as db:
+        project = db.get(Project, project_id)
+        payload = AutoDirectorRunCreatePayload(
+            inspiration=task["premise"],
+            genre=task["genre"],
+            target_chapters=3,
+            target_words_per_chapter=1800,
+            max_chapters=1,
+            max_tokens=100000,
+            max_retries=0,
+            require_direction_confirmation=False,
+            idempotency_key="phase-07-c-engine-worker-e2e",
+            literary_experiment=experiment,
+        )
+        run = AutoDirectorOrchestrator().create(db, project, payload)
+        db.commit()
+        run_id = run.id
+
+    class FrozenExperimentProvider:
+        name = "fake-c-engine"
+
+        def generate(self, messages, model):
+            prompt = "\n".join(item.get("content", "") for item in messages)
+            if "actor_view" in prompt:
+                actor_view = json.loads(messages[1]["content"])["actor_view"]
+                scene_beats = (actor_view.get("planning_task") or {}).get("scene_beats") or []
+                decision = {
+                    "decision_type": "OBSERVE",
+                    "intent": "推进当前章节任务",
+                    "chosen_action": "核对眼前的记录",
+                    "motivation": "确认可见线索",
+                    "target_character_id": None,
+                    "target_entity_id": None,
+                    "goal_refs": [],
+                    "knowledge_used": [],
+                    "memory_refs": [],
+                    "ability_refs": [],
+                    "inventory_refs": [],
+                    "relationship_factors": {},
+                    "perceived_risk": None,
+                    "accepted_cost": None,
+                    "expected_personal_result": "得到一条可核验的线索",
+                    "uncertainties": [],
+                    "refused_options": [],
+                    "boundary_override_reason": None,
+                    "decision_summary": "角色检查了眼前的记录。",
+                }
+                payload = {
+                    "decision": decision,
+                    "action": {
+                        "visibility": "PUBLIC",
+                        "observable_action": "核对记录",
+                        "spoken_content": None,
+                        "requires_world_resolution": False,
+                        "world_resolution_request": None,
+                        "disclosure_knowledge_ids": [],
+                        "scene_beat_refs": scene_beats,
+                        "target_character_id": None,
+                    },
+                }
+            elif "quality_context" in prompt:
+                payload = {
+                    "decision": "PASS",
+                    "scores": {
+                        key: 95
+                        for key in (
+                            "factual_grounding",
+                            "pov_compliance",
+                            "reveal_safety",
+                            "style_naturalness",
+                            "repetition",
+                            "pacing",
+                            "voice_consistency",
+                            "overall",
+                        )
+                    },
+                    "findings": [],
+                }
+            elif "chapter_title" in prompt and "source_manifest" in prompt:
+                context = json.loads(messages[-1]["content"])["context"]
+                payload = {
+                    "chapter_title": context["chapter"]["title"],
+                    "prose": "她把记录按时间重新排好，逐项核对留下的标记。纸页之间的空白仍然存在，她把无法确认的部分单独注明，留待下一次复核。",
+                    "scene_coverage": [
+                        item["scene_id"]
+                        for item in context["source_manifest"]["scenes"]
+                    ],
+                    "source_refs": [],
+                    "pov_character_id": context["rendering_contract"]["pov_character_id"],
+                    "task_coverage": [],
+                }
+            else:
+                raise AssertionError("Unexpected C_ENGINE provider prompt")
+            return ModelResult(
+                content=json.dumps(payload, ensure_ascii=False),
+                latency_ms=0,
+                request_id="fake-c-engine-worker",
+                provider="fake-c-engine",
+                model=model,
+                usage={"total_tokens": 3},
+            )
+
+    provider = FrozenExperimentProvider()
+    monkeypatch.setattr(auto_module, "get_model_provider", lambda *args, **kwargs: provider)
+    monkeypatch.setattr(runtime_module, "get_model_provider", lambda *args, **kwargs: provider)
+    worker = AutoDirectorWorker(api_module.SessionLocal, poll_seconds=0)
+
+    def advance_until_paused():
+        for _ in range(40):
+            worked = worker.run_once()
+            state = client.get(
+                f"/projects/{project_id}/auto-director/runs/{run_id}",
+            ).json()
+            if state["status"] != "RUNNING" or not worked:
+                break
+        assert state["status"] == "PAUSED", {
+            "current_chapter": state["context"]["current_chapter_number"],
+            "completed_chapters": state["context"]["completed_chapters"],
+            "pause_reason": state["pause_reason"],
+            "errors": [
+                (step["stage"], step["attempt"], step["error_code"])
+                for step in state["steps"]
+                if step["error_code"]
+            ],
+        }
+        return state
+
+    def resume_with_budget(max_tokens=None):
+        payload = {"max_tokens": max_tokens} if max_tokens is not None else {}
+        resumed = client.post(
+            f"/projects/{project_id}/auto-director/runs/{run_id}/resume",
+            json=payload,
+        )
+        assert resumed.status_code == 200, resumed.text
+
+    state = advance_until_paused()
+    assert state["pause_reason"] == "RUN_CHAPTER_BUDGET_REACHED"
+    assert state["context"]["completed_chapters"] == [1]
+
+    used_tokens = int(state["token_usage"]["total_tokens"])
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.settings = {**run.settings, "max_tokens": used_tokens + 1}
+        db.commit()
+    resume_with_budget()
+    state = advance_until_paused()
+    assert state["pause_reason"] == "TOKEN_BUDGET_EXCEEDED"
+    assert state["context"]["completed_chapters"] == [1]
+
+    resume_with_budget(100000)
+    state = advance_until_paused()
+    assert state["pause_reason"] == "RUN_CHAPTER_BUDGET_REACHED"
+    assert state["context"]["completed_chapters"] == [1, 2]
+
+    resume_with_budget()
+    state = advance_until_paused()
+    assert state["pause_reason"] == "RUN_CHAPTER_BUDGET_REACHED"
+    assert state["context"]["completed_chapters"] == [1, 2, 3]
+    assert state["context"]["current_chapter_number"] == 4
+
+    assert state["settings"]["literary_experiment"]["condition"] == "C_ENGINE"
+    assert state["usage_metrics"]["calls"] > 0
+    assert state["usage_metrics"]["total_tokens"] > 0
+    assert "fake-c-engine" in state["token_usage"]["providers"]
+    with api_module.SessionLocal() as db:
+        chapters = db.scalars(
+            select(Chapter)
+            .where(Chapter.project_id == project_id, Chapter.active.is_(True))
+            .order_by(Chapter.number)
+        ).all()
+        assert [chapter.number for chapter in chapters] == [1, 2, 3]
+        assert all(chapter.current_writer_draft_id and chapter.content for chapter in chapters)
+        for chapter in chapters:
+            draft = db.get(ChapterWriterDraft, chapter.current_writer_draft_id)
+            assessment = db.scalar(
+                select(ChapterQualityAssessment).where(
+                    ChapterQualityAssessment.chapter_id == chapter.id,
+                    ChapterQualityAssessment.active.is_(True),
+                )
+            )
+            assert draft and draft.status.value == "ADOPTED"
+            assert assessment and assessment.status.value == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("failure_reason", "author_context_changed", "prior_scene_count", "pending_failure_step"),
+    [
+        ("WORLD_INFORMATION_MISSING", True, 0, True),
+        ("WORLD_RESOLUTION_REJECTED", False, 1, True),
+        ("CHARACTER_DECISION_REJECTED", False, 0, True),
+        ("NO_VALID_DIRECTOR_CANDIDATE", False, 0, True),
+        ("STALE_PERFORMANCE", False, 0, True),
+        ("COST_BUDGET_EXCEEDED", False, 1, True),
+        ("CHARACTER_DECISION_REJECTED", False, 1, True),
+        ("STAGNATION_GUARD", False, 1, False),
+    ],
+)
+def test_candidate_failure_retires_only_failed_candidate_before_chapter_retry(
+    monkeypatch,
+    failure_reason,
+    author_context_changed,
+    prior_scene_count,
+    pending_failure_step,
+):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.formal_state import FormalStateIdentityService
+
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        db.autoflush = False
+        project = db.get(Project, project_id)
+        location = WorldEntity(
+            project_id=project_id,
+            entity_type=EntityType.LOCATION,
+            name="潮镜调度中心",
+            profile={"initial_public_alarm_records": []},
+        )
+        character = Character(project_id=project_id, name="林遥")
+        run = AutoDirectorRun(
+            project_id=project_id,
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            idempotency_key="author-context-refresh",
+            settings={},
+            context={"chapter_context_refreshes": {}},
+        )
+        db.add_all([location, character, run])
+        db.flush()
+
+        FormalStateIdentityService().current(db, project_id)
+        history_fingerprint = DirectorContextBuilder().build(db, project_id)["current_history_fingerprint"]
+        branch = ChapterWorldBranchService().get_or_create(
+            db,
+            project_id,
+            run.id,
+            1,
+            history_fingerprint=history_fingerprint,
+        )
+        current_world_fingerprint, _ = FormalStateIdentityService().current(db, project_id)
+        branch.base_world_fingerprint = current_world_fingerprint
+        branch.current_fingerprint = current_world_fingerprint
+        db.flush()
+        runtime = AutonomousWorldLoopService()
+        autonomous = runtime.create_run(
+            db,
+            project_id,
+            scene_budget=2,
+            max_turns_per_scene=2,
+            performance_mode="LLM",
+            resolver_mode="LLM",
+            config={"auto_director_run_id": run.id, "chapter_world_branch_id": branch.id},
+            client_request_id=f"{run.id}-chapter-1",
+        )
+        autonomous.status = AutonomousRunStatus.PAUSED
+        autonomous.stop_reason = failure_reason
+
+        prior_scene_ids = []
+        prior_performance_ids = []
+        if prior_scene_count:
+            prior_proposal = SceneProposal(
+                project_id=project_id,
+                context_fingerprint="prior-context",
+                proposal_type=ProposalType.CONTINUE_THREAD,
+                scene_goal="保留已完成的候选场景",
+                director_reasoning_summary="该场景已在当前章节分支提交",
+                status=ProposalStatus.APPROVED,
+            )
+            db.add(prior_proposal)
+            db.flush()
+            prior_performance = ScenePerformance(
+                project_id=project_id,
+                scene_proposal_id=prior_proposal.id,
+                take_number=1,
+                proposal_context_fingerprint="prior-context",
+                mode=PerformanceMode.LLM,
+                status=PerformanceStatus.COMPLETED,
+                stop_reason="SCENE_COMMITTED",
+                turn_count=1,
+            )
+            prior_scene = Scene(
+                project_id=project_id,
+                world_branch_id=branch.id,
+                sequence=1,
+                participants=[character.id],
+                facts=[],
+                result={},
+                status=SceneStatus.OCCURRED,
+                history_status="STAGED",
+            )
+            db.add_all([prior_performance, prior_scene])
+            db.flush()
+            prior_scene_ids = [prior_scene.id]
+            prior_performance_ids = [prior_performance.id]
+            branch.scene_ids = prior_scene_ids
+            branch.performance_ids = prior_performance_ids
+            branch.current_fingerprint = ChapterWorldBranchService().fingerprint(branch)
+            autonomous.committed_scene_count = prior_scene_count
+            db.add(AutonomousWorldStep(
+                project_id=project_id,
+                run_id=autonomous.id,
+                ordinal=1,
+                status=AutonomousStepStatus.COMMITTED,
+                request_key=f"{run.id}-chapter-1",
+                request_offset=0,
+                stage="STAGED",
+                scene_sequence_before=0,
+                scene_sequence_after=1,
+                world_fingerprint_before=autonomous.current_world_fingerprint,
+                world_fingerprint_after=autonomous.current_world_fingerprint,
+                performance_id=prior_performance.id,
+                scene_id=prior_scene.id,
+            ))
+            db.flush()
+
+        proposal = SceneProposal(
+            project_id=project_id,
+            context_fingerprint="old-context",
+            proposal_type=ProposalType.CONTINUE_THREAD,
+            scene_goal="核对一条现场信息",
+            director_reasoning_summary="按现有公开信息提出核验行动",
+            status=ProposalStatus.APPROVED,
+        )
+        db.add(proposal)
+        db.flush()
+        performance = ScenePerformance(
+            project_id=project_id,
+            scene_proposal_id=proposal.id,
+            take_number=1,
+            proposal_context_fingerprint="old-context",
+            mode=PerformanceMode.LLM,
+            status=PerformanceStatus.AWAITING_WORLD,
+            turn_count=1,
+        )
+        decision = CharacterDecision(
+            project_id=project_id,
+            scene_proposal_id=proposal.id,
+            character_id=character.id,
+            context_fingerprint="old-context",
+            decision_type="ACT",
+            intent="核对来源",
+            chosen_action="调出只读记录",
+            motivation="先确认事实",
+            decision_summary="先核对公开记录",
+            status=CharacterDecisionStatus.VALID,
+        )
+        db.add_all([performance, decision])
+        db.flush()
+        step = None
+        if pending_failure_step:
+            step = AutonomousWorldStep(
+                project_id=project_id,
+                run_id=autonomous.id,
+                ordinal=prior_scene_count + 1,
+                status=AutonomousStepStatus.PAUSED,
+                request_key=f"{run.id}-chapter-1",
+                request_offset=prior_scene_count,
+                stage="WORLD_RESOLUTION",
+                scene_sequence_before=0,
+                world_fingerprint_before=autonomous.current_world_fingerprint,
+                proposal_id=proposal.id,
+                performance_id=performance.id,
+                stop_reason=failure_reason,
+            )
+            db.add(step)
+            db.flush()
+        old_world_fingerprint = branch.base_world_fingerprint
+        if author_context_changed:
+            location.profile = {
+                **location.profile,
+                "initial_public_alarm_records": [{"alarm_id": "A-611"}, {"alarm_id": "B-204"}, {"alarm_id": "C-OLD"}],
+            }
+            db.flush()
+        ChapterWorldBranchService().clear(db)
+        formal_world_fingerprint, formal_world_protocol = FormalStateIdentityService().current(db, project_id)
+        formal_history_fingerprint = DirectorContextBuilder().build(db, project_id)["current_history_fingerprint"]
+        ChapterWorldBranchService().activate(db, branch)
+        assert formal_world_protocol != "chapter-world-branch-v1"
+
+        next_request_id, remaining_scene_count = AutoDirectorOrchestrator()._restart_runtime_after_candidate_failure(
+            db,
+            run,
+            1,
+            branch,
+            autonomous,
+            runtime,
+            f"{run.id}-chapter-1",
+            autonomous.scene_budget,
+        )
+        replacement_runtime = runtime.create_run(
+            db,
+            project_id,
+            scene_budget=remaining_scene_count,
+            max_turns_per_scene=2,
+            performance_mode="LLM",
+            resolver_mode="LLM",
+            config={"auto_director_run_id": run.id, "chapter_world_branch_id": branch.id},
+            client_request_id=next_request_id,
+        )
+
+        if author_context_changed:
+            assert branch.base_world_fingerprint != old_world_fingerprint
+        assert next_request_id == f"{run.id}-chapter-1-candidate-restart-1"
+        assert autonomous.status == AutonomousRunStatus.BLOCKED
+        assert autonomous.active is False
+        assert autonomous.stop_reason == "CANDIDATE_RESTARTED"
+        if pending_failure_step:
+            assert step.status == AutonomousStepStatus.BLOCKED
+            assert step.stop_reason == "CANDIDATE_RESTARTED"
+            assert performance.status == PerformanceStatus.INVALIDATED
+            assert proposal.status == ProposalStatus.REJECTED
+            assert decision.status == CharacterDecisionStatus.SUPERSEDED
+        else:
+            assert proposal.status == ProposalStatus.APPROVED
+            assert performance.status == PerformanceStatus.AWAITING_WORLD
+            assert decision.status == CharacterDecisionStatus.VALID
+        assert replacement_runtime.id != autonomous.id
+        assert replacement_runtime.active is True
+        assert replacement_runtime.scene_budget == 2 - prior_scene_count
+        assert branch.scene_ids == prior_scene_ids
+        assert branch.performance_ids == prior_performance_ids
+        assert db.query(ChapterWorldBranch).filter(ChapterWorldBranch.run_id == run.id).count() == 1
+        assert branch.base_world_fingerprint == formal_world_fingerprint
+        assert branch.base_history_fingerprint == formal_history_fingerprint
+        if author_context_changed:
+            assert branch.base_world_fingerprint != old_world_fingerprint
+        assert ChapterWorldBranchService.active(db).id == branch.id
+
+
+@pytest.mark.parametrize(
+    ("reason", "resolved_world", "confirmed_world", "resolved_decision", "expected"),
+    [
+        ("WORLD_INFORMATION_MISSING", False, False, False, True),
+        ("WORLD_INFORMATION_MISSING", True, False, False, False),
+        ("COST_BUDGET_EXCEEDED", False, False, False, True),
+        ("CHARACTER_DECISION_REJECTED", True, False, False, True),
+        ("CHARACTER_DECISION_REJECTED", False, False, True, False),
+    ],
+)
+def test_candidate_restart_only_uses_world_resolution_state_for_world_blockers(
+    reason,
+    resolved_world,
+    confirmed_world,
+    resolved_decision,
+    expected,
+):
+    pending_step = SimpleNamespace(
+        status=AutonomousStepStatus.PAUSED,
+        stop_reason=reason,
+    )
+    autonomous = AutonomousWorldRun(
+        project_id="candidate-restart-project",
+        status=AutonomousRunStatus.PAUSED,
+        active=True,
+        stop_reason=reason,
+        committed_scene_count=1,
+        start_world_fingerprint="world",
+        current_world_fingerprint="world",
+        start_history_fingerprint="history",
+        current_history_fingerprint="history",
+    )
+
+    assert AutoDirectorOrchestrator._should_restart_chapter_candidate(
+        autonomous,
+        pending_step,
+        resolved_pending_information=resolved_world,
+        confirmed_pending_context=confirmed_world,
+        resolved_character_decision=resolved_decision,
+    ) is expected
+
+
+def test_branch_runtime_context_seed_does_not_change_formal_world(monkeypatch):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.formal_state import FormalStateIdentityService
+
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        project = db.get(Project, project_id)
+        original_profile = {"description": "既有公开场馆"}
+        location = WorldEntity(
+            project_id=project_id,
+            entity_type=EntityType.LOCATION,
+            name="调度中心",
+            profile=original_profile,
+        )
+        run = AutoDirectorRun(
+            project_id=project_id,
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            idempotency_key="branch-runtime-context-isolation",
+            settings={},
+            context={
+                "request": {"inspiration": "调查互相矛盾的城市警报"},
+                "selected_direction": {"premise": "调查互相矛盾的城市警报"},
+                "foundation": {"world_entity_ids": []},
+            },
+        )
+        db.add_all([location, run]); db.flush()
+        run.context = {**run.context, "foundation": {"world_entity_ids": [location.id]}}
+        formal = FormalStateIdentityService()
+        formal_world_before, _ = formal.current(db, project_id)
+        history_before = DirectorContextBuilder().build(db, project_id)["current_history_fingerprint"]
+        branch = ChapterWorldBranchService().get_or_create(
+            db, project_id, run.id, 1, history_fingerprint=history_before,
+        )
+        run.context = {**run.context, "chapter_world_branch_id": branch.id}
+        base_world = branch.base_world_fingerprint
+
+        AutoDirectorOrchestrator()._seed_runtime_context(
+            db,
+            run,
+            project,
+            1,
+            {"objective": "等待角色完成证据调查", "conflict": "响应期限持续逼近"},
+        )
+        db.flush()
+        formal_world_after, _ = formal.current(db, project_id)
+        history_after = DirectorContextBuilder().build(db, project_id)["current_history_fingerprint"]
+        branch_service = ChapterWorldBranchService(); branch_service.activate(db, branch)
+        candidate_location = branch_service.effective_object(db, location)
+
+        assert formal_world_after == formal_world_before
+        assert history_after == history_before
+        assert branch.base_world_fingerprint == base_world
+        assert location.profile == original_profile
+        assert candidate_location.profile["auto_director_runtime_anchor"] is True
+        assert "等待角色完成证据调查" in candidate_location.profile["inspectable"]
+        assert db.query(CanonFact).filter(CanonFact.project_id == project_id).count() == 0
+        assert run.context["runtime_context_seeded"]["1"]["formal_world_mutation"] is False
+
+
+def test_baseline_change_resume_rejects_staged_chapter_branch_without_rebasing():
+    run = AutoDirectorRun(
+        project_id="project",
+        idempotency_key="staged-branch-baseline-change",
+        status=AutoDirectorRunStatus.RUNNING,
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        context={"runtime_context_seeded": {"6": {"formal_world_mutation": False}}},
+    )
+    branch = SimpleNamespace(
+        id="branch",
+        base_world_fingerprint="branch-world-baseline",
+        base_history_fingerprint="branch-history-baseline",
+        scene_ids=["staged-scene"],
+        performance_ids=["staged-performance"],
+    )
+    autonomous = AutonomousWorldRun(
+        project_id="project",
+        status=AutonomousRunStatus.BLOCKED,
+        active=False,
+        stop_reason="AUTONOMY_BASELINE_CHANGED",
+        committed_scene_count=0,
+        start_world_fingerprint="original-world",
+        current_world_fingerprint="original-world",
+        start_history_fingerprint="original-history",
+        current_history_fingerprint="original-history",
+    )
+
+    with pytest.raises(AutoDirectorError) as error:
+        AutoDirectorOrchestrator._resume_runtime_after_verified_context_seed(
+            None,
+            run,
+            6,
+            branch,
+            SimpleNamespace(),
+            autonomous,
+        )
+
+    assert error.value.code == "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+    assert branch.base_world_fingerprint == "branch-world-baseline"
+    assert branch.base_history_fingerprint == "branch-history-baseline"
+    assert branch.scene_ids == ["staged-scene"]
+    assert branch.performance_ids == ["staged-performance"]
+    assert autonomous.status == AutonomousRunStatus.BLOCKED
+    assert autonomous.active is False
+    assert autonomous.start_world_fingerprint == autonomous.current_world_fingerprint == "original-world"
+    assert autonomous.start_history_fingerprint == autonomous.current_history_fingerprint == "original-history"
+
+
+def test_baseline_change_resume_allows_matching_runtime_context_seed(monkeypatch):
+    from app.models import CanonType
+
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        runtime = AutonomousWorldLoopService()
+        auto_run = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key="verified-context-seed-baseline-change",
+            status=AutoDirectorRunStatus.RUNNING,
+            run_mode="FULL_AUTO",
+            context={"runtime_context_seeded": {}},
+        )
+        db.add(auto_run)
+        db.flush()
+        autonomous = runtime.create_run(
+            db,
+            project_id,
+            scene_budget=1,
+            max_turns_per_scene=1,
+            config={"auto_director_run_id": auto_run.id},
+            client_request_id="verified-context-seed-baseline-change",
+        )
+        fact = CanonFact(
+            project_id=project_id,
+            fact_type=CanonType.WORLD_FACT,
+            proposition="Existing direction context is available for this chapter.",
+            data={
+                "auto_director": True,
+                "chapter_number": 6,
+                "purpose": "RUNTIME_CONTEXT_RECOVERY",
+            },
+        )
+        db.add(fact)
+        db.flush()
+        auto_run.context = {"runtime_context_seeded": {"6": fact.id}}
+        autonomous.status = AutonomousRunStatus.BLOCKED
+        autonomous.active = False
+        autonomous.stop_reason = "AUTONOMY_BASELINE_CHANGED"
+
+        AutoDirectorOrchestrator._resume_runtime_after_verified_context_seed(
+            db,
+            auto_run,
+            6,
+            None,
+            runtime,
+            autonomous,
+        )
+
+        assert autonomous.status == AutonomousRunStatus.RUNNING
+        assert autonomous.active is True
+        assert autonomous.stop_reason is None
+        assert autonomous.start_world_fingerprint == autonomous.current_world_fingerprint
+        assert autonomous.start_history_fingerprint == autonomous.current_history_fingerprint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "MODEL_OUTPUT_INVALID",
+        MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+        MODEL_CREDENTIAL_INVALID,
+    ],
+)
+def test_runtime_provider_failure_can_resume_the_persisted_scene(code):
+    error = AutoDirectorOrchestrator._runtime_provider_error(code, {})
+    assert error is not None
+    assert error.code == code
+    assert error.accounted_calls == (0 if code in {MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED, MODEL_CREDENTIAL_INVALID} else 1)
+
+
+def test_runtime_provider_failure_preserves_accounted_call_count():
+    error = AutoDirectorOrchestrator._runtime_provider_error(
+        MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+        {"accounted_calls": 0},
+    )
+
+    assert error is not None
+    assert error.accounted_calls == 0
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+        MODEL_CREDENTIAL_INVALID,
+    ],
+)
+def test_auto_director_blocks_for_author_when_credential_vault_needs_repair(code):
+    run = SimpleNamespace(
+        id="run-id",
+        status=AutoDirectorRunStatus.RUNNING,
+        current_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+        pause_reason=None,
+        recovery_error_code=None,
+        next_action=None,
+        context={},
+        settings={},
+        recovery_attempts=0,
+        recovery_key=None,
+        recovery_usage_uncertain=False,
+    )
+    worker = AutoDirectorWorker(session_factory=None)
+
+    worker._handle_failure(
+        SimpleNamespace(info={}),
+        run,
+        code=code,
+        stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value,
+        accounted_calls=1,
+    )
+
+    assert run.status == AutoDirectorRunStatus.BLOCKED
+    assert run.current_stage == AutoDirectorStage.BLOCKED
+    assert run.pause_reason == code
 
 
 def test_auto_director_rejects_pov_character_from_another_project(monkeypatch):
@@ -91,6 +1439,30 @@ def test_full_auto_api_uses_finite_budget_by_default_and_keeps_explicit_unlimite
     assert explicit_unlimited.json()["settings"]["max_tokens"] == 0
 
 
+def test_missing_legacy_token_budget_defaults_to_finite_limit_and_preserves_explicit_unlimited():
+    from app.author_recovery import configured_token_budget
+
+    missing_budget = SimpleNamespace(settings={}, context={})
+    null_budget = SimpleNamespace(settings={"max_tokens": None}, context={"request": {}})
+    explicit_unlimited = SimpleNamespace(settings={"max_tokens": 0}, context={})
+    request_unlimited = SimpleNamespace(settings={"max_tokens": None}, context={"request": {"max_tokens": 0}})
+
+    assert configured_token_budget(missing_budget) == 100_000
+    assert configured_token_budget(null_budget) == 100_000
+    assert configured_token_budget(explicit_unlimited) == 0
+    assert configured_token_budget(request_unlimited) == 0
+
+    over_budget_run = SimpleNamespace(
+        settings={"max_tokens": None},
+        context={},
+        total_tokens=13_542_214,
+        token_usage={},
+    )
+    with pytest.raises(AutoDirectorError) as budget_error:
+        AutoDirectorOrchestrator()._check_budget(over_budget_run)
+    assert budget_error.value.code == "TOKEN_BUDGET_EXCEEDED"
+
+
 def test_unknown_usage_is_reserved_and_stops_full_auto_budget(monkeypatch):
     _client(monkeypatch, [])
     with api_module.SessionLocal() as db:
@@ -118,6 +1490,113 @@ def test_unknown_usage_is_reserved_and_stops_full_auto_budget(monkeypatch):
         with pytest.raises(AutoDirectorError) as budget_error:
             AutoDirectorOrchestrator()._check_budget(run)
         assert budget_error.value.code == "TOKEN_BUDGET_EXCEEDED"
+
+
+def test_usage_events_preserve_provider_request_ids():
+    events = []
+    result = SimpleNamespace(
+        attempts=1,
+        usage={"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
+        provider="fixture-provider",
+        model="fixture-model",
+        latency_ms=9,
+        request_id="provider-request-1",
+    )
+
+    _emit_usage(events.append, result)
+    metrics = AutoDirectorOrchestrator._tracked_metrics(events)
+
+    assert events[0]["request_id"] == "provider-request-1"
+    assert metrics["request_ids"] == ["provider-request-1"]
+
+
+def test_retried_step_preserves_usage_per_attempt_without_double_counting_run(monkeypatch):
+    _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        project = db.scalar(select(Project).limit(1))
+        run = AutoDirectorRun(
+            project_id=project.id,
+            idempotency_key="step-usage-across-retries",
+            status="RUNNING",
+            current_stage=AutoDirectorStage.FRAMING,
+            settings={},
+            context={},
+        )
+        db.add(run)
+        db.flush()
+
+        orchestrator = AutoDirectorOrchestrator()
+        step_input = {"chapter_number": 1}
+        step = orchestrator._step(db, run, AutoDirectorStage.FRAMING, step_input)
+        first_attempt = {
+            "calls": 2,
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 140,
+            "usage_status": "CONFIRMED",
+            "unknown_usage_calls": 0,
+            "latency_ms": 50,
+            "provider": "first-provider",
+            "model": "first-model",
+            "request_ids": ["provider-request-1", "provider-request-2"],
+        }
+        orchestrator._persist_usage_metrics(db, run, step, first_attempt)
+        step.status = AutoDirectorStepStatus.FAILED
+        db.flush()
+
+        retried_step = orchestrator._step(db, run, AutoDirectorStage.FRAMING, step_input)
+        assert retried_step.id == step.id
+        assert retried_step.attempt == 2
+
+        second_attempt = {
+            "calls": 1,
+            "prompt_tokens": 20,
+            "completion_tokens": 8,
+            "total_tokens": 28,
+            "usage_status": "CONFIRMED",
+            "unknown_usage_calls": 0,
+            "latency_ms": 12,
+            "provider": "second-provider",
+            "model": "second-model",
+            "request_ids": ["provider-request-3"],
+        }
+        orchestrator._commit_step(
+            retried_step,
+            {"ok": True},
+            calls=second_attempt["calls"],
+            tokens=second_attempt["total_tokens"],
+            latency_ms=second_attempt["latency_ms"],
+            usage=second_attempt,
+            provider=second_attempt["provider"],
+            model=second_attempt["model"],
+        )
+        orchestrator._add_usage(run, retried_step, db=db)
+
+        assert run.total_calls == 3
+        assert run.prompt_tokens == 120
+        assert run.completion_tokens == 48
+        assert run.total_tokens == 168
+        assert retried_step.calls == 3
+        assert retried_step.prompt_tokens == 120
+        assert retried_step.completion_tokens == 48
+        assert retried_step.total_tokens == 168
+        assert retried_step.token_usage["attempt_usage"]["1"]["calls"] == 2
+        assert retried_step.token_usage["attempt_usage"]["2"]["calls"] == 1
+        assert retried_step.token_usage["attempt_usage"]["1"]["request_ids"] == [
+            "provider-request-1",
+            "provider-request-2",
+        ]
+        assert retried_step.token_usage["attempt_usage"]["2"]["request_ids"] == ["provider-request-3"]
+        assert retried_step.token_usage["request_ids"] == [
+            "provider-request-1",
+            "provider-request-2",
+            "provider-request-3",
+        ]
+        assert run.token_usage["request_ids"] == [
+            "provider-request-1",
+            "provider-request-2",
+            "provider-request-3",
+        ]
 
 
 def test_legacy_run_usage_is_conservatively_classified_once(monkeypatch):
@@ -354,6 +1833,89 @@ def test_retry_budget_tracks_checkpoint_attempts_and_duplicate_requests(monkeypa
     assert client.post(f"{url}/resume").json()["status"] == "BLOCKED"
 
 
+def test_retry_endpoint_can_raise_the_bounded_retry_cap_for_a_saved_checkpoint(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(f"/projects/{project_id}/auto-director/runs", json={
+        "max_retries": 3,
+        "idempotency_key": "bounded-retry-extension",
+    }).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        step = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=4,
+            input_fingerprint="current-window-checkpoint",
+            error_code="CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        )
+        db.add(step)
+        db.flush()
+        run.status = AutoDirectorRunStatus.FAILED
+        run.current_stage = AutoDirectorStage.FAILED
+        run.pause_reason = "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        run.context = {"selected_direction": {"title": "方向"}, "failed_step_id": step.id, "current_chapter_number": 6}
+        db.commit()
+
+        from app.routes.auto_director import retry_run
+
+        queued = retry_run(
+            project_id,
+            run.id,
+            payload=AutoDirectorResumePayload(
+                max_retries=4,
+                chapter_continuation_guidance="不要推断未登记实体或其内容。改用已确认的场景观察推进调查，并将未知信息保留为未知。",
+            ),
+            db=db,
+        )
+
+        assert queued["status"] == "RUNNING"
+        assert queued["settings"]["max_retries"] == 4
+        assert queued["context"]["failed_step_id"] == step.id
+        assert queued["context"]["chapter_continuation_guidance"].startswith("不要推断未登记实体")
+        assert queued["context"]["chapter_continuation_guidance_chapter"] == 6
+
+
+def test_resume_passes_the_extended_retry_cap_to_the_saved_checkpoint(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(f"/projects/{project_id}/auto-director/runs", json={
+        "max_retries": 3,
+        "idempotency_key": "resume-retry-extension",
+    }).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        step = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=4,
+            input_fingerprint="current-window-checkpoint",
+            error_code="CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        )
+        db.add(step)
+        db.flush()
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.pause_reason = "AUTHOR_PAUSED"
+        run.context = {
+            "selected_direction": {"title": "方向"},
+            "resume_stage": AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value,
+            "failed_step_id": step.id,
+            "stop_requested": True,
+        }
+        db.commit()
+
+    resumed = client.post(
+        f"/projects/{project_id}/auto-director/runs/{created['id']}/resume",
+        json={"max_retries": 4},
+    )
+
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "RUNNING"
+    assert resumed.json()["current_stage"] == "CHAPTER_WINDOW_EXECUTION"
+    assert resumed.json()["settings"]["max_retries"] == 4
+
+
 def test_full_auto_budget_resume_requires_higher_budget_and_keeps_checkpoint(monkeypatch):
     client, project_id = _client(monkeypatch, [])
     created = client.post(f"/projects/{project_id}/auto-director/runs", json={
@@ -391,6 +1953,36 @@ def test_full_auto_budget_resume_requires_higher_budget_and_keeps_checkpoint(mon
     assert resumed.json()["token_usage"]["total_tokens"] == 700
 
 
+def test_resume_can_set_token_budget_above_ten_million_after_other_checkpoint_pause(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(
+        f"/projects/{project_id}/auto-director/runs",
+        json={"max_tokens": 100000, "idempotency_key": "large-budget-resume"},
+    ).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.pause_reason = "CHAPTER_SCENE_NOT_COMMITTED"
+        run.total_tokens = 13_542_214
+        run.context = {
+            "resume_stage": AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value,
+            "current_chapter_number": 4,
+        }
+        run.settings = {**run.settings, "max_tokens": None}
+        db.commit()
+
+    resumed = client.post(
+        f"/projects/{project_id}/auto-director/runs/{created['id']}/resume",
+        json={"max_tokens": 20_000_000},
+    )
+
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["settings"]["max_tokens"] == 20_000_000
+    assert resumed.json()["current_stage"] == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+    assert resumed.json()["usage_metrics"]["total_tokens"] == 13_542_214
+
+
 def test_zero_retry_budget_blocks_first_recovery(monkeypatch):
     client, project_id = _client(monkeypatch, [])
     created = client.post(f"/projects/{project_id}/auto-director/runs", json={"max_retries": 0, "idempotency_key": "no-retries"}).json()
@@ -403,6 +1995,136 @@ def test_zero_retry_budget_blocks_first_recovery(monkeypatch):
         db.commit()
     body = client.post(f"/projects/{project_id}/auto-director/runs/{created['id']}/retry").json()
     assert body["status"] == "BLOCKED" and body["pause_reason"] == "MAX_RETRIES_REACHED"
+
+
+def test_resume_can_raise_repair_allowance_for_a_paused_run(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(f"/projects/{project_id}/auto-director/runs", json={"idempotency_key": "repair-budget-resume"}).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.context = {"resume_stage": AutoDirectorStage.AUTHOR_ADOPTION.value}
+        run.settings = {key: value for key, value in (run.settings or {}).items() if key != "max_repairs"}
+        db.commit()
+
+    resumed = client.post(
+        f"/projects/{project_id}/auto-director/runs/{created['id']}/resume",
+        json={"max_repairs": 2},
+    )
+
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["settings"]["max_repairs"] == 2
+    assert resumed.json()["status"] == "RUNNING"
+
+
+def test_resume_rejects_repair_allowance_above_creation_limit(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(f"/projects/{project_id}/auto-director/runs", json={"idempotency_key": "repair-budget-resume-over-limit"}).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.context = {"resume_stage": AutoDirectorStage.AUTHOR_ADOPTION.value}
+        db.commit()
+
+    rejected = client.post(
+        f"/projects/{project_id}/auto-director/runs/{created['id']}/resume",
+        json={"max_repairs": 3},
+    )
+
+    assert rejected.status_code == 422
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        assert run.status == AutoDirectorRunStatus.PAUSED
+
+
+def test_resume_rejects_repair_allowance_below_completed_attempts(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(f"/projects/{project_id}/auto-director/runs", json={"idempotency_key": "repair-budget-below-attempts"}).json()
+    with api_module.SessionLocal() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.settings = {key: value for key, value in (run.settings or {}).items() if key != "max_repairs"}
+        run.context = {"resume_stage": AutoDirectorStage.AUTHOR_ADOPTION.value}
+        db.add(AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.QUALITY_REPAIR,
+            status=AutoDirectorStepStatus.COMMITTED,
+            input_fingerprint="completed-repair-attempt",
+            output_payload={"rejected_draft_id": "repair-draft"},
+        ))
+        db.commit()
+
+    rejected = client.post(
+        f"/projects/{project_id}/auto-director/runs/{created['id']}/resume",
+        json={"max_repairs": 0},
+    )
+
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"]["code"] == "MAX_REPAIRS_BELOW_COMPLETED_ATTEMPTS"
+    assert rejected.json()["detail"]["completed_repairs"] == 1
+
+
+def test_writer_checkpoint_identity_changes_when_candidate_source_changes():
+    first = AutoDirectorOrchestrator._writer_checkpoint_input(
+        "chapter-1", "plan-1", "source-before-scenes", "context-before-scenes",
+    )
+    revised = AutoDirectorOrchestrator._writer_checkpoint_input(
+        "chapter-1", "plan-1", "source-after-scenes", "context-after-scenes",
+    )
+
+    assert first["chapter_id"] == revised["chapter_id"]
+    assert fingerprint(first) != fingerprint(revised)
+
+
+def test_quality_idempotency_identity_tracks_the_exact_writer_draft():
+    first = AutoDirectorOrchestrator._quality_request_key("run-1", 1, "draft-1", "content-hash-1", 1)
+    same_draft_retry = AutoDirectorOrchestrator._quality_request_key("run-1", 1, "draft-1", "content-hash-1", 1)
+    second_draft = AutoDirectorOrchestrator._quality_request_key("run-1", 1, "draft-2", "content-hash-2", 1)
+    repair = AutoDirectorOrchestrator._quality_request_key("run-1", 1, "draft-1", "content-hash-1", 1, repair=True)
+
+    assert first == same_draft_retry
+    assert first != second_draft
+    assert first != repair
+
+
+def test_recovered_quality_repair_reuses_the_saved_validated_repair_draft():
+    from app.auto_director import AutoDirectorOrchestrator
+    from app.models import QualityAssessmentStatus, WriterDraftStatus as DraftStatus
+
+    draft = SimpleNamespace(
+        id="repair-draft",
+        project_id="project-1",
+        chapter_id="chapter-3",
+        origin="QUALITY_REPAIR",
+        status=DraftStatus.VALIDATED,
+    )
+    assessment = SimpleNamespace(
+        id="repair-assessment",
+        project_id="project-1",
+        chapter_id="chapter-3",
+        writer_draft_id=draft.id,
+        status=QualityAssessmentStatus.REPAIR_REQUIRED,
+    )
+
+    class Session:
+        def get(self, model, resource_id):
+            records = {draft.id: draft, assessment.id: assessment}
+            return records.get(resource_id)
+
+    run = SimpleNamespace(context={
+        "quality_repair_checkpoint": {
+            "chapter_id": "chapter-3",
+            "draft_id": draft.id,
+            "assessment_id": assessment.id,
+        },
+    })
+
+    assert AutoDirectorOrchestrator._quality_repair_review_target(
+        Session(), run, SimpleNamespace(id="chapter-3", project_id="project-1"),
+    ) == (draft, assessment)
 
 
 def test_auto_director_uses_target_chapters_when_maximum_is_omitted(monkeypatch):
@@ -467,6 +2189,8 @@ def test_auto_director_generates_missing_long_plan_chapter_task(monkeypatch):
         project = Project(name="长篇", story_seed="一段长篇设定", target_chapter_words=2400)
         db.add(project); db.flush()
         plan = persist_plan(db, project, {"framing": {"target_chapters": 20, "target_words_per_chapter": 2400}, "premise": "主线", "macro_plan": {"logline": "主线"}, "volumes": [{"number": 1, "title": "第一卷", "summary": "开端", "start_chapter": 1, "end_chapter": 20}], "arcs": [{"number": 1, "volume_number": 1, "title": "开局", "goal": "进入冲突", "summary": "开端"}], "chapters": [{"number": 1, "title": "第一章", "summary": "开始"}]})
+        previous_task = db.query(auto_module.StoryPlanChapter).filter_by(plan_id=plan.id, number=1).one()
+        previous_task.end_state = {"checkpoint": "continuous"}
         run = AutoDirectorRun(project_id=project.id, idempotency_key="long-task", settings={}, context={"selected_direction": {"premise": "主线", "core_conflict": "冲突"}})
         db.add(run); db.flush()
         from app.ai.provider import ModelResult
@@ -475,7 +2199,7 @@ def test_auto_director_generates_missing_long_plan_chapter_task(monkeypatch):
             name = "fake"
             def generate(self, _messages, model):
                 captured.update(json.loads(_messages[-1]["content"])["context"])
-                return ModelResult(content=json.dumps({"chapter": {"title": "第十三章", "summary": "主线升级", "objective": "取得关键证据", "conflict": "对手先一步行动", "must_events": ["取得证据"], "forbidden_events": ["揭开最终真相"], "scene_beats": ["追查", "受阻", "反转"]}}, ensure_ascii=False), latency_ms=1, request_id="task", provider="fake", model=model)
+                return ModelResult(content=json.dumps({"chapter": {"title": "第十三章", "summary": "主线升级", "objective": "取得关键证据", "conflict": "对手先一步行动", "start_state": {"checkpoint": "continuous"}, "must_events": ["取得证据"], "forbidden_events": ["揭开最终真相"], "scene_beats": ["追查", "受阻", "反转"]}}, ensure_ascii=False), latency_ms=1, request_id="task", provider="fake", model=model)
         monkeypatch.setattr(auto_module, "get_model_provider", lambda *args, **kwargs: TaskProvider())
         row, result = AutoDirectorOrchestrator()._generate_next_chapter_task(db, run, project, plan, 13, {"target_words_per_chapter": 2400, "forbidden_content": ["不得伤害证人"], "mode": "outline", "source_material": "结局资料"})
         assert row.number == 13 and row.title == "第十三章"
@@ -483,6 +2207,11 @@ def test_auto_director_generates_missing_long_plan_chapter_task(monkeypatch):
         assert captured["planning_input"] == {"mode": "outline", "source_material": "结局资料"}
         assert "source_material" not in captured["style_guide"]
         assert result.provider == "fake"
+        db.commit()
+        db.refresh(plan)
+        boundary = plan.generation_report["state_boundary_audit"]["boundaries"][0]
+        assert boundary["from_chapter"] == 1 and boundary["to_chapter"] == 13
+        assert boundary["shared_key_count"] == 1 and boundary["mismatch_count"] == 0
 
 
 def test_quality_debt_does_not_block_next_chapter():
@@ -577,7 +2306,7 @@ def test_full_auto_worker_scores_and_pauses_for_best_direction_confirmation(monk
     assert any(item["label"] == "自动导演：生成整书方向" and item["status"] == "COMPLETED" for item in live_execution_broker.snapshots(project_id))
 
 
-def test_chapter_task_validation_rejects_missing_and_forbidden_events():
+def test_chapter_task_validation_defers_missing_prose_events_but_rejects_forbidden_actions():
     from types import SimpleNamespace
     turns = [SimpleNamespace(observable_action="进入档案馆", spoken_content="询问线索", scene_beat_refs=["进入"])]
     performance = SimpleNamespace(id="performance")
@@ -585,11 +2314,53 @@ def test_chapter_task_validation_rejects_missing_and_forbidden_events():
     class DB:
         def scalars(self, _query): return SimpleNamespace(all=lambda: turns)
     valid, report = AutonomousWorldLoopService._validate_chapter_task(DB(), performance, proposal)
-    assert not valid
+    assert valid
+    assert report["status"] == "IN_PROGRESS"
     assert report["missing_must_events"] == ["取得钥匙"]
     turns[0].observable_action += "并烧毁档案"
     valid, report = AutonomousWorldLoopService._validate_chapter_task(DB(), performance, proposal)
+    assert not valid
     assert "烧毁档案" in report["forbidden_events"]
+
+
+def test_chapter_task_validation_allows_incomplete_scene_before_chapter_final_scene():
+    from types import SimpleNamespace
+
+    turns = [SimpleNamespace(observable_action="逐条查看记录", spoken_content="", scene_beat_refs=["查看记录"])]
+    performance = SimpleNamespace(id="performance")
+    proposal = SimpleNamespace(
+        entry_state={"planning_task": {
+            "must_events": ["确认警报建议相互冲突"],
+            "forbidden_events": ["合并未经核实的警报"],
+            "scene_beats": ["查看记录", "公开时间异常"],
+        }},
+        expected_progress={"task_fingerprint": "task"},
+    )
+
+    class DB:
+        def scalars(self, _query):
+            return SimpleNamespace(all=lambda: turns)
+
+    valid, report = AutonomousWorldLoopService._validate_chapter_task(
+        DB(),
+        performance,
+        proposal,
+        require_complete=False,
+    )
+
+    assert valid
+    assert report["status"] == "IN_PROGRESS"
+    assert report["missing_must_events"] == ["确认警报建议相互冲突"]
+    assert report["uncovered_scene_beats"] == ["公开时间异常"]
+    final_scene_valid, final_report = AutonomousWorldLoopService._validate_chapter_task(
+        DB(),
+        performance,
+        proposal,
+        require_complete=True,
+    )
+    assert final_scene_valid
+    assert final_report["status"] == "IN_PROGRESS"
+    assert final_report["chapter_complete"] is True
 
 
 def test_runtime_task_validation_reports_event_ref_and_alias_matches():
@@ -622,7 +2393,7 @@ def test_runtime_usage_collector_keeps_character_and_world_provider_metadata():
     assert sum(item["total_tokens"] for item in events) == 10
 
 
-def test_chapter_task_events_do_not_leak_between_chapters():
+def test_chapter_task_event_evidence_does_not_leak_between_chapters():
     from types import SimpleNamespace
     performance = SimpleNamespace(id="performance")
     turns = [SimpleNamespace(observable_action="第一章取得钥匙", spoken_content="", scene_beat_refs=["chapter-one-beat"])]
@@ -633,7 +2404,8 @@ def test_chapter_task_events_do_not_leak_between_chapters():
     valid_one, report_one = AutonomousWorldLoopService._validate_chapter_task(DB(), performance, proposal_one)
     valid_two, report_two = AutonomousWorldLoopService._validate_chapter_task(DB(), performance, proposal_two)
     assert valid_one and report_one["matched_by"]["chapter-one-key"] == "TEXT"
-    assert not valid_two and report_two["missing_must_events"] == ["取得徽章"]
+    assert valid_two and report_two["status"] == "IN_PROGRESS"
+    assert report_two["missing_must_events"] == ["取得徽章"]
 
 
 def test_auto_director_select_direction_requires_author_confirmation(monkeypatch):

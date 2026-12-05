@@ -5,6 +5,8 @@ from datetime import datetime
 from enum import Enum
 from decimal import Decimal
 import json
+from pathlib import Path
+import traceback
 from typing import Any
 
 from sqlalchemy import func, select
@@ -12,13 +14,19 @@ from sqlalchemy.orm import Session
 
 from .character_mind import CharacterDecisionConstraintChecker
 from .director import DirectorCandidateEngine, DirectorConstraintChecker, DirectorContextBuilder, DirectorProposalFactory, StoryGravityContextBuilder, StoryGravityEngine
-from .models import (AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, CharacterDecision, CharacterDecisionStatus, DecisionType, DirectorDecisionLog, ExecutionStage, ExecutionStatus, PerformanceMode, PerformanceStatus, ProposalStatus, Project, Scene, SceneProposal, ScenePerformance, ScenePerformanceTurn, ResolverMode, StateDeltaBatch, StateDeltaItem, WorldResolution)
+from .models import (AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, CharacterDecision, CharacterDecisionStatus, DecisionType, DirectorDecisionLog, ExecutionStage, ExecutionStatus, PerformanceMode, PerformanceStatus, ProposalStatus, Project, RecoveryCandidate, Scene, SceneProposal, ScenePerformance, ScenePerformanceTurn, ResolverMode, StateDeltaBatch, StateDeltaItem, WorldResolution)
 from .performance import TurnScheduler
 from .scene_commit import SceneCommitService
 from .chapter_world_branch import ChapterWorldBranchService
 from .versioning import WorldSnapshotBuilder
 from .retcon_apply import RetconPendingReplayGuard
-from .world_resolution import WorldResolutionContextBuilder
+from .world_resolution import (
+    AUTHOR_ACCEPTED_UNRESOLVED_MARKER,
+    AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+    AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+    WorldResolutionContextBuilder,
+    is_author_accepted_unresolved_noop,
+)
 from .state_delta import StateDeltaCandidateBuilder
 from .state_delta_validation import StateDeltaValidator
 from .execution_trace import ExecutionTraceRecorder, stable_fingerprint
@@ -27,6 +35,18 @@ from .settings import get_settings
 from .ai.factory import get_model_provider
 from .runtime import PerformanceRuntimeService, RuntimeFailure, WorldResolutionRuntimeService, persisted_turns
 from .planning import event_match, task_event_specs, normalize_event_text
+
+
+def _safe_exception_detail(exc: Exception) -> dict[str, Any]:
+    frames = traceback.extract_tb(exc.__traceback__)[-8:]
+    return {
+        "message": str(exc)[:500],
+        "exception_type": type(exc).__name__,
+        "frames": [
+            {"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
+            for frame in frames
+        ],
+    }
 
 
 class AutonomousWorldLoopService:
@@ -48,12 +68,82 @@ class AutonomousWorldLoopService:
         return branch
 
     @staticmethod
-    def _validate_chapter_task(db: Session, performance: ScenePerformance, proposal: SceneProposal) -> tuple[bool, dict[str, Any]]:
+    def _focus_uncovered_scene_beats(task: dict[str, Any], completed_refs: set[str]) -> dict[str, Any]:
+        specs = task_event_specs(task, "scene_beats")
+        if not specs:
+            return task
+
+        uncovered = [
+            spec for spec in specs
+            if not any(
+                reference in completed_refs
+                for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+                if isinstance(reference, str) and reference
+            )
+        ]
+        focused = dict(task)
+        focused["scene_beats"] = [spec.get("label") or spec.get("event_ref") for spec in uncovered]
+        focused["focus_scene_beat_refs"] = [
+            str(reference)
+            for spec in uncovered
+            for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+            if isinstance(reference, str) and reference
+        ]
+        return focused
+
+    @staticmethod
+    def _validate_chapter_task(
+        db: Session,
+        performance: ScenePerformance,
+        proposal: SceneProposal,
+        *,
+        prior_performance_ids: list[str] | None = None,
+        require_complete: bool = True,
+    ) -> tuple[bool, dict[str, Any]]:
         task = (proposal.entry_state or {}).get("planning_task") or {}
         if not task:
             return True, {"status": "NOT_APPLICABLE"}
-        turns = db.scalars(select(ScenePerformanceTurn).where(ScenePerformanceTurn.performance_id == performance.id).order_by(ScenePerformanceTurn.sequence)).all()
-        text = "\n".join((turn.observable_action or "") + "\n" + (turn.spoken_content or "") for turn in turns)
+        aggregate_chapter = prior_performance_ids is not None
+        if aggregate_chapter:
+            performance_ids = list(dict.fromkeys([*prior_performance_ids, performance.id]))
+            performances = db.scalars(select(ScenePerformance).where(
+                ScenePerformance.id.in_(performance_ids),
+                ScenePerformance.project_id == performance.project_id,
+            ).order_by(ScenePerformance.created_at, ScenePerformance.id)).all()
+            ordered_performance_ids = [item.id for item in performances]
+            turns = db.scalars(select(ScenePerformanceTurn).where(
+                ScenePerformanceTurn.performance_id.in_(ordered_performance_ids),
+            ).order_by(ScenePerformanceTurn.created_at, ScenePerformanceTurn.sequence, ScenePerformanceTurn.id)).all() if ordered_performance_ids else []
+        else:
+            ordered_performance_ids = [performance.id]
+            turns = db.scalars(select(ScenePerformanceTurn).where(
+                ScenePerformanceTurn.performance_id == performance.id,
+            ).order_by(ScenePerformanceTurn.sequence)).all()
+        evidence_text = [
+            (turn.observable_action or "") + "\n" + (turn.spoken_content or "")
+            for turn in turns
+        ]
+        pov_id = task.get("pov_character_ref")
+        turn_by_id = {turn.id: turn for turn in turns} if aggregate_chapter else {}
+        if turns and aggregate_chapter:
+            resolutions = db.scalars(select(WorldResolution).where(
+                WorldResolution.performance_turn_id.in_([turn.id for turn in turns]),
+                WorldResolution.status == "VALID",
+            ).order_by(WorldResolution.created_at, WorldResolution.id)).all()
+            for resolution in resolutions:
+                turn = turn_by_id.get(resolution.performance_turn_id)
+                if not turn:
+                    continue
+                recipients = set(resolution.recipient_character_ids or [])
+                if resolution.public_observation and (
+                    not pov_id or pov_id in recipients
+                ):
+                    evidence_text.append(resolution.public_observation)
+                if resolution.actor_observation and (
+                    not pov_id or (turn.actor_character_id == pov_id and pov_id in recipients)
+                ):
+                    evidence_text.append(resolution.actor_observation)
+        text = "\n".join(evidence_text)
         beat_refs = {str(ref) for turn in turns for ref in (turn.scene_beat_refs or [])}
         matched_by: dict[str, str] = {}
         missing = []
@@ -70,8 +160,84 @@ class AutonomousWorldLoopService:
             matched = event_match(spec, beat_refs, text)
             if matched: matched_by[spec["event_ref"]] = matched
             else: uncovered_beats.append(spec["label"])
-        report = {"status": "PASS" if not missing and not forbidden and not uncovered_beats else "BLOCKED", "matched_by": matched_by, "missing_must_events": missing, "forbidden_events": forbidden, "uncovered_scene_beats": uncovered_beats, "task_fingerprint": (proposal.expected_progress or {}).get("task_fingerprint")}
-        return report["status"] == "PASS", report
+        complete = not missing and not uncovered_beats
+        status = "BLOCKED" if forbidden else "PASS" if complete else "IN_PROGRESS"
+        report = {
+            "status": status,
+            "chapter_complete": require_complete,
+            "performance_ids": ordered_performance_ids,
+            "matched_by": matched_by,
+            "missing_must_events": missing,
+            "forbidden_events": forbidden,
+            "uncovered_scene_beats": uncovered_beats,
+            "task_fingerprint": (proposal.expected_progress or {}).get("task_fingerprint"),
+        }
+        # Scene simulations may leave chapter-level requirements for the
+        # Writer and evidence-review stages. Only forbidden events block
+        # staging here. The formal chapter cannot be adopted until its
+        # body-level mandatory-event evidence passes quality review.
+        return not forbidden, report
+
+    @staticmethod
+    def _author_accepts_unresolved_noop(db, runtime_run, turn, resolution) -> bool:
+        """Match a one-chapter author opt-in to this exact branch resolution."""
+        if not turn or not resolution:
+            return False
+        from .chapter_world_branch import ChapterWorldBranchService
+        from .models import AutoDirectorRun, AutoDirectorRunStatus, ChapterWorldBranch
+
+        config = runtime_run.config or {}
+        parent_run_id = config.get("auto_director_run_id")
+        chapter_number = config.get("chapter_number")
+        plan_id = config.get("plan_id")
+        branch_id = config.get("chapter_world_branch_id")
+        if not parent_run_id or not chapter_number or not plan_id or not branch_id:
+            return False
+        parent_run = db.get(AutoDirectorRun, parent_run_id)
+        policy = (parent_run.context or {}).get("author_unresolved_world_resolution_policy") if parent_run else None
+        branch = db.get(ChapterWorldBranch, branch_id)
+        active_branch = ChapterWorldBranchService.active(db)
+        if (
+            not parent_run
+            or parent_run.status != AutoDirectorRunStatus.RUNNING
+            or parent_run.project_id != runtime_run.project_id
+            or parent_run.run_mode not in {"AUTHOR_GUIDED_VOLUME", "FULL_AUTO"}
+            or not isinstance(policy, dict)
+            or policy.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
+            or policy.get("reason_code") != AUTHOR_ACCEPTED_UNRESOLVED_REASON
+            or policy.get("chapter_number") != chapter_number
+            or policy.get("plan_id") != plan_id
+            or policy.get("branch_id") != branch_id
+            or not branch
+            or branch.run_id != parent_run.id
+            or branch.project_id != runtime_run.project_id
+            or branch.chapter_number != chapter_number
+            or not active_branch
+            or active_branch.id != branch.id
+        ):
+            return False
+        if (
+            getattr(resolution.status, "value", resolution.status) != "UNRESOLVED"
+            or not (resolution.missing_information or [])
+            or resolution.objective_facts
+            or resolution.state_effects
+        ):
+            return False
+        turn.validation_result = {
+            **(turn.validation_result or {}),
+            AUTHOR_ACCEPTED_UNRESOLVED_MARKER: {
+                "authorized": True,
+                "auto_director_run_id": parent_run.id,
+                "plan_id": plan_id,
+                "chapter_number": chapter_number,
+                "branch_id": branch.id,
+                "performance_turn_id": turn.id,
+                "resolution_id": resolution.id,
+                "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+                "reason_code": AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+            },
+        }
+        return is_author_accepted_unresolved_noop(turn, resolution)
 
     def _fingerprint(self, db: Session, project_id: str) -> tuple[int, str]:
         sequence = db.scalar(select(func.max(Scene.sequence)).where(Scene.project_id == project_id, Scene.history_status == "ACTIVE")) or 0
@@ -224,7 +390,7 @@ class AutonomousWorldLoopService:
                             failed_run.active = True
                             failed_run.stop_reason = "AUTONOMY_SCENE_FAILED"
                             failed_run.last_error_code = str(exc)
-                            failed_run.last_error_detail = {"message": str(exc)}
+                            failed_run.last_error_detail = _safe_exception_detail(exc)
                             self._refresh_run_fingerprint(db, failed_run)
                             commit_scene_transaction()
                         raise ValueError(f"AUTONOMY_SCENE_FAILED:{exc}") from exc
@@ -264,7 +430,7 @@ class AutonomousWorldLoopService:
                     failed_run.active = True
                     failed_run.stop_reason = "AUTONOMY_SCENE_FAILED"
                     failed_run.last_error_code = str(exc)
-                    failed_run.last_error_detail = {"message": str(exc)}
+                    failed_run.last_error_detail = _safe_exception_detail(exc)
                     self._refresh_run_fingerprint(db, failed_run)
                     commit_scene_transaction()
                 raise ValueError(f"AUTONOMY_SCENE_FAILED:{exc}") from exc
@@ -297,7 +463,11 @@ class AutonomousWorldLoopService:
             raise ValueError("AUTONOMY_STEP_ARTIFACT_MISSING")
         if self._fingerprint(db, run.project_id)[1] != step.world_fingerprint_before and not step.scene_id:
             raise ValueError("AUTONOMY_BASELINE_CHANGED")
-        current = DirectorContextBuilder().build(db, run.project_id)
+        current = DirectorContextBuilder().build(
+            db,
+            run.project_id,
+            planning_task=(proposal.entry_state or {}).get("planning_task"),
+        )
         if current["current_history_fingerprint"] != run.current_history_fingerprint:
             raise ValueError("AUTONOMY_BASELINE_CHANGED")
         # Recovery adoption appends runtime audit rows while preserving the
@@ -307,6 +477,27 @@ class AutonomousWorldLoopService:
         performance.proposal_context_fingerprint = current["fingerprint"]
         if not self._drive_performance(db, run, step, performance, proposal, usage_collector=usage_collector):
             return step
+        if branch:
+            task = (proposal.entry_state or {}).get("planning_task") or {}
+            prior_performance_ids = [
+                performance_id
+                for performance_id in (branch.performance_ids or [])
+                if performance_id != performance.id
+            ]
+            task_valid, task_report = self._validate_chapter_task(
+                db,
+                performance,
+                proposal,
+                prior_performance_ids=prior_performance_ids,
+                require_complete=run.committed_scene_count + 1 >= run.scene_budget,
+            )
+            proposal.expected_progress = {
+                **(proposal.expected_progress or {}),
+                "forbidden_event_check": task_report,
+                "task_validation": task_report,
+            }
+            if not task_valid:
+                return self._blocked(step, run, "CHAPTER_FORBIDDEN_EVENT_DETECTED", stage="TASK_VALIDATION")
         performance_stop_reason = performance.stop_reason
         result = SceneCommitService().stage(db, run.project_id, performance.id) if branch else SceneCommitService().commit(db, run.project_id, performance.id)
         if self.failure_injector:
@@ -344,10 +535,33 @@ class AutonomousWorldLoopService:
                     "chapter_plan_id": (run.config or {}).get("plan_chapter_id"),
                     "chapter_number": (run.config or {}).get("chapter_number"),
                 }
+                if branch:
+                    prior_turns = db.scalars(select(ScenePerformanceTurn).where(
+                        ScenePerformanceTurn.performance_id.in_(branch.performance_ids or []),
+                    )).all()
+                    completed_refs = {
+                        str(reference)
+                        for turn in prior_turns
+                        for reference in (turn.scene_beat_refs or [])
+                        if isinstance(reference, str) and reference
+                    }
+                    planning_task = self._focus_uncovered_scene_beats(planning_task, completed_refs)
             context = DirectorContextBuilder().build(db, run.project_id, planning_task=planning_task)
-            gravity_context = StoryGravityContextBuilder().build(db, run.project_id)
+            gravity_context = StoryGravityContextBuilder().build(
+                db,
+                run.project_id,
+                planning_task=planning_task,
+            )
             gravity = StoryGravityEngine().build(gravity_context)
-            candidates = DirectorCandidateEngine().generate(gravity_context, gravity)
+            candidate_engine = DirectorCandidateEngine()
+            candidates = candidate_engine.generate(gravity_context, gravity)
+            if planning_task:
+                candidates = candidate_engine.apply_planning_task_scope(
+                    candidates,
+                    gravity_context,
+                    gravity,
+                    planning_task,
+                )
             checker = DirectorConstraintChecker(); selected = None; report = None
             for candidate in candidates:
                 proposal_data = DirectorProposalFactory().create(run.project_id, context, gravity, candidate)
@@ -379,7 +593,15 @@ class AutonomousWorldLoopService:
                 return step
             if performance.turn_count == 0:
                 return self._blocked(step, run, "EMPTY_PERFORMANCE", stage="PERFORMANCE")
-            task_valid, task_report = self._validate_chapter_task(db, performance, proposal)
+            prior_performance_ids = list(branch.performance_ids or []) if branch else []
+            chapter_complete = run.committed_scene_count + 1 >= run.scene_budget
+            task_valid, task_report = self._validate_chapter_task(
+                db,
+                performance,
+                proposal,
+                prior_performance_ids=prior_performance_ids,
+                require_complete=chapter_complete,
+            )
             proposal.expected_progress = {**(proposal.expected_progress or {}), "forbidden_event_check": task_report, "task_validation": task_report}
             if not task_valid:
                 self._blocked(step, run, "CHAPTER_TASK_CONTRACT_FAILED", stage="TASK_VALIDATION")
@@ -449,7 +671,22 @@ class AutonomousWorldLoopService:
                 resolution = result["resolution"]
                 self._record_recovery(step, result.get("recovery_candidate_id"))
                 if resolution.status == "UNRESOLVED" or getattr(resolution.status, "value", resolution.status) == "UNRESOLVED":
-                    self._blocked(step, run, "WORLD_INFORMATION_MISSING", stage="WORLD_RESOLUTION"); return False
+                    unresolved_turn = db.get(ScenePerformanceTurn, resolution.performance_turn_id)
+                    if not self._author_accepts_unresolved_noop(db, run, unresolved_turn, resolution):
+                        self._blocked(step, run, "WORLD_INFORMATION_MISSING", stage="WORLD_RESOLUTION"); return False
+                    candidate_id = result.get("recovery_candidate_id")
+                    if candidate_id:
+                        from .models import RecoveryCandidateStatus
+                        candidate = db.get(RecoveryCandidate, candidate_id)
+                        if candidate and candidate.project_id == run.project_id:
+                            candidate.status = RecoveryCandidateStatus.ABORTED.value
+                    # The unresolved record remains an audit artifact. Its
+                    # authorization marker makes it non-pending, while the
+                    # performance continues without deriving a state delta.
+                    performance.status = PerformanceStatus.RUNNING
+                    performance.stop_reason = None
+                    db.flush()
+                    continue
                 if getattr(resolution.status, "value", resolution.status) == "REJECTED":
                     self._blocked(step, run, "WORLD_RESOLUTION_REJECTED", stage="WORLD_RESOLUTION"); return False
                 batch, _, _ = StateDeltaCandidateBuilder().derive(db, run.project_id, resolution.id)
@@ -468,6 +705,8 @@ class AutonomousWorldLoopService:
 
     def _apply_stagnation_guard(self, db: Session, run: AutonomousWorldRun) -> None:
         """Operational guard only: never changes a candidate or forces a character action."""
+        if run.committed_scene_count >= run.scene_budget:
+            return
         limit = int((run.config or {}).get("stagnation_limit", self.default_stagnation_limit))
         if limit <= 0:
             return

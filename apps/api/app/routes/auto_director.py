@@ -10,6 +10,7 @@ from ..api_types import AutoDirectorResumePayload, AutoDirectorRunCreatePayload,
 from ..models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, Project
 from ..author_recovery import recovery_payload, revoke_claim
 from ..author_recovery import budget_usage, configured_token_budget
+from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON
 from .common import get_db, require_project, validate_pov_character
 
 router = APIRouter(tags=["auto-director"])
@@ -54,6 +55,51 @@ def _retry_limit_reached(run: AutoDirectorRun, checkpoint: AutoDirectorStep | No
     # attempt 1 is the initial generation; max_retries counts recoveries.
     budget_retries = int((checkpoint.token_usage or {}).get("budget_extension_retries", 0) or 0) if checkpoint else 0
     return checkpoint is not None and checkpoint.attempt - budget_retries > maximum
+
+
+def _apply_chapter_continuation_guidance(run: AutoDirectorRun, payload: AutoDirectorResumePayload | None, context: dict) -> None:
+    if not payload or payload.chapter_continuation_guidance is None:
+        return
+    guidance = payload.chapter_continuation_guidance.strip()
+    chapter_number = int(context.get("current_chapter_number") or 0)
+    if not guidance:
+        raise HTTPException(status_code=422, detail={"code": "CHAPTER_CONTINUATION_GUIDANCE_REQUIRED"})
+    if chapter_number < 1:
+        raise HTTPException(status_code=409, detail={"code": "CHAPTER_CONTINUATION_CHECKPOINT_MISSING"})
+    context["chapter_continuation_guidance"] = guidance
+    context["chapter_continuation_guidance_chapter"] = chapter_number
+
+
+def _apply_author_unresolved_world_policy(
+    run: AutoDirectorRun,
+    payload: AutoDirectorResumePayload | None,
+    context: dict,
+) -> None:
+    if not payload or payload.allow_unresolved_world_resolution is None:
+        return
+    if not payload.allow_unresolved_world_resolution:
+        context.pop("author_unresolved_world_resolution_policy", None)
+        return
+
+    chapter_number = int(context.get("current_chapter_number") or 0)
+    guidance = (payload.chapter_continuation_guidance or "").strip()
+    if chapter_number < 1:
+        raise HTTPException(status_code=409, detail={"code": "CHAPTER_CONTINUATION_CHECKPOINT_MISSING"})
+    if not guidance or context.get("chapter_continuation_guidance_chapter") != chapter_number:
+        raise HTTPException(status_code=422, detail={"code": "UNRESOLVED_WORLD_POLICY_REQUIRES_CHAPTER_GUIDANCE"})
+    branch_id = context.get("chapter_world_branch_id")
+    plan_id = context.get("plan_id")
+    if run.run_mode not in {"AUTHOR_GUIDED_VOLUME", "FULL_AUTO"} or not branch_id or not plan_id:
+        raise HTTPException(status_code=409, detail={"code": "UNRESOLVED_WORLD_POLICY_REQUIRES_CHAPTER_BRANCH"})
+
+    context["author_unresolved_world_resolution_policy"] = {
+        "chapter_number": chapter_number,
+        "plan_id": plan_id,
+        "branch_id": branch_id,
+        "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        "reason_code": AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+        "authorized_at": datetime.utcnow().isoformat(),
+    }
 
 
 def _payload(db: Session, run: AutoDirectorRun, *, step_limit: int | None = None) -> dict:
@@ -117,19 +163,43 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
     if run.status == AutoDirectorRunStatus.RUNNING:
         return _payload(db, run)
     revoke_claim(run)
-    if run.pause_reason == "TOKEN_BUDGET_EXCEEDED":
-        requested = payload.max_tokens if payload else None
+    if payload and payload.max_retries is not None:
+        settings = dict(run.settings or {})
+        settings["max_retries"] = payload.max_retries
+        run.settings = settings
+    if payload and payload.max_repairs is not None:
+        repair_steps = db.scalars(select(AutoDirectorStep).where(
+            AutoDirectorStep.run_id == run.id,
+            AutoDirectorStep.stage == AutoDirectorStage.QUALITY_REPAIR,
+            AutoDirectorStep.status == AutoDirectorStepStatus.COMMITTED,
+        )).all()
+        completed_repairs = sum(
+            1 for step in repair_steps
+            if (step.output_payload or {}).get("draft_id") or (step.output_payload or {}).get("rejected_draft_id")
+        )
+        if payload.max_repairs < completed_repairs:
+            raise HTTPException(status_code=422, detail={
+                "code": "MAX_REPAIRS_BELOW_COMPLETED_ATTEMPTS",
+                "completed_repairs": completed_repairs,
+            })
+        settings = dict(run.settings or {})
+        settings["max_repairs"] = payload.max_repairs
+        run.settings = settings
+    if run.pause_reason == "TOKEN_BUDGET_EXCEEDED" and (not payload or payload.max_tokens is None):
         current_budget = configured_token_budget(run)
         used_tokens = budget_usage(run)
-        if requested is None:
-            raise HTTPException(status_code=409, detail={
-                "code": "TOKEN_BUDGET_INCREASE_REQUIRED",
-                "message": "Token 预算已到上限。请填写更高的新预算后从已保存检查点继续。",
-                "current_budget": current_budget,
-                "used_tokens": used_tokens,
-                "reserved_tokens": int((run.context or {}).get("recovery_reserved_tokens") or 0),
-            })
-        if requested <= max(current_budget, used_tokens):
+        raise HTTPException(status_code=409, detail={
+            "code": "TOKEN_BUDGET_INCREASE_REQUIRED",
+            "message": "Token 预算已到上限。请填写更高的新预算后从已保存检查点继续。",
+            "current_budget": current_budget,
+            "used_tokens": used_tokens,
+            "reserved_tokens": int((run.context or {}).get("recovery_reserved_tokens") or 0),
+        })
+    requested_token_budget = payload.max_tokens if payload else None
+    if requested_token_budget is not None:
+        current_budget = configured_token_budget(run)
+        used_tokens = budget_usage(run)
+        if requested_token_budget <= max(current_budget, used_tokens):
             raise HTTPException(status_code=422, detail={
                 "code": "TOKEN_BUDGET_MUST_INCREASE",
                 "message": "新 token 预算必须高于当前预算和已确认用量及预留量。",
@@ -137,21 +207,25 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
                 "used_tokens": used_tokens,
             })
         settings = dict(run.settings or {})
-        settings["max_tokens"] = requested
+        settings["max_tokens"] = requested_token_budget
         run.settings = settings
-        budget_checkpoint = _retry_checkpoint(db, run)
-        if budget_checkpoint:
-            usage = dict(budget_checkpoint.token_usage or {})
-            usage["budget_extension_retries"] = int(usage.get("budget_extension_retries", 0) or 0) + 1
-            budget_checkpoint.token_usage = usage
-        run.pause_reason = None
-        run.recovery_error_code = None
-        run.next_action = f"Token 预算已提高到 {requested:,}；将从已保存检查点继续。"
+        if run.pause_reason == "TOKEN_BUDGET_EXCEEDED":
+            run.pause_reason = None
+            run.recovery_error_code = None
+            run.next_action = f"Token 预算已提高到 {requested_token_budget:,}；将从已保存检查点继续。"
+            budget_checkpoint = _retry_checkpoint(db, run)
+            if budget_checkpoint:
+                usage = dict(budget_checkpoint.token_usage or {})
+                usage["budget_extension_retries"] = int(usage.get("budget_extension_retries", 0) or 0) + 1
+                budget_checkpoint.token_usage = usage
     if _retry_checkpoint(db, run) is not None:
-        return retry_run(project_id, run_id, db)
+        return retry_run(project_id, run_id, db=db, payload=payload)
     if run.current_stage == AutoDirectorStage.PAUSED:
         run.current_stage = AutoDirectorStage(run.context.get("resume_stage", "DIRECTION_SELECTION" if not run.context.get("selected_direction") else "CAST_PREPARATION"))
-    context = {**(run.context or {}), "stop_requested": False}
+    context = dict(run.context or {})
+    _apply_chapter_continuation_guidance(run, payload, context)
+    _apply_author_unresolved_world_policy(run, payload, context)
+    context["stop_requested"] = False
     if context.get("run_budget_reached"):
         context.update({"adopted_this_run": 0, "generated_this_run": 0, "processed_this_run": 0, "run_budget_reached": False})
     run.status = AutoDirectorRunStatus.RUNNING; run.context = context; run.pause_reason = None
@@ -159,7 +233,7 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
 
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/retry")
-def retry_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
+def retry_run(project_id: str, run_id: str, db: Session = Depends(get_db), payload: AutoDirectorResumePayload | None = Body(default=None)):
     require_project(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id).with_for_update())
     if not run:
@@ -171,11 +245,18 @@ def retry_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
     if run.pause_reason == "TOKEN_BUDGET_EXCEEDED":
         raise HTTPException(status_code=409, detail={"code": "TOKEN_BUDGET_INCREASE_REQUIRED", "message": "Token 预算已到上限。请使用继续操作提交更高预算。", "used_tokens": budget_usage(run), "current_budget": configured_token_budget(run)})
     revoke_claim(run)
+    if payload and payload.max_retries is not None:
+        settings = dict(run.settings or {})
+        settings["max_retries"] = payload.max_retries
+        run.settings = settings
     checkpoint = _retry_checkpoint(db, run)
     retry_stage = checkpoint.stage if checkpoint else None
     if _retry_limit_reached(run, checkpoint):
         run.status = AutoDirectorRunStatus.BLOCKED; run.current_stage = AutoDirectorStage.BLOCKED; run.pause_reason = "MAX_RETRIES_REACHED"; run.next_action = "请接管运行或重新规划。"; db.commit(); return _payload(db, run)
-    context = {**(run.context or {}), "stop_requested": False}
+    context = dict(run.context or {})
+    _apply_chapter_continuation_guidance(run, payload, context)
+    _apply_author_unresolved_world_policy(run, payload, context)
+    context["stop_requested"] = False
     if context.get("run_budget_reached"):
         context.update({"adopted_this_run": 0, "generated_this_run": 0, "processed_this_run": 0, "run_budget_reached": False})
     run.status = AutoDirectorRunStatus.RUNNING; run.context = context; run.pause_reason = None

@@ -73,6 +73,9 @@ export const isBudgetPause = (run: RunSummary) =>
     "MODEL_CALL_BUDGET_EXCEEDED",
   ].includes(run.pause_reason || "");
 
+export const isCostBudgetPause = (run: RunSummary) =>
+  run.status === "PAUSED" && run.pause_reason === "COST_BUDGET_EXCEEDED";
+
 const recoveryLabels: Record<RecoveryState, string> = {
   WAITING_RETRY: "等待自动重试",
   NEEDS_AUTHOR: "需要作者处理",
@@ -84,6 +87,7 @@ const recoveryLabels: Record<RecoveryState, string> = {
 
 export function recoveryLabel(run?: RunSummary | null) {
   if (!run) return "尚未开始创作";
+  if (isCostBudgetPause(run)) return "供应商费用预算暂停";
   if (isBudgetPause(run)) return "已到本次预算上限";
   if (run.status === "PAUSED" && run.current_stage === "DIRECTION_SELECTION")
     return "等待作者确认方向";

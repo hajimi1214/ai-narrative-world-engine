@@ -10,7 +10,8 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from .ai.errors import (
-    MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_PROVIDER_UNSUPPORTED,
+    COST_BUDGET_EXCEEDED, MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_PROVIDER_UNSUPPORTED,
+    MODEL_CREDENTIAL_INVALID, MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
     MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_UPSTREAM_ERROR, ModelProviderError,
 )
 from .author_guided_volume import AuthorGuidedVolumeService
@@ -105,7 +106,21 @@ class AutoDirectorWorker:
             run.checkpoint_saved_at = step.completed_at
 
     @staticmethod
-    def _stop_for_budget(run: AutoDirectorRun) -> None:
+    def _pause_running_steps(db, run: AutoDirectorRun, error_code: str) -> None:
+        steps = db.scalars(select(AutoDirectorStep).where(
+            AutoDirectorStep.run_id == run.id,
+            AutoDirectorStep.status == AutoDirectorStepStatus.RUNNING,
+        )).all()
+        now = utc_now()
+        for step in steps:
+            step.status = AutoDirectorStepStatus.PAUSED
+            step.error_code = error_code
+            step.error_summary = "Run paused before this checkpoint completed."
+            step.completed_at = now
+
+    @staticmethod
+    def _stop_for_budget(db, run: AutoDirectorRun) -> None:
+        AutoDirectorWorker._pause_running_steps(db, run, "TOKEN_BUDGET_EXCEEDED")
         context = dict(run.context or {})
         if run.current_stage != AutoDirectorStage.PAUSED:
             context["resume_stage"] = getattr(run.current_stage, "value", run.current_stage)
@@ -115,7 +130,19 @@ class AutoDirectorWorker:
         run.pause_reason = "TOKEN_BUDGET_EXCEEDED"
         run.recovery_error_code = run.pause_reason
         run.next_action = "提高本次 token 预算后从已保存的检查点继续，或接管运行。"
-        release_claim(run)
+
+    @staticmethod
+    def _stop_for_cost_budget(db, run: AutoDirectorRun) -> None:
+        AutoDirectorWorker._pause_running_steps(db, run, COST_BUDGET_EXCEEDED)
+        context = dict(run.context or {})
+        if run.current_stage != AutoDirectorStage.PAUSED:
+            context["resume_stage"] = getattr(run.current_stage, "value", run.current_stage)
+        run.context = context
+        run.status = AutoDirectorRunStatus.PAUSED
+        run.current_stage = AutoDirectorStage.PAUSED
+        run.pause_reason = COST_BUDGET_EXCEEDED
+        run.recovery_error_code = run.pause_reason
+        run.next_action = "新增供应商费用额度已用尽或需对账；核对费用后再继续。"
 
     def _handle_failure(self, db, run: AutoDirectorRun, *, code: str, stage: str,
                         upstream_status: int | None = None, step_id: str | None = None,
@@ -127,9 +154,39 @@ class AutoDirectorWorker:
             orchestrator = AutoDirectorOrchestrator()
             pending_metrics = orchestrator._tracked_metrics(pending_events)
             orchestrator._persist_pending_failure_usage(db, run, stage)
+        failed_step = db.get(AutoDirectorStep, step_id) if step_id else None
+        if (
+            failed_step
+            and failed_step.run_id == run.id
+            and (failed_step.token_usage or {}).get("usage_status") == "NOT_SENT"
+        ):
+            accounted_calls = 0
         if code == "TOKEN_BUDGET_EXCEEDED":
-            self._stop_for_budget(run)
+            self._stop_for_budget(db, run)
             return
+        if code == COST_BUDGET_EXCEEDED:
+            self._stop_for_cost_budget(db, run)
+            return
+        if accounted_calls == 0 and pending_metrics is None:
+            orchestrator = AutoDirectorOrchestrator()
+            not_sent_metrics = {
+                "calls": 0,
+                "latency_ms": 0,
+                "tokens": 0,
+                "provider": None,
+                "model": None,
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "unknown_usage_calls": 0,
+                    "usage_status": "NOT_SENT",
+                },
+            }
+            failed_step = db.get(AutoDirectorStep, step_id) if step_id else None
+            if failed_step and failed_step.run_id == run.id:
+                orchestrator._merge_step_usage(failed_step, not_sent_metrics)
+            orchestrator._add_usage_metrics(run, not_sent_metrics, db=db)
         if is_transient(code, upstream_status):
             failed_step = db.get(AutoDirectorStep, step_id) if step_id else None
             usage = (failed_step.token_usage or {}) if failed_step and failed_step.run_id == run.id else {}
@@ -166,7 +223,7 @@ class AutoDirectorWorker:
         if is_transient(code, upstream_status):
             budget = configured_token_budget(run)
             if budget and budget_usage(run) >= budget:
-                self._stop_for_budget(run)
+                self._stop_for_budget(db, run)
                 return
             chapter = (run.context or {}).get("current_chapter_number")
             key = str(step_id or f"{stage}:{chapter or 0}")
@@ -191,7 +248,13 @@ class AutoDirectorWorker:
             run.next_action = "自动重试已用尽。检查模型连接后重试当前步骤，或接管运行。"
             return
 
-        requires_author = code in {MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_PROVIDER_UNSUPPORTED}
+        requires_author = code in {
+            MODEL_AUTH_FAILED,
+            MODEL_CREDENTIAL_INVALID,
+            MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED,
+            MODEL_PROVIDER_NOT_CONFIGURED,
+            MODEL_PROVIDER_UNSUPPORTED,
+        }
         run.status = AutoDirectorRunStatus.BLOCKED if requires_author else AutoDirectorRunStatus.FAILED
         run.current_stage = AutoDirectorStage.BLOCKED if requires_author else AutoDirectorStage.FAILED
         run.pause_reason = code
@@ -212,10 +275,10 @@ class AutoDirectorWorker:
             db.info["author_recovery"] = True
         db.info["auto_pending_total_tokens"] = 0
         db.info["auto_pending_reserved_tokens"] = 0
-        db.info["author_model_call_guard"] = lambda: self._check_model_call_budget(db, run)
+        db.info["author_model_call_guard"] = lambda messages=None, model=None: self._check_model_call_budget(db, run, messages)
         budget = configured_token_budget(run)
         if budget and budget_usage(run) >= budget:
-            self._stop_for_budget(run)
+            self._stop_for_budget(db, run)
             return
         if author:
             AuthorGuidedVolumeService().advance_run(db, run)
@@ -225,7 +288,7 @@ class AutoDirectorWorker:
         if run.status == AutoDirectorRunStatus.RUNNING:
             budget = configured_token_budget(run)
             if budget and budget_usage(run) >= budget:
-                self._stop_for_budget(run)
+                self._stop_for_budget(db, run)
         if run.status in {AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED, AutoDirectorRunStatus.PAUSED}:
             step_id = (run.context or {}).get("failed_step_id")
             step = db.get(AutoDirectorStep, step_id) if step_id else None
@@ -233,26 +296,30 @@ class AutoDirectorWorker:
             code = run.pause_reason
             if is_transient(code, details.get("upstream_status")) or code in {
                 MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_PROVIDER_UNSUPPORTED,
-                "TOKEN_BUDGET_EXCEEDED",
+                "TOKEN_BUDGET_EXCEEDED", COST_BUDGET_EXCEEDED,
             }:
                 stage = getattr(step.stage, "value", step.stage) if step else getattr(run.current_stage, "value", run.current_stage)
                 self._handle_failure(db, run, code=code, stage=stage, upstream_status=details.get("upstream_status"),
                                      step_id=step_id, retry_after=details.get("retry_after"),
                                      accounted_calls=int((details.get("last_failed_usage") or {}).get("calls", 1) or 0))
-                release_claim(run)
                 return
         if (run.status == AutoDirectorRunStatus.RUNNING and run.next_retry_at is None) or run.pause_reason in {
             "WINDOW_COMPLETE", "RUN_CHAPTER_BUDGET_REACHED", "AUTHOR_WINDOW_READY",
         }:
             clear_retry(run)
-        release_claim(run)
 
     @staticmethod
-    def _check_model_call_budget(db, run) -> None:
+    def _check_model_call_budget(db, run, messages=None) -> None:
         budget = configured_token_budget(run)
         pending = int(db.info.get("auto_pending_total_tokens") or 0)
         pending += int(db.info.get("auto_pending_reserved_tokens") or 0)
-        if budget and budget_usage(run) + pending >= budget:
+        projected = 0
+        if messages is not None:
+            from .character_mind import ContextBudgetController
+
+            projected = ContextBudgetController.estimate_tokens(messages)
+            projected += unknown_call_reserve(run)
+        if budget and budget_usage(run) + pending + projected >= budget:
             error = ModelProviderError("TOKEN_BUDGET_EXCEEDED", accounted_calls=0)
             raise error
 
@@ -276,6 +343,7 @@ class AutoDirectorWorker:
                 try:
                     self._advance(db, run, run_id, token)
                     self._fence(db, run_id, token)
+                    release_claim(run)
                     db.commit()
                 except LostRunClaim:
                     db.rollback()

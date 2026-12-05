@@ -17,12 +17,26 @@ from .models import (
     StoryThread, StateDeltaItem, StateDeltaTargetType, WorldEntity,
 )
 from .revision import _pointer, _record
+from .snapshot_storage import snapshot_fingerprint
 
 
 BRANCH_MODE_INFO_KEY = "chapter_world_branch"
 
 
 class ChapterWorldBranchService:
+    EDITORIAL_CHAPTER_FIELDS = frozenset({
+        "current_quality_assessment_id",
+        "current_writer_draft_id",
+        "quality_approved_at",
+        "quality_content_fingerprint",
+        "quality_report",
+        "quality_status",
+        "status",
+        "word_count",
+        "writer_content_fingerprint",
+        "writer_context_fingerprint",
+        "written_at",
+    })
     collection_by_type = {
         StateDeltaTargetType.CHARACTER: "characters",
         StateDeltaTargetType.WORLD_ENTITY: "world_entities",
@@ -157,6 +171,179 @@ class ChapterWorldBranchService:
             "state_changes": branch.state_changes or [],
             "scene_ids": branch.scene_ids or [],
         }, "chapter-world-branch-state-v1")
+
+    @staticmethod
+    def _author_world_context_fingerprint(
+        branch: ChapterWorldBranch,
+        performance_id: str,
+    ) -> str:
+        overrides = copy.deepcopy(branch.state_overrides or {})
+        overrides.pop("author_confirmed_world_contexts", None)
+        return stable_fingerprint({
+            "performance_id": performance_id,
+            "base_world_fingerprint": branch.base_world_fingerprint,
+            "state_overrides": overrides,
+            "state_changes": branch.state_changes or [],
+            "scene_ids": branch.scene_ids or [],
+        }, "author-confirmed-branch-world-context-v1")
+
+    def confirm_world_resolution_context(
+        self,
+        branch: ChapterWorldBranch,
+        performance_id: str,
+    ) -> None:
+        """Authorize a resolver retry against the current candidate-branch context."""
+        overrides = copy.deepcopy(branch.state_overrides or {})
+        confirmations = overrides.setdefault("author_confirmed_world_contexts", {})
+        confirmations[performance_id] = {
+            "context_fingerprint": self._author_world_context_fingerprint(
+                branch,
+                performance_id,
+            ),
+        }
+        branch.state_overrides = overrides
+        branch.current_fingerprint = self.fingerprint(branch)
+        self.invalidate_writer_source(branch)
+
+    def has_confirmed_world_resolution_context(
+        self,
+        branch: ChapterWorldBranch | None,
+        performance_id: str | None,
+    ) -> bool:
+        if not branch or not performance_id:
+            return False
+        confirmation = ((branch.state_overrides or {}).get(
+            "author_confirmed_world_contexts", {}
+        ) or {}).get(performance_id)
+        if not isinstance(confirmation, dict):
+            return False
+        return confirmation.get("context_fingerprint") == self._author_world_context_fingerprint(
+            branch,
+            performance_id,
+        )
+
+    def rebase_empty_branch(
+        self,
+        db: Session,
+        branch: ChapterWorldBranch,
+        *,
+        world_fingerprint: str,
+        history_fingerprint: str,
+    ) -> None:
+        """Rebase a failed, still-empty candidate chapter after author context changes.
+
+        A branch with any candidate scenes, state deltas or staged cognition must
+        keep its original baseline and go through normal review/recovery.
+        """
+        persisted = db.scalar(
+            select(ChapterWorldBranch).where(ChapterWorldBranch.id == branch.id).with_for_update()
+        )
+        if not persisted or persisted.status != ChapterWorldBranchStatus.OPEN:
+            raise ValueError("CHAPTER_WORLD_BRANCH_NOT_OPEN")
+        if (
+            persisted.scene_ids
+            or persisted.performance_ids
+            or persisted.state_changes
+            or persisted.state_overrides
+            or (persisted.staged_cognition or {}).get("scenes")
+        ):
+            raise ValueError("CHAPTER_WORLD_BRANCH_REBASE_NOT_EMPTY")
+        persisted.base_world_fingerprint = world_fingerprint
+        persisted.base_history_fingerprint = history_fingerprint
+        persisted.current_fingerprint = world_fingerprint
+        self.invalidate_writer_source(persisted)
+        db.flush()
+
+    def rebase_after_verified_editorial_changes(
+        self,
+        db: Session,
+        branch: ChapterWorldBranch,
+        baseline_payload: dict[str, Any],
+    ) -> str:
+        """Refresh a staged branch only when its baseline diff is editorial metadata.
+
+        The caller must supply the complete, previously persisted world payload
+        whose fingerprint equals the branch base. This path preserves all
+        staged scenes, performances, cognition, and state changes.
+        """
+        persisted = db.scalar(
+            select(ChapterWorldBranch).where(ChapterWorldBranch.id == branch.id).with_for_update()
+        )
+        if not persisted or persisted.status != ChapterWorldBranchStatus.OPEN:
+            raise ValueError("CHAPTER_WORLD_BRANCH_NOT_OPEN")
+        if self.active(db):
+            raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_REBASE_ACTIVE_CONTEXT")
+        if snapshot_fingerprint(baseline_payload) != persisted.base_world_fingerprint:
+            raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_BASELINE_INVALID")
+
+        from .director import DirectorContextBuilder
+        from .versioning import WorldSnapshotBuilder
+
+        current_payload, current_fingerprint = WorldSnapshotBuilder().build(db, persisted.project_id)
+        self.validate_editorial_snapshot_delta(
+            baseline_payload,
+            current_payload,
+            chapter_number=persisted.chapter_number,
+        )
+
+        current_history = DirectorContextBuilder().build(db, persisted.project_id)[
+            "current_history_fingerprint"
+        ]
+        if current_history != persisted.base_history_fingerprint:
+            raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_HISTORY_CHANGED")
+
+        persisted.base_world_fingerprint = current_fingerprint
+        persisted.current_fingerprint = self.fingerprint(persisted)
+        self.invalidate_writer_source(persisted)
+        db.flush()
+        return current_fingerprint
+
+    @classmethod
+    def validate_editorial_snapshot_delta(
+        cls,
+        baseline_payload: dict[str, Any],
+        current_payload: dict[str, Any],
+        *,
+        chapter_number: int,
+    ) -> None:
+        baseline_rows = cls._snapshot_rows(baseline_payload)
+        current_rows = cls._snapshot_rows(current_payload)
+        if baseline_rows.keys() != current_rows.keys():
+            raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_REBASE_SCOPE_CHANGED")
+
+        changed = False
+        for row_key, baseline_row in baseline_rows.items():
+            current_row = current_rows[row_key]
+            changed_fields = {
+                field
+                for field in baseline_row.keys() | current_row.keys()
+                if baseline_row.get(field) != current_row.get(field)
+                or type(baseline_row.get(field)) is not type(current_row.get(field))
+            }
+            if not changed_fields:
+                continue
+            collection, _ = row_key
+            if collection != "chapters" or not changed_fields <= cls.EDITORIAL_CHAPTER_FIELDS:
+                raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_REBASE_SCOPE_CHANGED")
+            if int(current_row.get("number") or 0) >= chapter_number:
+                raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_REBASE_SCOPE_CHANGED")
+            changed = True
+        if not changed:
+            raise ValueError("CHAPTER_WORLD_BRANCH_EDITORIAL_REBASE_NOT_NEEDED")
+
+    @staticmethod
+    def _snapshot_rows(payload: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+        rows: dict[tuple[str, str], dict[str, Any]] = {}
+        project = payload.get("project") or {}
+        if project.get("id"):
+            rows[("project", str(project["id"]))] = project
+        for collection, values in payload.items():
+            if collection == "project":
+                continue
+            for value in values or []:
+                if value.get("id"):
+                    rows[(collection, str(value["id"]))] = value
+        return rows
 
     @staticmethod
     def invalidate_writer_source(branch: ChapterWorldBranch) -> None:
@@ -396,12 +583,36 @@ class ChapterWorldBranchService:
             chapter = db.get(Chapter, branch.chapter_id)
             if chapter:
                 expected_scene_ids = [item.get("scene_id") for item in (branch.writer_source_manifest or {}).get("scenes", [])]
-                actual_scene_ids = db.scalars(select(ChapterSceneBinding.scene_id).where(
+                published_scene_ids = [item.id for item in published]
+                if expected_scene_ids != list(branch.scene_ids or []) or expected_scene_ids != published_scene_ids:
+                    raise ValueError("CHAPTER_WORLD_BRANCH_STRUCTURE_CHANGED")
+                bindings = db.scalars(select(ChapterSceneBinding).where(
                     ChapterSceneBinding.chapter_id == chapter.id,
                 ).order_by(ChapterSceneBinding.ordinal)).all()
-                if expected_scene_ids and actual_scene_ids != expected_scene_ids:
+                actual_scene_ids = [item.scene_id for item in bindings]
+                if actual_scene_ids and actual_scene_ids != expected_scene_ids:
                     raise ValueError("CHAPTER_WORLD_BRANCH_STRUCTURE_CHANGED")
+                if not actual_scene_ids:
+                    for ordinal, scene in enumerate(published, start=1):
+                        db.add(ChapterSceneBinding(
+                            chapter_id=chapter.id,
+                            scene_id=scene.id,
+                            ordinal=ordinal,
+                            scene_sequence=scene.sequence,
+                        ))
+                sequences = [item.sequence for item in published]
+                if not sequences or sequences != list(range(sequences[0], sequences[-1] + 1)):
+                    raise ValueError("CHAPTER_WORLD_BRANCH_SEQUENCE_CHANGED")
+                chapter.source_scene_ids = expected_scene_ids
+                chapter.start_sequence = sequences[0]
+                chapter.end_sequence = sequences[-1]
+                # A branch-derived chapter has no NarrativeStructureRevision,
+                # so it must remain provisional instead of claiming a sealed
+                # narrative-structure contract.
+                chapter.structure_status = ChapterStructureStatus.PROVISIONAL
+                chapter.structure_fingerprint = branch.chapter_structure_fingerprint
                 chapter.source_world_branch_id = branch.id
                 chapter.pending_world_branch_id = None
+                db.flush()
         self.activate(db, branch)
         return published

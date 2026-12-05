@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from .execution_trace import stable_fingerprint
 from .models import (
     Character, Project, ResolutionStatus, ScenePerformance, ScenePerformanceTurn,
-    SceneProposal, StateDeltaBatch, StateDeltaBatchStatus, StateDeltaDomain,
+    ProposalType, SceneProposal, StateDeltaBatch, StateDeltaBatchStatus, StateDeltaDomain,
     StateDeltaItem, StateDeltaOperation, StateDeltaTargetType, StoryThread,
     WorldEntity, WorldResolution,
 )
@@ -175,7 +175,7 @@ class StateDeltaCandidateBuilder:
         for effect in effects:
             self._validate_effect(effect)
             before, found = self.reader.before_value(db, project_id, effect)
-            self._validate_resolution_scope(resolution, turn, effect)
+            self._validate_resolution_scope(resolution, turn, effect, proposal)
             if not found and effect.operation != StateDeltaOperation.UPSERT:
                 raise ValueError("STATE_DELTA_PATH_UNRESOLVED")
             after = compute_state_delta_after(before, found, effect)
@@ -248,15 +248,36 @@ class StateDeltaCandidateBuilder:
         if effect.domain == StateDeltaDomain.CHARACTER_RELATIONSHIP and len(_pointer(path)) < 3:
             raise ValueError("UNSUPPORTED_STATE_EFFECT")
 
-    def _validate_resolution_scope(self, resolution: WorldResolution, turn: ScenePerformanceTurn, effect: StateEffectPayload) -> None:
+    def _validate_resolution_scope(
+        self,
+        resolution: WorldResolution,
+        turn: ScenePerformanceTurn,
+        effect: StateEffectPayload,
+        proposal: SceneProposal,
+    ) -> None:
         facts = [item for item in resolution.objective_facts or [] if isinstance(item, dict)]
         if effect.target_type == StateDeltaTargetType.WORLD_ENTITY:
             if effect.target_id not in set(resolution.world_entity_ids_used or []) and not any(item.get("subject_id") == effect.target_id for item in facts):
                 raise ValueError("UNSUPPORTED_STATE_EFFECT")
         if effect.target_type == StateDeltaTargetType.CHARACTER:
             target_id = (turn.world_resolution_request or {}).get("target_character_id")
-            if effect.target_id not in {turn.actor_character_id, target_id}:
-                raise ValueError("UNSUPPORTED_STATE_EFFECT")
+            if effect.target_id in {turn.actor_character_id, target_id}:
+                return
+            transition = (proposal.expected_progress or {}).get("transition") or {}
+            participants = set(transition.get("participant_ids") or [])
+            if (
+                proposal.proposal_type == ProposalType.TRANSITION
+                and effect.target_id in participants
+                and transition.get("destination_location_id") == proposal.location_id
+                and effect.domain == StateDeltaDomain.CHARACTER_LOCATION
+                and effect.operation in {StateDeltaOperation.SET, StateDeltaOperation.UPSERT}
+                and effect.path == "/current_state/location_id"
+                and effect.value == proposal.location_id
+                and (effect.evidence or {}).get("source") == "APPROVED_CHAPTER_TRANSITION"
+                and (effect.evidence or {}).get("proposal_id") == proposal.id
+            ):
+                return
+            raise ValueError("UNSUPPORTED_STATE_EFFECT")
 
     def _after_value(self, before: Any, found: bool, effect: StateEffectPayload) -> Any:
         """Compatibility wrapper for callers of the 7A builder."""

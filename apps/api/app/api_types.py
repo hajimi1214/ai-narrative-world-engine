@@ -15,7 +15,7 @@ class AutoDirectorRunCreatePayload(BaseModel):
     pov_character_id: str | None = None
     tone: str = ""
     max_chapters: int | None = Field(default=None, ge=1, le=100000)
-    max_repairs: int = Field(default=2, ge=0, le=10)
+    max_repairs: int = Field(default=2, ge=0, le=2)
     # A caller may explicitly pass zero to opt out of the token limit.
     max_tokens: int = Field(default=100000, ge=0, le=10000000)
     max_retries: int = Field(default=2, ge=0, le=10)
@@ -31,7 +31,11 @@ class DirectionSelectionPayload(BaseModel):
 
 class AutoDirectorResumePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    max_tokens: int | None = Field(default=None, ge=1, le=10000000)
+    max_tokens: int | None = Field(default=None, ge=1, le=100000000)
+    max_repairs: int | None = Field(default=None, ge=0, le=2)
+    max_retries: int | None = Field(default=None, ge=0, le=10)
+    chapter_continuation_guidance: str | None = Field(default=None, min_length=1, max_length=4000)
+    allow_unresolved_world_resolution: bool | None = None
 
 
 class AuthorGuidedRunCreatePayload(BaseModel):

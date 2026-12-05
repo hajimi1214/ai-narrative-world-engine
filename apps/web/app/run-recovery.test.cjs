@@ -62,6 +62,14 @@ test("budget and completed window pauses explain why work stopped", () => {
   );
   assert.equal(
     recovery.recoveryLabel({
+      id: "cost-budget",
+      status: "PAUSED",
+      pause_reason: "COST_BUDGET_EXCEEDED",
+    }),
+    "供应商费用预算暂停",
+  );
+  assert.equal(
+    recovery.recoveryLabel({
       id: "window",
       status: "PAUSED",
       pause_reason: "WINDOW_COMPLETE",

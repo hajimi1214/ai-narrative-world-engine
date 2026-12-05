@@ -1,0 +1,203 @@
+........................................................................ [ 35%]
+........................................................................ [ 70%]
+............................................................             [100%]
+============================== warnings summary ===============================
+..\..\.venv\Lib\site-packages\fastapi\testclient.py:1
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+app\main.py:53
+  D:\AI Narrative World Engine\apps\api\app\main.py:53: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("startup")
+
+..\..\.venv\Lib\site-packages\fastapi\applications.py:4681
+..\..\.venv\Lib\site-packages\fastapi\applications.py:4681
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\applications.py:4681: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+app\main.py:58
+  D:\AI Narrative World Engine\apps\api\app\main.py:58: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @app.on_event("shutdown")
+
+apps/api/tests/test_auto_director.py::test_unresolved_world_policy_requires_scoped_chapter_guidance
+  D:\AI Narrative World Engine\apps\api\app\routes\auto_director.py:101: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    "authorized_at": datetime.utcnow().isoformat(),
+
+apps/api/tests/test_auto_director.py: 37 warnings
+apps/api/tests/test_writer.py: 1 warning
+  D:\AI Narrative World Engine\apps\api\app\formal_state.py:148: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    identity.last_rebuilt_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_failed_stage_records_exception_type_without_exception_text
+apps/api/tests/test_auto_director.py::test_retry_budget_tracks_checkpoint_attempts_and_duplicate_requests
+apps/api/tests/test_auto_director.py::test_retry_budget_tracks_checkpoint_attempts_and_duplicate_requests
+apps/api/tests/test_auto_director.py::test_all_invalid_directions_are_repaired_once_then_blocked
+apps/api/tests/test_auto_director.py::test_auto_director_uses_runtime_scene_before_writer
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:699: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 29 warnings
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:581: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    trace_id=f"auto-director:{run.id}:{stage}:{datetime.utcnow().timestamp()}",
+
+apps/api/tests/test_auto_director.py: 50 warnings
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:618: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step = AutoDirectorStep(run_id=run.id, stage=stage, input_fingerprint=fp, status=AutoDirectorStepStatus.RUNNING, started_at=datetime.utcnow())
+
+apps/api/tests/test_auto_director.py: 50 warnings
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:676: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:416: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    run.status = AutonomousRunStatus.RUNNING; run.started_at = run.started_at or datetime.utcnow(); db.flush()
+
+apps/api/tests/test_auto_director.py: 25 warnings
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:525: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step = AutonomousWorldStep(project_id=run.project_id, run_id=run.id, ordinal=ordinal, status=AutonomousStepStatus.RUNNING, request_key=request_key, request_offset=request_offset, stage="DIRECTOR", scene_sequence_before=sequence, world_fingerprint_before=before, started_at=datetime.utcnow())
+
+apps/api/tests/test_auto_director.py: 24 warnings
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:617: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step.status = AutonomousStepStatus.COMMITTED; step.stage = "STAGED" if branch else "COMMITTED"; step.stop_reason = performance_stop_reason; step.scene_commit_id = scene_commit.id if scene_commit else None; step.scene_id = result.scene.id; step.checkpoint_id = checkpoint.id if checkpoint else None; step.scene_sequence_after = result.scene.sequence; step.world_fingerprint_after = after; step.turn_count = performance.turn_count; step.resolution_count = db.scalar(select(func.count(WorldResolution.id)).where(WorldResolution.performance_id == performance.id)) or 0; step.delta_batch_ids = [batch.id for batch in result.batches]; step.step_output_fingerprint = stable_fingerprint({"scene_id": result.scene.id, "sequence": result.scene.sequence, "commit": scene_commit.commit_fingerprint if scene_commit else None, "checkpoint": checkpoint.checkpoint_fingerprint if checkpoint else None, "branch_fingerprint": branch.current_fingerprint if branch else None, "world": after}, "autonomous-step-output-v1"); step.completed_at = datetime.utcnow(); run.committed_scene_count += 1
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:445: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    run.status = AutonomousRunStatus.COMPLETED; run.active = False; run.stop_reason = "SCENE_BUDGET_REACHED"; run.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 6 warnings
+apps/api/tests/test_writer.py: 46 warnings
+  D:\AI Narrative World Engine\apps\api\app\writer.py:937: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.validation_report = report; draft.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_writer.py::test_auto_adoption_does_not_treat_writer_self_report_as_forbidden_event_evidence
+  D:\AI Narrative World Engine\apps\api\app\quality.py:2000: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    assessment.status = status; assessment.decision_reason_codes = reasons; assessment.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 25 warnings
+  D:\AI Narrative World Engine\apps\api\app\narrative_structure_projection.py:524: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    revision.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 25 warnings
+  D:\AI Narrative World Engine\apps\api\app\scene_commit.py:667: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    record.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 25 warnings
+  D:\AI Narrative World Engine\apps\api\app\narrative_structure_projection.py:620: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    revision.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+  D:\AI Narrative World Engine\apps\api\app\retrieval_index.py:238: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    state.dirty_from_sequence, state.last_rebuilt_at = None, datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 5 warnings
+apps/api/tests/test_writer.py: 15 warnings
+  D:\AI Narrative World Engine\apps\api\app\writer.py:1039: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.word_count = draft.word_count; chapter.writer_content_fingerprint = draft.content_fingerprint; chapter.writer_context_fingerprint = draft.writer_context_fingerprint; chapter.current_writer_draft_id = draft.id; chapter.written_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py: 5 warnings
+apps/api/tests/test_writer.py: 14 warnings
+  D:\AI Narrative World Engine\apps\api\app\writer.py:1041: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.ADOPTED; draft.adopted_at = datetime.utcnow(); db.flush(); WriterProjectionAudit().audit(db, chapter.id)
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+  D:\AI Narrative World Engine\apps\api\app\quality.py:2039: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.current_quality_assessment_id = assessment.id; chapter.quality_status = "PASS"; chapter.quality_content_fingerprint = assessment.content_fingerprint; chapter.quality_approved_at = datetime.utcnow(); chapter.status = "QUALITY_APPROVED"; assessment.approved_at = chapter.quality_approved_at
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+apps/api/tests/test_auto_director.py::test_full_auto_pauses_at_operational_budget_without_completing_book
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:2408: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    branch.adopted_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:732: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step.stage = stage; step.stop_reason = reason; step.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+apps/api/tests/test_auto_director.py::test_retried_step_preserves_usage_per_attempt_without_double_counting_run
+apps/api/tests/test_auto_director.py::test_retry_budget_tracks_checkpoint_attempts_and_duplicate_requests
+apps/api/tests/test_auto_director.py::test_retry_budget_tracks_checkpoint_attempts_and_duplicate_requests
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:615: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    existing.started_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_c_engine_worker_resumes_and_adopts_three_frozen_chapters
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:508: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    step.status = AutonomousStepStatus.COMMITTED; step.stage = "STAGED" if branch else "COMMITTED"; step.stop_reason = performance_stop_reason; step.scene_commit_id = scene_commit.id if scene_commit else None; step.scene_id = result.scene.id; step.checkpoint_id = checkpoint.id if checkpoint else None; step.scene_sequence_after = result.scene.sequence; step.world_fingerprint_after = after; step.turn_count = performance.turn_count; step.resolution_count = db.scalar(select(func.count(WorldResolution.id)).where(WorldResolution.performance_id == performance.id)) or 0; step.delta_batch_ids = [batch.id for batch in result.batches]; step.step_output_fingerprint = stable_fingerprint({"scene_id": result.scene.id, "sequence": result.scene.sequence, "commit": scene_commit.commit_fingerprint if scene_commit else None, "checkpoint": checkpoint.checkpoint_fingerprint if checkpoint else None, "branch_fingerprint": branch.current_fingerprint if branch else None, "world": after}, "autonomous-step-output-v1"); step.completed_at = datetime.utcnow(); run.committed_scene_count += 1
+
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[WORLD_INFORMATION_MISSING-True-0-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[WORLD_RESOLUTION_REJECTED-False-1-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[CHARACTER_DECISION_REJECTED-False-0-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[NO_VALID_DIRECTOR_CANDIDATE-False-0-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[STALE_PERFORMANCE-False-0-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[COST_BUDGET_EXCEEDED-False-1-True]
+apps/api/tests/test_auto_director.py::test_candidate_failure_retires_only_failed_candidate_before_chapter_retry[CHARACTER_DECISION_REJECTED-False-1-True]
+  D:\AI Narrative World Engine\apps\api\app\auto_director.py:1424: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    pending_step.completed_at = datetime.utcnow()
+
+apps/api/tests/test_auto_director.py::test_baseline_change_resume_allows_matching_runtime_context_seed
+  D:\AI Narrative World Engine\apps\api\app\autonomy.py:328: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    run.status = AutonomousRunStatus.RUNNING; run.stop_reason = None; run.last_error_code = None; run.started_at = run.started_at or datetime.utcnow(); self._refresh_run_fingerprint(db, run); db.flush(); return run
+
+apps/api/tests/test_auto_director.py: 1 warning
+apps/api/tests/test_writer.py: 90 warnings
+  D:\AI Narrative World Engine\apps\api\app\narrative_structure.py:544: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    revision = NarrativeStructureRevision(project_id=project_id, active=True, protocol_version=1, source_history_fingerprint=preview["source_fingerprint"], source_max_sequence=preview["source_max_sequence"], config=preview["config"], config_fingerprint=preview["config_fingerprint"], rebuild_from_sequence=rebuild_from, structure_fingerprint=preview["structure_fingerprint"], completed_at=datetime.utcnow())
+
+apps/api/tests/test_auto_director.py: 1 warning
+apps/api/tests/test_writer.py: 90 warnings
+  D:\AI Narrative World Engine\apps\api\app\narrative_structure_projection.py:235: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    projection.dirty_from_sequence = None; projection.dirty_reason = None; projection.last_rebuilt_at = datetime.utcnow()
+
+apps/api/tests/test_writer.py::test_render_malformed_output_marks_failed
+apps/api/tests/test_writer.py::test_new_request_key_can_retry_a_failed_writer_draft
+apps/api/tests/test_writer.py::test_adopt_rejects_failed_draft
+  D:\AI Narrative World Engine\apps\api\app\writer.py:969: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, code, validation_report=draft.validation_report)
+
+apps/api/tests/test_writer.py::test_render_provider_failure_marks_failed
+  D:\AI Narrative World Engine\apps\api\app\writer.py:966: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=draft.validation_report); db.flush()
+
+apps/api/tests/test_writer.py::test_writing_bible_change_marks_unadopted_draft_stale
+apps/api/tests/test_writer.py::test_same_rules_new_bible_version_stales_draft
+apps/api/tests/test_writer.py::test_default_config_change_stales_default_draft
+  D:\AI Narrative World Engine\apps\api\app\writer.py:1015: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.stale_at = datetime.utcnow()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+204 passed, 624 warnings in 46.29s

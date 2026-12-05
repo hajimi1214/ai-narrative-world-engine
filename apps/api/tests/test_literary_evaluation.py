@@ -405,9 +405,30 @@ def frozen_record(task_count=2):
                 "confirmed_tokens": 100, "unknown_usage_calls": 0,
                 "reserved_tokens": 0, "elapsed_seconds": 12.5,
             })
+    runtime_provenance = {
+        "python_implementation": "CPython",
+        "python_version": "3.12.0",
+        "platform": "Synthetic-test-platform",
+        "api_source_tree_sha256": "b" * 64,
+        "dependency_files_sha256": {"pyproject.toml": "c" * 64, "uv.lock": "d" * 64},
+        "entrypoint_sha256": {
+            "apps/api/scripts/prepare_phase07_experiment_workspace.py": "e" * 64,
+            "apps/api/scripts/run_phase07_chapter.py": "f" * 64,
+            "apps/api/scripts/run_phase07_c_engine_chapter.py": "1" * 64,
+        },
+        "runtime_support_files_sha256": {
+            "apps/api/alembic.ini": "2" * 64,
+            "apps/api/alembic/script.py.mako": "3" * 64,
+        },
+        "relevant_worktree_dirty": False,
+    }
+    runtime_provenance["fingerprint"] = hashlib.sha256(
+        json.dumps(runtime_provenance, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     return {
         "experiment_id": "test",
         "system_revision": "1" * 40,
+        "runtime_provenance": runtime_provenance,
         "corpus_manifest": "pilot-manifest.json",
         "corpus_manifest_sha256": "a" * 64,
         "status": "FROZEN",
@@ -432,6 +453,21 @@ def test_frozen_experiment_requires_complete_condition_task_outcome_grid():
     assert validate_experiment_record(record) == []
     record["outputs"].pop()
     assert any(issue["code"] == "EXPERIMENT_OUTPUT_OUTCOME_MISSING" for issue in validate_experiment_record(record))
+
+
+def test_frozen_experiment_binds_runtime_provenance_and_lockfile_fingerprints():
+    record = frozen_record()
+    record["runtime_provenance"]["entrypoint_sha256"]["apps/api/scripts/run_phase07_chapter.py"] = "a" * 64
+    assert any(
+        issue["code"] == "EXPERIMENT_RUNTIME_PROVENANCE_FINGERPRINT_MISMATCH"
+        for issue in validate_experiment_record(record)
+    )
+
+    del record["runtime_provenance"]
+    assert any(
+        issue["code"] == "EXPERIMENT_RUNTIME_PROVENANCE_INVALID"
+        for issue in validate_experiment_record(record)
+    )
 
 
 def test_frozen_experiment_requires_matching_paired_item_ids_and_records_failures():

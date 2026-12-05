@@ -11,10 +11,11 @@ from sqlalchemy.orm import Session
 from .models import (
     CausalLink, CausalRelationType, CausalResourceType, Character,
     CharacterDecision, CharacterDecisionType, CharacterKnowledge, CharacterMemory,
-    KnowledgeStatus, CanonFact, Project, RetconCognitionInvalidation,
-    RetconCognitionInvalidationStatus, Scene, SceneProposal, WorldEntity,
+    KnowledgeStatus, CanonFact, CharacterKnowledgeSearchIndex, Project, RetconCognitionInvalidation,
+    RetconCognitionInvalidationStatus, Scene, SceneProposal, ProposalType, WorldEntity,
     MemoryRetrievalMode, ProjectModelConfig,
 )
+from .execution_trace import stable_fingerprint
 
 MAX_CHARACTER_KNOWLEDGE = 32
 MAX_CHARACTER_MEMORIES = 12
@@ -428,7 +429,7 @@ class CharacterMindViewBuilder:
                     self.last_route = "FAST_DETERMINISTIC"
                 identity = {key: character_state.get(key) for key in ("id", "name", "personality", "core_values", "boundaries", "goals", "current_state", "physical_state", "emotional_state", "relationships", "inventory")}
                 identity["agent_id"] = character.id; identity["agent_enabled"] = character.agent_enabled; identity["agent_profile"] = character.agent_profile or {}
-                result = {"character_id": character.id, "protocol_version": MIND_RETRIEVAL_PROTOCOL_VERSION, "character": identity, "proposal_id": proposal.id, "cues": cues, "knowledge": recalled_knowledge, "unknown_facts": self._unknown_facts(session, project_id, character_id), "memories": recalled_memories, "belief_conflicts": conflicts}
+                result = {"character_id": character.id, "protocol_version": MIND_RETRIEVAL_PROTOCOL_VERSION, "character": identity, "proposal_id": proposal.id, "cues": cues, "knowledge": recalled_knowledge, "unknown_facts": self._unknown_facts(session, project_id, character_id, use_index=True), "memories": recalled_memories, "belief_conflicts": conflicts}
                 result["retrieval_evidence"] = self._retrieval_evidence(self.last_route, recalled_knowledge, recalled_memories, self.last_fallback_reason)
                 result["mind_fingerprint"] = _stable_fingerprint("character-mind-v1", result)
                 return result
@@ -456,11 +457,28 @@ class CharacterMindViewBuilder:
         result["mind_fingerprint"] = _stable_fingerprint("character-mind-v1", result)
         return result
 
-    def _unknown_facts(self, session: Session, project_id: str, character_id: str) -> list[dict[str, Any]]:
+    def _unknown_facts(self, session: Session, project_id: str, character_id: str, *, use_index: bool = False) -> list[dict[str, Any]]:
         """Expose unknowns as opaque fact IDs, never as hidden canon text."""
-        known_propositions = {row.proposition for row in self.reader.knowledge(session, project_id, character_id)}
         facts = session.scalars(select(CanonFact).where(CanonFact.project_id == project_id).order_by(CanonFact.id)).all()
-        return [{"canon_fact_id": fact.id, "status": KnowledgeStatus.UNKNOWN.value, "fact_type": _enum(fact.fact_type)} for fact in facts if fact.proposition not in known_propositions][:64]
+        if use_index:
+            hidden = self.reader._hidden(session, project_id, character_id, "KNOWLEDGE")
+            query = select(CharacterKnowledgeSearchIndex.proposition_fingerprint).where(
+                CharacterKnowledgeSearchIndex.project_id == project_id,
+                CharacterKnowledgeSearchIndex.character_id == character_id,
+                CharacterKnowledgeSearchIndex.knowledge_status.in_([
+                    KnowledgeStatus.KNOWN.value,
+                    KnowledgeStatus.SUSPECTED.value,
+                    KnowledgeStatus.FALSE_BELIEF.value,
+                ]),
+            )
+            if hidden:
+                query = query.where(~CharacterKnowledgeSearchIndex.knowledge_id.in_(hidden))
+            known_fingerprints = set(session.scalars(query).all())
+            is_unknown = lambda fact: stable_fingerprint(fact.proposition, "character-knowledge-proposition-v1") not in known_fingerprints
+        else:
+            known_propositions = {row.proposition for row in self.reader.knowledge(session, project_id, character_id)}
+            is_unknown = lambda fact: fact.proposition not in known_propositions
+        return [{"canon_fact_id": fact.id, "status": KnowledgeStatus.UNKNOWN.value, "fact_type": _enum(fact.fact_type)} for fact in facts if is_unknown(fact)][:64]
 
     def _fast_hybrid_memories(self, session: Session, project_id: str, character_id: str, cues: dict[str, tuple[str, ...]], deterministic: list[dict[str, Any]], character: Any, proposal: SceneProposal, config: ProjectModelConfig, fast) -> list[dict[str, Any]]:
         """Run current-only vector eligibility and RRF in PostgreSQL.
@@ -479,6 +497,8 @@ class CharacterMindViewBuilder:
                 self.last_fallback_reason = "EMBEDDING_ROUTE_UNAVAILABLE"
                 return deterministic
             provider = self.embedding_provider_factory(route) if self.embedding_provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key or "")
+            from .tidal_echo_connection import wrap_tidal_echo_embedding_provider
+            provider = wrap_tidal_echo_embedding_provider(provider, project_id)
             embedding = provider.embed([query], route.model)
             if embedding.dimension != route.dimension:
                 self.last_route = "FAST_DETERMINISTIC"
@@ -531,6 +551,8 @@ class CharacterMindViewBuilder:
                 self.last_fallback_reason = "EMBEDDING_ROUTE_UNAVAILABLE"
                 return deterministic
             provider = self.embedding_provider_factory(route) if self.embedding_provider_factory else OpenAICompatibleEmbeddingProvider(route.base_url, route.api_key or "")
+            from .tidal_echo_connection import wrap_tidal_echo_embedding_provider
+            provider = wrap_tidal_echo_embedding_provider(provider, project_id)
             embedding = provider.embed([query], route.model)
             if embedding.dimension != route.dimension:
                 self.last_route = "LEGACY_DETERMINISTIC"
@@ -719,7 +741,7 @@ class ActorPerceptionSanitizer:
     """White-list the only data an external character model may receive."""
     def sanitize(self, context: dict[str, Any]) -> dict[str, Any]:
         character, scene = context["character"], context["scene"]
-        return {"character": {key: self._visible(character.get(key)) for key in ("name", "personality", "core_values", "boundaries", "goals", "current_state", "physical_state", "emotional_state", "agent_id", "agent_enabled", "agent_profile")}, "scene": {key: self._visible(scene.get(key, [] if key.endswith("s") else {})) for key in ("location", "other_participants", "visible_context", "actor_visible_context", "performance_observations", "self_turn_history", "active_participant_ids", "world_observations")}, "knowledge": self._visible(context.get("knowledge", {})), "memories": self._visible(context.get("memories", [])), "belief_conflicts": self._visible(context.get("belief_conflicts", [])), "relationships": self._visible(context.get("relationships", {})), "abilities": self._visible(context.get("abilities", [])), "inventory": self._visible(context.get("inventory", [])), "planning_task": self._visible(context.get("planning_task"))}
+        return {"character": {key: self._visible(character.get(key)) for key in ("name", "personality", "core_values", "boundaries", "goals", "current_state", "physical_state", "emotional_state", "agent_id", "agent_enabled", "agent_profile")}, "scene": {key: self._visible(scene.get(key, [] if key.endswith("s") else {})) for key in ("location", "other_participants", "visible_context", "actor_visible_context", "visible_entity_aliases", "performance_observations", "self_turn_history", "active_participant_ids", "world_observations")}, "knowledge": self._visible(context.get("knowledge", {})), "memories": self._visible(context.get("memories", [])), "belief_conflicts": self._visible(context.get("belief_conflicts", [])), "relationships": self._visible(context.get("relationships", {})), "abilities": self._visible(context.get("abilities", [])), "inventory": self._visible(context.get("inventory", [])), "planning_task": self._visible(context.get("planning_task"))}
 
     def _visible(self, value: Any) -> Any:
         if isinstance(value, dict):
@@ -759,7 +781,25 @@ class CharacterDecisionConstraintChecker:
         goals = {str(value) for value in character["goals"].values() if isinstance(value, str)}
         if decision.goal_refs and not set(decision.goal_refs).intersection(goals): add("GOAL_DISCONNECT", "WARNING", "Decision does not reference a current character goal.", [decision.character_id], "Connect the action to an existing goal or record an explicit new priority.")
         if any(term in decision.motivation.lower() for term in ("director need", "plot need", "chapter goal", "outline requirement", "剧情需要", "大纲要求", "导演需要")): add("DIRECTOR_PUPPETING", "BLOCKING", "Decision motivation is authorial rather than character-driven.", [decision.character_id], "Ground motivation in the character's goals, knowledge, or relationships.")
-        if scene["location"] and character["current_state"].get("location_id") and character["current_state"]["location_id"] != scene["location"]["id"] and decision.decision_type != CharacterDecisionType.WAIT: add("IMPOSSIBLE_LOCATION", "BLOCKING", "Character is not at the proposal location.", [decision.character_id], "Use WAIT or a future Transition before acting at that location.")
+        proposal = session.get(SceneProposal, decision.scene_proposal_id)
+        transition = (proposal.expected_progress or {}).get("transition") or {} if proposal else {}
+        transition_participants = set(transition.get("participant_ids") or [])
+        approved_transition = bool(
+            proposal
+            and getattr(proposal.proposal_type, "value", proposal.proposal_type) == ProposalType.TRANSITION.value
+            and proposal.location_id
+            and transition.get("destination_location_id") == proposal.location_id
+            and decision.character_id in transition_participants
+            and decision.character_id in set(proposal.participants or [])
+        )
+        if (
+            scene["location"]
+            and character["current_state"].get("location_id")
+            and character["current_state"]["location_id"] != scene["location"]["id"]
+            and decision.decision_type != CharacterDecisionType.WAIT
+            and not approved_transition
+        ):
+            add("IMPOSSIBLE_LOCATION", "BLOCKING", "Character is not at the proposal location.", [decision.character_id], "Use WAIT or a future Transition before acting at that location.")
         self._targets(session, context, decision, add, world_view)
         return CharacterDecisionValidationReport(issues)
 

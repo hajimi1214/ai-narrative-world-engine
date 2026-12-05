@@ -70,6 +70,12 @@ class WriterSourceRef(BaseModel):
     source_id: str
 
 
+class WriterCharacterMemoryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    character_id: str = Field(min_length=1, max_length=36)
+    memory: str = Field(min_length=1, max_length=2600)
+
+
 class WriterOutputPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     chapter_title: str | None
@@ -79,6 +85,8 @@ class WriterOutputPayload(BaseModel):
     pov_character_id: str | None
     task_coverage: list[str] = []
     task_forbidden_hits: list[str] = []
+    literary_summary: str | None = Field(default=None, max_length=1800)
+    character_memory_updates: list[WriterCharacterMemoryUpdate] = Field(default_factory=list, max_length=12)
 
 
 def _value(value: Any) -> Any:
@@ -210,23 +218,75 @@ class WriterContextFingerprintBuilder:
     """Hash the exact safe semantic context sent to the Writer prompt."""
 
     protocol = "writer-context-fingerprint-v2"
+    component_protocol = "writer-context-component-v1"
+    component_metadata_key = "_writer_context_component_fingerprints"
+    component_names = (
+        "writing_rules", "author_guidance", "chapter", "formal_history",
+        "pov_subjective_context", "entity_labels", "rendering_contract",
+        "source_manifest", "renderable_source_refs", "planning_task",
+        "fingerprints", "character_voice_profiles", "literary_experiment",
+    )
 
-    def build(self, context: dict[str, Any]) -> str:
+    def semantic_components(self, context: dict[str, Any]) -> dict[str, Any]:
+        source_manifest = context.get("source_manifest")
+        if isinstance(source_manifest, dict) and self.component_metadata_key in source_manifest:
+            source_manifest = {
+                key: value for key, value in source_manifest.items()
+                if key != self.component_metadata_key
+            }
         semantic = {
             "writing_rules": context.get("writing_rules"),
+            "author_guidance": context.get("author_guidance"),
             "chapter": context.get("chapter"),
             "formal_history": context.get("formal_history"),
             "pov_subjective_context": context.get("pov_subjective_context"),
             "entity_labels": context.get("entity_labels"),
             "rendering_contract": context.get("rendering_contract"),
-            "source_manifest": context.get("source_manifest"),
+            "source_manifest": source_manifest,
             "renderable_source_refs": context.get("renderable_source_refs"),
             "planning_task": context.get("planning_task"),
             "fingerprints": context.get("fingerprints"),
         }
         if context.get("character_voice_profiles"):
             semantic["character_voice_profiles"] = context["character_voice_profiles"]
-        return _fp(semantic, self.protocol)
+        if context.get("literary_experiment"):
+            semantic["literary_experiment"] = context["literary_experiment"]
+        return semantic
+
+    def build(self, context: dict[str, Any]) -> str:
+        return _fp(self.semantic_components(context), self.protocol)
+
+    def component_fingerprints(self, context: dict[str, Any]) -> dict[str, str]:
+        semantic = self.semantic_components(context)
+        return {
+            name: f"{self.component_protocol}:{name}:" + hashlib.sha256(_canonical(value).encode()).hexdigest()
+            for name, value in semantic.items()
+        }
+
+    def source_manifest_with_component_fingerprints(
+        self,
+        source_manifest: dict[str, Any],
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            **source_manifest,
+            self.component_metadata_key: self.component_fingerprints(context),
+        }
+
+    def mismatched_components(
+        self,
+        source_manifest: dict[str, Any] | None,
+        current_context: dict[str, Any],
+    ) -> list[str]:
+        if not isinstance(source_manifest, dict):
+            return []
+        stored = (source_manifest or {}).get(self.component_metadata_key)
+        if not isinstance(stored, dict):
+            return []
+        current = self.component_fingerprints(current_context)
+        known_names = set(self.component_names)
+        names = (set(stored) | set(current)) & known_names
+        return sorted(name for name in names if stored.get(name) != current.get(name))
 
 
 class WriterPOVResolver:
@@ -407,7 +467,11 @@ class WriterChapterSourceBuilder:
 
     @staticmethod
     def _decision(decision: CharacterDecision) -> dict[str, Any]:
-        knowledge_used = [{"knowledge_id": item.get("knowledge_id"), "accepted_statuses": sorted(item.get("accepted_statuses") or [])} for item in (decision.knowledge_used or []) if isinstance(item, dict) and item.get("knowledge_id")]
+        knowledge_used = [{
+            **({"proposition": item.get("proposition")} if str(item.get("knowledge_id") or "").startswith("world_observation:") else {}),
+            "knowledge_id": item.get("knowledge_id"),
+            "accepted_statuses": sorted(item.get("accepted_statuses") or []),
+        } for item in (decision.knowledge_used or []) if isinstance(item, dict) and item.get("knowledge_id")]
         memory_refs = [{"memory_id": item.get("memory_id")} if isinstance(item, dict) else {"memory_id": item} for item in (decision.memory_refs or []) if (item.get("memory_id") if isinstance(item, dict) else item)]
         return {"id": decision.id, "character_id": decision.character_id, "decision_type": _value(decision.decision_type), "chosen_action": decision.chosen_action, "knowledge_used": knowledge_used, "memory_refs": memory_refs}
 
@@ -448,12 +512,20 @@ class WriterContextBuilder:
         manifest = dict(source["manifest"])
         manifest["scenes"] = safe_scenes
         manifest["rendering_config"] = {**config, "pov_mode": mode.value, "pov_character_id": pov_character_id}
+        author_guidance = request.get("author_guidance")
+        if author_guidance is not None:
+            if not isinstance(author_guidance, str) or len(author_guidance) > 4000:
+                raise WriterDomainError("AUTHOR_GUIDANCE_INVALID")
+            author_guidance = author_guidance.strip()
+            if author_guidance:
+                manifest["author_guidance"] = author_guidance
         if manifest.get("world_branch_id"):
             manifest["source_fingerprint"] = source["source_fingerprint"]
         branch_id = manifest.get("world_branch_id")
         branch = db.get(ChapterWorldBranch, branch_id) if branch_id else None
         context = {
             "writing_rules": rules,
+            "author_guidance": author_guidance or None,
             "chapter": {"id": chapter.id, "number": chapter.number, "title": chapter.title, "structure_status": source["manifest"].get("structure_status", _value(chapter.structure_status))},
             "formal_history": {"scenes": safe_scenes},
             "pov_subjective_context": self._subjective(
@@ -466,6 +538,10 @@ class WriterContextBuilder:
             "source_manifest": manifest,
             "fingerprints": {"chapter_structure": source["structure_fingerprint"], "chapter_source": source["source_fingerprint"], "writing_bible": bible_fp},
         }
+        experiment_request = request.get("literary_experiment")
+        if experiment_request is not None:
+            from .literary_experiment_runner import normalize_writer_experiment
+            context["literary_experiment"] = normalize_writer_experiment(experiment_request)
         participant_ids = sorted({
             str(character_id)
             for scene in safe_scenes
@@ -609,7 +685,30 @@ class WriterGroundingValidator:
             key = (ref.get("source_type"), ref.get("source_id")) if isinstance(ref, dict) else (None, None)
             if key[0] not in allowed_types or key not in allowed_refs:
                 issues.append({"code": "WRITER_SOURCE_REF_INVALID", "blocking": True, "source_type": key[0], "source_id": key[1]})
+        experiment = context.get("literary_experiment") or {}
+        if experiment.get("condition") == "B_MEMORY" and not (output.get("literary_summary") or "").strip():
+            issues.append({"code": "LITERARY_EXPERIMENT_SUMMARY_REQUIRED", "blocking": True})
+        if experiment.get("condition") == "B_MEMORY" and not output.get("character_memory_updates"):
+            issues.append({"code": "LITERARY_EXPERIMENT_MEMORY_REQUIRED", "blocking": True})
+        if experiment.get("condition") != "B_MEMORY" and (
+            output.get("literary_summary") or output.get("character_memory_updates")
+        ):
+            issues.append({"code": "LITERARY_EXPERIMENT_AUXILIARY_OUTPUT_NOT_ALLOWED", "blocking": True})
+        if not experiment and (output.get("literary_summary") or output.get("character_memory_updates")):
+            issues.append({"code": "LITERARY_EXPERIMENT_AUXILIARY_OUTPUT_OUTSIDE_EXPERIMENT", "blocking": True})
+        participant_ids = {
+            character_id
+            for scene in source.get("scenes", [])
+            for character_id in scene.get("participants", [])
+            if isinstance(character_id, str)
+        }
+        for memory in output.get("character_memory_updates", []) or []:
+            character_id = memory.get("character_id") if isinstance(memory, dict) else None
+            if character_id not in participant_ids:
+                issues.append({"code": "LITERARY_EXPERIMENT_MEMORY_CHARACTER_INVALID", "blocking": True})
         expected_pov = context.get("pov_character_id")
+        if expected_pov is None:
+            expected_pov = (context.get("rendering_contract") or {}).get("pov_character_id")
         if output.get("pov_character_id") != expected_pov:
             issues.append({"code": "WRITER_POV_MISMATCH", "blocking": True})
         return {"valid": not any(item.get("blocking", True) for item in issues), "issues": issues}
@@ -679,7 +778,10 @@ class WriterProjectionService:
         if prior and prior.chapter_source_fingerprint != source["source_fingerprint"] and _value(prior.status) not in {WriterDraftStatus.SUPERSEDED.value, WriterDraftStatus.STALE.value}:
             prior.status = WriterDraftStatus.STALE; prior.stale_at = datetime.utcnow()
         version = (db.scalar(select(func.max(ChapterWriterDraft.version)).where(ChapterWriterDraft.chapter_id == chapter.id)) or 0) + 1
-        draft = ChapterWriterDraft(project_id=chapter.project_id, chapter_id=chapter.id, version=version, status=WriterDraftStatus.GENERATING, origin=WriterDraftOrigin.WRITER, client_request_id=client_request_id, request_fingerprint=request_fp, chapter_structure_fingerprint=source["structure_fingerprint"], chapter_source_fingerprint=source["source_fingerprint"], writer_context_fingerprint=context["writer_context_fingerprint"], source_structure_status=_value(chapter.structure_status), source_scene_ids=source["source_scene_ids"], source_manifest=context["source_manifest"], writing_bible_id=context["writing_bible"].id if context.get("writing_bible") else None, writing_bible_version=context["writing_bible"].version if context.get("writing_bible") else None, writing_bible_fingerprint=context["fingerprints"]["writing_bible"], pov_mode=context["pov_mode"], pov_character_id=context["pov_character_id"], parent_draft_id=prior.id if prior else None)
+        source_manifest = WriterContextFingerprintBuilder().source_manifest_with_component_fingerprints(
+            context["source_manifest"], context,
+        )
+        draft = ChapterWriterDraft(project_id=chapter.project_id, chapter_id=chapter.id, version=version, status=WriterDraftStatus.GENERATING, origin=WriterDraftOrigin.WRITER, client_request_id=client_request_id, request_fingerprint=request_fp, chapter_structure_fingerprint=source["structure_fingerprint"], chapter_source_fingerprint=source["source_fingerprint"], writer_context_fingerprint=context["writer_context_fingerprint"], source_structure_status=_value(chapter.structure_status), source_scene_ids=source["source_scene_ids"], source_manifest=source_manifest, writing_bible_id=context["writing_bible"].id if context.get("writing_bible") else None, writing_bible_version=context["writing_bible"].version if context.get("writing_bible") else None, writing_bible_fingerprint=context["fingerprints"]["writing_bible"], pov_mode=context["pov_mode"], pov_character_id=context["pov_character_id"], parent_draft_id=prior.id if prior else None)
         db.add(draft); db.flush()
         try:
             route_provider, route_model = self._provider(db, chapter.project_id, provider, model, settings)
@@ -687,6 +789,7 @@ class WriterProjectionService:
             trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="WRITER", source_type="CHAPTER_WRITER_DRAFT", source_id=draft.id, model=model, input_fingerprint=context["writer_context_fingerprint"])
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=draft.validation_report); db.flush(); return draft
         trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="WRITER", source_type="CHAPTER_WRITER_DRAFT", source_id=draft.id, provider=getattr(route_provider, "name", None), model=route_model, input_fingerprint=context["writer_context_fingerprint"])
+        length_repair: dict[str, Any] | None = None
         try:
             writer_messages = WriterPromptBuilder().build(context)
             result = route_provider.generate(writer_messages, route_model)
@@ -694,24 +797,149 @@ class WriterProjectionService:
                 parsed = self._parse(result.content)
             except (ValueError, TypeError, json.JSONDecodeError) as first_error:
                 # A formatting miss should get one model-side repair attempt
-                # before the draft is marked failed. The repaired response is
-                # still parsed by the same strict schema and grounding gate.
+                # before another strict schema repair is attempted.
                 repair_messages = writer_messages + [
                     {"role": "assistant", "content": result.content},
                     {"role": "user", "content": json.dumps({
-                        "instruction": "Return exactly one valid JSON object for the original writer output contract. Do not add Markdown, commentary, or fields outside the contract.",
-                        "validation_error": str(first_error),
+                        "instruction": "Repair the response into exactly one valid JSON object. Match the original Writer output contract, include every required field with the exact field names and types, and do not add Markdown or commentary.",
+                        "validation_error": str(first_error) or MODEL_OUTPUT_INVALID,
+                        "required_fields": {
+                            "chapter_title": "string or null",
+                            "prose": "non-empty string",
+                            "scene_coverage": "array of ordered visible scene IDs",
+                            "source_refs": "array of objects with source_type and source_id",
+                            "pov_character_id": "string or null",
+                            "task_coverage": "array of strings",
+                            "task_forbidden_hits": "array of strings",
+                        },
                     }, ensure_ascii=False)},
                 ]
                 result = route_provider.generate(repair_messages, route_model)
-                parsed = self._parse(result.content)
+                try:
+                    parsed = self._parse(result.content)
+                except (ValueError, TypeError, json.JSONDecodeError) as second_error:
+                    strict_repair_messages = repair_messages + [
+                        {"role": "assistant", "content": result.content},
+                        {"role": "user", "content": json.dumps({
+                            "instruction": "The previous correction still failed validation. Return exactly one complete valid JSON object using all original Writer contract fields and types. Do not add Markdown, explanations, or extra fields.",
+                            "validation_error": str(second_error) or MODEL_OUTPUT_INVALID,
+                            "required_fields": {
+                                "chapter_title": "string or null",
+                                "prose": "non-empty string within the requested length range",
+                                "scene_coverage": "array of strings containing visible scene IDs",
+                                "source_refs": "array of objects, each with string source_type and source_id",
+                                "pov_character_id": "string or null",
+                                "task_coverage": "array of strings, [] when unknown",
+                                "task_forbidden_hits": "array of strings, [] when unknown",
+                            },
+                        }, ensure_ascii=False)},
+                    ]
+                    result = route_provider.generate(strict_repair_messages, route_model)
+                    parsed = self._parse(result.content)
+            render_config = context["source_manifest"]["rendering_config"]
+            minimum_length = render_config.get("min_words")
+            maximum_length = render_config.get("max_words")
+            if minimum_length is not None or maximum_length is not None:
+                initial_length = WriterWordCounter().count(parsed["prose"])
+                final_length = initial_length
+                repair_attempts = 0
+                target_length = render_config.get("target_words") or minimum_length or maximum_length
+                while repair_attempts < 5 and (
+                    (minimum_length is not None and final_length < minimum_length)
+                    or (maximum_length is not None and final_length > maximum_length)
+                ):
+                    over_maximum = maximum_length is not None and final_length > maximum_length
+                    if over_maximum:
+                        direction_instruction = (
+                            "The JSON was valid, but its prose exceeds the maximum length. Edit the same complete chapter shorter. "
+                            "Remove repetition, redundant explanation, and excess phrasing while preserving every scene's causal role. "
+                            "Do not remove required events, character choices, supported facts, POV, or scene coverage. "
+                            "Aim near the target and remain between the minimum and maximum. Do not summarize the chapter."
+                        )
+                        required_adjustment = final_length - maximum_length
+                        adjustment_field = "minimum_characters_to_remove"
+                    else:
+                        direction_instruction = (
+                            "The JSON was valid, but its prose is below the required minimum length. "
+                            "Expand the same complete chapter, adding substantial development rather than returning a summary. "
+                            "Add enough material to exceed the minimum by a small margin, aiming at the target; never exceed the maximum. "
+                            "Expand only by deepening recorded scene beats, supported sensory details, in-POV attention and natural dialogue. "
+                            "Do not add events, actions, decisions, knowledge, people, outcomes, locations, or causal facts absent from the supplied context."
+                        )
+                        required_adjustment = minimum_length - final_length
+                        adjustment_field = "minimum_additional_characters_needed"
+                    repair_messages = writer_messages + [
+                        {"role": "assistant", "content": result.content},
+                        {"role": "user", "content": json.dumps({
+                            "instruction": direction_instruction + " Preserve the same scene coverage, source references, POV character, title, and exact JSON field types. Return only the complete JSON object, without Markdown or explanation.",
+                            "length_requirement": {
+                                "minimum_chinese_characters": minimum_length,
+                                "target_chinese_characters": target_length,
+                                "maximum_chinese_characters": maximum_length,
+                                "current_prose_character_count": final_length,
+                                adjustment_field: required_adjustment,
+                                "length_repair_attempt": repair_attempts + 1,
+                            },
+                        }, ensure_ascii=False)},
+                    ]
+                    result = route_provider.generate(repair_messages, route_model)
+                    try:
+                        parsed = self._parse(result.content)
+                    except (ValueError, TypeError, json.JSONDecodeError) as length_repair_error:
+                        format_repair_messages = repair_messages + [
+                            {"role": "assistant", "content": result.content},
+                            {
+                                "role": "user",
+                                "content": json.dumps({
+                                    "instruction": (
+                                        "The length correction did not match the Writer JSON schema. Return exactly one complete JSON object "
+                                        "with the original Writer contract fields and valid JSON types. Keep the corrected prose within the supplied "
+                                        "minimum and maximum character limits. Include no Markdown, commentary, or additional fields."
+                                    ),
+                                    "validation_error": str(length_repair_error) or MODEL_OUTPUT_INVALID,
+                                    "required_fields": {
+                                        "chapter_title": "string or null",
+                                        "prose": "non-empty string",
+                                        "scene_coverage": "array of visible scene IDs",
+                                        "source_refs": "array of visible source reference objects",
+                                        "pov_character_id": "string or null",
+                                        "task_coverage": "optional array of strings",
+                                        "task_forbidden_hits": "optional array of strings",
+                                    },
+                                }, ensure_ascii=False),
+                            },
+                        ]
+                        result = route_provider.generate(format_repair_messages, route_model)
+                        parsed = self._parse(result.content)
+                    repair_attempts += 1
+                    final_length = WriterWordCounter().count(parsed["prose"])
+                if repair_attempts:
+                    length_repair = {
+                        "attempts": repair_attempts,
+                        "initial_length": initial_length,
+                        "final_length": final_length,
+                        "minimum_length_met": minimum_length is None or final_length >= minimum_length,
+                        "maximum_length_met": maximum_length is None or final_length <= maximum_length,
+                    }
             report = WriterGroundingValidator().validate(parsed, context)
+            if length_repair:
+                report["length_repair"] = length_repair
             report["task_coverage"] = parsed.get("task_coverage", [])
             report["task_forbidden_hits"] = parsed.get("task_forbidden_hits", [])
+            if context.get("literary_experiment"):
+                report["literary_experiment"] = {
+                    "condition": context["literary_experiment"]["condition"],
+                    "literary_summary": parsed.get("literary_summary"),
+                    "character_memory_updates": parsed.get("character_memory_updates", []),
+                }
             draft.provider = result.provider; draft.model = result.model; draft.model_request_id = result.request_id; draft.prompt_fingerprint = self.prompt_fingerprint(context); draft.title_candidate = parsed.get("chapter_title"); draft.content = parsed.get("prose", "")
             draft.content_fingerprint = _fp(draft.content, "writer-content-v1"); draft.word_count = WriterWordCounter().count(draft.content); draft.scene_coverage = parsed.get("scene_coverage", []); draft.source_refs = parsed.get("source_refs", [])
             draft.validation_report = report; draft.completed_at = datetime.utcnow()
-            draft.source_manifest = {**(draft.source_manifest or {}), "planning_task": context.get("planning_task")}
+            draft.source_manifest = {
+                **(draft.source_manifest or {}),
+                "planning_task": context.get("planning_task"),
+                "literary_experiment": context.get("literary_experiment"),
+            }
             if not report["valid"]:
                 draft.status = WriterDraftStatus.REJECTED
                 ExecutionTraceRecorder().block(trace, report["issues"][0]["code"], validation_report=report, request_id=result.request_id)
@@ -721,7 +949,15 @@ class WriterProjectionService:
                 min_words = config["min_words"]
                 max_words = config["max_words"]
                 if min_words is not None and draft.word_count < min_words or max_words is not None and draft.word_count > max_words:
-                    draft.validation_report = {"valid": False, "issues": [{"code": "WRITER_WORD_COUNT_OUT_OF_RANGE", "blocking": True, "word_count": draft.word_count}]}; draft.status = WriterDraftStatus.REJECTED
+                    report["valid"] = False
+                    report.setdefault("issues", []).append({
+                        "code": "WRITER_WORD_COUNT_OUT_OF_RANGE",
+                        "blocking": True,
+                        "word_count": draft.word_count,
+                        "minimum_words": min_words,
+                        "maximum_words": max_words,
+                    })
+                    draft.validation_report = report; draft.status = WriterDraftStatus.REJECTED
                     ExecutionTraceRecorder().block(trace, "WRITER_WORD_COUNT_OUT_OF_RANGE", validation_report=draft.validation_report, request_id=result.request_id)
                 else:
                     draft.status = WriterDraftStatus.VALIDATED
@@ -760,7 +996,11 @@ class WriterProjectionService:
         chapter = current["chapter"]
         try:
             config = dict((draft.source_manifest or {}).get("rendering_config") or {})
-            adopt_request = {"pov_mode": config.get("pov_mode", _value(draft.pov_mode)), "pov_character_id": config.get("pov_character_id", draft.pov_character_id)}
+            adopt_request = {
+                "pov_mode": config.get("pov_mode", _value(draft.pov_mode)),
+                "pov_character_id": config.get("pov_character_id", draft.pov_character_id),
+                "literary_experiment": (draft.source_manifest or {}).get("literary_experiment"),
+            }
             for field in WriterRenderConfigResolver.fields:
                 if config.get("explicit", {}).get(field):
                     adopt_request[field] = config.get(field)
@@ -768,7 +1008,14 @@ class WriterProjectionService:
         except WriterDomainError as exc:
             draft.status = WriterDraftStatus.STALE; draft.stale_at = datetime.utcnow(); db.flush(); raise WriterDomainError("WRITER_STYLE_SOURCE_CHANGED") from exc
         if current_context["writer_context_fingerprint"] != draft.writer_context_fingerprint:
-            draft.status = WriterDraftStatus.STALE; draft.stale_at = datetime.utcnow(); db.flush(); raise WriterDomainError("WRITER_STYLE_SOURCE_CHANGED")
+            mismatches = WriterContextFingerprintBuilder().mismatched_components(
+                draft.source_manifest, current_context,
+            )
+            draft.status = WriterDraftStatus.STALE
+            draft.stale_at = datetime.utcnow()
+            db.flush()
+            detail = {"mismatched_writer_context_components": mismatches} if mismatches else None
+            raise WriterDomainError("WRITER_STYLE_SOURCE_CHANGED", detail)
         if chapter.content is not None and chapter.current_writer_draft_id is None and not force_replace_untracked:
             raise WriterDomainError("CHAPTER_CONTENT_UNTRACKED")
         prior = db.get(ChapterWriterDraft, chapter.current_writer_draft_id) if chapter.current_writer_draft_id else None
@@ -854,10 +1101,103 @@ class WriterProjectionService:
         return value.model_dump(mode="json")
 
 
+def prompt_source_manifest_projection(source_manifest: dict[str, Any]) -> dict[str, Any]:
+    scenes = source_manifest.get("scenes")
+    metadata_key = WriterContextFingerprintBuilder.component_metadata_key
+    if not isinstance(scenes, list):
+        return {key: value for key, value in source_manifest.items() if key != metadata_key}
+    projected = {
+        key: value for key, value in source_manifest.items()
+        if key not in {"scenes", metadata_key}
+    }
+    projected["scenes"] = [
+        {
+            key: scene.get(key)
+            for key in ("ordinal", "scene_id", "location", "participants")
+        }
+        for scene in scenes
+        if isinstance(scene, dict)
+    ]
+    return projected
+
+
 class WriterPromptBuilder:
+    ENGINE_SYSTEM = "You are a prose renderer, not a plot planner. FORMAL_HISTORY is factual authority. SUBJECTIVE_POV may be mistaken. PLANNING_TASK is a binding chapter contract: fulfill its objective, start/end state, scene beats, mandatory events, reveal limits, and consequences without inventing facts. Each prose scene must be grounded in the recorded character actions that cite the corresponding scene beat; do not invent a beat completion that is absent from formal turns. Where the task and recorded actions provide a want or resistance, make it concrete, let supported choices change what characters can do next, and show the consequences those actions actually produce. Use supplied character voice profiles only as dialogue style guidance. Distinguish speakers through their stated diction, rhythm, and directness when those profiles exist, without turning profile notes into story facts or catchphrases. When a profile is absent, use the character's recorded action and context without inventing a fixed verbal tic. Let emotion emerge through action, attention, silence, and dialogue as the scene warrants. Vary sentence and paragraph rhythm with the moment instead of applying a repeated pattern. Do not reuse the same short speech attribution or paragraph-opening structure across nearby exchanges. In Chinese dialogue, do not attach a repeated standalone '他说。' or '她说。' to every line; when a speaker is clear, let the dialogue stand, and use a recorded action only when one actually occurred. Vary paragraph openings without changing facts or inventing gestures. WRITING_RULES are style only. RENDERING_FREEDOM applies only to prose expression. Do not invent events, outcomes, decisions, knowledge, secrets, items, injuries, locations, relationships, or causal facts. Do not reveal information outside the POV visibility contract. Avoid formulaic AI phrasing, generic summary, symmetrical slogans, and empty transitions. The prose must be a complete, developed novel scene, not a summary or synopsis, and must meet the explicit minimum and target Chinese-character counts in OUTPUT_CONTRACT. Count only the prose field; do not use JSON metadata toward the target. Return exactly one JSON object using exactly the field names and value types in OUTPUT_CONTRACT. Do not rename fields, replace arrays with strings, replace structured objects with labels, omit required keys, or add keys. In particular source_refs is an array of objects each containing source_type and source_id; scene_coverage, task_coverage and task_forbidden_hits are arrays of strings."
+    BASELINE_SYSTEM = "You are the same baseline chapter Writer used by both simple-writing conditions. PLANNING_TASK is the binding outline contract for objective, conflict, must-events and forbidden reveals. PRIOR_CHAPTER_TEXTS provide the previously written story and are not a checklist. PRIOR_CHAPTER_SUMMARIES, when supplied, provide a compact continuity aid and are not a checklist. CHARACTER_MEMORY, when supplied, is limited to the named character's remembered perspective and can be incomplete. Write an engaging Chinese novel chapter with plausible character motives, consequential choices, causal action, natural dialogue and varied prose. Vary paragraph openings and dialogue attribution across nearby exchanges. In Chinese dialogue, do not repeat a standalone '他说。' or '她说。' after each line. When a speaker is clear, let the dialogue stand. Use gestures only when supported by the scene, not as filler to vary attribution. You may invent scene details that fit the task, but do not contradict its premise or disclose forbidden information. Keep the selected point of view. For the B_MEMORY condition, return a short factual literary_summary and only character_memory_updates grounded in this chapter prose. The prose must be a complete, developed novel scene, not a summary or synopsis, and must meet the explicit minimum and target Chinese-character counts in OUTPUT_CONTRACT. Count only the prose field; do not use JSON metadata toward the target. Return exactly one JSON object using exactly the field names and value types in OUTPUT_CONTRACT. Do not rename fields, replace arrays with strings, replace structured objects with labels, omit required keys, or add keys. In particular source_refs is an array of objects each containing source_type and source_id; scene_coverage, task_coverage and task_forbidden_hits are arrays of strings."
+    BASE_OUTPUT_CONTRACT = {
+        "chapter_title": "string|null",
+        "prose": "non-empty string, Chinese chapter prose within the requested target length",
+        "scene_coverage": "array<string> of ordered scene IDs; use [] if none",
+        "source_refs": "array<{source_type: string, source_id: string}> using visible source IDs; use [] if none",
+        "pov_character_id": "string|null, exactly the selected point-of-view character id when applicable",
+        "task_coverage": "array<string> optional diagnostic only; use [] if none and never treat as event evidence",
+        "task_forbidden_hits": "array<string> optional diagnostic only; use [] if none; Critic independently reviews forbidden events",
+    }
+
+    @classmethod
+    def condition_template(cls, condition: str) -> tuple[str, dict[str, str]]:
+        output_contract = dict(cls.BASE_OUTPUT_CONTRACT)
+        if condition in {"A_BASELINE", "B_MEMORY"}:
+            if condition == "B_MEMORY":
+                output_contract["literary_summary"] = "short factual string summary of this chapter for the next chapter window"
+                output_contract["character_memory_updates"] = "array<{character_id: string, memory: string}> grounded in this chapter prose; use [] if none"
+            return cls.BASELINE_SYSTEM, output_contract
+        if condition == "C_ENGINE":
+            return cls.ENGINE_SYSTEM, output_contract
+        raise ValueError("LITERARY_EXPERIMENT_CONDITION_INVALID")
+
+    @classmethod
+    def condition_prompt_fingerprint(cls, condition: str) -> str:
+        system, output_contract = cls.condition_template(condition)
+        return _fp({"system": system, "output_contract": output_contract}, "literary-writer-prompt-template-v1")
+
     def build(self, context: dict[str, Any]) -> list[dict[str, str]]:
         safe = {key: value for key, value in context.items() if key not in {"writing_bible", "pov_mode", "pov_character_id"}}
+        experiment = safe.get("literary_experiment")
+        condition = experiment.get("condition") if experiment else "C_ENGINE"
+        system, output_contract = self.condition_template(condition)
+        if safe.get("author_guidance"):
+            system += (
+                " AUTHOR_GUIDANCE is an additional chapter-specific author constraint. "
+                "Follow it together with PLANNING_TASK, while FORMAL_HISTORY, the selected POV, "
+                "and the structured visibility contract remain factual authority."
+            )
+        if experiment:
+            from .literary_experiment_runner import project_writer_context
+            safe = project_writer_context(safe, experiment)
+        source_manifest = safe.get("source_manifest")
+        if isinstance(source_manifest, dict) and isinstance(source_manifest.get("scenes"), list):
+            expected_scene_ids = [
+                str(scene["scene_id"])
+                for scene in source_manifest["scenes"]
+                if isinstance(scene, dict) and scene.get("scene_id")
+            ]
+            output_contract["scene_coverage"] = {
+                "type": "array<string>",
+                "required_exact_ordered_values": expected_scene_ids,
+                "instruction": "Return exactly the required scene IDs in this order. Do not omit scenes or invent IDs.",
+            }
+            # formal_history.scenes already contains the exact POV-safe chapter
+            # source. Keep only the identifiers needed for scene coverage and
+            # avoid serializing that evidence a second time.
+            safe["source_manifest"] = prompt_source_manifest_projection(source_manifest)
+        rendering_config = ((safe.get("source_manifest") or {}).get("rendering_config") or {})
+        output_contract["prose"] = {
+            "type": "non-empty string",
+            "minimum_chinese_character_count": rendering_config.get("min_words"),
+            "target_chinese_character_count": rendering_config.get("target_words"),
+            "maximum_chinese_character_count": rendering_config.get("max_words"),
+            "counting_rule": "Each CJK ideograph counts as one. Write a complete developed scene, not a summary. Count prose only.",
+        }
         return [
-            {"role": "system", "content": "You are a prose renderer, not a plot planner. FORMAL_HISTORY is factual authority. SUBJECTIVE_POV may be mistaken. PLANNING_TASK is a binding chapter contract: fulfill its objective, start/end state, scene beats, mandatory events, reveal limits, and consequences without inventing facts. Each prose scene must be grounded in the recorded character actions that cite the corresponding scene beat; do not invent a beat completion that is absent from formal turns. Where the task and recorded actions provide a want or resistance, make it concrete, let supported choices change what characters can do next, and show the consequences those actions actually produce. Use supplied character voice profiles only as dialogue style guidance. Distinguish speakers through their stated diction, rhythm, and directness when those profiles exist, without turning profile notes into story facts or catchphrases. When a profile is absent, use the character's recorded action and context without inventing a fixed verbal tic. Let emotion emerge through action, attention, silence, and dialogue as the scene warrants. Vary sentence and paragraph rhythm with the moment instead of applying a repeated pattern. WRITING_RULES are style only. RENDERING_FREEDOM applies only to prose expression. Do not invent events, outcomes, decisions, knowledge, secrets, items, injuries, locations, relationships, or causal facts. Do not reveal information outside the POV visibility contract. Avoid formulaic AI phrasing, generic summary, symmetrical slogans, and empty transitions. Return exactly one JSON object matching the output contract."},
-            {"role": "user", "content": _canonical({"context": safe, "output_contract": {"chapter_title": "string|null", "prose": "non-empty string", "scene_coverage": "ordered scene id array", "source_refs": "visible structured source references", "pov_character_id": "string|null", "task_coverage": "optional diagnostic self-report; never evidence that an event happened", "task_forbidden_hits": "optional diagnostic self-report; Critic independently reviews forbidden events"}})},
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"context": safe, "output_contract": output_contract},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            },
         ]

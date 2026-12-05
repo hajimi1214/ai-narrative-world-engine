@@ -82,8 +82,15 @@ class ExecutionTraceRecorder:
         trace.retryable, trace.repairable, _ = RecoveryPolicy.resolve(error_code)
         return trace
 
-    def succeed(self, trace, *, latency_ms=None, request_id=None, output_fingerprint=None):
-        return self._finish(trace, ExecutionStatus.SUCCEEDED, latency_ms=latency_ms, request_id=request_id, output_fingerprint=output_fingerprint)
+    def succeed(self, trace, *, latency_ms=None, request_id=None, output_fingerprint=None, validation_report=None):
+        return self._finish(
+            trace,
+            ExecutionStatus.SUCCEEDED,
+            latency_ms=latency_ms,
+            request_id=request_id,
+            output_fingerprint=output_fingerprint,
+            validation_report=validation_report,
+        )
 
     def fail(self, trace, error_code, *, upstream_status=None, validation_report=None, latency_ms=None, request_id=None):
         return self._finish(trace, ExecutionStatus.FAILED, error_code=error_code, upstream_status=upstream_status, validation_report=validation_report, latency_ms=latency_ms, request_id=request_id)

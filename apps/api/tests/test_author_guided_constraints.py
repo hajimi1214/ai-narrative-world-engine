@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.author_guided_volume import AuthorGuidedVolumeService, safe_author_style
 from app.db import Base
-from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, Chapter, Project, StoryPlan, StoryPlanChapter
+from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, Chapter, Project, StoryPlan, StoryPlanChapter, StoryPlanStatus
 
 
 @pytest.fixture()
@@ -194,6 +194,7 @@ def test_worker_plans_only_after_continue_and_reuses_exact_window_checkpoint(aut
 def test_semantic_planning_maps_later_window_and_preserves_written_or_locked_tasks(author_session, monkeypatch):
     import app.auto_director as auto_module
     from app.models import BookContract
+    from app.planning import refresh_plan_state_boundary_audit
 
     db, project = author_session
     db.add(Chapter(project_id=project.id, number=600, content="上一卷的正式正文", active=True)); db.flush()
@@ -201,14 +202,66 @@ def test_semantic_planning_maps_later_window_and_preserves_written_or_locked_tas
     tasks = db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id).order_by(StoryPlanChapter.number)).all()
     tasks[0].locked = True
     locked_title, written_title = tasks[0].title, tasks[1].title
+    tasks[1].end_state = {"checkpoint": "consistent"}
+    tasks[2].start_state = {"checkpoint": "stale"}
+    assert refresh_plan_state_boundary_audit(db, plan)["boundaries"][1]["mismatch_count"] == 1
     db.add(Chapter(project_id=project.id, number=602, content="已经采用的正文", active=True)); db.flush()
-    monkeypatch.setattr(auto_module, "generate_plan", lambda *args, **kwargs: semantic_plan(3))
+    planned_data, planned_result = semantic_plan(3)
+    planned_data["chapters"][2]["start_state"] = {"checkpoint": "consistent"}
+    monkeypatch.setattr(auto_module, "generate_plan", lambda *args, **kwargs: (planned_data, planned_result))
     assert service.refine_window_plan(db, run, project, contract, volume, window, plan) == "PLANNED"
     assert [task.number for task in tasks] == [601, 602, 603]
     assert tasks[0].title == locked_title and tasks[1].title == written_title
     assert tasks[2].title == "码头来信3"
     assert plan.generation_report["semantic_planning"]["updated_chapters"] == [603]
+    refined_boundary = plan.generation_report["state_boundary_audit"]["boundaries"][1]
+    assert refined_boundary["from_chapter"] == 602 and refined_boundary["to_chapter"] == 603
+    assert refined_boundary["mismatch_count"] == 0
     assert len(db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.project_id == project.id)).all()) == 3
+
+
+def test_semantic_planner_never_mutates_approved_plan_in_place(author_session, monkeypatch):
+    import app.auto_director as auto_module
+
+    db, project = author_session
+    service, run, contract, volume, window, plan = setup_window(db, project, size=1)
+    task = db.scalar(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id))
+    task_fields = {
+        key: getattr(task, key)
+        for key in (
+            "title", "summary", "objective", "conflict", "start_state", "end_state",
+            "must_events", "forbidden_events", "allowed_reveals", "forbidden_reveals",
+            "foreshadow_create", "foreshadow_payoff", "character_changes", "consequences",
+            "scene_beats", "status", "locked",
+        )
+    }
+    original_plan_fingerprint = plan.source_fingerprint
+    original_window_fingerprint = window.plan_fingerprint
+    original_generation_report = dict(plan.generation_report)
+    plan.status = StoryPlanStatus.APPROVED
+    window.author_note = "新作者意见要求重排未锁定章节。"
+    db.flush()
+    provider_calls = []
+
+    def unexpected_plan_generation(*args, **kwargs):
+        provider_calls.append(True)
+        raise AssertionError("approved plan mutation must be rejected before model generation")
+
+    monkeypatch.setattr(auto_module, "generate_plan", unexpected_plan_generation)
+
+    result = service.refine_window_plan(db, run, project, contract, volume, window, plan)
+
+    assert result == "FAILED"
+    assert run.status == AutoDirectorRunStatus.FAILED
+    assert run.pause_reason == "AUTHOR_WINDOW_PLAN_APPROVED"
+    assert run.next_action
+    assert window.error_code == "AUTHOR_WINDOW_PLAN_APPROVED"
+    assert provider_calls == []
+    assert plan.status == StoryPlanStatus.APPROVED
+    assert plan.source_fingerprint == original_plan_fingerprint
+    assert window.plan_fingerprint == original_window_fingerprint
+    assert plan.generation_report == original_generation_report
+    assert all(getattr(task, key) == value for key, value in task_fields.items())
 
 
 @pytest.mark.parametrize("bad_numbers", [[1], [1, 99], [1, 1]])

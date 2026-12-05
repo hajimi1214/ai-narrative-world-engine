@@ -36,8 +36,85 @@ const defaults: Config = {
 export default function ModelConfigPage({ params }: { params: { id: string } }) {
   const [config, setConfig] = useState<Config>(defaults); const [generationKey, setGenerationKey] = useState(""); const [embeddingKey, setEmbeddingKey] = useState("");
   const [indexStatus, setIndexStatus] = useState<Config | null>(null); const [usage, setUsage] = useState<Config | null>(null);
-  const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"checking" | "ready" | "missing" | "error">("checking"); const [connectionMessage, setConnectionMessage] = useState("");
-  const load = () => { setLoading(true); setError(""); setConnection("checking"); void Promise.all([api(`/projects/${params.id}/model-config`), api(`/projects/${params.id}/memory-embeddings/status`).catch(() => null), api(`/projects/${params.id}/model-config/usage`).catch(() => null)]).then(async ([value, status, telemetry]) => { const next = { ...defaults, ...(value || {}) }; setConfig(next); setIndexStatus(status as Config | null); setUsage(telemetry as Config | null); if (!next.credentials?.GENERATION?.configured && !next.base_url) { setConnection("missing"); setConnectionMessage("先填写模型服务地址和密钥"); return; } try { const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: next.provider, base_url: next.base_url, model: next.shared_model || next.writer_model }) }) as any; setConnection("ready"); setConnectionMessage(`连接正常 · ${result.model} · ${result.latency_ms}ms`); } catch (reason) { setConnection("error"); setConnectionMessage(reason instanceof Error ? reason.message : "暂时无法连接，请检查配置"); } }).catch(() => { setConnection("error"); setConnectionMessage("无法读取模型配置"); setError("无法读取模型配置。" ); }).finally(() => setLoading(false)); };
+  const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"idle" | "checking" | "ready" | "missing" | "error">("idle"); const [connectionMessage, setConnectionMessage] = useState(""); const [connectionTestUsed, setConnectionTestUsed] = useState(false); const [providerCapConfirmed, setProviderCapConfirmed] = useState(false);
+  const load = () => {
+    setLoading(true);
+    setError("");
+    void Promise.all([
+      api(`/projects/${params.id}/model-config`),
+      api(`/projects/${params.id}/memory-embeddings/status`).catch(() => null),
+      api(`/projects/${params.id}/model-config/usage`).catch(() => null),
+    ]).then(([value, status, telemetry]) => {
+      const next = { ...defaults, ...(value || {}) };
+      setConfig(next);
+      setIndexStatus(status as Config | null);
+      setUsage(telemetry as Config | null);
+
+      const tidalEchoTest = next.tidal_echo_workspace
+        ? next.tidal_echo_connection_test as Config | null
+        : null;
+      if (tidalEchoTest && Number(tidalEchoTest.attempt_count) > 0) {
+        const canTestCurrent = tidalEchoTest.can_test_current_configuration === true;
+        setConnectionTestUsed(!canTestCurrent);
+        if (tidalEchoTest.status === "SUCCEEDED" && tidalEchoTest.model_id_status === "MATCHED") {
+          setConnection("ready");
+          setConnectionMessage(`真实模型连接正常 · ${tidalEchoTest.model || next.shared_model} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。`);
+        } else {
+          setConnection("error");
+          const upstream = tidalEchoTest.upstream_status ? `HTTP ${tidalEchoTest.upstream_status}` : tidalEchoTest.status;
+          const providerCode = tidalEchoTest.provider_error_code ? ` · ${tidalEchoTest.provider_error_code}` : "";
+          const providerMessage = tidalEchoTest.provider_error_message ? ` · ${tidalEchoTest.provider_error_message}` : "";
+          const nextAction = canTestCurrent ? "保存新凭据或选择可用模型后可重新测试当前配置。" : "该配置已测试过，请更换凭据或模型后再测试。";
+          setConnectionMessage(`上次连接测试：${upstream}${providerCode}${providerMessage} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。${nextAction}`);
+        }
+        return;
+      }
+
+      const priorTest = next.literary_experiment_connection_test as Config | null;
+      const attemptWasUsed = priorTest && (
+        Number(priorTest.attempt_count) > 0
+        || priorTest.status === "IN_FLIGHT"
+        || priorTest.status === "LEDGER_UNAVAILABLE"
+      );
+      if (attemptWasUsed) {
+        setConnectionTestUsed(true);
+        setProviderCapConfirmed(false);
+        const usageLabel = priorTest.usage_status || "UNKNOWN";
+        const costLabel = priorTest.provider_cost_status || "UNKNOWN";
+        if (priorTest.status === "SUCCEEDED") {
+          setConnection("ready");
+          setConnectionMessage(`本次唯一连接测试已完成 · 用量 ${usageLabel} · 供应商费用 ${costLabel}。`);
+        } else {
+          setConnection("error");
+          const upstream = priorTest.upstream_status
+            ? `HTTP ${priorTest.upstream_status}`
+            : priorTest.status === "IN_FLIGHT"
+              ? "请求状态仍在确认"
+              : "结果账本不可用";
+          const providerCode = priorTest.provider_error_code ? ` · 供应商代码 ${priorTest.provider_error_code}` : "";
+          const providerMessage = priorTest.provider_error_message ? ` · ${priorTest.provider_error_message}` : "";
+          const code = priorTest.error_code ? ` · ${priorTest.error_code}` : "";
+          const latency = priorTest.elapsed_ms != null && Number.isFinite(Number(priorTest.elapsed_ms)) ? ` · ${priorTest.elapsed_ms}ms` : "";
+          const requestId = priorTest.request_id ? ` · Request ID ${priorTest.request_id}` : "";
+          setConnectionMessage(`本次唯一连接测试已用完：${upstream}${code}${providerCode}${providerMessage}${latency}${requestId} · 用量 ${usageLabel} · 供应商费用 ${costLabel}。当前实验不会再次发送测试请求。`);
+        }
+        return;
+      }
+
+      setConnectionTestUsed(false);
+      if (next.provider === "disabled" || !next.base_url || !(next.shared_model || next.writer_model) || !next.credentials?.GENERATION?.configured) {
+        setConnection("missing");
+        setConnectionMessage("先配置 OpenAI 兼容服务地址、模型 ID，并在本机保存新生成密钥。保存成功后再手动测试。");
+        return;
+      }
+      setConnection("idle");
+      setConnectionMessage("生成凭据已在本机加密保存，尚未发送连接测试请求。");
+    }).catch(() => {
+      setConnection("error");
+      setConnectionMessage("无法读取模型配置");
+      setError("无法读取模型配置。" );
+    }).finally(() => setLoading(false));
+  };
   useEffect(load, [params.id]);
   const update = (name: string, value: unknown) => setConfig((current) => ({ ...current, [name]: value }));
   function applyOneModel() {
@@ -49,7 +126,15 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     try {
       const payload = buildModelConfigWritePayload(config, generationKey, embeddingKey);
       const result = await api(`/projects/${params.id}/model-config`, { method: "PUT", body: JSON.stringify(payload) }) as Config;
-      setConfig({ ...defaults, ...result }); setGenerationKey(""); setEmbeddingKey(""); setMessage("配置已保存。密钥不会再次显示。"); void api(`/projects/${params.id}/memory-embeddings/status`).then(setIndexStatus).catch(() => undefined);
+      setConfig({ ...defaults, ...result, tidal_echo_workspace: config.tidal_echo_workspace }); setGenerationKey(""); setEmbeddingKey("");
+      if (config.tidal_echo_workspace) {
+        setMessage("配置已保存。密钥不会再次显示。");
+        load();
+      } else {
+        if (!connectionTestUsed) { setConnection("idle"); setConnectionMessage("配置已保存，尚未发送连接测试请求。"); }
+        setMessage("配置已保存。密钥不会再次显示。");
+      }
+      void api(`/projects/${params.id}/memory-embeddings/status`).then(setIndexStatus).catch(() => undefined);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败。"); } finally { setSaving(false); }
   }
   async function testEmbedding() {
@@ -58,11 +143,30 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     catch (reason) { setError(reason instanceof Error ? reason.message : "嵌入连接测试失败。"); } finally { setSaving(false); }
   }
   async function testGeneration() {
+    if (connectionTestUsed) return;
+    setConnectionTestUsed(true);
     setSaving(true); setError(""); setMessage(""); setConnection("checking");
     try {
-      const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: config.shared_model || config.writer_model, api_key: generationKey || undefined, test_prompt: '{"phase":"model_gateway","ok":true}' }) }) as any;
-      setConnection("ready"); setConnectionMessage(`连接正常 · ${result.model} · ${result.latency_ms}ms`); setMessage(`生成连接可用：${result.model}，响应 ${result.chars} 字符。`);
-    } catch (reason) { setConnection("error"); setConnectionMessage(reason instanceof Error ? reason.message : "生成连接测试失败"); setError(reason instanceof Error ? reason.message : "生成连接测试失败。"); } finally { setSaving(false); }
+      const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: config.shared_model || config.writer_model, ...(!config.tidal_echo_workspace ? { confirm_provider_account_cap: providerCapConfirmed } : {}) }) }) as any;
+      const usage = result.usage || {};
+      const usageSummary = usage.usage_status === "CONFIRMED" ? `用量 ${usage.total_tokens} tokens` : "用量 UNKNOWN";
+      if (result.response_matches_expected && result.model_id_status === "MATCHED") {
+        setConnection("ready");
+        setConnectionMessage(`模型 ID 已核对 ${result.reported_model} · ${result.latency_ms}ms · ${usageSummary} · 供应商费用 UNKNOWN`);
+        setMessage(`连接成功：${result.response}`);
+      } else {
+        setConnection("error");
+        const modelResult = result.model_id_status === "MISMATCH" ? `供应商返回模型 ${result.reported_model}，与配置不一致` : result.model_id_status === "NOT_REPORTED" ? "鉴权成功，但供应商未返回模型 ID，无法核对模型版本" : "响应与预期不符";
+        setConnectionMessage(`${modelResult} · ${result.latency_ms}ms · 供应商费用 UNKNOWN`);
+        setError(`连接测试返回：${result.response || "空响应"}`);
+      }
+    } catch (reason) {
+      setConnection("error");
+      setConnectionMessage(reason instanceof Error ? reason.message : "生成连接测试失败");
+      setError(reason instanceof Error ? reason.message : "生成连接测试失败。");
+    } finally {
+      setSaving(false);
+    }
   }
   async function indexMemories(rebuild = false) {
     setSaving(true); setError("");
@@ -70,10 +174,10 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     catch (reason) { setError(reason instanceof Error ? reason.message : "索引失败。"); } finally { setSaving(false); }
   }
   if (loading) return <LoadingState />;
-  return <form className="form" onSubmit={save}><PageHeader title="模型与记忆检索" description="先把模型连接好，再开始整本规划。保存后平台会自动检查连接状态。" action={<button className="button" disabled={saving}><Save size={16} />保存</button>} />
+  return <form className="form" onSubmit={save}><PageHeader title="模型与记忆检索" description="先保存模型设置，再手动进行一次受控连接测试。打开本页不会自动调用模型。" action={<button className="button" disabled={saving}><Save size={16} />保存</button>} />
     {error && <ErrorState message={error} retry={load} />}{message && <div className="success-state"><Check size={18} />{message}</div>}
-    <section className={`model-connection-banner model-connection-${connection}`}><div className="model-connection-icon">{connection === "checking" ? <LoaderCircle size={18} className="model-check-spin" /> : connection === "ready" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}</div><div><strong>{connection === "checking" ? "正在自动测试模型连接…" : connection === "ready" ? "模型连接正常，可以开始写作" : connection === "missing" ? "还没有完成模型设置" : "模型连接需要检查"}</strong><p>{connectionMessage || "进入此页面时会自动发送一次极短测试请求，不会生成小说正文。"}</p></div>{connection !== "checking" && <button type="button" className="button secondary" onClick={testGeneration} disabled={saving}><Zap size={15} />重新测试</button>}</section>
-    <div className={styles.columns}><SectionCard title="生成模型" description="默认使用 tokenrhythm 的 DeepSeek；所有任务可以共享同一个模型。"><div className="form-grid">
+    <section className={`model-connection-banner model-connection-${connection}`}><div className="model-connection-icon">{connection === "checking" ? <LoaderCircle size={18} className="model-check-spin" /> : connection === "ready" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}</div><div><strong>{connection === "checking" ? "正在进行连接测试…" : connection === "ready" ? "模型连接正常" : connection === "missing" ? "还没有完成模型设置" : connection === "idle" ? "模型连接尚未测试" : "模型连接需要检查"}</strong><p>{connectionMessage || "连接测试只会在你手动点击后发送一次最小请求。"}</p>{!connectionTestUsed && !config.tidal_echo_workspace && <label className="check-row"><input type="checkbox" checked={providerCapConfirmed} onChange={(event) => setProviderCapConfirmed(event.target.checked)} /><span>我已在供应商控制台设置不高于 ¥10 的消费限制并关闭自动充值。测试费用可能因供应商计价而异。</span></label>}</div><button type="button" className="button secondary" onClick={testGeneration} disabled={saving || connectionTestUsed || (!config.tidal_echo_workspace && !providerCapConfirmed) || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)}><Zap size={15} />{connectionTestUsed ? "本配置已测试" : "发送一次连接测试"}</button></section>
+    <div className={styles.columns}><SectionCard title="生成模型" description="配置 OpenAI 兼容服务地址、模型 ID 和本机加密凭据。"><div className="form-grid">
       <label className="field"><span>提供方</span><select value={config.provider} onChange={(e) => update("provider", e.target.value)}><option value="disabled">禁用</option><option value="openai_compatible">OpenAI 兼容</option></select></label>
       <label className="field"><span>Base URL</span><input value={config.base_url || ""} onChange={(e) => update("base_url", e.target.value)} placeholder="https://provider.example/v1" /></label>
       <label className="field"><span>统一模型模式</span><select value={String(config.single_model_mode)} onChange={(e) => update("single_model_mode", e.target.value === "true")}><option value="true">所有任务使用同一模型</option><option value="false">按任务分别配置</option></select></label>
@@ -88,7 +192,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       <label className="field"><span>请求超时（秒）</span><input type="number" min="1" max="600" value={config.request_timeout_seconds} onChange={(e) => update("request_timeout_seconds", Number(e.target.value))} /></label>
       <label className="field"><span>失败重试次数</span><input type="number" min="0" max="3" value={config.max_retries} onChange={(e) => update("max_retries", Number(e.target.value))} /></label>
       <label className="field"><span>每分钟限流（0 为不限）</span><input type="number" min="0" value={config.rate_limit_per_minute} onChange={(e) => update("rate_limit_per_minute", Number(e.target.value))} /></label>
-    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving} onClick={testGeneration}><Zap size={16} />测试生成连接</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
+    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving || connectionTestUsed || !providerCapConfirmed || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)} onClick={testGeneration}><Zap size={16} />测试生成连接</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
     <SectionCard title="角色记忆向量检索" description="默认保持确定性召回；启用混合模式后，向量结果只作为 RRF 候选排序。"><div className="form-grid">
       <label className="field"><span>记忆模式</span><select value={config.memory_retrieval_mode} onChange={(e) => update("memory_retrieval_mode", e.target.value)}><option value="DETERMINISTIC">确定性</option><option value="HYBRID_RRF">混合 RRF</option></select></label>
       <label className="field"><span>启用嵌入</span><select value={String(config.embedding_enabled)} onChange={(e) => update("embedding_enabled", e.target.value === "true")}><option value="false">否</option><option value="true">是</option></select></label>

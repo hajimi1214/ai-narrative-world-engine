@@ -3,6 +3,17 @@
   "schema_version": "long-form-literary-experiment-v2",
   "status": "PLANNED",
   "system_revision": "",
+  "runtime_provenance": {
+    "python_implementation": "",
+    "python_version": "",
+    "platform": "",
+    "api_source_tree_sha256": "",
+    "dependency_files_sha256": {},
+    "entrypoint_sha256": {},
+    "runtime_support_files_sha256": {},
+    "relevant_worktree_dirty": null,
+    "fingerprint": ""
+  },
   "corpus_manifest": "pilot-manifest.json",
   "corpus_manifest_sha256": "108c9a180e5ba6c2a0e0f667638c584ee6add4a6b255acd253d64c6fcb299a81",
   "conditions": [

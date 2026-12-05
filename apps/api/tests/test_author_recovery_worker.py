@@ -3,10 +3,19 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.ai.errors import MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_UPSTREAM_ERROR
+from app.ai.errors import (
+    MODEL_AUTH_FAILED,
+    COST_BUDGET_EXCEEDED,
+    MODEL_PROVIDER_NOT_CONFIGURED,
+    MODEL_RATE_LIMITED,
+    MODEL_TIMEOUT,
+    MODEL_UPSTREAM_ERROR,
+    ModelProviderError,
+)
+from app.auto_director import _UsageTrackingProvider
 from app.author_recovery import LostRunClaim, recovery_payload, utc_now
 from app.auto_director_worker import AutoDirectorWorker
-from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, Project
+from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, Project
 from test_author_guided_volume import _setup
 
 
@@ -104,6 +113,14 @@ def test_budget_includes_uncertain_usage_reserve_and_stops_at_saved_checkpoint(a
         run.current_stage = AutoDirectorStage.QUALITY_REVIEW
         run.checkpoint_stage = AutoDirectorStage.CHAPTER_EXECUTION.value
         run.checkpoint_saved_at = datetime.utcnow()
+        step = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.QUALITY_REVIEW,
+            status=AutoDirectorStepStatus.RUNNING,
+            input_fingerprint="budget-pause-active-step",
+        )
+        db.add(step)
+        db.flush()
         worker._handle_failure(db, run, code=MODEL_TIMEOUT, stage="QUALITY_REVIEW", step_id="review-timeout")
         assert run.status == AutoDirectorRunStatus.PAUSED
         assert run.pause_reason == "TOKEN_BUDGET_EXCEEDED"
@@ -111,6 +128,110 @@ def test_budget_includes_uncertain_usage_reserve_and_stops_at_saved_checkpoint(a
         state = recovery_payload(run)
         assert state["usage_uncertain"] and state["last_checkpoint"]["stage"] == AutoDirectorStage.CHAPTER_EXECUTION.value
         assert run.current_stage == AutoDirectorStage.PAUSED
+        assert step.status == AutoDirectorStepStatus.PAUSED
+        assert step.error_code == "TOKEN_BUDGET_EXCEEDED"
+
+
+def test_provider_cost_limit_pauses_the_run_without_counting_a_provider_call(active_run):
+    _, sessions, _, run_id = active_run
+    worker = AutoDirectorWorker(sessions)
+    with sessions() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.current_stage = AutoDirectorStage.CHAPTER_EXECUTION
+        running_steps = [
+            AutoDirectorStep(
+                run_id=run.id,
+                stage=stage,
+                status=AutoDirectorStepStatus.RUNNING,
+                input_fingerprint=f"cost-budget-{stage.value}",
+                attempt=2,
+                calls=1,
+                token_usage={"calls": 1, "unknown_usage_calls": 1, "usage_status": "UNKNOWN"},
+            )
+            for stage in (AutoDirectorStage.CHAPTER_EXECUTION, AutoDirectorStage.QUALITY_REVIEW)
+        ]
+        other_run = AutoDirectorRun(
+            project_id=run.project_id,
+            idempotency_key="cost-budget-other-run",
+            status=AutoDirectorRunStatus.PAUSED,
+        )
+        db.add(other_run)
+        db.flush()
+        committed_step = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.IDEA,
+            status=AutoDirectorStepStatus.COMMITTED,
+            input_fingerprint="cost-budget-committed",
+        )
+        other_running_step = AutoDirectorStep(
+            run_id=other_run.id,
+            stage=AutoDirectorStage.CHAPTER_EXECUTION,
+            status=AutoDirectorStepStatus.RUNNING,
+            input_fingerprint="cost-budget-other-run-running",
+        )
+        db.add_all([*running_steps, committed_step, other_running_step])
+        db.flush()
+
+        worker._handle_failure(
+            db,
+            run,
+            code=COST_BUDGET_EXCEEDED,
+            stage=AutoDirectorStage.CHAPTER_EXECUTION.value,
+            accounted_calls=0,
+        )
+
+        assert run.status == AutoDirectorRunStatus.PAUSED
+        assert run.current_stage == AutoDirectorStage.PAUSED
+        assert run.pause_reason == COST_BUDGET_EXCEEDED
+        assert run.context["resume_stage"] == AutoDirectorStage.CHAPTER_EXECUTION.value
+        assert run.total_calls == 0
+        assert all(step.status == AutoDirectorStepStatus.PAUSED for step in running_steps)
+        assert all(step.error_code == COST_BUDGET_EXCEEDED for step in running_steps)
+        assert all(step.completed_at is not None for step in running_steps)
+        assert all(step.attempt == 2 and step.calls == 1 for step in running_steps)
+        assert all(step.token_usage == {"calls": 1, "unknown_usage_calls": 1, "usage_status": "UNKNOWN"} for step in running_steps)
+        assert committed_step.status == AutoDirectorStepStatus.COMMITTED
+        assert other_running_step.status == AutoDirectorStepStatus.RUNNING
+
+
+def test_model_call_budget_preflights_prompt_tokens_before_provider_request(active_run):
+    _, sessions, _, run_id = active_run
+    worker = AutoDirectorWorker(sessions)
+    with sessions() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.settings = {
+            "operational_token_budget": 5000,
+            "target_words_per_chapter": 10,
+            "recovery_unknown_call_reserve_tokens": 64,
+        }
+        run.total_tokens = 4000
+        db.info["auto_pending_total_tokens"] = 100
+        class Provider:
+            name = "fake"
+
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, messages, model):
+                self.calls += 1
+                return "ok"
+
+        provider = Provider()
+
+        def guard(messages, model):
+            worker._check_model_call_budget(db, run, messages)
+
+        tracked_provider = _UsageTrackingProvider(provider, guard)
+
+        tracked_provider.generate([{"role": "user", "content": "短提示"}], "test-model")
+        assert provider.calls == 1
+
+        oversized_prompt = [{"role": "user", "content": "潮" * 1000}]
+        with pytest.raises(ModelProviderError) as error:
+            tracked_provider.generate(oversized_prompt, "test-model")
+
+        assert error.value.code == "TOKEN_BUDGET_EXCEEDED"
+        assert provider.calls == 1
 
 
 def test_recorded_unknown_usage_is_not_reserved_twice_on_retry(active_run):

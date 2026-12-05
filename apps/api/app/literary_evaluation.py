@@ -60,7 +60,7 @@ DIMENSION_GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 REQUIRED_EXPERIMENT_CONDITIONS = {"A_BASELINE", "B_MEMORY", "C_ENGINE"}
-RECORDED_OUTPUT_STATUSES = {"COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED", "NOT_STARTED"}
+RECORDED_OUTPUT_STATUSES = {"COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED", "NOT_STARTED", "RUNNING"}
 MINIMUM_RATERS_PER_TEXT = 2
 MINIMUM_TASKS_FOR_EXPLORATORY_BOOTSTRAP = 4
 MINIMUM_ITEMS_FOR_DESCRIPTIVE_RATER_AGREEMENT = 5
@@ -96,6 +96,33 @@ def _nonnegative_integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def experiment_design_fingerprint(record: dict[str, Any]) -> str:
+    """Fingerprint only frozen design fields, excluding mutable run outcomes."""
+    if not isinstance(record, dict):
+        raise ValueError("EXPERIMENT_RECORD_INVALID")
+    design = {
+        key: record.get(key)
+        for key in (
+            "schema_version", "experiment_id", "system_revision", "runtime_provenance", "corpus_manifest",
+            "corpus_manifest_sha256", "conditions", "tasks", "generation", "analysis",
+            "chapter_units", "cost_control",
+        )
+    }
+    if isinstance(design.get("cost_control"), dict):
+        design["cost_control"] = {
+            key: design["cost_control"].get(key)
+            for key in ("currency", "total_hard_limit", "connection_test_limit")
+        }
+    if isinstance(design.get("chapter_units"), list):
+        design["chapter_units"] = [
+            {key: item.get(key) for key in ("unit_id", "item_id", "task_id", "condition", "chapter_number")}
+            if isinstance(item, dict) else {"invalid_unit_type": type(item).__name__}
+            for item in design["chapter_units"]
+        ]
+    canonical = json.dumps(design, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def validate_experiment_record(record: dict[str, Any]) -> list[dict[str, str]]:
     """Check that a frozen comparison records its full design and every run outcome."""
     issues: list[dict[str, str]] = []
@@ -104,6 +131,45 @@ def validate_experiment_record(record: dict[str, Any]) -> list[dict[str, str]]:
     system_revision = record.get("system_revision")
     if not isinstance(system_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", system_revision):
         issues.append({"code": "EXPERIMENT_SYSTEM_REVISION_INVALID", "field": "system_revision"})
+    runtime = record.get("runtime_provenance")
+    if str(record.get("status") or "").upper() in {"FROZEN", "COMPLETE", "COMPLETED_WITH_FAILURES"}:
+        required_runtime_strings = (
+            "python_implementation", "python_version", "platform", "api_source_tree_sha256", "fingerprint",
+        )
+        if not isinstance(runtime, dict):
+            issues.append({"code": "EXPERIMENT_RUNTIME_PROVENANCE_INVALID", "field": "runtime_provenance"})
+        else:
+            for field in required_runtime_strings:
+                value = runtime.get(field)
+                pattern = r"[0-9a-f]{64}" if field.endswith("_sha256") or field == "fingerprint" else r".+"
+                if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                    issues.append({"code": "EXPERIMENT_RUNTIME_PROVENANCE_INVALID", "field": f"runtime_provenance.{field}"})
+            if type(runtime.get("relevant_worktree_dirty")) is not bool:
+                issues.append({"code": "EXPERIMENT_RUNTIME_PROVENANCE_INVALID", "field": "runtime_provenance.relevant_worktree_dirty"})
+            for mapping_field, required_keys in (
+                ("dependency_files_sha256", {"pyproject.toml", "uv.lock"}),
+                ("entrypoint_sha256", {
+                    "apps/api/scripts/prepare_phase07_experiment_workspace.py",
+                    "apps/api/scripts/run_phase07_chapter.py",
+                    "apps/api/scripts/run_phase07_c_engine_chapter.py",
+                }),
+                ("runtime_support_files_sha256", {
+                    "apps/api/alembic.ini",
+                    "apps/api/alembic/script.py.mako",
+                }),
+            ):
+                values = runtime.get(mapping_field)
+                if (
+                    not isinstance(values, dict)
+                    or set(values) != required_keys
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in values.values())
+                ):
+                    issues.append({"code": "EXPERIMENT_RUNTIME_PROVENANCE_INVALID", "field": f"runtime_provenance.{mapping_field}"})
+            if all(isinstance(runtime.get(field), str) for field in ("python_implementation", "python_version", "platform", "api_source_tree_sha256")) and isinstance(runtime.get("dependency_files_sha256"), dict) and isinstance(runtime.get("entrypoint_sha256"), dict):
+                provenance_payload = {key: value for key, value in runtime.items() if key != "fingerprint"}
+                canonical = json.dumps(provenance_payload, sort_keys=True, separators=(",", ":"))
+                if runtime.get("fingerprint") != hashlib.sha256(canonical.encode("utf-8")).hexdigest():
+                    issues.append({"code": "EXPERIMENT_RUNTIME_PROVENANCE_FINGERPRINT_MISMATCH", "field": "runtime_provenance.fingerprint"})
     if not isinstance(record.get("corpus_manifest"), str) or not record["corpus_manifest"].strip():
         issues.append({"code": "EXPERIMENT_CORPUS_MANIFEST_INVALID", "field": "corpus_manifest"})
     corpus_hash = record.get("corpus_manifest_sha256")
@@ -240,6 +306,83 @@ def validate_experiment_record(record: dict[str, Any]) -> list[dict[str, str]]:
     expected = {(task_id, condition) for task_id in valid_task_ids for condition in valid_condition_ids}
     for task_id, condition in sorted(expected - output_keys, key=lambda item: (str(item[0]), str(item[1]))):
         issues.append({"code": "EXPERIMENT_OUTPUT_OUTCOME_MISSING", "field": f"outputs[{task_id},{condition}]"})
+    chapter_units = record.get("chapter_units")
+    if chapter_units is not None:
+        if not isinstance(chapter_units, list):
+            issues.append({"code": "EXPERIMENT_CHAPTER_UNITS_INVALID", "field": "chapter_units"})
+            chapter_units = []
+        expected_units = {
+            (task_id, condition, chapter_number)
+            for task_id in valid_task_ids
+            for condition in valid_condition_ids
+            for chapter_number in range(1, next(
+                (task.get("chapters") for task in tasks if isinstance(task, dict) and task.get("id") == task_id and type(task.get("chapters")) is int),
+                0,
+            ) + 1)
+        }
+        actual_units: set[tuple[Any, Any, Any]] = set()
+        for index, unit in enumerate(chapter_units):
+            field = f"chapter_units.{index}"
+            if not isinstance(unit, dict):
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_INVALID", "field": field})
+                continue
+            key = (unit.get("task_id"), unit.get("condition"), unit.get("chapter_number"))
+            if key not in expected_units:
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_REFERENCE_INVALID", "field": field})
+            if key in actual_units:
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_DUPLICATE", "field": field})
+            actual_units.add(key)
+            expected_id = f"{unit.get('task_id')}::{unit.get('condition')}::chapter-{unit.get('chapter_number', 0):02d}" if type(unit.get("chapter_number")) is int else None
+            if unit.get("unit_id") != expected_id:
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_ID_INVALID", "field": f"{field}.unit_id"})
+            if unit.get("item_id") != f"{unit.get('task_id')}.three-chapter-window":
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_ITEM_INVALID", "field": f"{field}.item_id"})
+            if unit.get("status") not in {"NOT_STARTED", "RUNNING", "COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED"}:
+                issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_STATUS_INVALID", "field": f"{field}.status"})
+            if not isinstance(unit.get("attempts"), list):
+                issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPTS_INVALID", "field": f"{field}.attempts"})
+            else:
+                attempts = unit["attempts"]
+                attempt_numbers = [
+                    attempt.get("attempt_number") for attempt in attempts
+                    if isinstance(attempt, dict)
+                ]
+                if len(set(attempt_numbers)) != len(attempts):
+                    issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPTS_DUPLICATE", "field": f"{field}.attempts"})
+                for attempt_index, attempt in enumerate(attempts):
+                    attempt_field = f"{field}.attempts.{attempt_index}"
+                    if not isinstance(attempt, dict):
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_INVALID", "field": attempt_field})
+                        continue
+                    if type(attempt.get("attempt_number")) is not int or attempt["attempt_number"] < 1:
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_NUMBER_INVALID", "field": f"{attempt_field}.attempt_number"})
+                    if attempt.get("status") not in {"RUNNING", "COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED"}:
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_STATUS_INVALID", "field": f"{attempt_field}.status"})
+                    if not isinstance(attempt.get("started_at"), str) or not attempt["started_at"]:
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_START_MISSING", "field": f"{attempt_field}.started_at"})
+                    for metric in ("attempts", "confirmed_tokens", "unknown_usage_calls", "reserved_tokens"):
+                        if not _nonnegative_integer(attempt.get(metric)):
+                            issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_METRIC_INVALID", "field": f"{attempt_field}.{metric}"})
+                    elapsed = attempt.get("elapsed_seconds")
+                    if elapsed is not None and not _nonnegative_number(elapsed):
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_METRIC_INVALID", "field": f"{attempt_field}.elapsed_seconds"})
+                    if attempt.get("status") == "COMPLETED":
+                        for required_field in ("finished_at", "model_name", "prompt_fingerprint", "text_path", "text_sha256"):
+                            if not isinstance(attempt.get(required_field), str) or not attempt[required_field]:
+                                issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_COMPLETED_FIELD_MISSING", "field": f"{attempt_field}.{required_field}"})
+                        if type(attempt.get("output_chars")) is not int or attempt["output_chars"] < 1:
+                            issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_LENGTH_INVALID", "field": f"{attempt_field}.output_chars"})
+                    if attempt.get("status") in {"FAILED", "BLOCKED", "INTERRUPTED"} and not attempt.get("failure_code"):
+                        issues.append({"code": "EXPERIMENT_CHAPTER_ATTEMPT_FAILURE_CODE_MISSING", "field": f"{attempt_field}.failure_code"})
+                expected_unit_status = attempts[-1].get("status") if attempts and isinstance(attempts[-1], dict) else "NOT_STARTED"
+                if unit.get("status") != expected_unit_status:
+                    issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_LATEST_STATUS_MISMATCH", "field": f"{field}.status"})
+        if actual_units != expected_units:
+            issues.append({"code": "EXPERIMENT_CHAPTER_UNIT_GRID_INCOMPLETE", "field": "chapter_units"})
+    frozen_fingerprint = record.get("frozen_design_fingerprint")
+    if frozen_fingerprint is not None:
+        if not isinstance(frozen_fingerprint, str) or frozen_fingerprint != experiment_design_fingerprint(record):
+            issues.append({"code": "EXPERIMENT_FROZEN_DESIGN_FINGERPRINT_MISMATCH", "field": "frozen_design_fingerprint"})
     return issues
 
 
@@ -252,6 +395,7 @@ def experiment_fingerprint(record: dict[str, Any]) -> str:
         "schema_version": record.get("schema_version"),
         "experiment_id": record.get("experiment_id"),
         "system_revision": record.get("system_revision"),
+        "runtime_provenance": record.get("runtime_provenance"),
         "corpus_manifest": record.get("corpus_manifest"),
         "corpus_manifest_sha256": record.get("corpus_manifest_sha256"),
         "conditions": record.get("conditions"),
@@ -315,6 +459,36 @@ def validate_experiment_files(record: dict[str, Any], record_directory: Path) ->
             continue
         if not text.strip() or len(text) != row.get("output_chars"):
             issues.append({"code": "COMPLETED_OUTPUT_LENGTH_MISMATCH", "field": f"outputs.{index}.output_chars"})
+    chapter_units = record.get("chapter_units") if isinstance(record.get("chapter_units"), list) else []
+    for unit_index, unit in enumerate(chapter_units):
+        if not isinstance(unit, dict):
+            continue
+        for attempt_index, attempt in enumerate(unit.get("attempts") or []):
+            if not isinstance(attempt, dict) or attempt.get("status") != "COMPLETED":
+                continue
+            field = f"chapter_units.{unit_index}.attempts.{attempt_index}.text_path"
+            text_ref = attempt.get("text_path")
+            if not isinstance(text_ref, str) or not text_ref:
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_MISSING", "field": field})
+                continue
+            text_path = (root / text_ref).resolve()
+            if not text_path.is_relative_to(root):
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_PATH_OUTSIDE_RECORD_DIRECTORY", "field": field})
+                continue
+            if not text_path.is_file():
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_NOT_FOUND", "field": field})
+                continue
+            data = text_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != attempt.get("text_sha256"):
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_HASH_MISMATCH", "field": f"chapter_units.{unit_index}.attempts.{attempt_index}.text_sha256"})
+                continue
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_ENCODING_INVALID", "field": field})
+                continue
+            if not text.strip() or len(text) != attempt.get("output_chars"):
+                issues.append({"code": "CHAPTER_ATTEMPT_TEXT_LENGTH_MISMATCH", "field": f"chapter_units.{unit_index}.attempts.{attempt_index}.output_chars"})
     return issues
 
 
@@ -902,7 +1076,7 @@ def summarize_cost_and_editing(rows: Iterable[dict[str, Any]]) -> dict[str, dict
 
 def summarize_output_status(outputs: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
-    allowed = {"COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED", "MISSING", "NOT_STARTED"}
+    allowed = {"COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED", "MISSING", "NOT_STARTED", "RUNNING"}
     for row in outputs:
         if not isinstance(row, dict):
             row = {"status": "UNKNOWN_STATUS"}
@@ -919,8 +1093,50 @@ def summarize_output_status(outputs: Iterable[dict[str, Any]]) -> dict[str, dict
             "failed_count": sum(row["_normalized_status"] == "FAILED" for row in rows),
             "blocked_count": sum(row["_normalized_status"] == "BLOCKED" for row in rows),
             "interrupted_count": sum(row["_normalized_status"] == "INTERRUPTED" for row in rows),
+            "running_count": sum(row["_normalized_status"] == "RUNNING" for row in rows),
             "missing_count": sum(row["_normalized_status"] in {"MISSING", "NOT_STARTED"} for row in rows),
             "unknown_status_count": sum(row["_normalized_status"] == "UNKNOWN_STATUS" for row in rows),
+        }
+        for condition, rows in sorted(grouped.items())
+    }
+
+
+def summarize_chapter_unit_status(units: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        grouped.setdefault(str(unit.get("condition") or ""), []).append(unit)
+    return {
+        condition: {
+            "scheduled_count": len(rows),
+            "status_counts": {
+                status: sum(row.get("status") == status for row in rows)
+                for status in ("NOT_STARTED", "RUNNING", "COMPLETED", "FAILED", "BLOCKED", "INTERRUPTED")
+            },
+            "attempt_count": sum(
+                len(row.get("attempts") or [])
+                for row in rows
+                if isinstance(row.get("attempts"), list)
+            ),
+            "failed_attempt_count": sum(
+                attempt.get("status") == "FAILED"
+                for row in rows
+                for attempt in (row.get("attempts") or [])
+                if isinstance(attempt, dict)
+            ),
+            "unknown_usage_calls": sum(
+                int(attempt.get("unknown_usage_calls") or 0)
+                for row in rows
+                for attempt in (row.get("attempts") or [])
+                if isinstance(attempt, dict)
+            ),
+            "reserved_tokens": sum(
+                int(attempt.get("reserved_tokens") or 0)
+                for row in rows
+                for attempt in (row.get("attempts") or [])
+                if isinstance(attempt, dict)
+            ),
         }
         for condition, rows in sorted(grouped.items())
     }
@@ -1206,6 +1422,7 @@ def evaluate_experiment(record: dict[str, Any], *, model_texts: dict[tuple[str, 
             for left, right in combinations(sorted(condition_ids), 2)
         } if ratings else {},
         "generation_outcomes": summarize_output_status(record.get("outputs") or []),
+        "chapter_generation_units": summarize_chapter_unit_status(record.get("chapter_units") or []),
         "generation_cost": summarize_cost_and_editing(record.get("outputs") or []),
         "reader_outcomes": summarize_reader_outcomes(ratings),
         "condition_design": record.get("conditions") or [],

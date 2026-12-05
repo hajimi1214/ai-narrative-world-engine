@@ -1,3 +1,4 @@
+import json
 import math
 
 import pytest
@@ -28,7 +29,7 @@ from app.embeddings import (
 from app.model_router import ProviderCredentialResolver
 from app.settings import Settings
 from app.character_mind import CharacterMindViewBuilder
-from app.ai.errors import ModelProviderError
+from app.ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
 from app.models import Character, CharacterMemory, CharacterMemoryEmbedding, EmbeddingStatus, MemoryRetrievalMode, Project, ProjectModelConfig, ProjectProviderCredential, ProviderCredentialPurpose
 
 
@@ -49,6 +50,28 @@ def seed(session):
     foreign = CharacterMemory(character_id=other.id, content="foreign", importance=1, emotional_weight=0, distortion={})
     session.add_all([first, second, foreign]); session.commit()
     return project, actor, other, first, second, foreign
+
+
+def activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project_id):
+    workspace = tmp_path / "tidal-echo"
+    workspace.mkdir()
+    (workspace / "workspace-summary.json").write_text(
+        json.dumps({"workspace": str(workspace), "project_id": project_id}),
+        encoding="utf-8",
+    )
+    (workspace / "provider-call-ledger.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "project_id": project_id,
+            "historical_calls": [],
+            "attempts": [],
+            "capability_calls": [],
+            "additional_spend_control": {"status": "USAGE_UNKNOWN"},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    return workspace
 
 
 def test_credential_vault_encrypts_without_retaining_plaintext():
@@ -119,6 +142,86 @@ def test_normal_hybrid_pipeline_rescues_cjk_semantic_memory_and_falls_back_exact
     assert [item["memory_id"] for item in failed["memories"]] == deterministic_ids
 
 
+def test_tidal_echo_memory_semantic_query_is_blocked_by_unknown_usage(session, monkeypatch, tmp_path):
+    from test_character_mind import seed as seed_mind
+
+    project, _location, actor, _other, _outsider, proposal = seed_mind(session)
+    session.add(CharacterMemory(
+        character_id=actor.id,
+        content="Synthetic memory for isolated query protection",
+        importance=1,
+        emotional_weight=0,
+        distortion={},
+    ))
+    session.add(ProjectModelConfig(
+        project_id=project.id,
+        provider="openai_compatible",
+        base_url="https://example.test/v1",
+        embedding_enabled=True,
+        embedding_use_main_connection=True,
+        embedding_model="fake",
+        embedding_dimension=2,
+        memory_retrieval_mode=MemoryRetrievalMode.HYBRID_RRF,
+    ))
+    session.flush()
+    route = EmbeddingRoute(True, "openai_compatible", "https://example.test/v1", "fake", 2, "secret", "TEST", "tidal-memory-query")
+    monkeypatch.setattr("app.embeddings.EmbeddingRouter.resolve", lambda *_args, **_kwargs: route)
+    activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project.id)
+    provider = FakeEmbeddingProvider()
+    builder = CharacterMindViewBuilder(embedding_provider_factory=lambda _route: provider)
+
+    result = builder.build(session, project.id, actor.id, proposal)
+
+    assert result["retrieval_evidence"]["fallback_reason"] == COST_BUDGET_EXCEEDED
+    assert "DETERMINISTIC" in result["retrieval_evidence"]["route"]
+    assert provider.calls == 0
+
+
+def test_tidal_echo_fast_memory_semantic_query_is_blocked_by_unknown_usage(session, monkeypatch, tmp_path):
+    from test_character_mind import seed as seed_mind
+
+    project, _location, actor, _other, _outsider, proposal = seed_mind(session)
+    config = ProjectModelConfig(
+        project_id=project.id,
+        provider="openai_compatible",
+        base_url="https://example.test/v1",
+        embedding_enabled=True,
+        embedding_use_main_connection=True,
+        embedding_model="fake",
+        embedding_dimension=2,
+        memory_retrieval_mode=MemoryRetrievalMode.HYBRID_RRF,
+    )
+    session.add(config)
+    session.flush()
+    route = EmbeddingRoute(True, "openai_compatible", "https://example.test/v1", "fake", 2, "secret", "TEST", "tidal-fast-memory-query")
+    monkeypatch.setattr("app.embeddings.EmbeddingRouter.resolve", lambda *_args, **_kwargs: route)
+    activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project.id)
+    provider = FakeEmbeddingProvider()
+    builder = CharacterMindViewBuilder(embedding_provider_factory=lambda _route: provider)
+    deterministic = [{"memory_id": "deterministic-memory"}]
+
+    class FastRetriever:
+        def hybrid_memories(self, *_args, **_kwargs):
+            raise AssertionError("vector retrieval must not run without an embedding")
+
+    result = builder._fast_hybrid_memories(
+        session,
+        project.id,
+        actor.id,
+        {"thread_ids": (), "location_ids": (), "entity_ids": (), "participant_ids": (), "item_ids": ()},
+        deterministic,
+        actor,
+        proposal,
+        config,
+        FastRetriever(),
+    )
+
+    assert result == deterministic
+    assert builder.last_route == "FAST_DETERMINISTIC"
+    assert builder.last_fallback_reason == COST_BUDGET_EXCEEDED
+    assert provider.calls == 0
+
+
 def test_index_is_derived_and_auditable_without_mutating_memory(session, monkeypatch):
     project, actor, _, first, _, _ = seed(session)
     route = EmbeddingRoute(True, "openai_compatible", "https://example.test/v1", "fake", 2, "secret", "PROJECT", "cfg")
@@ -176,8 +279,9 @@ def test_model_config_writes_encrypted_credentials_and_never_returns_them(sessio
     monkeypatch.setenv("AI_CREDENTIAL_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(api_module, "SessionLocal", sessionmaker(bind=session.bind, autoflush=False, expire_on_commit=False))
     client = TestClient(app)
-    response = client.put(f"/projects/{project.id}/model-config", json={"provider": "openai_compatible", "base_url": "https://example.test/v1", "api_key": "generation-secret", "embedding_api_key": "embedding-secret"})
+    response = client.put(f"/projects/{project.id}/model-config", json={"provider": "openai_compatible", "base_url": "https://example.test/v1", "max_repair_attempts": 20, "api_key": "generation-secret", "embedding_api_key": "embedding-secret"})
     assert response.status_code == 200
+    assert response.json()["max_repair_attempts"] == 20
     credentials = session.scalars(select(ProjectProviderCredential).where(ProjectProviderCredential.project_id == project.id)).all()
     assert len(credentials) == 2 and all("secret" not in record.secret_ciphertext for record in credentials)
     safe = client.get(f"/projects/{project.id}/model-config").json()

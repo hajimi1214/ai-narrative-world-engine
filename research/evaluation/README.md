@@ -5,8 +5,10 @@
 ## 当前证据状态
 
 - `pilot-manifest.json` 为设计清单，状态 `PLANNED_SYNTHETIC_PILOT`，四个任务覆盖悬疑、现实情感、历史奇幻和科幻成长。
-- `experiment-record-template.json` 记录三种条件、模型与 prompt 指纹、采样参数、预算、全部任务/条件运行结果、盲评、工程指标和成本代理。目前为 `PLANNED`，尚未冻结模型实验。
+- `experiment-record-template.json` 记录三种条件、模型与 prompt 指纹、采样参数、预算、全部任务/条件运行结果、盲评、工程指标和成本代理。冻结记录还绑定 Python 实现/版本、操作系统平台、`pyproject.toml` 与 `uv.lock` 哈希、API Python/Alembic 源码树哈希、Alembic 配置与迁移模板哈希、三个实验入口脚本哈希，以及相关源码工作树是否有未提交改动。目前为 `PLANNED`，尚未冻结模型实验。
 - 文学结果状态应为 `NOT_EVALUATED`。不得从程序测试、人物卡字段、Writer 自报、Critic 分数或成功生成率推出真实读者偏好。
+
+冻结记录中的 `runtime_provenance` 是代码与运行时身份的散列快照，不包含环境变量值、密钥、数据库内容或小说文本。它覆盖 Python 运行时、锁定依赖文件、API Python/Alembic 迁移源码树、`alembic.ini`、Alembic 脚本模板和章节入口脚本，同时标记这些相关代码在工作区是否存在未提交改动。实现发生变化时应生成新的实验快照，不应覆盖已有结果。
 
 ## 文本评分量表
 

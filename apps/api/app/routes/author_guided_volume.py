@@ -562,7 +562,22 @@ def add_guidance(project_id: str, volume_id: str, payload: AuthorGuidancePayload
     volume = _volume_or_404(db, project_id, volume_id)
     if volume.status == VolumeContractStatus.SEALED: raise HTTPException(status_code=409, detail={"code": "VOLUME_SEALED"})
     guidance = AuthorGuidedVolumeService().record_guidance(db, volume, payload.model_dump())
-    db.commit(); return {"id": guidance.id, "analysis": guidance.analysis, "requires_replan": guidance.requires_replan, "affected_scope": guidance.affected_scope, "status": guidance.status}
+    run = _wake_volume_run(db, project_id, volume.id)
+    continuation_guidance_applied = False
+    if (
+        run
+        and run.status in {AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED, AutoDirectorRunStatus.PAUSED}
+        and run.pause_reason == "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        and str(payload.affected_scope or "WINDOW").upper() in {"WINDOW", "CHAPTER"}
+    ):
+        context = dict(run.context or {})
+        chapter_number = int(context.get("current_chapter_number") or 0)
+        if chapter_number:
+            context["chapter_continuation_guidance"] = payload.author_note
+            context["chapter_continuation_guidance_chapter"] = chapter_number
+            run.context = context
+            continuation_guidance_applied = True
+    db.commit(); return {"id": guidance.id, "analysis": guidance.analysis, "requires_replan": guidance.requires_replan, "affected_scope": guidance.affected_scope, "status": guidance.status, "continuation_guidance_applied": continuation_guidance_applied}
 
 
 @router.post("/projects/{project_id}/volumes/{volume_id}/characters", status_code=status.HTTP_201_CREATED)

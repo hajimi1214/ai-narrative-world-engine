@@ -11,6 +11,7 @@ class ModelResult:
     model: str
     usage: dict[str, int] = field(default_factory=dict)
     attempts: int = 1
+    reported_model: str | None = None
 
 
 def reported_usage(usage: object) -> dict[str, int]:

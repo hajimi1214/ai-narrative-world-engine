@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
 from ..research import KnowledgePacketBuilder, ResearchCorpusFingerprintBuilder, ResearchDomainError, ResearchIngestionService
 from ..embeddings import ResearchChunkEmbeddingIndexService
 from ..models import ResearchDocument, ResearchDocumentRevision
@@ -175,6 +176,11 @@ def index_research_embeddings(project_id: str, payload: Payload, db: Session = D
         result = ResearchChunkEmbeddingIndexService().index_chunks(db, project_id, chunk_ids=chunk_ids, rebuild=bool(values.get("rebuild", False)))
         db.commit()
         return result | {"status": "READY" if not result.get("failed") else "PARTIAL_FAILURE"}
+    except ModelProviderError as exc:
+        db.rollback()
+        if exc.code == COST_BUDGET_EXCEEDED:
+            raise HTTPException(status_code=409, detail={"code": COST_BUDGET_EXCEEDED}) from exc
+        raise HTTPException(status_code=409, detail={"code": "RESEARCH_EMBEDDING_INDEX_FAILED"}) from exc
     except ValueError as exc:
         db.rollback()
         code = str(exc)

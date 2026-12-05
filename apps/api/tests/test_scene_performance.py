@@ -9,7 +9,8 @@ from app.main import app
 import app.api as api
 from app.character_mind import ActorPerceptionSanitizer, CharacterContextBuilder
 from app.models import Character, CharacterDecision, CharacterKnowledge, CharacterMemory, CanonFact, PerformanceStatus, ProposalStatus, Scene, ScenePerformance, ScenePerformanceTurn, StoryThread, WorldEntity
-from app.performance import PerformanceActionConstraintChecker, PerformanceActionPayload, PerformanceObservationRouter
+from app.performance import PerformanceActionConstraintChecker, PerformanceActionPayload, PerformanceObservationRouter, visible_nested_entity_aliases
+from app.runtime import normalize_visible_nested_entity_targets, visible_world_observation_references
 from test_character_mind import seed
 
 
@@ -58,6 +59,102 @@ def test_heuristic_step_routes_public_action_and_does_not_change_world(session, 
     assert body["performance"]["status"] == "RUNNING"
     after = {"characters": session.scalar(select(func.count(Character.id))), "knowledge": session.scalar(select(func.count(CharacterKnowledge.id))), "memories": session.scalar(select(func.count(CharacterMemory.id))), "canon": session.scalar(select(func.count(CanonFact.id))), "threads": session.scalar(select(func.count(StoryThread.id))), "entities": session.scalar(select(func.count(WorldEntity.id))), "scenes": session.scalar(select(func.count(Scene.id)))}
     assert before == after and session.scalar(select(func.count(CharacterDecision.id))) == 1
+
+
+def test_performance_accepts_stable_scene_beat_event_refs(session, monkeypatch):
+    project, _, actor, _, proposal, _ = approved_setup(session, monkeypatch)
+    context = CharacterContextBuilder().build(session, project.id, actor.id, proposal)
+    context["planning_task"] = {
+        "scene_beats": ["检查潮镜警报记录"],
+        "event_contracts": {
+            "scene_beats": [{
+                "event_ref": "scene_beats:stable-reference",
+                "label": "检查潮镜警报记录",
+                "aliases": ["核对警报记录"],
+            }],
+        },
+    }
+    from app.models import ActionVisibility, CharacterDecisionType
+    decision = CharacterDecision(
+        project_id=project.id,
+        scene_proposal_id=proposal.id,
+        character_id=actor.id,
+        context_fingerprint=context["fingerprint"],
+        decision_type=CharacterDecisionType.OBSERVE,
+        intent="检查当前可见的警报",
+        chosen_action="打开值机台上的警报记录",
+        motivation="先核实公开信息",
+        goal_refs=[],
+        knowledge_used=[],
+        memory_refs=[],
+        ability_refs=[],
+        inventory_refs=[],
+        relationship_factors={},
+        perceived_risk=None,
+        accepted_cost=None,
+        expected_personal_result=None,
+        uncertainties=[],
+        refused_options=[],
+        decision_summary="先检查现有记录",
+        status="DRAFT",
+    )
+    action = PerformanceActionPayload(
+        visibility=ActionVisibility.PUBLIC,
+        observable_action="打开警报记录",
+        spoken_content=None,
+        requires_world_resolution=False,
+        world_resolution_request=None,
+        disclosure_knowledge_ids=[],
+        scene_beat_refs=["scene_beats:stable-reference"],
+    )
+
+    report = PerformanceActionConstraintChecker().validate(
+        session,
+        context,
+        proposal,
+        decision,
+        action,
+    )
+
+    assert report.valid
+
+
+def test_visible_nested_record_target_maps_to_owning_location_without_changing_description():
+    aliases = visible_nested_entity_aliases(
+        {"initial_public_alarm_records": [{"alarm_id": "C-OLD"}]},
+        "control-center-id",
+    )
+    raw = {
+        "decision": {"target_entity_id": "C-OLD", "knowledge_used": []},
+        "action": {
+            "world_resolution_request": {
+                "kind": "INSPECT",
+                "description": "inspect C-OLD signature metadata",
+                "target_entity_id": "C-OLD",
+            },
+        },
+    }
+    context = {"scene": {"visible_entity_aliases": aliases}}
+
+    references = normalize_visible_nested_entity_targets(raw, context)
+
+    assert raw["decision"]["target_entity_id"] == "control-center-id"
+    assert raw["action"]["world_resolution_request"]["target_entity_id"] == "control-center-id"
+    assert raw["action"]["world_resolution_request"]["description"] == "inspect C-OLD signature metadata"
+    assert references == [{"nested_record_id": "C-OLD", "owning_entity_id": "control-center-id"}]
+
+
+def test_world_observation_reference_requires_exact_visible_resolution_id():
+    resolution_id = "resolution-1"
+    raw = {"decision": {"knowledge_used": [
+        {"knowledge_id": f"world_observation:{resolution_id}:actor"},
+        {"knowledge_id": "world_observation:hidden-resolution:actor"},
+    ]}}
+    context = {"scene": {"world_observations": [{"resolution_id": resolution_id, "visibility": "ACTOR"}]}}
+
+    assert visible_world_observation_references(raw, context) == [
+        {"knowledge_id": f"world_observation:{resolution_id}:actor"},
+    ]
 
 
 def test_visibility_router_and_private_fields_are_isolated(session, monkeypatch):

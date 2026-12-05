@@ -1,9 +1,14 @@
+import json
+
 from sqlalchemy import select
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from fastapi.testclient import TestClient
 from app.db import Base
+import app.api as api_module
+from app.main import app
 from app.models import Project
 
 from app.embeddings import (
@@ -15,6 +20,7 @@ from app.embeddings import (
 )
 from app.models import EmbeddingStatus, ProjectModelConfig, ResearchChunkEmbedding
 from app.research import ResearchBM25Retriever, ResearchConfig, ResearchIngestionService
+from app.ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
 
 
 @pytest.fixture()
@@ -54,6 +60,28 @@ def route(fingerprint="research-test"):
 
 def ingest(session, project, content):
     return ResearchIngestionService().ingest(session, project.id, title="Notes", content=content)
+
+
+def activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project_id):
+    workspace = tmp_path / "tidal-echo"
+    workspace.mkdir()
+    (workspace / "workspace-summary.json").write_text(
+        json.dumps({"workspace": str(workspace), "project_id": project_id}),
+        encoding="utf-8",
+    )
+    (workspace / "provider-call-ledger.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "project_id": project_id,
+            "historical_calls": [],
+            "attempts": [],
+            "capability_calls": [],
+            "additional_spend_control": {"status": "USAGE_UNKNOWN"},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    return workspace
 
 
 def test_research_chunk_index_persists_and_audits(session, project, monkeypatch):
@@ -120,3 +148,68 @@ def test_research_search_falls_back_to_bm25_on_embedding_failure(session, projec
     hits = retriever.search(session, project.id, "蒸汽机")
     assert hits and retriever.last_route == "LEXICAL_FALLBACK"
     assert retriever.last_fallback_reason in {"MODEL_TIMEOUT", "EMBEDDING_INDEX_FAILED", "TimeoutError"}
+
+
+def test_tidal_echo_research_index_rejects_unknown_usage_before_embedding(session, project, monkeypatch, tmp_path):
+    result = ingest(session, project, "需要索引的研究资料")
+    provider = FakeEmbeddingProvider()
+    monkeypatch.setattr("app.embeddings.EmbeddingRouter.resolve_research", lambda *_args, **_kwargs: route())
+    workspace = activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project.id)
+
+    with pytest.raises(ModelProviderError) as blocked:
+        ResearchChunkEmbeddingIndexService(provider_factory=lambda _route: provider).index_chunks(session, project.id)
+
+    assert blocked.value.code == COST_BUDGET_EXCEEDED
+    assert provider.calls == 0
+    assert session.scalar(select(ResearchChunkEmbedding).where(ResearchChunkEmbedding.chunk_id == result.chunks[0].id)) is None
+    ledger = json.loads((workspace / "provider-call-ledger.json").read_text(encoding="utf-8"))
+    assert ledger["additional_spend_control"]["status"] == "USAGE_UNKNOWN"
+
+
+def test_tidal_echo_research_index_route_preserves_cost_budget_error(session, project, monkeypatch, tmp_path):
+    ingest(session, project, "合成的研究索引资料")
+    monkeypatch.setattr("app.embeddings.EmbeddingRouter.resolve_research", lambda *_args, **_kwargs: route())
+    workspace = activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project.id)
+    provider = FakeEmbeddingProvider()
+    monkeypatch.setattr("app.embeddings.OpenAICompatibleEmbeddingProvider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(
+        api_module,
+        "SessionLocal",
+        sessionmaker(bind=session.bind, expire_on_commit=False),
+    )
+
+    response = TestClient(app).post(
+        f"/projects/{project.id}/research/embeddings/index",
+        json={},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == COST_BUDGET_EXCEEDED
+    assert provider.calls == 0
+    ledger = json.loads((workspace / "provider-call-ledger.json").read_text(encoding="utf-8"))
+    assert ledger["additional_spend_control"]["status"] == "USAGE_UNKNOWN"
+
+
+def test_tidal_echo_research_query_embedding_is_blocked_and_uses_bm25_fallback(session, project, monkeypatch, tmp_path):
+    ingest(session, project, "蒸汽机的公开说明")
+    session.add(ProjectModelConfig(
+        project_id=project.id,
+        provider="openai_compatible",
+        base_url="https://example.test/v1",
+        embedding_enabled=True,
+        embedding_use_main_connection=True,
+        embedding_model="embed-v1",
+        embedding_dimension=2,
+    ))
+    session.flush()
+    provider = FakeEmbeddingProvider()
+    monkeypatch.setattr("app.embeddings.EmbeddingRouter.resolve_research", lambda *_args, **_kwargs: route("query-route"))
+    activate_tidal_echo_usage_unknown(tmp_path, monkeypatch, project.id)
+    retriever = ResearchBM25Retriever(embedding_provider_factory=lambda _route: provider)
+
+    hits = retriever.search(session, project.id, "蒸汽机")
+
+    assert hits
+    assert retriever.last_route == "LEXICAL_FALLBACK"
+    assert retriever.last_fallback_reason == COST_BUDGET_EXCEEDED
+    assert provider.calls == 0

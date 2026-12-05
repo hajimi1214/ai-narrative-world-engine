@@ -44,6 +44,44 @@ def test_context_is_selective_and_limits_recent_scenes(session):
     assert {entity["id"] for entity in context["world_entities"]} == {location.id}
     assert unrelated.id not in {entity["id"] for entity in context["world_entities"]}
 
+
+def test_context_includes_planned_chapter_location_and_its_world_facts(session):
+    project, _location, unrelated, *_ = seed(session)
+    control_center = WorldEntity(
+        project_id=project.id,
+        entity_type="LOCATION",
+        name="Tide Mirror Control Center",
+        profile={"initial_public_alarm_records": [{"alarm_id": "A-611"}]},
+    )
+    lead = session.scalar(select(Character).where(Character.project_id == project.id, Character.name == "Ning Mo"))
+    lead.current_state = {"location": control_center.name}
+    session.add(control_center)
+    session.flush()
+    alarm_fact = CanonFact(
+        project_id=project.id,
+        fact_type=CanonType.WORLD_FACT,
+        proposition="Alarm A-611 has a recorded model version and generation time.",
+        data={"location_id": control_center.id, "alarm_id": "A-611"},
+        locked=False,
+    )
+    session.add(alarm_fact)
+    session.commit()
+
+    context = DirectorContextBuilder().build(
+        session,
+        project.id,
+        planning_task={"location": control_center.name},
+    )
+
+    selected_entity_ids = {entity["id"] for entity in context["world_entities"]}
+    selected_fact_ids = {fact["id"] for fact in context["canon"]}
+    selected_lead = next(item for item in context["active_characters"] if item["id"] == lead.id)
+    assert control_center.id in selected_entity_ids
+    assert alarm_fact.id in selected_fact_ids
+    assert unrelated.id not in selected_entity_ids
+    assert selected_lead["current_location"] == control_center.id
+
+
 def test_context_keeps_knowledge_isolated_by_character(session):
     project, _, _, lead, other, _, _, _ = seed(session)
     session.add_all([CharacterKnowledge(character_id=lead.id, proposition="The seal is damaged", status=KnowledgeStatus.KNOWN), CharacterKnowledge(character_id=other.id, proposition="The keeper is bribed", status=KnowledgeStatus.SUSPECTED)])

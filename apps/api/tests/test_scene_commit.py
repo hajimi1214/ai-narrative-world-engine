@@ -14,10 +14,10 @@ from app.db import Base
 from app.director import DirectorContextBuilder
 from app.main import app
 from app.models import (
-    ActionVisibility, AutoDirectorRun, Chapter, ChapterStructureStatus, ChapterWorldBranch,
+    ActionVisibility, AutoDirectorRun, AutoDirectorRunStatus, CausalEdgeKind, CausalLink, CausalRelationType, CausalResourceType, Chapter, ChapterSceneBinding, ChapterStructureStatus, ChapterWorldBranch,
     ChapterWorldBranchStatus, CharacterDecision, CharacterDecisionStatus, CharacterDecisionType,
     Character, CharacterKnowledge, CharacterMemory, EntityType, ExecutionStage, ExecutionStatus, ExecutionTrace,
-    PerformanceMode, PerformanceStatus, ProposalStatus, ResolutionOutcome, ResolutionStatus,
+    PerformanceMode, PerformanceStatus, ProposalStatus, ProposalType, ResolutionOutcome, ResolutionStatus,
     ResolverMode, Scene, SceneCommit, SceneExecutionBinding, ScenePerformance,
     RetconImpactItem, ScenePerformanceTurn, SceneStateCheckpoint, StateDeltaBatch, StateDeltaBatchStatus, StateDeltaItem, TimelineEvent,
     ForeshadowingLedger, ForeshadowingStatus, FormalStateLeaf, StoryThread,
@@ -197,6 +197,35 @@ def test_commit_scene_is_idempotent(session, monkeypatch):
     assert session.scalar(select(func.count(Scene.id)).where(Scene.project_id == project.id)) == 1
 
 
+def test_scene_commit_links_visible_world_observation_to_character_decision(session, monkeypatch):
+    project, _location, actor, _other, _proposal, performance, turn, resolution, _batch, client = prepared_commit(session, monkeypatch)
+    observation = "The visible alarm record is missing its signature."
+    resolution.actor_observation = observation
+    resolution.recipient_character_ids = [actor.id]
+    decision = session.get(CharacterDecision, turn.character_decision_id)
+    decision.knowledge_used = [{
+        "knowledge_id": f"world_observation:{resolution.id}:actor",
+        "proposition": observation,
+        "accepted_statuses": ["KNOWN"],
+    }]
+    session.commit()
+
+    response = client.post(f"/projects/{project.id}/performances/{performance.id}/commit-scene")
+
+    assert response.status_code == 200, response.text
+    link = session.scalar(select(CausalLink).where(
+        CausalLink.project_id == project.id,
+        CausalLink.cause_type == CausalResourceType.WORLD_RESOLUTION,
+        CausalLink.cause_id == resolution.id,
+        CausalLink.effect_type == CausalResourceType.CHARACTER_DECISION,
+        CausalLink.effect_id == decision.id,
+        CausalLink.relation_type == CausalRelationType.KNOWLEDGE_INFORMED_DECISION,
+        CausalLink.active.is_(True),
+    ))
+    assert link is not None
+    assert link.evidence == {"explicit_reference": True, "observation_source": "actor"}
+
+
 def test_structure_tail_failure_marks_dirty_without_rolling_back_scene(session, monkeypatch):
     from app.narrative_structure_projection import NarrativeStructureProjectionService
 
@@ -280,6 +309,142 @@ def test_commit_rejects_invalid_resolution_lineage(session, monkeypatch):
     response = client.post(f"/projects/{project.id}/performances/{performance.id}/commit-scene")
     assert response.status_code == 409 and response.json()["detail"]["code"] == "SCENE_COMMIT_RESOLUTION_INVALID"
     assert session.get(ScenePerformanceTurn, turn.id)
+
+
+def test_stage_accepts_scoped_legacy_unresolved_authorization(session):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.world_resolution import (
+        AUTHOR_ACCEPTED_UNRESOLVED_MARKER,
+        AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+    )
+
+    project, _location, actor, other, _outsider, proposal = seed(session)
+    author_run = AutoDirectorRun(
+        project_id=project.id,
+        idempotency_key="legacy-unresolved-authorization",
+        status=AutoDirectorRunStatus.RUNNING,
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        context={"plan_id": "approved-plan-v8"},
+    )
+    session.add(author_run)
+    session.flush()
+    history_fingerprint = DirectorContextBuilder().build(
+        session,
+        project.id,
+    )["current_history_fingerprint"]
+    branch_service = ChapterWorldBranchService()
+    branch = branch_service.get_or_create(
+        session,
+        project.id,
+        author_run.id,
+        6,
+        history_fingerprint=history_fingerprint,
+    )
+    branch_service.activate(session, branch)
+
+    proposal.status = ProposalStatus.APPROVED
+    proposal.context_fingerprint = DirectorContextBuilder().build(
+        session,
+        project.id,
+    )["fingerprint"]
+    performance = ScenePerformance(
+        project_id=project.id,
+        scene_proposal_id=proposal.id,
+        take_number=1,
+        proposal_context_fingerprint=proposal.context_fingerprint,
+        mode=PerformanceMode.HEURISTIC,
+        status=PerformanceStatus.RUNNING,
+        participant_order=[actor.id, other.id],
+        active_participant_ids=[actor.id, other.id],
+        max_turns=2,
+        turn_count=1,
+    )
+    decision = CharacterDecision(
+        project_id=project.id,
+        scene_proposal_id=proposal.id,
+        character_id=actor.id,
+        context_fingerprint=proposal.context_fingerprint,
+        decision_type=CharacterDecisionType.ACT,
+        intent="inspect",
+        chosen_action="INSPECT",
+        motivation="Keep the missing cause unresolved.",
+        goal_refs=[],
+        knowledge_used=[],
+        memory_refs=[],
+        ability_refs=[],
+        inventory_refs=[],
+        relationship_factors={},
+        perceived_risk=None,
+        accepted_cost=None,
+        expected_personal_result=None,
+        uncertainties=[],
+        refused_options=[],
+        boundary_override_reason=None,
+        decision_summary="Record an unresolved inspection.",
+        status=CharacterDecisionStatus.VALID,
+    )
+    session.add_all([performance, decision])
+    session.flush()
+    turn = ScenePerformanceTurn(
+        project_id=project.id,
+        performance_id=performance.id,
+        sequence=1,
+        actor_character_id=actor.id,
+        actor_context_fingerprint=proposal.context_fingerprint,
+        character_decision_id=decision.id,
+        action_visibility=ActionVisibility.PUBLIC,
+        observable_action="inspects the record",
+        spoken_content=None,
+        recipient_character_ids=[actor.id, other.id],
+        requires_world_resolution=True,
+        world_resolution_request={"kind": "INSPECT", "description": "unknown"},
+        validation_result={},
+    )
+    session.add(turn)
+    session.flush()
+    resolution = WorldResolution(
+        project_id=project.id,
+        performance_id=performance.id,
+        performance_turn_id=turn.id,
+        resolver_mode=ResolverMode.HEURISTIC,
+        world_context_fingerprint=proposal.context_fingerprint,
+        status=ResolutionStatus.UNRESOLVED,
+        outcome=ResolutionOutcome.UNRESOLVED,
+        outcome_summary="The available evidence is insufficient.",
+        objective_facts=[],
+        state_effects=[],
+        actor_observation=None,
+        public_observation=None,
+        recipient_character_ids=[actor.id, other.id],
+        canon_fact_ids_used=[],
+        world_entity_ids_used=[],
+        resolution_basis_summary=None,
+        missing_information=["An authoritative fact is still required."],
+    )
+    session.add(resolution)
+    session.flush()
+    turn.validation_result = {
+        AUTHOR_ACCEPTED_UNRESOLVED_MARKER: {
+            "authorized": True,
+            "auto_director_run_id": author_run.id,
+            "plan_id": "approved-plan-v8",
+            "chapter_number": 6,
+            "branch_id": branch.id,
+            "performance_turn_id": turn.id,
+            "resolution_id": resolution.id,
+            "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        },
+    }
+
+    staged = SceneCommitService().stage(session, project.id, performance.id)
+
+    assert staged.scene.id in branch.scene_ids
+    assert performance.id in branch.performance_ids
+    assert resolution.status == ResolutionStatus.UNRESOLVED
+    assert resolution.objective_facts == [] and resolution.state_effects == []
+    assert not session.scalars(select(StateDeltaBatch).where(
+        StateDeltaBatch.source_resolution_id == resolution.id,
+    )).all()
 
 
 def test_commit_rejects_world_stale(session, monkeypatch):
@@ -389,6 +554,33 @@ def test_commit_applies_world_time_as_canonical_naive_datetime(session, monkeypa
     session.refresh(project)
     assert project.current_world_time == datetime.fromisoformat("2040-01-02T00:00:00")
     assert response.json()["scene"]["world_time"] == "2040-01-02T00:00:00"
+
+
+def test_commit_preserves_unknown_world_time_on_scene_and_timeline(session, monkeypatch):
+    project, _location, _actor, _other, _proposal, performance, _turn, _resolution, _batch, client = prepared_commit(session, monkeypatch)
+    assert project.current_world_time is None
+
+    response = client.post(f"/projects/{project.id}/performances/{performance.id}/commit-scene")
+
+    assert response.status_code == 200, response.text
+    scene_payload = response.json()["scene"]
+    scene = session.get(Scene, scene_payload["id"])
+    assert scene is not None
+    event = session.scalar(
+        select(TimelineEvent)
+        .where(
+            TimelineEvent.project_id == project.id,
+            TimelineEvent.scene_id == scene.id,
+            TimelineEvent.active.is_(True),
+        )
+        .order_by(TimelineEvent.sequence, TimelineEvent.ordinal)
+        .limit(1)
+    )
+
+    assert scene.world_time is None
+    assert scene_payload["world_time"] is None
+    assert event is not None
+    assert event.world_time is None
 
 
 def test_commit_aggregates_multiple_resolution_facts_and_lineage(session, monkeypatch):
@@ -542,8 +734,16 @@ def test_chapter_branch_publish_is_atomic_and_reuses_staged_scene(session, monke
     location = session.get(WorldEntity, location.id)
     session.refresh(batch)
     scene = session.get(Scene, staged.scene.id)
+    chapter = session.get(Chapter, branch.chapter_id)
+    bindings = session.scalars(select(ChapterSceneBinding).where(
+        ChapterSceneBinding.chapter_id == chapter.id,
+    ).order_by(ChapterSceneBinding.ordinal)).all()
     assert len(published) == 1 and published[0].id == staged.scene.id
     assert scene.history_status == "ACTIVE" and scene.world_branch_id is None
+    assert chapter.source_scene_ids == [scene.id]
+    assert chapter.start_sequence == chapter.end_sequence == scene.sequence
+    assert chapter.structure_status == ChapterStructureStatus.PROVISIONAL
+    assert [item.scene_id for item in bindings] == [scene.id]
     assert location.profile["opened"] is True
     assert batch.status == StateDeltaBatchStatus.APPLIED and batch.applied_scene_id == scene.id
     assert session.scalar(select(SceneCommit.id).where(SceneCommit.project_id == project.id)) is not None

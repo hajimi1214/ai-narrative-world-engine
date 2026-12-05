@@ -13,8 +13,11 @@ from app.db import Base
 from app.main import app
 import app.api as api
 from app.autonomy import AutonomousWorldLoopService
-from app.models import AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, CausalLink, Character, CharacterDecision, CharacterKnowledge, CharacterMemory, Project, RecoveryCandidate, RetconApplication, RetconApplicationStatus, Scene, SceneCommit, ScenePerformance, ScenePerformanceTurn, SceneStateCheckpoint, StateDeltaBatch, StateDeltaItem, StoryThread, TimelineEvent, WorldEntity, WorldResolution, WorldSnapshot
+from app.planning import event_spec, task_event_specs
+from app.performance import LLMCharacterPerformer
+from app.models import AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, CausalLink, Character, CharacterDecision, CharacterKnowledge, CharacterMemory, PerformanceMode, PerformanceStatus, Project, ProposalStatus, ProposalType, RecoveryCandidate, ResolverMode, ResolutionOutcome, ResolutionStatus, RetconApplication, RetconApplicationStatus, Scene, SceneCommit, ScenePerformance, ScenePerformanceTurn, SceneProposal, SceneStateCheckpoint, StateDeltaBatch, StateDeltaItem, StoryThread, TimelineEvent, WorldEntity, WorldResolution, WorldSnapshot
 from app.runtime import persisted_turns
+from app.versioning import WorldSnapshotBuilder
 
 
 def valid_performance_payload():
@@ -114,11 +117,116 @@ def create_service_run(session, world, budget=1):
     return run
 
 
+def test_branch_runtime_focuses_director_on_uncovered_scene_beats():
+    beats = ["监测曲线抬升", "三条警报出现", "许峤要求合并广播"]
+    specs = [event_spec(beat, "scene_beats") for beat in beats]
+    task = {
+        "objective": "调查互相矛盾的警报",
+        "must_events": ["保留警报证据"],
+        "forbidden_events": ["提前确认真相"],
+        "scene_beats": beats,
+        "event_contracts": {
+            "scene_beats": specs,
+            "must_events": [event_spec("保留警报证据", "must_events")],
+            "forbidden_events": [event_spec("提前确认真相", "forbidden_events")],
+        },
+    }
+
+    focused = AutonomousWorldLoopService._focus_uncovered_scene_beats(
+        task,
+        {specs[0]["event_ref"], specs[1]["label"]},
+    )
+
+    assert focused["scene_beats"] == ["许峤要求合并广播"]
+    assert focused["event_contracts"]["scene_beats"] == specs
+    assert set(focused["focus_scene_beat_refs"]) == {specs[2]["event_ref"], specs[2]["label"]}
+    assert {item["event_ref"] for item in task_event_specs(focused, "scene_beats")} == {item["event_ref"] for item in specs}
+    assert focused["must_events"] == task["must_events"]
+    assert focused["forbidden_events"] == task["forbidden_events"]
+    assert task["scene_beats"] == beats
+
+
+def test_branch_runtime_focuses_all_scene_beats_before_the_first_scene():
+    beats = ["监测曲线抬升", "三条警报出现", "许峤要求合并广播"]
+    specs = [event_spec(beat, "scene_beats") for beat in beats]
+    task = {"scene_beats": beats, "event_contracts": {"scene_beats": specs}}
+
+    focused = AutonomousWorldLoopService._focus_uncovered_scene_beats(task, set())
+
+    assert focused["scene_beats"] == beats
+    assert set(focused["focus_scene_beat_refs"]) == {
+        reference
+        for spec in specs
+        for reference in (spec["event_ref"], spec["label"], *spec["aliases"])
+    }
+    assert focused["event_contracts"]["scene_beats"] == specs
+
+
+def test_llm_character_performer_retries_when_action_omits_current_focus_beat():
+    beats = ["监测曲线抬升", "三条警报出现", "许峤要求合并为一条广播"]
+    specs = [event_spec(beat, "scene_beats") for beat in beats]
+    first = json.loads(valid_performance_payload())
+    first["action"]["scene_beat_refs"] = [specs[0]["event_ref"]]
+    corrected = json.loads(valid_performance_payload())
+    corrected["action"]["scene_beat_refs"] = [specs[2]["event_ref"]]
+
+    class Provider:
+        name = "fake"
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, messages, model):
+            from app.ai.provider import ModelResult
+            self.calls.append(messages)
+            value = first if len(self.calls) == 1 else corrected
+            return ModelResult(content=json.dumps(value, ensure_ascii=False), latency_ms=0, request_id=f"fake-{len(self.calls)}", provider="fake", model=model)
+
+    provider = Provider()
+    performer = LLMCharacterPerformer(provider, "fake-model")
+    output, _ = performer.perform({"planning_task": {
+        "scene_beats": [beats[2]],
+        "event_contracts": {"scene_beats": specs},
+        "focus_scene_beat_refs": [specs[2]["event_ref"]],
+    }})
+
+    assert output["action"]["scene_beat_refs"] == [specs[2]["event_ref"]]
+    assert len(performer.results) == 2
+    feedback = json.loads(provider.calls[1][-1]["content"])
+    assert feedback["required_focused_scene_beat_refs"] == [specs[2]["event_ref"]]
+
+
 def test_run_schema_defaults_and_persistence(session, world):
     run = create_service_run(session, world)
     assert run.status == AutonomousRunStatus.CREATED and run.active is True and run.scene_budget == 1
     assert run.start_world_fingerprint == run.current_world_fingerprint
     assert run.start_history_fingerprint == run.current_history_fingerprint
+
+
+def test_run_world_fingerprint_matches_snapshot_builder(session, world):
+    service = AutonomousWorldLoopService()
+    from app.execution_trace import stable_fingerprint
+
+    payload, _ = WorldSnapshotBuilder().build(session, world.project.id)
+    expected = stable_fingerprint(service._canonical(payload), "world-snapshot-v1")
+
+    _, actual = service._fingerprint(session, world.project.id)
+
+    assert actual == expected
+
+
+def test_run_world_fingerprint_is_stable_across_database_sessions(session, world):
+    from app.execution_trace import stable_fingerprint
+
+    service = AutonomousWorldLoopService()
+    run = service.create_run(session, world.project.id, scene_budget=1)
+    session.commit()
+
+    with sessionmaker(bind=session.bind, expire_on_commit=False)() as fresh_session:
+        payload, _ = WorldSnapshotBuilder().build(fresh_session, world.project.id)
+        expected = stable_fingerprint(service._canonical(payload), "world-snapshot-v1")
+
+    assert run.current_world_fingerprint == expected
 
 
 def test_blocked_legacy_run_cancel_releases_active_lock(session, world):
@@ -157,6 +265,239 @@ def test_pause_resume_cancel_lifecycle(session, world):
     service.pause(session, run.id, "MANUAL_PAUSE"); assert run.status == AutonomousRunStatus.PAUSED and run.active
     service.resume(session, run.id); assert run.status == AutonomousRunStatus.RUNNING
     service.cancel(session, run.id); assert run.status == AutonomousRunStatus.CANCELLED and not run.active
+
+
+def test_recovered_world_resolution_keeps_locked_chapter_context_fingerprint(session, world, monkeypatch):
+    from app.director import DirectorContextBuilder
+    from app.models import PerformanceMode, PerformanceStatus, ProposalStatus, ProposalType, SceneProposal
+
+    planning_task = {
+        "chapter_number": 1,
+        "pov_mode": "THIRD_PERSON_LIMITED",
+        "pov_character_ref": world.actor.id,
+        "cast_refs": [world.actor.id],
+        "location": world.location.name,
+        "objective": "核验当前地点中可见的一条记录",
+        "conflict": "有限时间与记录来源冲突",
+        "scene_beats": ["查看记录"],
+    }
+    task_context = DirectorContextBuilder().build(
+        session,
+        world.project.id,
+        planning_task=planning_task,
+    )
+    proposal = SceneProposal(
+        project_id=world.project.id,
+        context_fingerprint=task_context["fingerprint"],
+        proposal_type=ProposalType.CONTINUE_THREAD,
+        primary_thread_id=world.thread.id,
+        location_id=world.location.id,
+        participants=[world.actor.id],
+        scene_goal=planning_task["objective"],
+        character_motivations={world.actor.id: {"reason": "核验公开记录"}},
+        entry_state={"planning_task": planning_task},
+        planned_pressure=planning_task["conflict"],
+        expected_progress={},
+        allowed_reveals=[],
+        forbidden_reveals=[],
+        required_canon=[],
+        possible_outcomes=["找到记录", "记录仍不完整"],
+        new_entity_requests=[],
+        risk_flags=[],
+        director_reasoning_summary="沿着锁定任务单继续核验。",
+        status=ProposalStatus.APPROVED,
+    )
+    session.add(proposal)
+    session.flush()
+    performance = ScenePerformance(
+        project_id=world.project.id,
+        scene_proposal_id=proposal.id,
+        take_number=1,
+        proposal_context_fingerprint=task_context["fingerprint"],
+        mode=PerformanceMode.LLM,
+        status=PerformanceStatus.AWAITING_WORLD,
+        participant_order=[world.actor.id],
+        active_participant_ids=[world.actor.id],
+        turn_count=1,
+    )
+    run = create_service_run(session, world)
+    session.add(performance)
+    session.flush()
+    step = AutonomousWorldStep(
+        project_id=world.project.id,
+        run_id=run.id,
+        ordinal=1,
+        status=AutonomousStepStatus.PAUSED,
+        request_key="world-resolution-recovery",
+        request_offset=0,
+        stage="WORLD_RESOLUTION",
+        scene_sequence_before=0,
+        world_fingerprint_before=run.current_world_fingerprint,
+        proposal_id=proposal.id,
+        performance_id=performance.id,
+        stop_reason="WORLD_RESOLUTION_REJECTED",
+    )
+    session.add(step)
+    run.config = {"chapter_world_branch_id": None}
+    session.commit()
+    run.status = AutonomousRunStatus.RUNNING
+    service = AutonomousWorldLoopService()
+    observed = {}
+
+    def stop_after_context_refresh(db, current_run, current_step, current_performance, current_proposal, **kwargs):
+        expected = DirectorContextBuilder().build(
+            db,
+            world.project.id,
+            planning_task=planning_task,
+        )["fingerprint"]
+        observed["proposal"] = current_proposal.context_fingerprint
+        observed["performance"] = current_performance.proposal_context_fingerprint
+        observed["expected"] = expected
+        return False
+
+    monkeypatch.setattr(service, "_drive_performance", stop_after_context_refresh)
+    service.continue_step(session, run, step)
+
+    assert observed["proposal"] == observed["expected"]
+    assert observed["performance"] == observed["expected"]
+
+
+def test_final_chapter_task_validation_aggregates_pov_visible_world_evidence(session, world):
+    task = {
+        "chapter_number": 1,
+        "pov_mode": "THIRD_PERSON_LIMITED",
+        "pov_character_ref": world.actor.id,
+        "cast_refs": [world.actor.id],
+        "location": world.location.name,
+        "must_events": [{
+            "event_ref": "three-alerts-conflict",
+            "label": "三条警报给出互相冲突的行动建议",
+            "aliases": ["三条警报建议相互冲突"],
+        }],
+        "forbidden_events": [],
+        "scene_beats": ["逐条查看记录", "比较分区行动建议"],
+    }
+
+    def create_performance(sequence):
+        proposal = SceneProposal(
+            project_id=world.project.id,
+            context_fingerprint=f"context-{sequence}",
+            proposal_type=ProposalType.CONTINUE_THREAD,
+            primary_thread_id=world.thread.id,
+            location_id=world.location.id,
+            participants=[world.actor.id],
+            scene_goal="核对警报事实",
+            character_motivations={world.actor.id: {"reason": "先查明来源"}},
+            entry_state={"planning_task": task},
+            planned_pressure="有限时间内核验事实",
+            expected_progress={},
+            allowed_reveals=[],
+            forbidden_reveals=[],
+            required_canon=[],
+            possible_outcomes=["核验部分事实", "信息仍不足"],
+            new_entity_requests=[],
+            risk_flags=[],
+            director_reasoning_summary="按锁定章节任务推进。",
+            status=ProposalStatus.APPROVED,
+        )
+        session.add(proposal)
+        session.flush()
+        performance = ScenePerformance(
+            project_id=world.project.id,
+            scene_proposal_id=proposal.id,
+            take_number=1,
+            proposal_context_fingerprint=proposal.context_fingerprint,
+            mode=PerformanceMode.LLM,
+            status=PerformanceStatus.COMPLETED,
+            participant_order=[world.actor.id],
+            active_participant_ids=[world.actor.id],
+            max_turns=2,
+            turn_count=1,
+        )
+        decision = CharacterDecision(
+            project_id=world.project.id,
+            scene_proposal_id=proposal.id,
+            character_id=world.actor.id,
+            context_fingerprint=f"actor-context-{sequence}",
+            decision_type="INVESTIGATE",
+            intent="核验警报",
+            chosen_action="调出记录",
+            motivation="先确认公开事实",
+            goal_refs=[],
+            knowledge_used=[],
+            memory_refs=[],
+            ability_refs=[],
+            inventory_refs=[],
+            relationship_factors={},
+            perceived_risk=None,
+            accepted_cost=None,
+            expected_personal_result=None,
+            uncertainties=[],
+            refused_options=[],
+            decision_summary="先核验事实。",
+            status="VALID",
+        )
+        session.add(performance)
+        session.flush()
+        decision.scene_proposal_id = proposal.id
+        session.add(decision)
+        session.flush()
+        turn = ScenePerformanceTurn(
+            project_id=world.project.id,
+            performance_id=performance.id,
+            sequence=1,
+            actor_character_id=world.actor.id,
+            actor_context_fingerprint=decision.context_fingerprint,
+            character_decision_id=decision.id,
+            action_visibility="PUBLIC",
+            observable_action="逐条查看警报记录",
+            spoken_content=None,
+            recipient_character_ids=[world.actor.id],
+            requires_world_resolution=sequence == 1,
+            world_resolution_request={"kind": "INSPECT", "description": "查看记录"} if sequence == 1 else None,
+            scene_beat_refs=["逐条查看记录"] if sequence == 1 else ["比较分区行动建议"],
+            validation_result={"valid": True},
+        )
+        session.add(turn)
+        session.flush()
+        return proposal, performance, turn
+
+    _first_proposal, first_performance, first_turn = create_performance(1)
+    second_proposal, second_performance, _second_turn = create_performance(2)
+    session.add(WorldResolution(
+        project_id=world.project.id,
+        performance_id=first_performance.id,
+        performance_turn_id=first_turn.id,
+        resolver_mode=ResolverMode.LLM,
+        world_context_fingerprint="world-context",
+        status=ResolutionStatus.VALID,
+        outcome=ResolutionOutcome.PARTIAL,
+        outcome_summary="已确认三条警报建议相互冲突，部分来源仍未知。",
+        objective_facts=[],
+        state_effects=[],
+        actor_observation="A-611 建议转移，B-204 建议等待，三条警报建议相互冲突。",
+        public_observation=None,
+        recipient_character_ids=[world.actor.id],
+        canon_fact_ids_used=[],
+        world_entity_ids_used=[world.location.id],
+        resolution_basis_summary="两条公开警报的记录显示了冲突建议。",
+        missing_information=["第三条建议的来源依据"],
+    ))
+    session.commit()
+
+    valid, report = AutonomousWorldLoopService._validate_chapter_task(
+        session,
+        second_performance,
+        second_proposal,
+        prior_performance_ids=[first_performance.id],
+        require_complete=True,
+    )
+
+    assert valid
+    assert report["status"] == "PASS"
+    assert set(report["performance_ids"]) == {first_performance.id, second_performance.id}
+    assert report["matched_by"]["three-alerts-conflict"] == "ALIAS"
+    assert report["uncovered_scene_beats"] == []
 
 
 def test_advance_one_scene_creates_formal_pipeline(session, world):
@@ -466,6 +807,224 @@ def test_world_resolution_nonvalid_outcomes_are_durable(session, world, monkeypa
     session.refresh(world.location); assert world.location.profile == before
 
 
+def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world, monkeypatch):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.formal_state import FormalStateIdentityService
+    from app.models import AutoDirectorRun, AutoDirectorRunStatus, ChapterWorldBranch, ChapterWorldBranchStatus
+
+    class Performer:
+        def perform(self, context):
+            return world_action_payload(world.location.id), None
+
+    class Resolver:
+        def resolve(self, context):
+            return {
+                "outcome": "UNRESOLVED",
+                "outcome_summary": "Available records do not establish the requested cause.",
+                "objective_facts": [],
+                "state_effects": [],
+                "actor_observation": None,
+                "public_observation": None,
+                "canon_fact_ids_used": [],
+                "world_entity_ids_used": [world.location.id],
+                "resolution_basis_summary": None,
+                "missing_information": ["The historical alarm source remains unverified."],
+            }, None
+
+    monkeypatch.setattr("app.runtime.HeuristicCharacterPerformer", Performer)
+    monkeypatch.setattr("app.runtime.HeuristicWorldResolver", Resolver)
+
+    branch_service = ChapterWorldBranchService()
+    history_fingerprint = DirectorContextBuilder().build(session, world.project.id)["current_history_fingerprint"]
+    author_run = AutoDirectorRun(
+        project_id=world.project.id,
+        idempotency_key="author-approved-unresolved-noop",
+        status=AutoDirectorRunStatus.RUNNING,
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        context={"current_chapter_number": 6, "completed_chapters": [1, 2, 3, 4, 5]},
+    )
+    session.add(author_run)
+    session.flush()
+    branch = branch_service.get_or_create(
+        session,
+        world.project.id,
+        author_run.id,
+        6,
+        history_fingerprint=history_fingerprint,
+    )
+    branch_service.activate(session, branch)
+    policy = {
+        "chapter_number": 6,
+        "plan_id": "approved-plan-v8",
+        "branch_id": branch.id,
+        "mode": "NO_OP_WHEN_NO_FACTS_OR_EFFECTS",
+        "reason_code": "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS",
+    }
+    author_run.context = {
+        **author_run.context,
+        "plan_id": "approved-plan-v8",
+        "chapter_world_branch_id": branch.id,
+        "author_unresolved_world_resolution_policy": policy,
+    }
+    session.flush()
+
+    runtime_run = AutonomousWorldLoopService().create_run(
+        session,
+        world.project.id,
+        scene_budget=1,
+        max_turns_per_scene=1,
+        config={
+            "auto_director_run_id": author_run.id,
+            "plan_id": "approved-plan-v8",
+            "chapter_number": 6,
+            "chapter_world_branch_id": branch.id,
+        },
+    )
+    session.commit()
+    branch_service.clear(session)
+    before_world = FormalStateIdentityService().current(session, world.project.id)[0]
+    branch_service.activate(session, branch)
+    before_profile = dict(world.location.profile or {})
+    before_character_state = dict(world.actor.current_state or {})
+
+    result = AutonomousWorldLoopService().advance(
+        session,
+        runtime_run.id,
+        request_key="author-approved-unresolved-noop",
+    )
+
+    step = session.get(AutonomousWorldStep, result["steps"][0]["id"])
+    resolution = session.scalar(select(WorldResolution).where(WorldResolution.performance_id == step.performance_id))
+    turn = session.get(ScenePerformanceTurn, resolution.performance_turn_id)
+    marker = turn.validation_result["author_accepted_unresolved_world_resolution"]
+    batches = session.scalars(select(StateDeltaBatch).where(StateDeltaBatch.source_resolution_id == resolution.id)).all()
+    formal_scenes = session.scalars(select(Scene).where(Scene.project_id == world.project.id, Scene.history_status == "ACTIVE")).all()
+    staged_scenes = session.scalars(select(Scene).where(Scene.project_id == world.project.id, Scene.world_branch_id == branch.id)).all()
+    candidate = session.get(RecoveryCandidate, step.recovery_candidate_ids[0])
+
+    assert resolution.status == ResolutionStatus.UNRESOLVED
+    assert resolution.objective_facts == [] and resolution.state_effects == []
+    assert marker["authorized"] is True
+    assert marker["plan_id"] == "approved-plan-v8" and marker["chapter_number"] == 6
+    assert marker["branch_id"] == branch.id and marker["resolution_id"] == resolution.id
+    assert marker["auto_director_run_id"] == author_run.id
+    assert not batches
+    assert getattr(candidate.status, "value", candidate.status) == "ABORTED"
+    assert len(formal_scenes) == 0 and len(staged_scenes) == 1
+    assert branch.status == ChapterWorldBranchStatus.OPEN and branch.performance_ids == [step.performance_id]
+    assert step.status == AutonomousStepStatus.COMMITTED
+    accepted_marker_key = "author_accepted_unresolved_world_resolution"
+    turn.validation_result.pop(accepted_marker_key)
+    accepted_policy = dict(author_run.context["author_unresolved_world_resolution_policy"])
+    for field, invalid_value in (
+        ("plan_id", "different-plan"),
+        ("chapter_number", 7),
+        ("branch_id", "different-branch"),
+        ("mode", "ALLOW_UNKNOWN_FACTS"),
+        ("reason_code", "UNSCOPED_OVERRIDE"),
+    ):
+        author_run.context = {
+            **author_run.context,
+            "author_unresolved_world_resolution_policy": {
+                **accepted_policy,
+                field: invalid_value,
+            },
+        }
+        assert not AutonomousWorldLoopService._author_accepts_unresolved_noop(
+            session,
+            runtime_run,
+            turn,
+            resolution,
+        ), field
+        turn.validation_result.pop(accepted_marker_key, None)
+    author_run.context = {
+        **author_run.context,
+        "author_unresolved_world_resolution_policy": accepted_policy,
+    }
+    assert AutonomousWorldLoopService._author_accepts_unresolved_noop(
+        session,
+        runtime_run,
+        turn,
+        resolution,
+    )
+    assert turn.validation_result[accepted_marker_key]["auto_director_run_id"] == author_run.id
+    branch_service.clear(session)
+    assert FormalStateIdentityService().current(session, world.project.id)[0] == before_world
+    session.refresh(world.location)
+    session.refresh(world.actor)
+    assert world.location.profile == before_profile
+    assert world.actor.current_state == before_character_state
+
+
+@pytest.mark.parametrize(
+    ("objective_facts", "state_effects"),
+    [
+        ([{"subject_type": "ENTITY", "subject_id": "entity", "predicate": "cause", "value": "unknown"}], []),
+        ([], [{"effect_kind": "STATE_CHANGE", "target_type": "WORLD_ENTITY", "target_id": "entity", "domain": "WORLD_ENTITY_PROFILE", "operation": "SET", "path": "/profile/cause", "value": "unknown", "reason": "test", "evidence": {"source": "test"}}]),
+    ],
+)
+def test_author_unresolved_noop_rejects_structured_facts_or_effects(session, objective_facts, state_effects):
+    from app.world_resolution import is_author_accepted_unresolved_noop
+
+    turn = ScenePerformanceTurn(
+        id="turn",
+        project_id="project",
+        performance_id="performance",
+        sequence=1,
+        actor_character_id="actor",
+        actor_context_fingerprint="context",
+        character_decision_id="decision",
+        action_visibility="PUBLIC",
+        observable_action="inspect",
+        spoken_content=None,
+        recipient_character_ids=[],
+        requires_world_resolution=True,
+        world_resolution_request={"kind": "INSPECT", "description": "inspect"},
+        validation_result={"author_accepted_unresolved_world_resolution": {
+            "authorized": True,
+            "auto_director_run_id": "auto-run",
+            "chapter_number": 6,
+            "plan_id": "plan",
+            "branch_id": "branch",
+            "performance_turn_id": "turn",
+            "resolution_id": "resolution",
+            "mode": "NO_OP_WHEN_NO_FACTS_OR_EFFECTS",
+            "reason_code": "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS",
+        }},
+    )
+    resolution = WorldResolution(
+        id="resolution",
+        project_id="project",
+        performance_id="performance",
+        performance_turn_id="turn",
+        resolver_mode=ResolverMode.HEURISTIC,
+        world_context_fingerprint="context",
+        status=ResolutionStatus.UNRESOLVED,
+        outcome=ResolutionOutcome.UNRESOLVED,
+        outcome_summary="Unknown.",
+        objective_facts=objective_facts,
+        state_effects=state_effects,
+        actor_observation=None,
+        public_observation=None,
+        recipient_character_ids=[],
+        canon_fact_ids_used=[],
+        world_entity_ids_used=[],
+        resolution_basis_summary=None,
+        missing_information=["Cause remains unknown."],
+    )
+
+    resolution.objective_facts = []
+    resolution.state_effects = []
+    assert is_author_accepted_unresolved_noop(turn, resolution)
+    resolution.outcome = ResolutionOutcome.SUCCESS
+    assert not is_author_accepted_unresolved_noop(turn, resolution)
+    resolution.outcome = ResolutionOutcome.UNRESOLVED
+    resolution.objective_facts = objective_facts
+    resolution.state_effects = state_effects
+    assert not is_author_accepted_unresolved_noop(turn, resolution)
+
+
 def test_real_state_delta_rejection_blocks_run_without_scene(session, world, monkeypatch):
     class Performer:
         def perform(self, context): return world_action_payload(world.location.id), None
@@ -637,6 +1196,24 @@ def test_real_stagnation_stops_after_third_committed_scene(session, world, monke
     retry = service.advance(session, run.id, max_scenes=4, request_key="real-stagnation")
     assert retry["existing"] is True and [item["id"] for item in retry["steps"]] == [step.id for step in steps]
     assert session.scalar(select(func.count(Scene.id))) == 3
+
+
+def test_scene_budget_completion_takes_precedence_over_stagnation(session, world, monkeypatch):
+    class QuietPerformer:
+        def perform(self, context): return quiet_performance_payload(), None
+    fixed_candidate_generator(monkeypatch, ["same-candidate"])
+    monkeypatch.setattr("app.runtime.HeuristicCharacterPerformer", QuietPerformer)
+    service = AutonomousWorldLoopService()
+    run = service.create_run(session, world.project.id, scene_budget=3, max_turns_per_scene=2)
+    session.commit()
+
+    result = service.advance(session, run.id, max_scenes=3, request_key="budget-before-stagnation")
+
+    assert len(result["steps"]) == 3
+    assert run.committed_scene_count == 3
+    assert run.status == AutonomousRunStatus.COMPLETED
+    assert run.active is False
+    assert run.stop_reason == "SCENE_BUDGET_REACHED"
 
 
 def test_new_request_while_stagnated_is_rejected(session, world, monkeypatch):

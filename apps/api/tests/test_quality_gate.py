@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,18 +18,19 @@ from app.models import (
     AntiAIBible, AutoDirectorRun, Chapter, ChapterQualityAssessment,
     ChapterQualityFinding, ChapterWorldBranch, ChapterWriterDraft, Character,
     ChapterWorldBranchStatus, ExecutionTrace, Project, Scene, ProjectModelConfig,
-    StoryPlanStatus, VolumeContract, VolumeContractStatus, WriterDraftOrigin, WriterDraftStatus,
+    StoryPlanStatus, VolumeContract, VolumeContractStatus, WritingBible,
+    WriterDraftOrigin, WriterDraftStatus,
 )
 from app.narrative_structure import NarrativeStructureService
-from app.planning import chapter_task_context, persist_plan
+from app.planning import chapter_task_context, persist_plan, required_event_specs
 from app.quality import (
     AntiAIBibleResolver, AntiAIStyleRuleEngine, CriticOutputValidator, CriticPromptBuilder, build_required_event_evidence,
     build_forbidden_event_evidence, forbidden_event_specs,
-    NarrativeRepetitionDetector, QualityAssessmentAudit, QualityContextBuilder,
+    NarrativeRepetitionDetector, NovelContinuityQualityChecker, QualityAssessmentAudit, QualityContextBuilder,
     QualityAssessmentFreshnessChecker, QualityDecisionEngine, QualityDomainError, QualityGateConfigResolver, QualityGateService,
-    QualityRepairService, assessment_payload, finding_fingerprint, validate_required_event_evidence,
+    QualityRepairPromptBuilder, QualityRepairService, assessment_payload, finding_fingerprint, validate_required_event_evidence,
 )
-from app.writer import WriterProjectionService
+from app.writer import WriterContextFingerprintBuilder, WriterProjectionService
 
 
 @pytest.fixture()
@@ -158,6 +160,94 @@ def test_prose_statistics_are_reported():
     assert metrics["char_count"] > 0 and metrics["word_count"] == 2 and metrics["paragraph_count"] == 2 and metrics["sentence_count"] == 2
 
 
+def test_quality_accepts_scoped_legacy_marker_for_author_preserved_unknowns():
+    from app.world_resolution import (
+        AUTHOR_ACCEPTED_UNRESOLVED_MARKER,
+        AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+    )
+    from app.models import AutoDirectorRun, ChapterWorldBranch, ScenePerformanceTurn
+
+    project_id = "quality-project"
+    chapter = SimpleNamespace(id="chapter-6", project_id=project_id, number=6)
+    branch = SimpleNamespace(
+        id="branch-6",
+        project_id=project_id,
+        chapter_id=chapter.id,
+        chapter_number=6,
+        run_id="auto-run",
+        status=SimpleNamespace(value="OPEN"),
+        scene_ids=["scene-1"],
+        performance_ids=["performance-1"],
+    )
+    policy = {
+        "chapter_number": 6,
+        "plan_id": "plan-1",
+        "branch_id": branch.id,
+        "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        "reason_code": AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+    }
+    parent_run = SimpleNamespace(
+        id=branch.run_id,
+        project_id=project_id,
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        context={"plan_id": "plan-1", "author_unresolved_world_resolution_policy": policy},
+    )
+    turn_id = "turn-1"
+    resolution = SimpleNamespace(
+        id="resolution-1",
+        project_id=project_id,
+        performance_id="performance-1",
+        performance_turn_id=turn_id,
+        status="UNRESOLVED",
+        outcome="UNRESOLVED",
+        missing_information=["input is not supported"],
+        objective_facts=[],
+        state_effects=[],
+    )
+    turn = SimpleNamespace(
+        id=turn_id,
+        project_id=project_id,
+        performance_id="performance-1",
+        validation_result={AUTHOR_ACCEPTED_UNRESOLVED_MARKER: {
+            "authorized": True,
+            "auto_director_run_id": parent_run.id,
+            "plan_id": "plan-1",
+            "chapter_number": 6,
+            "branch_id": branch.id,
+            "performance_turn_id": turn_id,
+            "resolution_id": resolution.id,
+            "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+            # Older author approvals did not persist the reason code.
+        }},
+    )
+    records = {
+        (ScenePerformanceTurn, turn.id): turn,
+        (ChapterWorldBranch, branch.id): branch,
+        (AutoDirectorRun, parent_run.id): parent_run,
+    }
+
+    class SessionView:
+        def get(self, model, record_id):
+            return records.get((model, record_id))
+
+        def scalar(self, _statement):
+            return resolution
+
+    checker = NovelContinuityQualityChecker()
+    context = {"writer_safe_context": {"source_manifest": {"world_branch_id": branch.id}}}
+    scene = {"scene_id": "scene-1", "performance_id": "performance-1"}
+    turn_projection = {"id": turn.id}
+    assert checker._authorized_unresolved_noop(SessionView(), chapter, context["writer_safe_context"]["source_manifest"], scene, turn_projection)
+
+    branch.status = SimpleNamespace(value="STALE")
+    assert not checker._authorized_unresolved_noop(SessionView(), chapter, context["writer_safe_context"]["source_manifest"], scene, turn_projection)
+
+    branch.status = SimpleNamespace(value="OPEN")
+    resolution.state_effects = [{"unsupported": True}]
+    assert not checker._authorized_unresolved_noop(SessionView(), chapter, context["writer_safe_context"]["source_manifest"], scene, turn_projection)
+
+
 def test_single_rare_word_is_not_misclassified():
     report = AntiAIStyleRuleEngine().evaluate("他攥紧刀柄，跨过门槛。", AntiAIBibleResolver.DEFAULT)
     assert not any(item["rule_code"] == "RARE_WORD_FREQUENCY_ANOMALY" for item in report["findings"])
@@ -233,10 +323,186 @@ def test_critic_unknown_category_is_rejected():
         CriticOutputValidator().parse(critic_response(findings=[finding]), "prose", [])
 
 
-def test_critic_invalid_span_is_rejected():
+def test_critic_invalid_optional_finding_span_is_dropped_without_changing_the_finding():
     finding = {"category": "CLARITY", "severity": "MINOR", "message": "bad", "start_offset": 0, "end_offset": 4, "excerpt": "wrong", "source_refs": []}
-    with pytest.raises(QualityDomainError, match="CRITIC_FINDING_SPAN_INVALID"):
+    validator = CriticOutputValidator()
+
+    parsed = validator.parse(critic_response(findings=[finding]), "text", [])
+
+    assert parsed["findings"][0]["message"] == "bad"
+    assert parsed["findings"][0]["start_offset"] is None
+    assert parsed["findings"][0]["end_offset"] is None
+    assert parsed["findings"][0]["excerpt"] is None
+    assert validator.validation_warnings == ["CRITIC_FINDING_SPAN_DROPPED:0:CLARITY"]
+
+
+def test_critic_invalid_finding_source_ref_is_still_rejected():
+    finding = {"category": "CLARITY", "severity": "MINOR", "message": "bad", "start_offset": 0, "end_offset": 4, "excerpt": "wrong", "source_refs": [{"source_type": "SCENE", "source_id": "hidden"}]}
+    with pytest.raises(QualityDomainError, match="CRITIC_SOURCE_REF_INVALID"):
         CriticOutputValidator().parse(critic_response(findings=[finding]), "text", [])
+
+
+def test_critic_source_ref_repair_prompt_removes_unsupported_reference(quality_project, session):
+    chapter = quality_project[3]
+    invalid = json.loads(critic_response())
+    invalid["findings"] = [{
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "A synthetic observation.",
+        "start_offset": None,
+        "end_offset": None,
+        "excerpt": None,
+        "source_refs": [{"source_type": "SCENE", "source_id": "hidden-source"}],
+    }]
+    provider = FakeModelProvider([
+        json.dumps(invalid),
+        critic_response(),
+    ])
+
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "critic-unsupported-source-ref-repair"},
+        provider=provider,
+        model="critic-test",
+    )
+
+    repair = json.loads(provider.messages[1][-1]["content"])
+    assert provider.calls == 2
+    assert "Remove unsupported references" in repair["instruction"]
+    assert repair["validation_error"] == "CRITIC_SOURCE_REF_INVALID"
+    assert repair["validation_detail"] == {
+        "finding_index": 0,
+        "invalid_reference_count": 1,
+        "allowed_reference_count": 1,
+    }
+    assert assessment.status.value == "PASS"
+    assert QualityAssessmentAudit().audit(session, assessment.id)["valid"]
+    assert "hidden-source" not in json.dumps(assessment.critic_report)
+
+
+def test_critic_source_ref_failure_persists_only_safe_validation_counts(quality_project, session):
+    chapter = quality_project[3]
+    invalid = json.loads(critic_response())
+    invalid["findings"] = [{
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "Synthetic finding.",
+        "start_offset": None,
+        "end_offset": None,
+        "excerpt": None,
+        "source_refs": [{"source_type": "SCENE", "source_id": "private-invalid-id"}],
+    }]
+    provider = FakeModelProvider([json.dumps(invalid)] * 3)
+
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "critic-source-ref-failure-diagnostics"},
+        provider=provider,
+        model="critic-test",
+    )
+
+    expected_detail = {
+        "finding_index": 0,
+        "invalid_reference_count": 1,
+        "allowed_reference_count": 1,
+    }
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id))
+    assert assessment.status.value == "FAILED"
+    assert provider.calls == 3
+    assert assessment.critic_report["validation_error"] == "CRITIC_SOURCE_REF_INVALID"
+    assert assessment.critic_report["validation_detail"] == expected_detail
+    assert trace.validation_report == {
+        "validation_error": "CRITIC_SOURCE_REF_INVALID",
+        "validation_detail": expected_detail,
+    }
+    assert "private-invalid-id" not in json.dumps(assessment.critic_report)
+    assert "private-invalid-id" not in json.dumps(trace.validation_report)
+
+
+def test_critic_unique_exact_excerpt_normalizes_incorrect_offsets():
+    prose = "开门后，她把钥匙放回桌上。"
+    excerpt = "把钥匙放回桌上"
+    finding = {
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "note",
+        "start_offset": 0,
+        "end_offset": len(excerpt),
+        "excerpt": excerpt,
+        "source_refs": [],
+    }
+
+    parsed = CriticOutputValidator().parse(critic_response(findings=[finding]), prose, [])
+
+    assert parsed["findings"][0]["start_offset"] == prose.index(excerpt)
+    assert parsed["findings"][0]["end_offset"] == prose.index(excerpt) + len(excerpt)
+
+
+def test_critic_near_exact_excerpt_uses_the_reported_source_span():
+    prose = "风从门缝里钻进来。她把档案交给同伴，随后把记录器留在桌面。"
+    exact_excerpt = "她把档案交给同伴，随后把记录器留在桌面。"
+    excerpt = exact_excerpt[:8] + "同" + exact_excerpt[9:]
+    start = prose.index(exact_excerpt)
+    finding = {
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "note",
+        "start_offset": start,
+        "end_offset": start + len(excerpt),
+        "excerpt": excerpt,
+        "source_refs": [],
+    }
+
+    parsed = CriticOutputValidator().parse(critic_response(findings=[finding]), prose, [])
+
+    assert parsed["findings"][0]["excerpt"] == exact_excerpt
+    assert parsed["findings"][0]["start_offset"] == start
+    assert parsed["findings"][0]["end_offset"] == start + len(exact_excerpt)
+
+
+def test_critic_wrong_quote_is_not_replaced_from_the_reported_span():
+    prose = "abcdefghijklmno"
+    finding = {
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "note",
+        "start_offset": 0,
+        "end_offset": len(prose),
+        "excerpt": "123456789012345",
+        "source_refs": [],
+    }
+
+    validator = CriticOutputValidator()
+    parsed = validator.parse(critic_response(findings=[finding]), prose, [])
+
+    assert parsed["findings"][0]["excerpt"] is None
+    assert parsed["findings"][0]["start_offset"] is None
+    assert parsed["findings"][0]["end_offset"] is None
+    assert validator.validation_warnings == ["CRITIC_FINDING_SPAN_DROPPED:0:CLARITY"]
+
+
+def test_critic_ambiguous_exact_excerpt_does_not_normalize_offsets():
+    prose = "她说出同一句话。随后，她又说出同一句话。"
+    excerpt = "同一句话"
+    finding = {
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "note",
+        "start_offset": 0,
+        "end_offset": len(excerpt),
+        "excerpt": excerpt,
+        "source_refs": [],
+    }
+
+    validator = CriticOutputValidator()
+    parsed = validator.parse(critic_response(findings=[finding]), prose, [])
+
+    assert parsed["findings"][0]["excerpt"] is None
+    assert parsed["findings"][0]["start_offset"] is None
+    assert parsed["findings"][0]["end_offset"] is None
+    assert validator.validation_warnings == ["CRITIC_FINDING_SPAN_DROPPED:0:CLARITY"]
 
 
 def test_critic_hidden_ref_is_rejected():
@@ -262,6 +528,354 @@ def test_critic_voice_review_uses_only_supplied_preferences_without_forcing_tics
     assert "When no profile exists, do not invent a voice contract" in system
 
 
+def test_critic_prompt_freezes_exact_runtime_score_and_finding_schema():
+    messages = CriticPromptBuilder().build({
+        "writer_safe_context": {},
+        "prose": "空房里有一张桌子。",
+    })
+    system = messages[0]["content"]
+    output_contract = json.loads(messages[1]["content"])["OUTPUT_CONTRACT"]
+
+    assert "Do not rename, omit, abbreviate, or add fields" in system
+    assert "Findings must be an array of objects" in system
+    assert "Allowed finding categories are FACTUAL_GROUNDING" in system
+    assert "Use the exact uppercase enum values" in system
+    assert "copy an exact contiguous substring verbatim" in system
+    assert set(output_contract["scores"]) == {
+        "factual_grounding", "pov_compliance", "reveal_safety", "style_naturalness",
+        "repetition", "pacing", "voice_consistency", "overall",
+    }
+    assert set(output_contract["findings"][0]) == {
+        "category", "severity", "message", "start_offset", "end_offset", "excerpt", "source_refs",
+    }
+    assert set(output_contract["findings"][0]["source_refs"][0]) == {"source_type", "source_id"}
+
+
+@pytest.mark.parametrize(
+    "builder,findings",
+    [(CriticPromptBuilder, None), (QualityRepairPromptBuilder, [])],
+)
+def test_quality_prompts_do_not_repeat_full_scene_data_in_source_manifest(builder, findings):
+    scene = {
+        "ordinal": 1,
+        "scene_id": "scene-1",
+        "location": "control room",
+        "participants": ["engineer-1"],
+        "narrative_details": "The full structured scene remains available in formal history.",
+    }
+    context = {
+        "prose": "A synthetic chapter draft.",
+        "writer_safe_context": {
+            "formal_history": {"scenes": [scene]},
+            "source_manifest": {"scenes": [scene], "chapter_id": "chapter-1"},
+        },
+    }
+
+    if findings is None:
+        messages = builder().build(context)
+    else:
+        messages = builder().build(context, findings)
+    prompt_context = json.loads(messages[1]["content"])["quality_context"]
+
+    if builder is CriticPromptBuilder:
+        assert prompt_context["writer_safe_context"]["formal_history"]["scenes"] == [{
+            "ordinal": 1,
+            "scene_id": "scene-1",
+            "location": "control room",
+            "participants": ["engineer-1"],
+            "turns": [],
+        }]
+        assert prompt_context["writer_safe_context"]["source_manifest"]["scenes"] == [{
+            "ordinal": 1,
+            "scene_id": "scene-1",
+        }]
+        assert "narrative_details" not in messages[1]["content"]
+    else:
+        assert prompt_context["writer_safe_context"]["formal_history"]["scenes"] == [scene]
+        assert prompt_context["writer_safe_context"]["source_manifest"]["scenes"] == [{
+            "ordinal": 1,
+            "scene_id": "scene-1",
+            "location": "control room",
+            "participants": ["engineer-1"],
+        }]
+        assert messages[1]["content"].count("narrative_details") == 1
+    assert context["writer_safe_context"]["source_manifest"]["scenes"] == [scene]
+
+
+@pytest.mark.parametrize(
+    "builder,findings",
+    [(CriticPromptBuilder, None), (QualityRepairPromptBuilder, [])],
+)
+def test_quality_prompt_projection_removes_large_duplicate_scene_payload(builder, findings):
+    scene_details = "经过核实的现场记录内容。" * 160
+    scenes = [
+        {
+            "ordinal": ordinal,
+            "scene_id": f"scene-{ordinal}",
+            "location": "潮镜调度中心",
+            "participants": ["engineer-1"],
+            "narrative_details": scene_details,
+        }
+        for ordinal in range(1, 9)
+    ]
+    context = {
+        "prose": "合成章节文本。",
+        "writer_safe_context": {
+            "formal_history": {"scenes": scenes},
+            "source_manifest": {"scenes": scenes},
+        },
+    }
+
+    if findings is None:
+        messages = builder().build(context)
+    else:
+        messages = builder().build(context, findings)
+    prompt = messages[1]["content"]
+    prompt_context = json.loads(prompt)["quality_context"]["writer_safe_context"]
+    duplicated_payload_chars = len(json.dumps(scenes, ensure_ascii=False, separators=(",", ":")))
+    projected_manifest_chars = len(json.dumps(
+        prompt_context["source_manifest"]["scenes"],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ))
+    removed_chars = duplicated_payload_chars - projected_manifest_chars
+
+    if builder is CriticPromptBuilder:
+        assert "narrative_details" not in prompt
+        assert len(prompt_context["formal_history"]["scenes"]) == len(scenes)
+    else:
+        assert prompt.count("narrative_details") == len(scenes)
+    assert removed_chars > 15000
+
+
+def test_critic_prompt_compacts_history_and_retains_grounding_evidence():
+    scene = {
+        "ordinal": 1,
+        "scene_id": "scene-1",
+        "location": "潮镜调度中心",
+        "world_time": "2026-11-29T10:00:00Z",
+        "participants": ["engineer-1"],
+        "checkpoint_id": "checkpoint-private-1",
+        "binding_id": "binding-private-1",
+        "state_changes": [],
+        "state_delta_items": [],
+        "turns": [{
+            "id": "turn-1",
+            "actor_character_id": "engineer-1",
+            "observable_action": "她比对两份警报记录。",
+            "spoken_content": "时间戳早了二十年。",
+            "visibility": "PUBLIC",
+            "scene_beat_refs": ["beat-1"],
+            "resolution_id": "resolution-1",
+            "decision": {
+                "id": "decision-1",
+                "decision_type": "INVESTIGATE",
+                "chosen_action": "打开旧档案核对时间戳。",
+                "knowledge_used": [{"knowledge_id": "fact-1", "accepted_statuses": ["CONFIRMED"]}],
+                "memory_refs": [{"memory_id": "memory-1"}],
+            },
+        }],
+        "resolutions": [{
+            "id": "resolution-1",
+            "turn_id": "turn-1",
+            "actor_character_id": "engineer-1",
+            "recipient_character_ids": ["engineer-1"],
+            "public_observation": "公开屏幕上的时间异常。",
+            "actor_observation": "她注意到纸张受潮。",
+            "objective_facts": [],
+            "renderable": True,
+        }],
+    }
+    context_refs = [
+        {"source_type": "SCENE", "source_id": "scene-1"},
+        {"source_type": "TURN", "source_id": "turn-1"},
+        {"source_type": "WORLD_RESOLUTION", "source_id": "resolution-1"},
+    ]
+    context = {
+        "prose": "她比对两份警报记录。",
+        "renderable_source_refs": context_refs,
+        "writer_safe_context": {
+            "chapter": {"number": 4, "title": "潮声"},
+            "formal_history": {"scenes": [scene]},
+            "pov_subjective_context": [{
+                "scene_id": "scene-1",
+                "character_id": "engineer-1",
+                "chosen_action": "打开旧档案核对时间戳。",
+                "motivation": "她需要确认误差来源。",
+                "knowledge": [{"knowledge_id": "fact-1", "status": "CONFIRMED"}],
+                "memories": [{"id": "memory-1", "content": "她记得旧档案受潮。", "renderable": True}],
+            }],
+            "planning_task": {"objective": "确认警报时间来源。"},
+            "rendering_contract": {"pov_mode": "THIRD_PERSON_LIMITED", "pov_character_id": "engineer-1"},
+            "source_manifest": {
+                "chapter_id": "chapter-4",
+                "scenes": [scene],
+                "planning_task": {"objective": "确认警报时间来源。"},
+            },
+            "renderable_source_refs": context_refs,
+            "writer_context_fingerprint": "writer-fingerprint",
+            "fingerprints": {"chapter_source": "source-fingerprint"},
+        },
+    }
+
+    messages = CriticPromptBuilder().build(context)
+    body = json.loads(messages[1]["content"])
+    writer_context = body["quality_context"]["writer_safe_context"]
+    compact_scene = writer_context["formal_history"]["scenes"][0]
+    compact_turn = compact_scene["turns"][0]
+    compact_resolution = compact_scene["resolutions"][0]
+
+    assert compact_scene["scene_id"] == "scene-1"
+    assert compact_turn["observable_action"] == "她比对两份警报记录。"
+    assert compact_turn["decision"]["chosen_action"] == "打开旧档案核对时间戳。"
+    assert "knowledge_used" not in compact_turn["decision"]
+    assert compact_resolution["public_observation"] == "公开屏幕上的时间异常。"
+    assert writer_context["pov_subjective_context"][0]["motivation"] == "她需要确认误差来源。"
+    assert writer_context["pov_subjective_context"][0]["memories"] == [{
+        "id": "memory-1", "content": "她记得旧档案受潮。", "renderable": True,
+    }]
+    assert "chosen_action" not in writer_context["pov_subjective_context"][0]
+    assert "checkpoint_id" not in compact_scene
+    assert "binding_id" not in compact_scene
+    assert "renderable_source_refs" not in writer_context
+    assert "writer_context_fingerprint" not in writer_context
+    assert writer_context["source_manifest"]["scenes"] == [{"ordinal": 1, "scene_id": "scene-1"}]
+    assert body["quality_context"]["renderable_source_refs"] == context_refs
+
+
+def test_critic_prompt_keeps_chinese_context_unescaped():
+    prose = "她核对原始记录，逐项比较互相冲突的时间戳。" * 120
+    messages = CriticPromptBuilder().build({
+        "prose": prose,
+        "writer_safe_context": {"planning_task": {"objective": "复核潮镜档案。"}},
+    })
+    prompt = messages[1]["content"]
+    escaped_prompt = json.dumps(
+        json.loads(prompt),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+    assert prose in prompt
+    assert "\\u5979" not in prompt
+    assert len(prompt) * 2 < len(escaped_prompt)
+
+
+def test_critic_prompt_keeps_event_contracts_once_and_preserves_repair_task():
+    task = {
+        "objective": "核对三份风暴警报的时间来源。",
+        "scene_beats": ["比较旧档案上的时间戳。"],
+        "must_events": [{"event_ref": "alert-time", "label": "确认旧警报早于系统建成", "aliases": ["旧警报时间早于系统建成"]}],
+        "forbidden_events": [{"event_ref": "future-secret", "label": "提前说出幸存者名单", "aliases": ["公布幸存者名单"]}],
+        "event_contracts": {
+            "must_events": [{"event_ref": "alert-time", "label": "确认旧警报早于系统建成", "aliases": ["旧警报时间早于系统建成"]}],
+            "forbidden_events": [{"event_ref": "future-secret", "label": "提前说出幸存者名单", "aliases": ["公布幸存者名单"]}],
+            "scene_beats": [{"event_ref": "compare-timestamps", "label": "比较旧档案上的时间戳", "aliases": []}],
+        },
+    }
+    context = {
+        "prose": "林澄将档案上的时间戳与系统建成年份并排写下。",
+        "writer_safe_context": {"planning_task": task, "source_manifest": {"scenes": [], "planning_task": task}},
+    }
+
+    critic_prompt = CriticPromptBuilder().build(context)[1]["content"]
+    critic_body = json.loads(critic_prompt)
+    projected_task = critic_body["quality_context"]["writer_safe_context"]["planning_task"]
+    assert projected_task["objective"] == task["objective"]
+    assert projected_task["scene_beats"] == task["scene_beats"]
+    assert "must_events" not in projected_task
+    assert "forbidden_events" not in projected_task
+    assert projected_task["event_contracts"] == {"scene_beats": task["event_contracts"]["scene_beats"]}
+    assert "planning_task" not in critic_body["quality_context"]["writer_safe_context"]["source_manifest"]
+    assert critic_body["mandatory_event_contract"] == required_event_specs(task)
+    assert critic_body["forbidden_event_contract"] == forbidden_event_specs(task)
+    unprojected_body = json.loads(critic_prompt)
+    unprojected_body["quality_context"]["writer_safe_context"]["planning_task"] = task
+    unprojected_prompt = json.dumps(unprojected_body, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    assert len(unprojected_prompt) - len(critic_prompt) > 100
+
+    repair_prompt = QualityRepairPromptBuilder().build(context, [])[1]["content"]
+    repair_context = json.loads(repair_prompt)["quality_context"]["writer_safe_context"]
+    repair_task = repair_context["planning_task"]
+    assert repair_task == task
+    assert "planning_task" not in repair_context["source_manifest"]
+    assert context["writer_safe_context"]["source_manifest"]["planning_task"] == task
+
+
+@pytest.mark.parametrize(
+    "builder,findings",
+    [(CriticPromptBuilder, None), (QualityRepairPromptBuilder, [])],
+)
+def test_quality_prompt_preserves_distinct_source_manifest_task(builder, findings):
+    current_task = {"objective": "继续核对档案", "must_events": ["确认警报时间"]}
+    source_task = {"objective": "记录原始草稿任务", "must_events": ["确认原始警报时间"]}
+    context = {
+        "prose": "一段合成的章节文本。",
+        "writer_safe_context": {
+            "planning_task": current_task,
+            "source_manifest": {"scenes": [], "planning_task": source_task},
+        },
+    }
+
+    if findings is None:
+        messages = builder().build(context)
+    else:
+        messages = builder().build(context, findings)
+
+    prompt_context = json.loads(messages[1]["content"])["quality_context"]["writer_safe_context"]
+    assert prompt_context["planning_task"]["objective"] == current_task["objective"]
+    if findings is None:
+        assert "must_events" not in prompt_context["planning_task"]
+    else:
+        assert prompt_context["planning_task"] == current_task
+    assert prompt_context["source_manifest"]["planning_task"] == source_task
+
+
+@pytest.mark.parametrize(
+    "builder,findings",
+    [(CriticPromptBuilder, None), (QualityRepairPromptBuilder, [])],
+)
+def test_quality_prompt_deduplicates_task_in_legacy_manifest_without_scenes(builder, findings):
+    task = {"objective": "检查归档记录"}
+    context = {
+        "prose": "一段合成的章节文本。",
+        "writer_safe_context": {
+            "planning_task": task,
+            "source_manifest": {"chapter_id": "chapter-1", "planning_task": task},
+        },
+    }
+
+    if findings is None:
+        messages = builder().build(context)
+    else:
+        messages = builder().build(context, findings)
+
+    prompt_context = json.loads(messages[1]["content"])["quality_context"]["writer_safe_context"]
+    assert prompt_context["planning_task"]["objective"] == task["objective"]
+    assert "planning_task" not in prompt_context["source_manifest"]
+    assert context["writer_safe_context"]["source_manifest"]["planning_task"] == task
+
+
+def test_critic_prompt_includes_literal_event_locator_hints_without_treating_them_as_proof():
+    task = {"must_events": [{"event_ref": "three-alerts", "label": "三条警报", "aliases": ["三条警报同时出现"]}]}
+    prose = "值班台上，三条警报同时出现。三条记录互相矛盾。"
+    messages = CriticPromptBuilder().build({
+        "writer_safe_context": {"planning_task": task},
+        "prose": prose,
+    })
+    body = json.loads(messages[1]["content"])
+
+    assert "LITERAL_EVENT_LOCATOR_HINTS contain exact text copied from PROSE_CANDIDATE" in messages[0]["content"]
+    assert body["LITERAL_EVENT_LOCATOR_HINTS"][0]["requirement_ref"] == "must_events:three-alerts"
+    hint = body["LITERAL_EVENT_LOCATOR_HINTS"][0]
+    assert prose[hint["start_offset"]:hint["end_offset"]] == hint["excerpt"]
+    assert hint["excerpt"] == "三条警报同时出现"
+    assert prose[hint["sentence_locator_start_offset"]:hint["sentence_locator_end_offset"]] == hint["sentence_locator_excerpt"]
+    assert hint["sentence_locator_excerpt"] == "值班台上，三条警报同时出现。"
+    assert "not proof" in messages[0]["content"]
+
+
 def test_critic_required_event_review_requires_exact_prose_evidence():
     task = {"must_events": [{"event_ref": "key", "label": "拿到钥匙", "aliases": ["钥匙到手"]}]}
     review = {"requirement_ref": "must_events:key", "confirmed": True, "start_offset": 3, "end_offset": 7, "excerpt": "拿到钥匙", "reason": "正文明确写出"}
@@ -271,9 +885,263 @@ def test_critic_required_event_review_requires_exact_prose_evidence():
     value = CriticOutputValidator().parse(json.dumps(raw, ensure_ascii=False), "她终于拿到钥匙。", [], task)
     assert value["mandatory_event_reviews"][0]["event_ref"] == "key"
 
-    raw["mandatory_event_reviews"][0]["excerpt"] = "没有这句话"
-    with pytest.raises(QualityDomainError, match="CRITIC_MANDATORY_EVENT_EVIDENCE_INVALID"):
-        CriticOutputValidator().parse(json.dumps(raw, ensure_ascii=False), "她终于拿到钥匙。", [], task)
+    raw["mandatory_event_reviews"][0].update({
+        "confirmed": True,
+        "start_offset": 3,
+        "end_offset": 8,
+        "excerpt": "没有这句话",
+    })
+    validator = CriticOutputValidator()
+    value = validator.parse(json.dumps(raw, ensure_ascii=False), "她终于拿到钥匙。", [], task)
+    review = value["mandatory_event_reviews"][0]
+    assert review["confirmed"] is False
+    assert review["start_offset"] is None
+    assert review["end_offset"] is None
+    assert review["excerpt"] is None
+    assert validator.event_review_warnings == [
+        "CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_INVALID_EVIDENCE:0",
+    ]
+
+
+def test_critic_confirmation_without_span_is_unconfirmed_not_retried_as_invalid():
+    task = {"must_events": [{"event_ref": "key", "label": "拿到钥匙"}]}
+    raw = json.loads(critic_response())
+    raw["mandatory_event_reviews"] = [{
+        "requirement_ref": "must_events:key",
+        "confirmed": True,
+        "requirement_type": "must_events",
+        "event_ref": "key",
+        "label": "拿到钥匙",
+        "start_offset": None,
+        "end_offset": None,
+        "excerpt": None,
+        "reason": "事件已经发生。",
+    }]
+    validator = CriticOutputValidator()
+
+    parsed = validator.parse(
+        json.dumps(raw, ensure_ascii=False),
+        "她回到走廊，桌上仍空着。",
+        [],
+        task,
+    )
+    review = parsed["mandatory_event_reviews"][0]
+    evidence = build_required_event_evidence(
+        "她回到走廊，桌上仍空着。",
+        task,
+        parsed["mandatory_event_reviews"],
+        "content-fingerprint",
+    )
+
+    assert review["confirmed"] is False
+    assert review["start_offset"] is None
+    assert review["end_offset"] is None
+    assert review["excerpt"] is None
+    assert review["reason"] == "未提供可核验的逐字引文，无法确认。"
+    assert validator.event_review_warnings == [
+        "CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_NO_EVIDENCE:0",
+    ]
+    assert evidence["verified"] is False
+    assert evidence["issues"][0]["code"] == "PLAN_REQUIRED_EVENT_NOT_CONFIRMED"
+
+
+@pytest.mark.parametrize("review_kind", ["mandatory", "forbidden"])
+def test_event_review_near_match_quote_is_not_silently_corrected(review_kind):
+    prose = "记录员逐项核对现场表格，纸页边角留下清楚的蓝色标记。"
+    excerpt = "记录员逐项核对现场表格，纸页边角留下清楚的蓝色标记。"
+    wrong_excerpt = excerpt[:-2] + "红色标记。"
+    start = prose.index(excerpt)
+    raw = json.loads(critic_response())
+    if review_kind == "mandatory":
+        task = {"must_events": [{"event_ref": "check", "label": "核对现场表格"}]}
+        raw["mandatory_event_reviews"] = [{
+            "requirement_ref": "must_events:check",
+            "confirmed": True,
+            "requirement_type": "must_events",
+            "event_ref": "check",
+            "label": "核对现场表格",
+            "start_offset": start,
+            "end_offset": start + len(wrong_excerpt),
+            "excerpt": wrong_excerpt,
+            "reason": "引文看似对应。",
+        }]
+    else:
+        task = {"forbidden_events": [{"event_ref": "mark", "label": "留下红色标记"}]}
+        raw["forbidden_event_reviews"] = [{
+            "requirement_ref": "forbidden_events:mark",
+            "event_ref": "mark",
+            "label": "留下红色标记",
+            "present": True,
+            "start_offset": start,
+            "end_offset": start + len(wrong_excerpt),
+            "excerpt": wrong_excerpt,
+            "reason": "引文看似对应。",
+        }]
+
+    validator = CriticOutputValidator()
+    parsed = validator.parse(json.dumps(raw, ensure_ascii=False), prose, [], task)
+
+    if review_kind == "mandatory":
+        review = parsed["mandatory_event_reviews"][0]
+        evidence = build_required_event_evidence(prose, task, [review], "content-fingerprint")
+        assert review["confirmed"] is False
+        assert evidence["verified"] is False
+        assert evidence["issues"][0]["code"] == "PLAN_REQUIRED_EVENT_NOT_CONFIRMED"
+        assert validator.event_review_warnings == [
+            "CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_INVALID_EVIDENCE:0",
+        ]
+    else:
+        review = parsed["forbidden_event_reviews"][0]
+        evidence = build_forbidden_event_evidence(prose, task, [review], "content-fingerprint")
+        assert review["present"] is True
+        assert evidence["verified"] is False
+        assert evidence["issues"][0]["code"] == "CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID"
+        assert validator.event_review_warnings == [
+            "CRITIC_FORBIDDEN_EVENT_PRESENCE_UNVERIFIED_INVALID_EVIDENCE:0",
+        ]
+    assert review["excerpt"] is None
+    assert review["start_offset"] is None
+    assert review["end_offset"] is None
+
+
+def test_critic_confirmation_without_span_cannot_pass_required_event_gate(quality_project, session):
+    from app.models import PlanChapterStatus, StoryPlan, StoryPlanChapter
+    from app.writer import WriterChapterSourceBuilder, WriterContextBuilder
+
+    project, _actor, _scene, chapter, draft = quality_project
+    plan = StoryPlan(
+        project_id=project.id,
+        version=1,
+        status=StoryPlanStatus.APPROVED,
+        framing={},
+        source_fingerprint="required-event-no-span-test-plan",
+    )
+    task = StoryPlanChapter(
+        project_id=project.id,
+        plan_id=plan.id,
+        number=chapter.number,
+        volume_number=1,
+        arc_number=1,
+        title="Door",
+        summary="Check the required event review.",
+        objective="Verify whether the key was received.",
+        conflict="The chapter text lacks that event.",
+        must_events=[{"event_ref": "key", "label": "拿到钥匙"}],
+        scene_beats=["Review the door"],
+        end_state={"review": "pending"},
+        status=PlanChapterStatus.LOCKED,
+        locked=True,
+    )
+    session.add(plan)
+    session.flush()
+    task.plan_id = plan.id
+    session.add(task)
+    session.flush()
+
+    source = WriterChapterSourceBuilder().build(session, chapter.id)
+    writer_context = WriterContextBuilder().build(
+        session,
+        source,
+        QualityContextBuilder.writer_request(draft),
+    )
+    draft.writer_context_fingerprint = writer_context["writer_context_fingerprint"]
+    draft.source_manifest = {
+        **(draft.source_manifest or {}),
+        "planning_task": writer_context["planning_task"],
+    }
+    chapter.writer_context_fingerprint = draft.writer_context_fingerprint
+    session.flush()
+
+    requirement = required_event_specs(writer_context["planning_task"])[0]
+    critic = json.loads(critic_response())
+    critic["mandatory_event_reviews"] = [{
+        "requirement_ref": requirement["requirement_ref"],
+        "confirmed": True,
+        "requirement_type": requirement["requirement_type"],
+        "event_ref": requirement["event_ref"],
+        "label": requirement["label"],
+        "start_offset": None,
+        "end_offset": None,
+        "excerpt": None,
+        "reason": "事件已经发生。",
+    }]
+    provider = FakeModelProvider(json.dumps(critic, ensure_ascii=False))
+
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "required-event-confirmation-without-span"},
+        provider=provider,
+        model="critic-test",
+    )
+
+    assert provider.calls == 1
+    assert assessment.status.value == "REPAIR_REQUIRED"
+    assert assessment.critic_report["mandatory_event_reviews"][0]["confirmed"] is False
+    assert assessment.critic_report["mandatory_event_evidence"]["verified"] is False
+    assert assessment.critic_report["mandatory_event_evidence"]["issues"][0]["code"] == "PLAN_REQUIRED_EVENT_NOT_CONFIRMED"
+    assert chapter.status != "QUALITY_APPROVED"
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "CRITIC"))
+    assert trace.validation_report["event_review_warnings"] == [
+        "CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_NO_EVIDENCE:0",
+    ]
+
+
+def test_unconfirmed_required_event_wrong_quote_is_discarded_without_confirmation():
+    task = {"must_events": [{"event_ref": "key", "label": "拿到钥匙"}]}
+    exact_excerpt = "她把钥匙放回桌上，随后关上抽屉，并将记录页折起收好。"
+    prose = "风吹过走廊。" + exact_excerpt
+    reported_excerpt = exact_excerpt[:7] + "锁" + exact_excerpt[8:]
+    start = prose.index(exact_excerpt)
+    raw = json.loads(critic_response())
+    raw["mandatory_event_reviews"] = [{
+        "requirement_ref": "must_events:key",
+        "confirmed": False,
+        "start_offset": start,
+        "end_offset": start + len(reported_excerpt),
+        "excerpt": reported_excerpt,
+        "reason": "当前措辞不满足要求。",
+    }]
+
+    validator = CriticOutputValidator()
+    parsed = validator.parse(
+        json.dumps(raw, ensure_ascii=False), prose, [], task
+    )
+
+    review = parsed["mandatory_event_reviews"][0]
+    assert review["confirmed"] is False
+    assert review["start_offset"] is None
+    assert review["end_offset"] is None
+    assert review["excerpt"] is None
+    assert validator.event_review_warnings == [
+        "CRITIC_MANDATORY_EVENT_CONFIRMATION_DROPPED_INVALID_EVIDENCE:0",
+    ]
+
+
+def test_critic_normalizes_wrong_offset_for_unique_exact_event_quote():
+    prose = "她翻开了潮镜记录。" * 90 + "三条警报同时亮起，建议彼此冲突。"
+    task = {"must_events": [{"event_ref": "three-alerts", "label": "三条警报彼此冲突"}]}
+    excerpt = "三条警报同时亮起，建议彼此冲突。"
+    exact_start = prose.index(excerpt)
+    raw = json.loads(critic_response())
+    raw["mandatory_event_reviews"] = [{
+        "requirement_ref": "must_events:three-alerts",
+        "requirement_type": "must_events",
+        "event_ref": "three-alerts",
+        "label": "三条警报彼此冲突",
+        "confirmed": True,
+        "start_offset": exact_start + 5,
+        "end_offset": exact_start + 5 + len(excerpt),
+        "excerpt": excerpt,
+        "reason": "正文用一条连续语句描述了建议之间的冲突。",
+    }]
+
+    parsed = CriticOutputValidator().parse(json.dumps(raw, ensure_ascii=False), prose, [], task)
+    review = parsed["mandatory_event_reviews"][0]
+
+    assert review["start_offset"] == exact_start
+    assert review["end_offset"] == exact_start + len(excerpt)
+    assert prose[review["start_offset"]:review["end_offset"]] == review["excerpt"]
 
 
 def test_critic_forbidden_event_review_requires_exact_prose_evidence():
@@ -291,8 +1159,21 @@ def test_critic_forbidden_event_review_requires_exact_prose_evidence():
     assert value["forbidden_event_reviews"][0]["requirement_type"] == "forbidden_events"
 
     raw["forbidden_event_reviews"][0]["excerpt"] = "未烧毁档案"
-    with pytest.raises(QualityDomainError, match="CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID"):
-        CriticOutputValidator().parse(json.dumps(raw, ensure_ascii=False), prose, [], task)
+    validator = CriticOutputValidator()
+    parsed = validator.parse(json.dumps(raw, ensure_ascii=False), prose, [], task)
+    review = parsed["forbidden_event_reviews"][0]
+    evidence = build_forbidden_event_evidence(
+        prose, task, parsed["forbidden_event_reviews"], "content-fingerprint"
+    )
+    assert review["present"] is True
+    assert review["start_offset"] is None
+    assert review["end_offset"] is None
+    assert review["excerpt"] is None
+    assert evidence["verified"] is False
+    assert evidence["issues"][0]["code"] == "CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID"
+    assert validator.event_review_warnings == [
+        "CRITIC_FORBIDDEN_EVENT_PRESENCE_UNVERIFIED_INVALID_EVIDENCE:0",
+    ]
 
     raw["forbidden_event_reviews"] = []
     with pytest.raises(QualityDomainError, match="CRITIC_FORBIDDEN_EVENT_REVIEW_INCOMPLETE"):
@@ -312,6 +1193,50 @@ def _install_forbidden_event_task(session, project, chapter):
     plan.status = StoryPlanStatus.APPROVED
     session.flush()
     return chapter_task_context(session, project.id, chapter.number, required=True)
+
+
+def test_unconfirmed_required_event_persists_as_repair_required(quality_project, session):
+    project, _, _, chapter, _ = quality_project
+    plan = persist_plan(session, project, {
+        "framing": {"target_chapters": chapter.number, "target_words_per_chapter": 3000, "pov": "OBJECTIVE"},
+        "chapters": [{
+            "number": chapter.number, "volume_number": 1, "arc_number": 1,
+            "title": "档案", "summary": "处理档案", "objective": "保管档案",
+            "conflict": "档案面临损毁", "pov_mode": "OBJECTIVE",
+            "must_events": [{"event_ref": "folder-open", "label": "打开资料夹"}],
+        }],
+    })
+    plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+    writer = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {"pov_mode": "OBJECTIVE", "client_request_id": "required-event-unconfirmed-writer"},
+        provider=FakeModelProvider(writer_response(chapter, "她停在柜前，没有打开资料夹。")),
+        model="writer-test",
+    )
+    assert writer.status == WriterDraftStatus.VALIDATED
+    WriterProjectionService().adopt(session, writer.id)
+    critic = json.loads(critic_response(decision="REPAIR_REQUIRED"))
+    critic["mandatory_event_reviews"] = [{
+        "requirement_ref": "must_events:folder-open",
+        "confirmed": False,
+        "reason": "正文没有支持该事件。",
+    }]
+
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {},
+        provider=FakeModelProvider(json.dumps(critic, ensure_ascii=False)),
+        model="critic-test",
+    )
+
+    assert assessment.status.value == "REPAIR_REQUIRED"
+    assert not assessment.critic_report["mandatory_event_evidence"]["verified"]
+    assert QualityAssessmentAudit().audit(session, assessment.id)["valid"]
+    with pytest.raises(QualityDomainError, match="QUALITY_ASSESSMENT_NOT_PASS"):
+        QualityGateService().approve(session, assessment.id)
 
 
 @pytest.mark.parametrize(
@@ -354,6 +1279,44 @@ def test_forbidden_event_evidence_controls_quality_gate_and_is_auditable(quality
         with pytest.raises(QualityDomainError, match="QUALITY_ASSESSMENT_NOT_PASS"):
             QualityGateService().approve(session, assessment.id)
     else:
+        QualityGateService().approve(session, assessment.id)
+
+
+def test_forbidden_event_presence_without_exact_evidence_fails_closed(quality_project, session):
+    project, _actor, _scene, chapter, _ = quality_project
+    task = _install_forbidden_event_task(session, project, chapter)
+    prose = "她烧毁档案。"
+    writer = WriterProjectionService().render(
+        session, chapter.id, {"pov_mode": "OBJECTIVE"},
+        provider=FakeModelProvider(writer_response(chapter, prose)), model="writer-test",
+    )
+    WriterProjectionService().adopt(session, writer.id)
+    spec = forbidden_event_specs(task)[0]
+    critic = json.loads(critic_response())
+    critic["forbidden_event_reviews"] = [{
+        "requirement_ref": spec["requirement_ref"],
+        "event_ref": spec["event_ref"],
+        "label": spec["label"],
+        "present": True,
+        "start_offset": None,
+        "end_offset": None,
+        "excerpt": None,
+        "reason": "该禁用事件已发生。",
+    }]
+
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {},
+        provider=FakeModelProvider(json.dumps(critic, ensure_ascii=False)),
+        model="critic-test",
+    )
+
+    assert assessment.status.value == "REPAIR_REQUIRED"
+    assert not assessment.critic_report["forbidden_event_evidence"]["verified"]
+    assert assessment.critic_report["forbidden_event_evidence"]["issues"][0]["code"] == "CRITIC_FORBIDDEN_EVENT_EVIDENCE_INVALID"
+    assert QualityAssessmentAudit().audit(session, assessment.id)["valid"]
+    with pytest.raises(QualityDomainError, match="QUALITY_ASSESSMENT_NOT_PASS"):
         QualityGateService().approve(session, assessment.id)
 
 
@@ -409,6 +1372,192 @@ def test_required_event_evidence_blocks_adoption_without_critic_confirmation(qua
     }
     report = NovelContinuityQualityChecker().evaluate(session, context, reviewer_enabled=True, mandatory_event_reviews=[])
     assert any(item["rule_code"] == "CRITIC_MANDATORY_EVENT_REVIEW_MISSING" for item in report["findings"])
+
+
+def test_current_continuity_protocol_blocks_prose_below_writer_length_contract(quality_project, session):
+    from app.quality import NovelContinuityQualityChecker
+
+    project, _actor, _scene, chapter, draft = quality_project
+    context = {
+        "chapter": chapter,
+        "writer_draft": draft,
+        "prose": "短稿 one。",
+        "writer_safe_context": {
+            "planning_task": {"must_events": [], "forbidden_events": [], "scene_beats": []},
+            "source_manifest": {
+                "scenes": [],
+                "rendering_config": {"min_words": 10, "max_words": 20},
+            },
+        },
+    }
+
+    report = NovelContinuityQualityChecker().evaluate(session, context)
+    length_findings = [
+        item for item in report["findings"]
+        if item["rule_code"] == "WRITER_WORD_COUNT_OUT_OF_RANGE"
+    ]
+
+    assert report["protocol"] == "novel-continuity-v3"
+    assert len(length_findings) == 1
+    assert length_findings[0]["severity"] == "BLOCKING"
+    assert length_findings[0]["metadata"]["prose_word_count"] == 3
+    assert length_findings[0]["metadata"]["minimum_words"] == 10
+    assert report["metrics"]["within_range"] is False
+
+
+def test_current_continuity_protocol_enforces_length_without_a_planning_task(quality_project, session):
+    from app.quality import NovelContinuityQualityChecker
+
+    project, _actor, _scene, chapter, draft = quality_project
+    context = {
+        "chapter": chapter,
+        "writer_draft": draft,
+        "prose": "短稿 one。",
+        "writer_safe_context": {
+            "planning_task": None,
+            "source_manifest": {
+                "scenes": [],
+                "rendering_config": {"min_words": 10, "max_words": 20},
+            },
+        },
+    }
+
+    report = NovelContinuityQualityChecker().evaluate(session, context)
+
+    assert report["enabled"] is False
+    assert report["metrics"]["within_range"] is False
+    assert [item["rule_code"] for item in report["findings"]] == ["WRITER_WORD_COUNT_OUT_OF_RANGE"]
+
+
+def test_historical_short_pass_becomes_stale_and_reassesses_under_current_length_contract(
+    quality_project, session, monkeypatch,
+):
+    _project, _actor, _scene, chapter, _draft = quality_project
+    _project.target_chapter_words = 15
+    _project.min_chapter_words = 10
+    _project.max_chapter_words = 20
+    plan = persist_plan(session, _project, {
+        "framing": {"target_chapters": chapter.number, "target_words_per_chapter": 15, "pov": "OBJECTIVE"},
+        "chapters": [{
+            "number": chapter.number,
+            "volume_number": 1,
+            "arc_number": 1,
+            "title": "Door",
+            "summary": "Review the door record.",
+            "objective": "Review the record.",
+            "conflict": "The record is incomplete.",
+            "must_events": [],
+            "forbidden_events": [],
+            "scene_beats": [],
+        }],
+    })
+    plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+
+    valid_source = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {"pov_mode": "OBJECTIVE"},
+        provider=FakeModelProvider(writer_response(
+            chapter,
+            "one two three four five six seven eight nine ten eleven twelve.",
+        )),
+        model="writer-test",
+    )
+    assert valid_source.word_count == 12
+    WriterProjectionService().adopt(session, valid_source.id)
+    from app.authoring import AuthorDraftService
+    short_draft = AuthorDraftService().save(session, chapter.id, {
+        "content": "Too short.",
+        "base_draft_id": valid_source.id,
+        "expected_current_draft_id": valid_source.id,
+        "client_request_id": "short-author-edit-for-legacy-assessment",
+    })
+    assert short_draft.word_count == 2
+
+    with monkeypatch.context() as legacy_policy:
+        current_evaluate = NovelContinuityQualityChecker.evaluate
+
+        def replay_legacy_protocol(self, db, context, **kwargs):
+            kwargs["protocol"] = "novel-continuity-v2"
+            return current_evaluate(self, db, context, **kwargs)
+
+        legacy_policy.setattr(NovelContinuityQualityChecker, "evaluate", replay_legacy_protocol)
+        legacy_pass = QualityGateService().assess(
+            session,
+            chapter.id,
+            {"client_request_id": "legacy-v2-short-pass"},
+            provider=FakeModelProvider(critic_response()),
+            model="critic-test",
+        )
+    assert legacy_pass.status.value == "PASS"
+
+    freshness = QualityAssessmentFreshnessChecker().check(session, legacy_pass, require_current=True)
+    assert not freshness["fresh"]
+    assert "QUALITY_WRITER_WORD_COUNT_OUT_OF_RANGE" in freshness["reasons"]
+
+    current_assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "current-short-assessment"},
+        provider=FakeModelProvider(critic_response()),
+        model="critic-test",
+    )
+
+    assert legacy_pass.status.value == "STALE"
+    assert not legacy_pass.active
+    assert chapter.status == "DRAFT"
+    assert current_assessment.status.value == "REPAIR_REQUIRED"
+    assert any(
+        finding.rule_code == "WRITER_WORD_COUNT_OUT_OF_RANGE"
+        and finding.severity.value == "BLOCKING"
+        for finding in session.scalars(
+            select(ChapterQualityFinding).where(
+                ChapterQualityFinding.assessment_id == current_assessment.id,
+            )
+        ).all()
+    )
+    with pytest.raises(QualityDomainError, match="QUALITY_ASSESSMENT_NOT_PASS"):
+        QualityGateService().approve(session, legacy_pass.id)
+
+
+def test_quality_current_reports_source_rebuild_failure_and_current_length_violation(
+    quality_project, session,
+):
+    project, _actor, _scene, chapter, _draft = quality_project
+    assessment = assess_pass(session, chapter)
+    QualityGateService().approve(session, assessment.id)
+    project.min_chapter_words = 10
+    project.max_chapter_words = 20
+    plan = persist_plan(session, project, {
+        "framing": {"target_chapters": chapter.number, "target_words_per_chapter": 15, "pov": "OBJECTIVE"},
+        "chapters": [{
+            "number": chapter.number,
+            "volume_number": 1,
+            "arc_number": 1,
+            "title": "Door",
+            "summary": "Review the door record.",
+            "objective": "Review the record.",
+            "conflict": "The record is incomplete.",
+            "must_events": [],
+            "forbidden_events": [],
+            "scene_beats": [],
+        }],
+    })
+    plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+
+    result = api.quality_current(project.id, chapter.id, session)
+
+    assert result["stored_status"] == "PASS"
+    assert result["effective_status"] == "STALE"
+    assert result["stale"] is True
+    assert "WRITER_SOURCE_CHANGED" in result["freshness_reasons"]
+    assert result["freshness_component_mismatches"]
+    assert set(result["freshness_component_mismatches"]) <= set(WriterContextFingerprintBuilder.component_names)
+    assert all(not name.startswith("writer-context-component") for name in result["freshness_component_mismatches"])
+    assert "QUALITY_WRITER_WORD_COUNT_OUT_OF_RANGE" in result["freshness_reasons"]
+    assert result["chapter_status"] == "QUALITY_APPROVED"
 
 
 def test_required_event_evidence_is_reviewed_content_bound_and_fail_closed():
@@ -518,6 +1667,40 @@ def test_assessment_repairs_one_invalid_critic_response(quality_project, session
     assert assessment.status.value == "PASS" and provider.calls == 2
 
 
+def test_assessment_gives_event_evidence_a_targeted_critic_repair(monkeypatch, quality_project, session):
+    provider = FakeModelProvider([critic_response(), critic_response()])
+    original_parse = CriticOutputValidator.parse
+    calls = {"count": 0}
+
+    def parse_with_one_bad_event_span(self, content, prose, allowed_refs, task=None):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise QualityDomainError("CRITIC_MANDATORY_EVENT_EVIDENCE_INVALID", {
+                "requirement_ref": "must_events:key",
+                "exact_occurrence_count": 1,
+                "offsets_are_zero_based_code_points": True,
+            })
+        return original_parse(self, content, prose, allowed_refs, task)
+
+    monkeypatch.setattr(CriticOutputValidator, "parse", parse_with_one_bad_event_span)
+
+    assessment = QualityGateService().assess(
+        session,
+        quality_project[3].id,
+        {"client_request_id": "critic-event-span-repair"},
+        provider=provider,
+        model="critic",
+    )
+
+    repair_instruction = json.loads(provider.messages[1][-1]["content"])
+    assert assessment.status.value == "PASS"
+    assert provider.calls == 2
+    assert calls["count"] == 2
+    assert repair_instruction["validation_error"] == "CRITIC_MANDATORY_EVENT_EVIDENCE_INVALID"
+    assert repair_instruction["validation_detail"]["requirement_ref"] == "must_events:key"
+    assert "zero-based Unicode code-point offsets" in repair_instruction["instruction"]
+
+
 def test_required_critic_failure_never_passes_and_can_be_retried(quality_project, session):
     chapter = quality_project[3]
     provider = FakeModelProvider(["not-json", "still-not-json"])
@@ -525,15 +1708,73 @@ def test_required_critic_failure_never_passes_and_can_be_retried(quality_project
     assessment = QualityGateService().assess(session, chapter.id, request, provider=provider, model="critic")
     assert assessment.status.value == "FAILED" and not assessment.active
     assert assessment.decision_reason_codes == ["CRITIC_OUTPUT_INVALID"]
-    assert assessment.critic_report["attempts"] == 2 and assessment.overall_score is None
+    assert assessment.critic_report["attempts"] == 3 and assessment.overall_score is None
     trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id))
     assert trace.status == "FAILED"
     with pytest.raises(QualityDomainError, match="QUALITY_ASSESSMENT_NOT_PASS"):
         QualityGateService().approve(session, assessment.id)
     assert QualityGateService().assess(session, chapter.id, request, provider=provider, model="critic").id == assessment.id
-    assert provider.calls == 2
+    assert provider.calls == 3
     retry = QualityGateService().assess(session, chapter.id, {"client_request_id": "critic-retry"}, provider=FakeModelProvider(critic_response()), model="critic")
     assert retry.status.value == "PASS" and retry.id != assessment.id
+
+
+def test_assessment_keeps_critic_finding_and_audits_dropped_span_warning(quality_project, session):
+    chapter = quality_project[3]
+    finding = {
+        "category": "CLARITY",
+        "severity": "MINOR",
+        "message": "The chronology could be clearer.",
+        "start_offset": 0,
+        "end_offset": 12,
+        "excerpt": "not an exact quote",
+        "source_refs": [],
+    }
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "critic-optional-span-warning"},
+        provider=FakeModelProvider(critic_response(findings=[finding])),
+        model="critic-test",
+    )
+
+    assert assessment.status.value == "PASS"
+    assert assessment.critic_report["findings"][0]["message"] == finding["message"]
+    assert assessment.critic_report["findings"][0]["excerpt"] is None
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "CRITIC"))
+    assert trace.validation_report == {
+        "finding_span_warnings": ["CRITIC_FINDING_SPAN_DROPPED:0:CLARITY"],
+    }
+    assert QualityAssessmentAudit().audit(session, assessment.id)["valid"]
+    assert "not an exact quote" not in json.dumps(trace.validation_report)
+
+
+def test_deepseek_critic_uses_non_thinking_mode_and_bounded_json_output(quality_project, session):
+    class OptionalThinkingCritic(FakeModelProvider):
+        name = "openai_compatible"
+
+        def __init__(self):
+            super().__init__(critic_response())
+            self.generation_options = {"max_tokens": 32768}
+
+        def configure_generation_options(self, **options):
+            self.generation_options.update(options)
+
+    provider = OptionalThinkingCritic()
+    assessment = QualityGateService().assess(
+        session,
+        quality_project[3].id,
+        {"client_request_id": "deepseek-critic-non-thinking"},
+        provider=provider,
+        model="deepseek-v4.1-flash-1017",
+    )
+
+    assert assessment.status.value == "PASS"
+    assert provider.generation_options == {
+        "max_tokens": 12288,
+        "thinking": {"type": "disabled"},
+    }
+    assert provider.calls == 1
 
 
 def test_legacy_required_critic_fallback_cannot_authorize_adoption(quality_project, session):
@@ -662,7 +1903,94 @@ def test_repair_is_candidate_only(quality_project, session):
     repair = FakeModelProvider(writer_response(chapter, "The door opens quietly."))
     draft, child = QualityRepairService().repair(session, assessment.id, {}, repair_provider=repair, repair_model="repair", critic_provider=FakeModelProvider(critic_response()), critic_model="critic")
     assert draft.origin.value == "QUALITY_REPAIR" and draft.status.value == "VALIDATED" and child.status.value == "PASS"
+    component_key = WriterContextFingerprintBuilder.component_metadata_key
+    assert draft.source_manifest[component_key] == original.source_manifest[component_key]
     assert chapter.current_writer_draft_id == original.id and chapter.content == original.content
+
+
+def test_quality_repair_can_refine_validated_candidate_without_replacing_current_draft(quality_project, session):
+    _project, _actor, _scene, chapter, original = quality_project
+    candidate = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {"pov_mode": "OBJECTIVE", "client_request_id": "parallel-writer-candidate"},
+        provider=FakeModelProvider(writer_response(chapter, "The door remains open.")),
+        model="writer-test",
+    )
+    assert candidate.status.value == "VALIDATED"
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "parallel-candidate-needs-repair"},
+        provider=FakeModelProvider(critic_response(decision="REPAIR_REQUIRED", overall=60)),
+        model="critic-test",
+        draft=candidate,
+        require_current=False,
+    )
+    repair_provider = FakeModelProvider(writer_response(chapter, "The door remains open after the latch settles."))
+
+    repaired, child = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {"client_request_id": "parallel-candidate-repair"},
+        repair_provider=repair_provider,
+        repair_model="repair-test",
+        critic_provider=FakeModelProvider(critic_response()),
+        critic_model="critic-test",
+    )
+
+    assert repaired.parent_draft_id == candidate.id
+    assert repaired.status.value == "VALIDATED"
+    assert child is not None
+    assert chapter.current_writer_draft_id == original.id
+    assert chapter.content == original.content
+
+
+def test_quality_repair_rejects_candidate_below_writer_length_contract(quality_project, session):
+    _project, _actor, _scene, chapter, _original = quality_project
+    writer = FakeModelProvider([
+        writer_response(chapter, "The door opens."),
+        writer_response(chapter, "The heavy door opens carefully and reveals a bright corridor."),
+    ])
+    source = WriterProjectionService().render(
+        session,
+        chapter.id,
+        {"pov_mode": "OBJECTIVE", "min_words": 10, "target_words": 12, "max_words": 20},
+        provider=writer,
+        model="writer-test",
+    )
+    assert source.status.value == "VALIDATED"
+    assert source.word_count == 10
+    WriterProjectionService().adopt(session, source.id)
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"client_request_id": "quality-repair-length-contract"},
+        provider=FakeModelProvider(critic_response(decision="REPAIR_REQUIRED", overall=60)),
+        model="critic-test",
+    )
+
+    repaired, child = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {"client_request_id": "quality-repair-too-short"},
+        repair_provider=FakeModelProvider(writer_response(chapter, "The door opens.")),
+        repair_model="repair-test",
+        assess_child=False,
+    )
+
+    assert repaired.status.value == "REJECTED"
+    assert repaired.word_count == 3
+    assert child is None
+    assert repaired.validation_report["issues"][0] == {
+        "code": "WRITER_WORD_COUNT_OUT_OF_RANGE",
+        "blocking": True,
+        "word_count": 3,
+        "minimum_words": 10,
+        "maximum_words": 20,
+    }
+    assert chapter.current_writer_draft_id == source.id
+    assert chapter.content == source.content
 
 
 @pytest.mark.parametrize("seal_before_adoption", [True, False])
@@ -699,12 +2027,151 @@ def test_repair_foreign_source_ref_is_rejected(quality_project, session):
     assert draft.status.value == "REJECTED" and child is None
 
 
+def test_repair_retries_once_when_model_output_does_not_match_writer_protocol(quality_project, session):
+    chapter = quality_project[3]
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {},
+        provider=FakeModelProvider(critic_response(overall=1)),
+        model="critic",
+    )
+    repair = FakeModelProvider(["not json", writer_response(chapter, "Fixed after protocol correction.")])
+
+    draft, child = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {},
+        repair_provider=repair,
+        repair_model="repair",
+        assess_child=False,
+    )
+
+    assert draft.status.value == "VALIDATED", (draft.validation_report, repair.calls, repair.messages[-1][-1]["content"] if repair.messages else None)
+    assert child is None
+    assert repair.calls == 2
+    assert "exactly one corrected JSON object" in repair.messages[1][-1]["content"]
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "REPAIR"))
+    assert trace.validation_report["model_attempts"] == [
+        {"attempt": 1, "purpose": "INITIAL_REPAIR", "outcome": "OUTPUT_INVALID", "error_code": "MODEL_OUTPUT_INVALID", "request_id": "fake-request"},
+        {"attempt": 2, "purpose": "OUTPUT_CONTRACT_CORRECTION", "outcome": "VALIDATED", "request_id": "fake-request"},
+    ]
+    assert "Fixed after protocol correction." not in json.dumps(trace.validation_report)
+
+
+def test_repair_trace_records_exhausted_output_correction_without_response_text(quality_project, session):
+    chapter = quality_project[3]
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {},
+        provider=FakeModelProvider(critic_response(overall=1)),
+        model="critic",
+    )
+    repair = FakeModelProvider(["not json", "still not json"])
+
+    draft, child = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {},
+        repair_provider=repair,
+        repair_model="repair",
+        assess_child=False,
+    )
+
+    assert draft.status.value == "FAILED"
+    assert child is None
+    assert draft.validation_report["issues"][0]["code"] == "MODEL_OUTPUT_INVALID"
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "REPAIR"))
+    assert trace.error_code == "MODEL_OUTPUT_INVALID"
+    assert trace.validation_report["model_attempts"] == [
+        {"attempt": 1, "purpose": "INITIAL_REPAIR", "outcome": "OUTPUT_INVALID", "error_code": "MODEL_OUTPUT_INVALID", "request_id": "fake-request"},
+        {"attempt": 2, "purpose": "OUTPUT_CONTRACT_CORRECTION", "outcome": "OUTPUT_INVALID", "error_code": "MODEL_OUTPUT_INVALID", "request_id": "fake-request"},
+    ]
+    assert "not json" not in json.dumps(trace.validation_report)
+
+
+def test_repair_retries_once_when_writer_changes_the_locked_pov_id(quality_project, session):
+    chapter = quality_project[3]
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {},
+        provider=FakeModelProvider(critic_response(overall=40)),
+        model="critic",
+    )
+    invalid = writer_response(chapter, "正文修订。", pov_character_id="wrong-character-id")
+    corrected = writer_response(chapter, "正文修订。", pov_character_id=None)
+    assert WriterProjectionService._parse(invalid)["pov_character_id"] == "wrong-character-id"
+    repair = FakeModelProvider([invalid, corrected])
+
+    draft, _ = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {},
+        repair_provider=repair,
+        repair_model="repair",
+        assess_child=False,
+    )
+
+    assert draft.status.value == "VALIDATED", (draft.validation_report, repair.calls, repair.messages[-1][-1]["content"] if repair.messages else None)
+    assert repair.calls == 2
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "REPAIR"))
+    assert trace.validation_report["model_attempts"] == [
+        {"attempt": 1, "purpose": "INITIAL_REPAIR", "outcome": "GROUNDING_INVALID", "issue_codes": ["WRITER_POV_MISMATCH"], "request_id": "fake-request"},
+        {"attempt": 2, "purpose": "GROUNDING_CORRECTION", "outcome": "VALIDATED", "request_id": "fake-request"},
+    ]
+    correction = json.loads(repair.messages[1][-1]["content"])
+    assert correction["blocking_issue_codes"] == ["WRITER_POV_MISMATCH"]
+    assert correction["expected_pov_character_id"] is None
+
+
 def test_repair_limit_is_enforced(quality_project, session):
     chapter = quality_project[3]
     assessment = QualityGateService().assess(session, chapter.id, {"config": {"max_repair_attempts": 1}}, provider=FakeModelProvider(critic_response(overall=1)), model="critic")
     QualityRepairService().repair(session, assessment.id, {}, repair_provider=FakeModelProvider(writer_response(chapter, "Fixed.")), repair_model="repair", critic_provider=FakeModelProvider(critic_response()), critic_model="critic")
     with pytest.raises(QualityDomainError, match="QUALITY_REPAIR_LIMIT_REACHED"):
         QualityRepairService().repair(session, assessment.id, {}, repair_provider=FakeModelProvider(writer_response(chapter, "Fixed twice.")), repair_model="repair", critic_provider=FakeModelProvider(critic_response()), critic_model="critic")
+
+
+def test_author_run_repair_attempt_limit_can_use_project_configured_budget(quality_project, session):
+    chapter = quality_project[3]
+    project_config = session.scalar(select(ProjectModelConfig).where(ProjectModelConfig.project_id == chapter.project_id))
+    if project_config:
+        project_config.max_repair_attempts = 2
+    else:
+        session.add(ProjectModelConfig(project_id=chapter.project_id, max_repair_attempts=2))
+    session.flush()
+    assessment = QualityGateService().assess(
+        session,
+        chapter.id,
+        {"config": {"max_repair_attempts": 1}},
+        provider=FakeModelProvider(critic_response(overall=1)),
+        model="critic",
+    )
+
+    first, _ = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {"idempotency_key": "author-repair-1"},
+        repair_provider=FakeModelProvider(writer_response(chapter, "First controlled repair.")),
+        repair_model="repair",
+        assess_child=False,
+        repair_attempt_limit=2,
+    )
+    second, _ = QualityRepairService().repair(
+        session,
+        assessment.id,
+        {"idempotency_key": "author-repair-2"},
+        repair_provider=FakeModelProvider(writer_response(chapter, "Second controlled repair.")),
+        repair_model="repair",
+        assess_child=False,
+        repair_attempt_limit=2,
+    )
+
+    assert first.status.value == "VALIDATED"
+    assert second.status.value == "VALIDATED"
+    assert second.parent_draft_id == quality_project[4].id
 
 
 def test_repair_request_is_idempotent(quality_project, session):
@@ -893,10 +2360,18 @@ def test_repair_chain_budget_and_lineage_are_root_bounded(quality_project, sessi
 def test_repair_provider_failure_is_counted_and_idempotent(quality_project, session):
     chapter = quality_project[3]
     assessment = QualityGateService().assess(session, chapter.id, {"config": {"max_repair_attempts": 1}}, provider=FakeModelProvider(critic_response(overall=1)), model="critic")
-    provider = FakeModelProvider(error=ModelProviderError(MODEL_TIMEOUT))
+    provider = FakeModelProvider(error=ModelProviderError(MODEL_TIMEOUT, request_id="repair-timeout-id"))
     first, child = QualityRepairService().repair(session, assessment.id, {"client_request_id": "failed"}, repair_provider=provider, repair_model="repair")
     same, same_child = QualityRepairService().repair(session, assessment.id, {"client_request_id": "failed"}, repair_provider=provider, repair_model="repair")
     assert first.status.value == "FAILED" and child is None and same.id == first.id and same_child is None and provider.calls == 1
+    trace = session.scalar(select(ExecutionTrace).where(ExecutionTrace.source_id == assessment.id, ExecutionTrace.stage == "REPAIR"))
+    assert trace.validation_report["model_attempts"] == [{
+        "attempt": 1,
+        "purpose": "INITIAL_REPAIR",
+        "outcome": "PROVIDER_ERROR",
+        "error_code": MODEL_TIMEOUT,
+        "request_id": "repair-timeout-id",
+    }]
     with pytest.raises(QualityDomainError, match="QUALITY_REPAIR_LIMIT_REACHED"):
         QualityRepairService().repair(session, assessment.id, {"client_request_id": "new"}, repair_provider=provider, repair_model="repair")
 
@@ -950,6 +2425,38 @@ def test_current_approval_audit_detects_bible_freshness_change(quality_project, 
     first.active = False; session.add(AntiAIBible(project_id=project.id, version=2, active=True)); session.flush()
     with pytest.raises(QualityDomainError, match="QUALITY_APPROVAL_FRESHNESS_INVALID"):
         QualityAssessmentAudit().audit(session, assessment.id)
+
+
+def test_freshness_reports_writer_context_component_names_only(quality_project, session):
+    project, _actor, _scene, chapter, _draft = quality_project
+    assessment = assess_pass(session, chapter)
+    session.add(WritingBible(project_id=project.id, version=1, active=True, rules={"tone": "changed"}))
+    session.flush()
+
+    freshness = QualityAssessmentFreshnessChecker().check(session, assessment, require_current=True)
+
+    assert not freshness["fresh"]
+    assert "writing_rules" in freshness["mismatched_writer_context_components"]
+    assert set(freshness["mismatched_writer_context_components"]) <= set(WriterContextFingerprintBuilder.component_names)
+    assert not any("sha256" in name or ":" in name for name in freshness["mismatched_writer_context_components"])
+
+
+def test_legacy_draft_freshness_keeps_generic_writer_source_changed(quality_project, session):
+    project, _actor, _scene, chapter, draft = quality_project
+    component_key = WriterContextFingerprintBuilder.component_metadata_key
+    draft.source_manifest = {
+        key: value for key, value in draft.source_manifest.items()
+        if key != component_key
+    }
+    assessment = assess_pass(session, chapter)
+    session.add(WritingBible(project_id=project.id, version=1, active=True, rules={"tone": "changed"}))
+    session.flush()
+
+    freshness = QualityAssessmentFreshnessChecker().check(session, assessment, require_current=True)
+
+    assert not freshness["fresh"]
+    assert "WRITER_SOURCE_CHANGED" in freshness["reasons"]
+    assert "mismatched_writer_context_components" not in freshness
 
 
 def test_deterministic_only_assessment_skips_critic_and_audits(quality_project, session):

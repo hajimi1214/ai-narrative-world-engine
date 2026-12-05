@@ -246,6 +246,82 @@ def _default_chapter(number: int, framing: dict[str, Any], volume: int = 1, arc:
     }
 
 
+def _json_value_matches(left: Any, right: Any) -> bool:
+    """Compare JSON values without Python's bool/int equality shortcut."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_value_matches(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_value_matches(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        )
+    return left == right
+
+
+def _state_boundary_audit(chapters: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize adjacent chapter state continuity without retaining state data."""
+    ordered = sorted(chapters, key=lambda chapter: chapter["number"])
+    numbers = [chapter["number"] for chapter in ordered]
+    distinct_numbers = sorted(set(numbers))
+    frequencies = {number: numbers.count(number) for number in distinct_numbers}
+    missing_numbers = sum(
+        max(0, next_number - current_number - 1)
+        for current_number, next_number in zip(distinct_numbers, distinct_numbers[1:])
+    )
+    duplicate_numbers = sum(count - 1 for count in frequencies.values())
+
+    boundaries = []
+    for previous, following in zip(ordered, ordered[1:]):
+        end_state = previous["end_state"]
+        start_state = following["start_state"]
+        shared_keys = end_state.keys() & start_state.keys()
+        boundaries.append({
+            "from_chapter": previous["number"],
+            "to_chapter": following["number"],
+            "shared_key_count": len(shared_keys),
+            "mismatch_count": sum(
+                not _json_value_matches(end_state[key], start_state[key])
+                for key in shared_keys
+            ),
+            "end_only_key_count": len(end_state.keys() - start_state.keys()),
+            "start_only_key_count": len(start_state.keys() - end_state.keys()),
+        })
+
+    return {
+        "chapter_count": len(ordered),
+        "boundary_count": len(boundaries),
+        "missing_chapter_number_count": missing_numbers,
+        "duplicate_chapter_number_count": duplicate_numbers,
+        "boundaries": boundaries,
+    }
+
+
+def refresh_plan_state_boundary_audit(db: Session, plan: StoryPlan) -> dict[str, Any]:
+    """Refresh the aggregate, redacted audit after persisted chapter-task edits."""
+    rows = db.scalars(
+        select(StoryPlanChapter)
+        .where(StoryPlanChapter.plan_id == plan.id)
+        .order_by(StoryPlanChapter.number, StoryPlanChapter.id)
+    ).all()
+    chapters = [
+        {
+            "number": row.number,
+            "start_state": row.start_state if isinstance(row.start_state, dict) else {},
+            "end_state": row.end_state if isinstance(row.end_state, dict) else {},
+        }
+        for row in rows
+    ]
+    report = dict(plan.generation_report or {})
+    audit = _state_boundary_audit(chapters)
+    report["state_boundary_audit"] = audit
+    plan.generation_report = report
+    return audit
+
+
 def persist_plan(db: Session, project: Project, payload: dict[str, Any], *, provider: str | None = None, model: str | None = None, request_id: str | None = None, report: dict[str, Any] | None = None, archive_latest: bool = True) -> StoryPlan:
     latest = db.scalar(select(StoryPlan).where(StoryPlan.project_id == project.id).order_by(StoryPlan.version.desc()))
     version = (latest.version + 1) if latest else 1
@@ -255,7 +331,10 @@ def persist_plan(db: Session, project: Project, payload: dict[str, Any], *, prov
     if not chapters:
         chapters = [_default_chapter(i, framing) for i in range(1, target + 1)]
     normalized = {"framing": framing, "premise": payload.get("premise"), "macro_plan": payload.get("macro_plan") or {}, "style_guide": payload.get("style_guide") or {}, "anti_ai_rules": payload.get("anti_ai_rules") or {}, "chapters": chapters, "arcs": payload.get("arcs") or [], "volumes": payload.get("volumes") or []}
-    plan = StoryPlan(project_id=project.id, version=version, status=StoryPlanStatus.GENERATED, framing=framing, premise=payload.get("premise"), macro_plan=payload.get("macro_plan") or {}, style_guide=payload.get("style_guide") or {}, anti_ai_rules=payload.get("anti_ai_rules") or {}, source_fingerprint=_fingerprint(normalized), provider=provider, model=model, request_id=request_id, generation_report=report or {})
+    chapter_records = [_default_chapter(index, framing, raw=raw) for index, raw in enumerate(chapters, 1)]
+    generation_report = dict(report or {})
+    generation_report["state_boundary_audit"] = _state_boundary_audit(chapter_records)
+    plan = StoryPlan(project_id=project.id, version=version, status=StoryPlanStatus.GENERATED, framing=framing, premise=payload.get("premise"), macro_plan=payload.get("macro_plan") or {}, style_guide=payload.get("style_guide") or {}, anti_ai_rules=payload.get("anti_ai_rules") or {}, source_fingerprint=_fingerprint(normalized), provider=provider, model=model, request_id=request_id, generation_report=generation_report)
     if archive_latest and latest and latest.status != StoryPlanStatus.ARCHIVED:
         latest.status = StoryPlanStatus.ARCHIVED
     db.add(plan); db.flush()
@@ -263,8 +342,8 @@ def persist_plan(db: Session, project: Project, payload: dict[str, Any], *, prov
         db.add(StoryPlanVolume(plan_id=plan.id, number=int(raw.get("number", 1)), title=str(raw.get("title", "第一卷")), summary=str(raw.get("summary", "建立核心冲突并形成第一轮承诺。")), start_chapter=int(raw.get("start_chapter", 1)), end_chapter=int(raw.get("end_chapter", target)), arc_numbers=_as_list(raw.get("arc_numbers")), turning_points=_as_list(raw.get("turning_points")), theme=str(raw.get("theme", "")), core_question=str(raw.get("core_question", "")), major_conflict=str(raw.get("major_conflict", "")), start_state=raw.get("start_state") if isinstance(raw.get("start_state"), dict) else {}, end_state=raw.get("end_state") if isinstance(raw.get("end_state"), dict) else {}, main_thread=str(raw.get("main_thread", "")), ending_turn=str(raw.get("ending_turn", "")), foreshadowing=_as_list(raw.get("foreshadowing"))))
     for raw in payload.get("arcs") or []:
         db.add(StoryPlanArc(plan_id=plan.id, volume_number=int(raw.get("volume_number", 1)), number=int(raw.get("number", 1)), title=str(raw.get("title", "主线弧")), goal=str(raw.get("goal", "推动核心问题")), summary=str(raw.get("summary", "")), turning_points=_as_list(raw.get("turning_points")), thread_refs=_as_list(raw.get("thread_refs")), core_question=str(raw.get("core_question", "")), start_state=raw.get("start_state") if isinstance(raw.get("start_state"), dict) else {}, end_state=raw.get("end_state") if isinstance(raw.get("end_state"), dict) else {}))
-    for index, raw in enumerate(chapters, 1):
-        db.add(StoryPlanChapter(project_id=project.id, plan_id=plan.id, **_default_chapter(index, framing, raw=raw)))
+    for chapter in chapter_records:
+        db.add(StoryPlanChapter(project_id=project.id, plan_id=plan.id, **chapter))
     db.flush()
     return plan
 
@@ -305,7 +384,7 @@ def _model_generate(provider: Any, messages: list[dict[str, str]], model: str,
     # Planning uses the shared provider directly, so apply the same fence here.
     # The guard wrapper is intentionally local to avoid changing public model APIs.
     if guard:
-        guard()
+        guard(messages, model)
     stream = getattr(provider, "generate_stream", None)
     try:
         result = stream(messages, model, on_delta) if on_delta and callable(stream) else provider.generate(messages, model)

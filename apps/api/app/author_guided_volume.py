@@ -30,7 +30,7 @@ from .models import (
     StoryPlanVolume,
 )
 from .formal_state import FormalStateIdentityService
-from .planning import _default_chapter, event_spec, normalize_event_text, persist_plan, task_event_specs, validate_plan_references
+from .planning import _default_chapter, event_spec, normalize_event_text, persist_plan, refresh_plan_state_boundary_audit, task_event_specs, validate_plan_references
 from .revision import _record
 
 
@@ -903,13 +903,63 @@ class AuthorGuidedVolumeService:
     def ensure_window_tasks(self, db: Session, project: Project, volume: VolumeContract, window: ChapterPlanningWindow, contract: BookContract) -> list[str]:
         marker = f"author_window:{window.id}"
         plans = db.scalars(select(StoryPlan).where(StoryPlan.project_id == project.id).order_by(StoryPlan.version.desc())).all()
+        expected_numbers = list(range(window.start_chapter_number, window.end_chapter_number + 1))
         existing = next((
             item for item in plans
-            if (item.generation_report or {}).get("author_window_id") == window.id
+            if item.status != StoryPlanStatus.ARCHIVED
+            and (item.generation_report or {}).get("author_window_id") == window.id
             and (item.generation_report or {}).get("author_window_source_snapshot_id") == window.source_volume_snapshot_id
         ), None)
+        existing_tasks = (
+            db.scalars(select(StoryPlanChapter).where(
+                StoryPlanChapter.plan_id == existing.id,
+                StoryPlanChapter.number >= window.start_chapter_number,
+                StoryPlanChapter.number <= window.end_chapter_number,
+            ).order_by(StoryPlanChapter.number)).all()
+            if existing else []
+        )
+        locked_plan = None
+        locked_tasks = []
+        for candidate in plans:
+            if candidate.status != StoryPlanStatus.APPROVED:
+                continue
+            candidate_tasks = db.scalars(select(StoryPlanChapter).where(
+                StoryPlanChapter.plan_id == candidate.id,
+                StoryPlanChapter.number >= window.start_chapter_number,
+                StoryPlanChapter.number <= window.end_chapter_number,
+            ).order_by(StoryPlanChapter.number)).all()
+            if (
+                [item.number for item in candidate_tasks] == expected_numbers
+                and all(item.locked and item.pov_mode == "THIRD_PERSON_LIMITED" for item in candidate_tasks)
+            ):
+                locked_plan, locked_tasks = candidate, candidate_tasks
+                break
+
+        existing_semantic = {}
         if existing:
-            return [item.id for item in db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == existing.id)).all()]
+            existing_semantic = (existing.generation_report or {}).get("semantic_planning") or {}
+        existing_semantic_plan = bool(
+            existing
+            and existing_semantic.get("input_fingerprint")
+            and [item.number for item in existing_tasks] == expected_numbers
+            and (locked_plan is None or existing.version > locked_plan.version)
+        )
+        if existing_semantic_plan:
+            return [item.id for item in existing_tasks]
+
+        if locked_plan:
+            if existing and existing.id != locked_plan.id and existing.status != StoryPlanStatus.ARCHIVED:
+                existing.status = StoryPlanStatus.ARCHIVED
+            window.plan_fingerprint = locked_plan.source_fingerprint
+            window.actual_generated_count = len(locked_tasks)
+            window.status = ChapterWindowStatus.ACTIVE
+            window.error_code = None
+            window.error_summary = None
+            db.flush()
+            return [item.id for item in locked_tasks]
+
+        if existing:
+            return [item.id for item in existing_tasks]
         continuity = self.continuity_context(db, volume)
         private = _private_plot_text(contract, volume)
         goal = _current_text(volume.volume_goal, private, "推进当前卷目标")
@@ -932,7 +982,7 @@ class AuthorGuidedVolumeService:
         required_events = _merge_items(volume.required_events, volume.completion_conditions)
         chapters = [{"number": number, "volume_number": volume.volume_number, "arc_number": 1, "title": f"第{number}章", "summary": goal, "objective": f"{goal}，并形成可验证的后果", "conflict": conflict, "must_events": required_events, "forbidden_events": forbidden, "allowed_reveals": (volume.allowed_reveals or []) + continuity["touchable_foreshadowings"], "forbidden_reveals": _forbidden_reveal_refs((volume.forbidden_reveals or []) + continuity["forbidden_to_reveal"]), "foreshadow_create": [], "foreshadow_payoff": continuity["payoffable_foreshadowings"], "scene_beats": ["建立本章局势", "形成关键选择", "留下可验证后果"], "locked": False} for number in range(window.start_chapter_number, window.end_chapter_number + 1)]
         plan = persist_plan(db, project, {"framing": framing, "premise": contract.premise, "macro_plan": {"author_window": marker, "volume_goal": goal, "theme": contract.theme}, "style_guide": style, "anti_ai_rules": {}, "volumes": [{"number": volume.volume_number, "title": volume.title or f"第 {volume.volume_number} 卷", "summary": goal, "theme": contract.theme or "", "major_conflict": conflict, "start_chapter": window.start_chapter_number, "end_chapter": window.end_chapter_number}], "chapters": chapters}, report={"author_guided": True, "author_window_id": window.id, "author_window_source_snapshot_id": window.source_volume_snapshot_id}, archive_latest=False)
-        plan.status = StoryPlanStatus.APPROVED
+        plan.status = StoryPlanStatus.DRAFT
         window.plan_fingerprint = plan.source_fingerprint
         window.actual_generated_count = len(chapters)
         window.status = ChapterWindowStatus.ACTIVE
@@ -946,13 +996,22 @@ class AuthorGuidedVolumeService:
         orchestrator = auto_module.AutoDirectorOrchestrator()
         identity = {"window_id": window.id, "contract": contract.fingerprint, "volume": volume.fingerprint, "author_note": window.author_note}
         input_fp = _fingerprint(identity)
-        if (plan.generation_report or {}).get("semantic_planning", {}).get("input_fingerprint") == input_fp:
+        semantic_plan = (plan.generation_report or {}).get("semantic_planning") or {}
+        if semantic_plan.get("input_fingerprint") == input_fp:
             return "READY"
         tasks = db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id).order_by(StoryPlanChapter.number)).all()
         written = {item.number for item in db.scalars(select(Chapter).where(Chapter.project_id == project.id, Chapter.active.is_(True))).all() if item.content or item.current_writer_draft_id or _enum(item.status) in {"ADOPTED", "QUALITY_APPROVED"}}
         mutable = {task.number: task for task in tasks if window.start_chapter_number <= task.number <= window.end_chapter_number and not task.locked and _enum(task.status) != "LOCKED" and task.number not in written}
         if not mutable:
             return "READY"
+        if _enum(plan.status) == StoryPlanStatus.APPROVED.value:
+            window.error_code = "AUTHOR_WINDOW_PLAN_APPROVED"
+            window.error_summary = "已批准计划不可原地细化。请创建新的计划版本后再修改未锁定任务。"
+            run.status = AutoDirectorRunStatus.FAILED
+            run.pause_reason = window.error_code
+            run.next_action = "已批准的窗口计划保持不变。需要调整时，请先生成并审批新的计划版本。"
+            db.flush()
+            return "FAILED"
         private = _private_plot_text(contract, volume)
         style = safe_author_style(contract.style_contract)
         style["style_samples"] = [item for item in style["style_samples"] if not any(fragment in item for fragment in private)]
@@ -970,24 +1029,20 @@ class AuthorGuidedVolumeService:
         prior = db.scalars(select(Chapter).where(Chapter.project_id == project.id, Chapter.active.is_(True), Chapter.number < window.start_chapter_number).order_by(Chapter.number.desc()).limit(3)).all()
         framing["previous_chapters"] = [{"number": item.number, "title": item.title, "ending_excerpt": (item.content or "")[-1500:]} for item in reversed(prior)]
         step, live_session, recorded = None, None, False
+        step_identity = {**identity, "plan_id": plan.id, "plan_fingerprint": plan.source_fingerprint}
 
         def record_usage(result: Any) -> None:
             nonlocal recorded
             calls = max(0, int(getattr(result, "accounted_calls", 1) or 0))
-            if calls == 0:
-                return
             usage = orchestrator._model_usage(result)
             metrics = {**usage, "calls": calls, "latency_ms": int(getattr(result, "latency_ms", 0) or 0), "provider": getattr(result, "provider", None), "model": getattr(result, "model", None)}
-            previous = step.token_usage or {}
-            cumulative = {key: int(previous.get(key, 0) or 0) + int(usage.get(key, 0) or 0) for key in ("prompt_tokens", "completion_tokens", "total_tokens", "unknown_usage_calls")}
-            cumulative["usage_status"] = "UNKNOWN" if cumulative["unknown_usage_calls"] else "CONFIRMED"
-            orchestrator._commit_step(step, {"window_id": window.id, "volume_id": volume.id}, plan.id, calls=int(previous.get("calls", 0) or 0) + calls, latency_ms=int(previous.get("latency_ms", 0) or 0) + metrics["latency_ms"], tokens=cumulative["total_tokens"], usage=cumulative, provider=metrics["provider"], model=metrics["model"])
+            orchestrator._commit_step(step, {"window_id": window.id, "volume_id": volume.id}, plan.id, calls=calls, latency_ms=metrics["latency_ms"], tokens=usage["total_tokens"], usage=usage, provider=metrics["provider"], model=metrics["model"])
             orchestrator._add_usage_metrics(run, metrics, db=db)
             recorded = True
 
         try:
             orchestrator._check_budget(run)
-            step = orchestrator._step(db, run, AutoDirectorStage.CHAPTER_WINDOW_PLANNING, identity)
+            step = orchestrator._step(db, run, AutoDirectorStage.CHAPTER_WINDOW_PLANNING, step_identity)
             run.current_stage = AutoDirectorStage.CHAPTER_WINDOW_PLANNING
             live_session = orchestrator._live_begin(run, f"第 {volume.volume_number} 卷：细化当前章节窗口", "AUTHOR_WINDOW_PLANNING")
             generated, result = auto_module.generate_plan(db, project, framing, contract.premise or project.story_seed, style, {}, on_phase=lambda phase, message: auto_module.live_execution_broker.phase(live_session, phase, message), on_delta=lambda text: auto_module.live_execution_broker.append(live_session, text), on_usage=record_usage if db.info.get("author_recovery") else None)
@@ -1034,6 +1089,7 @@ class AuthorGuidedVolumeService:
                     if key not in {"number", "locked", "status"}:
                         setattr(task, key, value)
                 task.status = PlanChapterStatus.READY
+            refresh_plan_state_boundary_audit(db, plan)
             # Use the author's style contract rather than model-generated
             # metadata that can contain future plot details.
             plan.style_guide = style
@@ -1611,17 +1667,17 @@ class AuthorGuidedVolumeService:
         # The existing orchestrator owns scenes, Writer, quality, repair and
         # adoption. Author mode only supplies the bounded plan and checkpoint.
         from .auto_director import AutoDirectorOrchestrator
-        plan_id = None
-        for candidate in db.scalars(select(StoryPlan).where(StoryPlan.project_id == project.id).order_by(StoryPlan.version.desc())).all():
-            if (candidate.generation_report or {}).get("author_window_id") == window.id:
-                plan_id = candidate.id
-                break
+        plan_id = db.scalar(select(StoryPlanChapter.plan_id).where(StoryPlanChapter.id == task_ids[0])) if task_ids else None
+        if not plan_id:
+            for candidate in db.scalars(select(StoryPlan).where(StoryPlan.project_id == project.id).order_by(StoryPlan.version.desc())).all():
+                if (candidate.generation_report or {}).get("author_window_id") == window.id:
+                    plan_id = candidate.id
+                    break
         if not plan_id:
             plan = db.scalar(select(StoryPlan).where(StoryPlan.project_id == project.id).order_by(StoryPlan.version.desc()))
             plan_id = plan.id if plan else None
         if not plan_id:
             raise AuthorGuidedVolumeError("WINDOW_PLAN_MISSING")
-        db.get(StoryPlan, plan_id).status = StoryPlanStatus.APPROVED
         request = dict(run.settings or {})
         request.setdefault("target_chapters", window.end_chapter_number)
         operational_budget = int((contract.length_policy or {}).get("operational_run_chapter_budget") or request.get("operational_run_chapter_budget") or request.get("window_size") or self.WINDOW_SIZE)
@@ -1644,7 +1700,22 @@ class AuthorGuidedVolumeService:
         # Foundation/recovery can turn direction.premise into public canon.
         # Give that path only the current volume contract, never the raw
         # author outline or the future ending stored in the book contract.
-        direction = {"title": contract.title or project.name, "premise": goal, "core_conflict": _current_text(volume.core_conflict, private, "外部阻力迫使主角选择"), "first_volume_goal": goal, "style_advice": (contract.style_contract or {}).get("tone", ""), "world_boundaries": [], "protagonist": protagonist}
+        planned_tasks = db.scalars(select(StoryPlanChapter).where(
+            StoryPlanChapter.id.in_(task_ids),
+        ).order_by(StoryPlanChapter.number)).all() if task_ids else []
+        location_names = list(dict.fromkeys(
+            task.location for task in planned_tasks if task.location
+        ))
+        story_threads = [{
+            "title": item.title,
+            "goal": item.goal or item.title,
+            "weight": item.weight,
+            "type": item.type,
+        } for item in db.scalars(select(StoryThread).where(
+            StoryThread.project_id == project.id,
+            StoryThread.status.in_([ThreadStatus.OPEN, ThreadStatus.PAUSED]),
+        ).order_by(StoryThread.weight.desc(), StoryThread.id)).all()]
+        direction = {"title": contract.title or project.name, "premise": goal, "core_conflict": _current_text(volume.core_conflict, private, "外部阻力迫使主角选择"), "first_volume_goal": goal, "style_advice": (contract.style_contract or {}).get("tone", ""), "world_boundaries": location_names, "story_threads": story_threads, "protagonist": protagonist}
         execution_request = {**((run.context or {}).get("request") or request), "author_window_id": window.id, "target_chapters": window.end_chapter_number, "target_words_per_chapter": project.target_chapter_words, "pov": (contract.style_contract or {}).get("pov") or "THIRD_PERSON_LIMITED"}
         context = {**(run.context or {}), "request": execution_request, "selected_direction": direction, "plan_id": plan_id, "run_start_chapter_number": window.start_chapter_number, "adopted_this_run": (run.context or {}).get("adopted_this_run", 0), "processed_this_run": processed_this_run, "run_budget_reached": False}
         run.context = context
@@ -1652,6 +1723,7 @@ class AuthorGuidedVolumeService:
         if self.refine_window_plan(db, run, project, contract, volume, window, plan) != "READY":
             self._annotate_usage_scope(db, run)
             return run
+        plan.status = StoryPlanStatus.APPROVED
         # Match the existing orchestrator's exact planning identity. A generic
         # committed step with only window_id would make it plan the book again
         # and overwrite the bounded author window.

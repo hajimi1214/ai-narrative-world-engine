@@ -1043,8 +1043,14 @@ class ResearchIndexedBM25Retriever:
             remaining_tokens = config.max_context_tokens - total_tokens
             if remaining <= 0 or remaining_tokens <= 0:
                 break
-            content, truncated = item["content"], False
-            content, truncated = tokenizer.bounded_prefix(content, remaining, remaining_tokens)
-            total_chars += len(content); total_tokens += len(tokenizer.tokenize(content)); document, revision, chunk = item["document"], item["revision"], item["chunk"]
+            chunk = item["chunk"]
+            content = item["content"]
+            if len(content) <= remaining and chunk.token_count <= remaining_tokens:
+                truncated = False
+                content_tokens = chunk.token_count
+            else:
+                content, truncated = tokenizer.bounded_prefix(content, remaining, remaining_tokens)
+                content_tokens = len(tokenizer.tokenize(content))
+            total_chars += len(content); total_tokens += content_tokens; document, revision = item["document"], item["revision"]
             hits.append(ResearchHit(chunk.id, document.id, revision.id, document.title, _value(document.source_tier), _value(document.source_kind), float(item["score"]), rank, content, item["content_fingerprint"], document.source_uri, _safe_metadata(document.source_metadata, reject=False), item["authority_rank"], truncated))
         return hits

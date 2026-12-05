@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from .models import Chapter, ChapterQualityAssessment, Project, Scene, StoryPlan, StoryPlanChapter, StoryPlanStatus
 from .planning import approved_plan
+from .quality import QualityAssessmentFreshnessChecker
 
 
 class LongFormWorkflowError(ValueError):
@@ -39,26 +40,86 @@ class LongFormEvaluationService:
         rows = db.scalars(select(Chapter).where(Chapter.project_id == project_id, Chapter.active.is_(True)).order_by(Chapter.number, Chapter.id)).all()
         return {row.number: row for row in rows}
 
+    def _current_quality(self, db: Session, chapter: Chapter) -> tuple[ChapterQualityAssessment | None, str, list[str]]:
+        draft_id = chapter.current_writer_draft_id
+        content_fingerprint = chapter.writer_content_fingerprint
+        if not draft_id or not content_fingerprint:
+            return None, "NOT_ASSESSED", ["QUALITY_NOT_ASSESSED"]
+
+        assessment = db.get(ChapterQualityAssessment, chapter.current_quality_assessment_id) if chapter.current_quality_assessment_id else None
+        if (
+            not assessment
+            or assessment.chapter_id != chapter.id
+            or assessment.project_id != chapter.project_id
+            or assessment.writer_draft_id != draft_id
+            or assessment.content_fingerprint != content_fingerprint
+        ):
+            assessment = db.scalar(
+                select(ChapterQualityAssessment)
+                .where(
+                    ChapterQualityAssessment.chapter_id == chapter.id,
+                    ChapterQualityAssessment.writer_draft_id == draft_id,
+                    ChapterQualityAssessment.content_fingerprint == content_fingerprint,
+                )
+                .order_by(ChapterQualityAssessment.version.desc(), ChapterQualityAssessment.id.desc())
+            )
+        if not assessment:
+            return None, "NOT_ASSESSED", ["QUALITY_NOT_ASSESSED"]
+
+        freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)
+        if not freshness["fresh"]:
+            return assessment, "STALE", list(freshness["reasons"])
+        return assessment, _value(assessment.status), []
+
     def next_chapter(self, db: Session, project_id: str) -> dict[str, Any]:
         self._project(db, project_id)
         plan = self._plan(db, project_id)
         if not plan:
             return {"ready": False, "status": "PLAN_REQUIRED", "blocked_reasons": ["APPROVED_PLAN_REQUIRED"], "task": None, "chapter": None}
         actual = self._chapters(db, project_id)
-        next_number = max(actual.keys(), default=0) + 1
-        task = db.scalar(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id, StoryPlanChapter.number == next_number))
+        planned = db.scalars(
+            select(StoryPlanChapter)
+            .where(StoryPlanChapter.plan_id == plan.id)
+            .order_by(StoryPlanChapter.number)
+        ).all()
+        latest_number = max(actual.keys(), default=None)
+        chapter = actual.get(latest_number) if latest_number is not None else None
+        quality_status: str | None = None
+        freshness_reasons: list[str] = []
+
+        if chapter:
+            _, quality_status, freshness_reasons = self._current_quality(db, chapter)
+            if quality_status == "PASS":
+                task = next((item for item in planned if item.number > chapter.number), None)
+                chapter = None
+                quality_status = None
+                freshness_reasons = []
+            else:
+                task = next((item for item in planned if item.number == chapter.number), None)
+        else:
+            task = planned[0] if planned else None
         if not task:
             return {"ready": False, "status": "PLAN_COMPLETE", "blocked_reasons": ["NO_REMAINING_PLANNED_CHAPTER"], "task": None, "chapter": None, "plan_id": plan.id, "plan_version": plan.version}
-        chapter = actual.get(next_number)
+
         blocked: list[str] = []
         if task.locked is False:
             blocked.append("CHAPTER_TASK_NOT_LOCKED")
         if chapter:
-            if chapter.quality_status == "PASS" or chapter.status == "QUALITY_APPROVED":
+            if quality_status == "PASS":
                 blocked.append("CHAPTER_ALREADY_APPROVED")
             elif chapter.current_writer_draft_id is None:
                 blocked.append("CHAPTER_SOURCE_NOT_READY")
-        return {"ready": not blocked, "status": "READY" if not blocked else "BLOCKED", "blocked_reasons": blocked, "plan_id": plan.id, "plan_version": plan.version, "task": self._task(task), "chapter": self._chapter(chapter) if chapter else None}
+        return {
+            "ready": not blocked,
+            "status": "READY" if not blocked else "BLOCKED",
+            "blocked_reasons": blocked,
+            "plan_id": plan.id,
+            "plan_version": plan.version,
+            "task": self._task(task),
+            "quality_status": quality_status,
+            "quality_freshness_reasons": freshness_reasons,
+            "chapter": self._chapter(chapter, effective_quality_status=quality_status) if chapter else None,
+        }
 
     def evaluate(self, db: Session, project_id: str) -> dict[str, Any]:
         self._project(db, project_id)
@@ -72,18 +133,29 @@ class LongFormEvaluationService:
         finding_counts: Counter[str] = Counter()
         for task in planned:
             chapter = actual.get(task.number)
-            assessment = db.scalar(select(ChapterQualityAssessment).where(ChapterQualityAssessment.chapter_id == chapter.id, ChapterQualityAssessment.active.is_(True)).order_by(ChapterQualityAssessment.version.desc())) if chapter else None
-            quality_status = _value(assessment.status) if assessment else None
+            assessment, quality_status, freshness_reasons = self._current_quality(db, chapter) if chapter else (None, "NOT_STARTED", [])
             if chapter:
                 started += 1
-            if quality_status == "PASS" or (chapter and chapter.quality_status == "PASS"):
+            if quality_status == "PASS":
                 approved += 1
-            if quality_status in {"BLOCKED", "REPAIR_REQUIRED", "FAILED"}:
+            if quality_status in {"BLOCKED", "REPAIR_REQUIRED", "FAILED", "STALE"} or (chapter and quality_status == "NOT_ASSESSED"):
                 blocked += 1
-            if assessment:
+            if assessment and quality_status != "STALE":
                 for code in assessment.decision_reason_codes or []:
                     finding_counts[str(code)] += 1
-            statuses.append({"number": task.number, "title": task.title, "task_status": _value(task.status), "task_locked": task.locked, "chapter": self._chapter(chapter) if chapter else None, "quality_status": quality_status or (chapter.quality_status if chapter else "NOT_STARTED"), "overall_score": assessment.overall_score if assessment else None, "decision_reason_codes": assessment.decision_reason_codes if assessment else []})
+            statuses.append(
+                {
+                    "number": task.number,
+                    "title": task.title,
+                    "task_status": _value(task.status),
+                    "task_locked": task.locked,
+                    "chapter": self._chapter(chapter, effective_quality_status=quality_status) if chapter else None,
+                    "quality_status": quality_status,
+                    "quality_freshness_reasons": freshness_reasons,
+                    "overall_score": assessment.overall_score if assessment and quality_status != "STALE" else None,
+                    "decision_reason_codes": assessment.decision_reason_codes if assessment and quality_status != "STALE" else [],
+                }
+            )
         timeline_errors = self._timeline_errors(db, project_id, actual)
         quality_rate = round(approved / max(1, started), 4)
         task_completion = round(started / max(1, len(planned)), 4)
@@ -116,10 +188,20 @@ class LongFormEvaluationService:
     def _task(self, task: StoryPlanChapter) -> dict[str, Any]:
         return {column.name: getattr(task, column.name).value if hasattr(getattr(task, column.name), "value") else getattr(task, column.name) for column in task.__table__.columns}
 
-    def _chapter(self, chapter: Chapter | None) -> dict[str, Any] | None:
+    def _chapter(self, chapter: Chapter | None, *, effective_quality_status: str | None = None) -> dict[str, Any] | None:
         if not chapter:
             return None
-        return {"id": chapter.id, "number": chapter.number, "title": chapter.title, "status": chapter.status, "quality_status": chapter.quality_status, "word_count": chapter.word_count, "current_writer_draft_id": chapter.current_writer_draft_id, "quality_approved_at": chapter.quality_approved_at.isoformat() if chapter.quality_approved_at else None}
+        return {
+            "id": chapter.id,
+            "number": chapter.number,
+            "title": chapter.title,
+            "status": chapter.status,
+            "quality_status": chapter.quality_status,
+            "effective_quality_status": effective_quality_status if effective_quality_status is not None else chapter.quality_status,
+            "word_count": chapter.word_count,
+            "current_writer_draft_id": chapter.current_writer_draft_id,
+            "quality_approved_at": chapter.quality_approved_at.isoformat() if chapter.quality_approved_at else None,
+        }
 
 
 def evaluate_golden_corpus(corpus: dict[str, Any]) -> dict[str, Any]:

@@ -34,3 +34,81 @@ html,body{max-width:100%;overflow-x:hidden}
 .run-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin-top:14px}.run-metrics span{min-width:0;padding:9px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface-muted);font-size:12px;overflow-wrap:anywhere}.stage-timeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:7px;margin-top:12px}.stage-item{display:flex;align-items:center;gap:6px;min-width:0;padding:8px;border:1px solid var(--border);border-radius:7px;color:var(--muted);font-size:11px}.stage-item span{display:grid;place-items:center;flex:none;width:18px;height:18px;border-radius:50%;background:var(--surface-muted)}.stage-item.done{color:var(--accent);border-color:#c9dfce}.stage-item.active{color:#173f28;border-color:#78a887;background:#f1f8f2}.stage-item small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.direction-detail{display:grid;gap:7px;margin-top:13px;padding:13px;border-left:3px solid var(--accent);background:var(--surface-muted);font-size:13px;line-height:1.65}.direction-detail p{overflow-wrap:anywhere}.completed-chapters{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}.completed-chapters a{display:grid;gap:4px;padding:11px;border:1px solid var(--border);border-radius:7px;color:inherit}.completed-chapters a:hover{border-color:var(--accent)}.completed-chapters span{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ai-live-preview{max-height:190px;overflow:auto;margin:9px 0 0 22px;padding:9px;background:#0e1812;border:1px solid #294333;border-radius:4px;color:#c5dacb;font:10px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}@media(max-width:760px){.run-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.stage-timeline{grid-template-columns:repeat(2,minmax(0,1fr))}.completed-chapters{grid-template-columns:1fr}}
 
 }
+
+/* Keep the fixed workspace chrome opaque while chapter content scrolls below it. */
+.workspace-topbar {
+  z-index: 60;
+  isolation: isolate;
+  background: #fff !important;
+  box-shadow: 0 1px 5px rgba(25, 42, 31, 0.1);
+}
+
+/* Reserve a real column for chapter status instead of letting its badge cover the title. */
+.chapter-row {
+  grid-template-columns: 31px minmax(0, 1fr) 88px;
+  background: transparent !important;
+  color: #415877 !important;
+}
+
+.chapter-row:hover {
+  background: #f0f5ff !important;
+  color: #214a90 !important;
+}
+
+.chapter-row > span {
+  color: #7185a4 !important;
+}
+
+.chapter-row small {
+  color: #647894 !important;
+}
+
+.chapter-row .status-badge {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  padding-inline: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chapter-row.active {
+  border: 1px solid #b7cbed;
+  background: #eaf1ff !important;
+  color: #173f82 !important;
+}
+
+.chapter-row.active > span,
+.chapter-row.active strong {
+  color: #173f82 !important;
+}
+
+.chapter-row.active small {
+  color: #496286 !important;
+}
+
+.chapter-row:focus-visible {
+  outline: 3px solid #79a4eb;
+  outline-offset: 2px;
+}
+
+@media (max-width: 760px) {
+  .chapter-row {
+    grid-template-columns: 28px minmax(0, 1fr) 84px;
+  }
+}
+
+@media (max-width: 640px) {
+  .app-shell {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+
+  .work-area {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+}
