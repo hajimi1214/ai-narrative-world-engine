@@ -700,3 +700,9 @@ EXPORT_STATUS
 - 在隔离实验数据库的只读连接上重跑第5章 v18 与第6章 v8 的 `QualityGateService.preview`。第5章返回3项确定性发现和1项连续性发现，第6章返回6项确定性发现和20项连续性发现。规则码及指纹见 `phase-07-chapters5-6-deterministic-preview-2026-12-05.md`。
 - 同一只读快照确认第5章有效状态仍为 `FAILED`，第6章 v8 仍为 `NOT_ASSESSED`；费用闸门 `USAGE_UNKNOWN`，在途调用为0。预览没有生成正式评估，18项 Canon 裁定的语义状态仍未核实。
 - Provider 与 embedding provider 均禁用，数据库启用 `PRAGMA query_only=ON`。正文及 finding excerpt 仅在预览服务内部读取，没有序列化到终端、文件或日志；章节指针、草稿/审核行数不变，ORM unit of work 保持干净。
+
+## 续接第1–7章确定性预览状态复核（2026-12-05）
+
+- 在同一隔离只读环境对第1–7章当前采用稿重跑结构化预览。第1–4章均因 `WRITER_SOURCE_CHANGED` 无法生成预览报告；第5章为3项确定性/1项连续性发现，第6章为6/20，第7章为6/8。
+- 当前有效状态为第1–4章 `STALE`、第5章 `FAILED`、第6章 `NOT_ASSESSED`、第7章 `PASS`。规则码、指纹及只读边界见 `phase-07-chapters1-7-deterministic-preview-2026-12-05.md`。该预览不替代正式质量评估或第6章未知裁定语义复核。
+- Provider/embedding 均禁用，7章指针和计数未变化，ORM unit of work 清洁。脱敏状态投影仍显示费用闸门 `USAGE_UNKNOWN`、在途调用为0，未输出账单明细或正文摘录。
