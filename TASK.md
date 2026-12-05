@@ -677,7 +677,7 @@ EXPORT_STATUS
 - 每次只推进一件事，做完就更新「当前状态」
 - 全部完成：在本文件第一行写 DONE
 
-- 2026-12-05 13:47:48 +08:00：按下一步第1条保持 USAGE_UNKNOWN 费用闸门关闭，真实模型生成继续暂停；在 Provider-disabled、隔离 SQLite 环境运行 pps/api/tests/test_tidal_echo_connection.py，22项通过（5条既有弃用警告）。未调用真实 Provider，未访问/写入作者数据库或导出，也未读取正文/凭据。
+- 2026-12-05 13:47:48 +08:00：按下一步第1条保持 USAGE_UNKNOWN 费用闸门关闭，真实模型生成继续暂停；在 Provider-disabled、隔离 SQLite 环境运行 apps/api/tests/test_tidal_echo_connection.py，22项通过（5条既有弃用警告）。未调用真实 Provider，未访问/写入作者数据库或导出，也未读取正文/凭据。
 
 ## 续接元数据导出边界测试（2026-12-05）
 
