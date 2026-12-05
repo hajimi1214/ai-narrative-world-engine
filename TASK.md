@@ -683,3 +683,9 @@ EXPORT_STATUS
 
 - 新增 `apps/api/tests/test_tidal_echo_metadata_exports.py`，使用完全合成的临时 SQLite 覆盖版本元数据 JSON/CSV 与进度快照导出。断言导出字段边界、行数、未评估状态和本地费用状态，并确认合成正文标记、正文/prompt/response 字段不会出现在导出中。
 - 在 Provider-disabled 环境运行元数据、provenance manifest 和结构化导出回归，6 passed。测试确认临时 SQLite 文件哈希未变化；没有调用 Provider、访问实验数据库或读取实际小说正文/账本/凭据。
+
+## 续接恢复检查点与第5章状态核验（2026-12-05）
+
+- Auto Director 的第8章恢复检查点因 `MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED` 被正确阻断；记录显示 Provider 调用和 token 均为0，9个场景提交数为0。代码已将此凭据错误分类为需作者处理并保留检查点。本机保险库恢复前不重试该检查点。
+- Provider 和 embedding provider 均禁用、使用测试内存 SQLite 复跑恢复定向回归，15 passed、79 deselected；没有连接实验库或调用真实模型。
+- 第5章 v18 的正式审核失败码为 `CRITIC_OUTPUT_INVALID`，失败范围是 Critic 的来源引用协议验证，经3次尝试仍失败。12月4日确定性预览记录为 `PASS` 且有3项发现，正式审核状态仍为 `FAILED`，后续需在闸门允许时重跑。未读取正文、未改数据库或导出。
