@@ -694,3 +694,9 @@ EXPORT_STATUS
 
 - 只读筛查未跟踪诊断文件后，没有发现能够确认适合直接公开的旧报告。部分材料涉及小说内容/引文，模型与工程报告涉及 Provider 请求或费用语境，价格/支出报告包含账单信息。
 - 未打开章节草稿、修订候选或计划候选；临时 Playwright 图片和未经确认的进度笔记继续留在工作区。未批量暂存文件，也未改动这些材料。
+
+## 续接第5–6章确定性预览（2026-12-05）
+
+- 在隔离实验数据库的只读连接上重跑第5章 v18 与第6章 v8 的 `QualityGateService.preview`。第5章返回3项确定性发现和1项连续性发现，第6章返回6项确定性发现和20项连续性发现。规则码及指纹见 `phase-07-chapters5-6-deterministic-preview-2026-12-05.md`。
+- 同一只读快照确认第5章有效状态仍为 `FAILED`，第6章 v8 仍为 `NOT_ASSESSED`；费用闸门 `USAGE_UNKNOWN`，在途调用为0。预览没有生成正式评估，18项 Canon 裁定的语义状态仍未核实。
+- Provider 与 embedding provider 均禁用，数据库启用 `PRAGMA query_only=ON`。正文及 finding excerpt 仅在预览服务内部读取，没有序列化到终端、文件或日志；章节指针、草稿/审核行数不变，ORM unit of work 保持干净。
