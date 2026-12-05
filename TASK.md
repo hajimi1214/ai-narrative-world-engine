@@ -600,7 +600,33 @@ EXPORT_STATUS
 ## 续接未知世界状态保护（2026-12-03）
 
 - 复核发现 world-resolution constraint checker 只要求 `UNRESOLVED` 没有 objective facts，却漏掉 `state_effects` 约束。现已要求此结论同时没有 objective facts 和 state effects；仍需列出 missing information。合成回归验证有效路径状态效果会被标记为拒绝，并且运行时不生成 StateDeltaBatch。
-- 世界裁决、自动世界循环与场景提交定向测试173项通过；当前全量 Provider-disabled API 套件1,685项通过、41项跳过。报告与日志见 `docs/diagnostics/2026-11/phase-07-unresolved-world-effects-guard-2026-12-03.md` 和 `logs/test-runs/phase07-full-provider-disabled-api-regression-final-unresolved-state-guard-2026-12-03.log`。测试使用合成夹具和SQLite，没有调用 Provider、访问Tidal Echo/作者数据库或读取小说正文。
+- 世界裁决、自动世界循环与场景提交定向测试173项通过；最新完整全量 Provider-disabled API 套件1,685项通过、41项跳过，耗时665.61秒，退出码0。此前一次全量运行的输出捕获在12%处中断，无最终摘要，不计入通过证据。报告与最终完整日志见 `docs/diagnostics/2026-11/phase-07-unresolved-world-effects-guard-2026-12-03.md` 和 `logs/test-runs/phase07-full-provider-disabled-api-regression-final-unresolved-state-guard-2026-12-03.log`。测试使用合成夹具和SQLite，没有调用 Provider、访问Tidal Echo/作者数据库或读取小说正文。
+
+## 续接阶段报告骨架（2026-12-03）
+
+- 新增 `docs/diagnostics/2026-11/phase-07-interim-experience-upgrade-report-2026-12-03.md`，汇总当前六项阶段状态、真实模型/费用闸门、章节有效审核、工程回归证据、已有导出和未完成工作，并明确标注为阶段性报告。所有章节状态按当前有效评估口径，分数仅作 AI Critic 辅助证据。
+- 报告对应的只读快照于21:00刷新，费用闸门仍为 `USAGE_UNKNOWN`，估算与预留后仅余¥0.243090，无在途请求。未发起 Provider 请求，没有重复询问账单。完整小说、全书审校、文学修订及成书后最终报告仍未完成。
+
+## 续接资料版本绑定与报告时效（2026-12-04）
+
+- 重新刷新隔离进度快照至09:20，11项文件清单与输出目录一致；费用闸门和章节有效状态未变。没有模型请求。
+- Foundation manifest 精确匹配到计划 v5，状态为 `ARCHIVED`，而当前最新批准版本为 v8。设定档案属于旧版绑定，不能认证为当前 v8 资料。计划与明确标为计划摘要的文件才显式绑定 v8。已收窄结构化导出诊断、阶段报告和验收矩阵。
+- 阶段报告时间更新至2026-12-04 09:20。API 最新全量回归与Web/类型/构建日志仍为2026-12-03日期；恢复中心六视口验收范围仅为该页面的列表和详情，不代表所有项目页已在该轮复测。
+
+## 续接字数进度核验（2026-12-04）
+
+- 09:10 隔离快照仍显示 `USAGE_UNKNOWN`、供应商总额未对账、无在途请求；章节有效状态为1–4 `STALE`、5 `FAILED`、6–7 `PASS`、8 `NOT_ASSESSED`，11项导出清单与输出目录一致。本轮没有 Provider 调用。
+- 只读聚合当前 Writer 草稿计数：第1–7章合计19,773个 WriterWordCounter 单位；第8章无当前稿。按30,000–40,000目标规模粗略比较为下限65.9%、上限49.4%，但总数包含第1–4章过期审核稿及第5章失败评估稿，不能当作通过质量审查的正文长度。计数协议是CJK字逐个计数、连续ASCII字母/数字串每串计1，故与“中文字数”只是近似比较。详见阶段性报告当前章节质量表。本审计未读取正文。
+- 09:15 再刷新进度快照，费用状态、章节有效状态、19,773计数单位和11项导出清单均与09:10/09:07核验一致。阶段报告和验收矩阵核验时刻已更新至09:15。未调用 Provider。
+- 09:20快照复核后，在当前后端改动工作树上重新验证Web：`pnpm test` 22项通过，`pnpm exec tsc --noEmit` 通过，`pnpm build` 成功，摘要见 `logs/test-runs/phase07-web-post-unresolved-state-hardening-2026-12-04.log`。未访问数据库或调用 Provider。
+- 20:27续接只读核验：隔离进度快照与新鲜数据库状态投影一致，来源清单11个哈希、README和输出目录清单均匹配。最新 Provider-disabled API 回归为1,703 passed、41 skipped。已更新验收矩阵与阶段报告中的快照时间和回归结果，未访问章节正文或调用 Provider。
+- 新增 foundation/v8 交叉核对报告：旧 foundation 包绑定已归档 v5；当前 v8 的实体、角色、Canon 与故事线 ID 覆盖各缺一项；F02 没有 v8 payoff 声明，旧时间线无可匹配结构化 v8 事件的 ID。未据此推断实质设定矛盾，也未改动批准计划或导出。
+- 后续只读核对发现 v8 有7条 active角色记录、仅6个唯一姓名值，其中两个不同ID档案同名且非姓名字段不同。批准计划在12章中均引用其中一条，另一条的4条决策均为 `REJECTED`/`SUPERSEDED`、4次 LLM 性能记录均为 `INVALIDATED`，且无场景执行绑定。该记录疑似来自失效历史尝试，但身份与来源尚未证实，未合并或停用，详见 `phase-07-foundation-v8-cross-reference-audit-2026-12-04.md`。
+- 进一步确认预 v8 Auto Director 运行上下文仍保留旧 foundation POV ID，而当前批准计划与第8章运行配置使用 v8 POV 引用。Writer handoff 曾让运行级 foundation 默认覆盖章节任务引用；已改为先尊重用户显式选择，章节计划存在 POV 时由 Writer resolver 解析，计划无 POV 时才回退旧 foundation 默认。`tests/test_auto_director.py` 与 `tests/test_writer.py` 共204 passed，包括三章 C_ENGINE 集成回归；日志为 `logs/test-runs/phase07-writer-pov-plan-reference-2026-12-04.log`。该补丁后未重跑 API 全量套件，未改实验数据库或小说数据。
+- 2026-12-04 22:25 后续 Provider-disabled 全量 API 回归覆盖 POV handoff 修复，结果为1,704 passed、41 skipped，耗时550.20秒、退出码0。测试使用 `DATABASE_URL=sqlite://`、Provider/embedding disabled、dotenv disabled及空 API key 环境，未发起真实模型请求或访问实验数据库。日志见 `logs/test-runs/phase07-full-provider-disabled-api-regression-post-writer-pov-fix-2026-12-04.log`。
+- 对第4–5章当前 Writer 稿做了只读时间/转场语义审阅：确认两处移动缺少离场或抵达桥接，但未发现明确时间矛盾；18个场景的 `world_time` 为空，不能独立核实移动可行性。未改写正文或质量状态，见 `phase-07-chapters4-5-temporal-transition-review-2026-12-04.md`。
+- 第6章v4采用稿的只读语义审计覆盖18条未决裁定，分为6项混合处理、9项明确保留未知/等待核验、3项正文未触及。P30的确定性历史年份判断与P18的来源未知陈述冲突。按作者此前“改写场景并保留未知”的指示，经 `AuthorDraftService.save` 先后创建第6章v5、v6两个单事务手工修订，并保留历史版本。当前v6 ID `536815da-5fbe-4be4-bd92-ee766b8f2f0b`，3,077计数单位，父版本v5；质量状态 `STALE`、当前 assessment ID 为空。两次修订均未调用Provider，账本哈希未变。v6完整句级语义复核及费用闸门允许后的正式重评仍待完成，详见 `phase-07-chapter6-unresolved-boundary-semantic-audit-2026-12-04.md`。
+- v6后隔离库当前Writer草稿总数为79份，1–7章当前稿共20,051计数单位；12/03的版本元数据导出（78份）和20:27进度快照早于这些编辑，最终成书导出时需重新生成版本元数据、进度快照并重建来源清单/README索引。
 
 ## 续接版本元数据完整性审计（2026-12-03）
 
@@ -616,8 +642,8 @@ EXPORT_STATUS
 
 ## 下一步
 
-1. 现有费用闸门为 `USAGE_UNKNOWN`，且预留后仅余¥0.243090。保持真实模型生成暂停在该闸门，继续可独立完成的 Provider-disabled 工程与元数据审计，不重复询问账单。
-2. 费用闸门允许后重建第1–4章当前Writer上下文并重新评估；第4章先达到至少2,700 WriterWordCounter单位。针对批准 v8 的第5章必需事件重跑正式质量审核。第4至6章排程仍未解决，日期不明信息继续保留未知，不擅自批准 v9 或选定时间方案。
+1. 截至2026-12-04 20:27，现有费用闸门为 `USAGE_UNKNOWN`，且预留后仅余¥0.017480。保持真实模型生成暂停在该闸门，继续可独立完成的 Provider-disabled 工程与元数据审计，不重复询问账单。
+2. 费用闸门允许后重建第1–4章当前Writer上下文并重新评估；第4章先达到至少2,700 WriterWordCounter单位。针对批准 v8 的第5章必需事件重跑正式质量审核；第6章v5先完成独立语义复核，再正式重评。第4至6章排程仍未解决，日期不明信息继续保留未知，不擅自批准 v9 或选定时间方案。
 3. 费用闸门允许后从第8章继续真实模型创作，逐章审核，每三章检查连续性，完成第8–12章。
 4. 完成整本审校、证据支持的修订、独立实验目录导出和最终验收报告。
 5. 需要提交时只做本地提交，**不要 push、不要改远端**。
