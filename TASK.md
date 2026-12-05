@@ -645,6 +645,11 @@ EXPORT_STATUS
 - 发现版本元数据仍是2026-12-03导出，记录78份Writer草稿；此前已记录第6章v5、v6修订后隔离库共有79份草稿。进度快照时间为2026-12-04 20:27:16 +08:00，其中第6章 `effective_quality_status` 仍显示 `PASS`，但当前v6状态已是 `STALE`。因此原清单哈希完整只证明快照文件未被更改，不代表快照与当前数据库新鲜度一致；版本元数据与进度快照需要在后续成书导出时重建。
 - 全程未调用Provider、未读取正文/凭据、未写入数据库或实验导出。详细脱敏证据见 `docs/diagnostics/2026-11/phase-07-version-metadata-freshness-audit-2026-12-05.md`。费用闸门仍为 `USAGE_UNKNOWN`，真实模型生成继续暂停。
 
+## Continuation metadata audit (2026-12-05)
+
+- Read-only review of `apps/api/scripts/export_tidal_echo_progress_snapshot.py` confirms `REAL_MODEL_STATUS=CONNECTED_WITH_CAPABILITY_EVIDENCE_PAUSED` records prior connection/capability evidence while validation is paused; it does not claim a live model call. This is consistent with the `USAGE_UNKNOWN` spend gate, so no code change or snapshot refresh is warranted.
+- Reviewed only the status assignment and existing task record; no manuscript text, credentials, ledger detail, database, Provider, or export was accessed. The spend gate remains closed.
+
 ## 下一步
 
 1. 截至2026-12-04 20:27，现有费用闸门为 `USAGE_UNKNOWN`，且预留后仅余¥0.017480。保持真实模型生成暂停在该闸门，继续可独立完成的 Provider-disabled 工程与元数据审计，不重复询问账单。
