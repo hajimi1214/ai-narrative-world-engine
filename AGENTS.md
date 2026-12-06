@@ -49,6 +49,12 @@ $T  = "C:\Users\30317\.codex\tools\thumb.py"
 
 # Project working rules
 
+## Custom agent roles
+
+- 后续拆分任务时，优先使用 `C:\Users\30317\.codex\agents` 中配置的11个自定义角色，按任务职责选择对应配置。
+- 新启动子代理时，明确传入对应的 `agent_type`，角色名称以配置文件中的 `name` 为准。
+- 若当前客户端启动接口未暴露 `agent_type`，如实说明工具限制并继续可完成的在途任务。任务名称或提示词中的角色描述不得被报告为已传入该参数。
+
 ## Every upgrade includes responsive acceptance
 
 The author requires screen adaptation on every upgrade. Preserve this requirement across future sessions.
