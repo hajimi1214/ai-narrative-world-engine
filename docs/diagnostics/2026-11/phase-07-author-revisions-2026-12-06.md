@@ -56,7 +56,17 @@ Writer 草稿由85份增至86份。其他章节指针和87张受保护表摘要�
 
 私有保存证据位于 `evidence/author-edit-saves/chapter06-author-edit-20261206T120723Z/save-verification.json`。独立复核及绑定 payload 位于 `evidence/literary-revisions/chapters04-06-transition-semantic-review-20261206T100404Z/`。
 
-## 第6章预览与正式审校费用
+## 第5至6章保存后预览
+
+对保存后的 v19 与 v10 执行 `QualityGateService.preview` 只读预览。两章均没有当前正式评估，故有效质量状态仍为 `NOT_ASSESSED`。预览请求没有发起 Critic。
+
+第5章 v19 的字数为2,876，处于2,700至3,600单位合同内。确定性风格提示为 `REPEATED_PARAGRAPH_OPENING` 1项和 `REPEATED_SENTENCE_PREFIX` 2项。必需事件 `ch05-hotfix-admission` 在独立语义复核中被判定为实质满足；只读预览因没有正式事件审核记录，仍返回1项 `PLAN_REQUIRED_EVENT_REVIEW_REQUIRED`。该提示不是正式质量否决。
+
+第6章 v10 的字数为3,240，处于相同长度合同内。确定性风格提示为 `REPEATED_SENTENCE_PREFIX` 6项。两个必需事件尚无正式审核记录，预览返回2项 `PLAN_REQUIRED_EVENT_REVIEW_REQUIRED`。地点与批准计划中的既有地点相符，时间桥接仍保持未决，未提供出发、抵达、耗时或通知完成事实。
+
+第5、6章预览前后 SQLAlchemy session 均无 dirty/new/deleted 对象，实验数据库 SHA-256 保持一致，未调用 Provider。
+
+## 正式审校费用闸门
 
 第6章 v9 在采用分支来源链路修复前的只读预览返回6项 `REPEATED_SENTENCE_PREFIX`、2项 `PLAN_REQUIRED_EVENT_REVIEW_REQUIRED` 和18项 `WORLD_RESOLUTION_LINEAGE_MISSING`。修复后以同一保存稿重新预览，18项已由v4确认符合作者授权的保留未知路径，剩余连续性发现为2项 `PLAN_REQUIRED_EVENT_REVIEW_REQUIRED`。两次预览均未创建正式评估。第7章在v4连续性协议下的预览保留5项必需事件待审，没有世界裁定来源缺失发现。
 
