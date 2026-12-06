@@ -1,0 +1,45 @@
+F.FFFFF...                                                               [100%]
+================================== FAILURES ===================================
+_____ test_workspace_vault_loads_from_absolute_workspace_when_cwd_differs _____
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:35: in test_workspace_vault_loads_from_absolute_workspace_when_cwd_differs
+    assert configured_key == workspace_key
+E   AssertionError: assert '[REDACTED_SYNTHETIC_MASTER_KEY]' == '[REDACTED_SYNTHETIC_MASTER_KEY]'
+E
+E     - [REDACTED_SYNTHETIC_MASTER_KEY]
+E     + [REDACTED_SYNTHETIC_MASTER_KEY]
+________ test_workspace_never_falls_back_to_unrelated_cwd_vault[False] ________
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:56: in test_workspace_never_falls_back_to_unrelated_cwd_vault
+    assert get_credential_master_key(get_settings()) is None
+E   AssertionError: assert '[REDACTED_SYNTHETIC_MASTER_KEY]' is None
+E    +  where '[REDACTED_SYNTHETIC_MASTER_KEY]' = get_credential_master_key(Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic'))
+E    +    where Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic') = get_settings()
+________ test_workspace_never_falls_back_to_unrelated_cwd_vault[True] _________
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:56: in test_workspace_never_falls_back_to_unrelated_cwd_vault
+    assert get_credential_master_key(get_settings()) is None
+E   AssertionError: assert '[REDACTED_SYNTHETIC_MASTER_KEY]' is None
+E    +  where '[REDACTED_SYNTHETIC_MASTER_KEY]' = get_credential_master_key(Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic'))
+E    +    where Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic') = get_settings()
+__________ test_nonexistent_workspace_never_falls_back_to_cwd_vault ___________
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:63: in test_nonexistent_workspace_never_falls_back_to_cwd_vault
+    assert get_credential_master_key(get_settings()) is None
+E   AssertionError: assert '[REDACTED_SYNTHETIC_MASTER_KEY]' is None
+E    +  where '[REDACTED_SYNTHETIC_MASTER_KEY]' = get_credential_master_key(Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic'))
+E    +    where Settings(ai_provider='disabled', ai_base_url='https://tokenrhythm.studio/v1', ai_api_key=SecretStr(''), ai_credential_...s=120.0, ai_max_output_tokens=None, ai_temperature=None, ai_top_p=None, ai_seed=None, character_actor_mode='heuristic') = get_settings()
+_______ test_empty_workspace_setting_fails_before_reading_cwd_dotenv[] ________
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:71: in test_empty_workspace_setting_fails_before_reading_cwd_dotenv
+    with pytest.raises(ValueError, match="^TIDAL_ECHO_WORKSPACE_ROOT_INVALID$"):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE ValueError
+______ test_empty_workspace_setting_fails_before_reading_cwd_dotenv[   ] ______
+D:\AI Narrative World Engine\apps\api\tests\test_settings_workspace.py:71: in test_empty_workspace_setting_fails_before_reading_cwd_dotenv
+    with pytest.raises(ValueError, match="^TIDAL_ECHO_WORKSPACE_ROOT_INVALID$"):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE ValueError
+=========================== short test summary info ===========================
+FAILED apps/api/tests/test_settings_workspace.py::test_workspace_vault_loads_from_absolute_workspace_when_cwd_differs
+FAILED apps/api/tests/test_settings_workspace.py::test_workspace_never_falls_back_to_unrelated_cwd_vault[False]
+FAILED apps/api/tests/test_settings_workspace.py::test_workspace_never_falls_back_to_unrelated_cwd_vault[True]
+FAILED apps/api/tests/test_settings_workspace.py::test_nonexistent_workspace_never_falls_back_to_cwd_vault
+FAILED apps/api/tests/test_settings_workspace.py::test_empty_workspace_setting_fails_before_reading_cwd_dotenv[]
+FAILED apps/api/tests/test_settings_workspace.py::test_empty_workspace_setting_fails_before_reading_cwd_dotenv[   ]
+6 failed, 4 passed in 2.26s

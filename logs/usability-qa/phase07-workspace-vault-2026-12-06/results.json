@@ -1,0 +1,425 @@
+{
+  "provider": "disabled",
+  "data": "isolated synthetic database and browser route fixtures",
+  "widths": [
+    320,
+    390,
+    768,
+    1024,
+    1440,
+    1920
+  ],
+  "library_wizard": {
+    "fixture": "synthetic home wizard",
+    "project_submitted": false,
+    "library": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visibleOffscreenControls": 0
+      }
+    ],
+    "wizard": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      }
+    ]
+  },
+  "reader_editor": {
+    "fixture": "synthetic route fixtures",
+    "provider": "disabled",
+    "write_requests": 0,
+    "reader": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editor": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      }
+    ],
+    "mobile_navigation": {
+      "width": 320,
+      "opened": true,
+      "escape_closed_and_focus_restored": true
+    }
+  },
+  "state_journeys": {
+    "loading": {
+      "width": 320,
+      "visible": true,
+      "pageWidth": 320,
+      "bodyWidth": 320
+    },
+    "errorState": {
+      "visible": true,
+      "accessible": true,
+      "messageVisible": true
+    },
+    "readerViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editorViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      }
+    ],
+    "keyboardFocus": {
+      "cancel": {
+        "focusedControl": "取消修改",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      },
+      "save": {
+        "focusedControl": "保存工作稿",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      }
+    },
+    "cancelDismiss": {
+      "editorPreserved": true,
+      "textPreserved": true
+    },
+    "cancelAccept": {
+      "editorClosed": true,
+      "readerVisible": true
+    },
+    "saveLoading": {
+      "textareaDisabled": true,
+      "saveDisabled": true,
+      "cancelDisabled": true
+    },
+    "saveFailure": {
+      "alertAccessible": true,
+      "editorPreserved": true,
+      "contentPreserved": true,
+      "retryEnabled": true
+    },
+    "saveRetry": {
+      "calls": 2,
+      "editorClosed": true,
+      "successVisible": true
+    },
+    "navigation": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      }
+    ],
+    "providerDisabled": true,
+    "writerEditIntercepted": true,
+    "writerEditResponseStatuses": [
+      503,
+      200
+    ]
+  },
+  "state_harness_fix": "Keep evaluation failures active through React development double mounts until the explicit retry step.",
+  "limitations": [
+    "Chapter save responses are synthetic browser fixtures. Real backend persistence and supplier authentication were not exercised.",
+    "Post-fixture background polling of synthetic project ids returned 404. Deliberate error fixtures returned 503. Console-clean acceptance was not claimed."
+  ],
+  "image_views": 0
+}

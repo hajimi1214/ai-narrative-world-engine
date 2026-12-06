@@ -1,4 +1,7 @@
 from functools import lru_cache
+import os
+from pathlib import Path
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -31,12 +34,16 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    workspace_root = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if workspace_root is not None and Settings.model_config.get("env_file") == ".env":
+        if not workspace_root.strip():
+            raise ValueError("TIDAL_ECHO_WORKSPACE_ROOT_INVALID")
+        # Isolated workspaces keep their vault key outside the repository dotenv.
+        return Settings(_env_file=Path(workspace_root).resolve() / ".env")
     return Settings()
 
 
 def get_credential_master_key(settings: Settings | None = None) -> str | None:
-    import os
-
     environment_key = os.getenv("AI_CREDENTIAL_MASTER_KEY")
     if environment_key:
         return environment_key

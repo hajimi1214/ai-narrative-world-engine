@@ -1,0 +1,3 @@
+pnpm --dir apps/web exec tsc --noEmit
+exit_code=0
+The command produced no diagnostic output. The runner checked this exit code before starting the production build.

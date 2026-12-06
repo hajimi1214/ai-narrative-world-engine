@@ -1,0 +1,9 @@
+{
+  "isolated_services_stopped": true,
+  "ports": [
+    8024,
+    3024
+  ],
+  "listening_count": 0,
+  "browser_closed": true
+}
