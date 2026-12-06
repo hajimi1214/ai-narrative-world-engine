@@ -1,0 +1,152 @@
+Synthetic regression only. Provider, embeddings and dotenv disabled. SQLite memory.
+started_at_utc=2026-12-06T06:34:25.005148+00:00
+pytest_arguments=["-vv", "--tb=short", "-ra", "--color=no", "apps/api/tests/test_tidal_echo_spend_arithmetic.py", "apps/api/tests/test_tidal_echo_connection.py", "apps/api/tests/test_phase1_model_gateway.py"]
+source_sha256_before={"apps/api/app/ai/provider.py": "968dcdebb0ef83b074a10d0b0c6a8a51091eb0ef0cdef2d4fdf34b579a12e838", "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56", "apps/api/tests/test_phase1_model_gateway.py": "c827e8716a16737e90dcb1f968b0d28384d341ce3ceb3d45c7d200cd0e54353c", "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8", "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5"}
+============================= test session starts =============================
+platform win32 -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0 -- D:\AI Narrative World Engine\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\AI Narrative World Engine
+configfile: pyproject.toml
+plugins: anyio-4.14.2
+collecting ... collected 95 items
+
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[False-1] PASSED [  1%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[False-2] PASSED [  2%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[False-3] PASSED [  3%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[True-1] PASSED [  4%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[True-2] PASSED [  5%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_retry_last_response_usage_is_not_multiplied_into_confirmed_spend[True-3] PASSED [  6%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_zero_accounted_calls_releases_only_its_own_reservation[False-False] PASSED [  7%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_zero_accounted_calls_releases_only_its_own_reservation[False-True] PASSED [  8%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_zero_accounted_calls_releases_only_its_own_reservation[True-False] PASSED [  9%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_zero_accounted_calls_releases_only_its_own_reservation[True-True] PASSED [ 10%]
+apps/api/tests/test_tidal_echo_spend_arithmetic.py::test_zero_accounted_connection_attempt_releases_its_reservation PASSED [ 11%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_preserves_unknown_spend_and_historical_estimates PASSED [ 12%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_in_flight_calls_without_writing[attempts] PASSED [ 13%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_in_flight_calls_without_writing[capability_calls] PASSED [ 14%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[currency-USD-MODEL_MISMATCH] PASSED [ 15%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[model_id-another-model-MODEL_MISMATCH] PASSED [ 16%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[billing_unit-1000000-UNIT_INVALID] PASSED [ 17%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[billing_unit-1000000.0-UNIT_INVALID] PASSED [ 18%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[billing_unit-True-UNIT_INVALID] PASSED [ 20%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[source_url-http://tokenrhythm.studio/prices-SOURCE_INVALID] PASSED [ 21%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[source_url-https://another-provider.example/prices-SOURCE_MISMATCH] PASSED [ 22%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[version-0-VERSION_INVALID] PASSED [ 23%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[version-True-VERSION_INVALID] PASSED [ 24%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_input_price_cny_per_million-True-INVALID] PASSED [ 25%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_input_price_cny_per_million-1.5-INVALID] PASSED [ 26%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_input_price_cny_per_million-nan-INVALID] PASSED [ 27%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_input_price_cny_per_million-inf-INVALID] PASSED [ 28%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_output_price_cny_per_million-0-INVALID] PASSED [ 29%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_output_price_cny_per_million--1-INVALID] PASSED [ 30%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_output_price_cny_per_million-8-INVALID] PASSED [ 31%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_cache_read_price_cny_per_million--0.01-INVALID] PASSED [ 32%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_cache_read_price_cny_per_million-nan-INVALID] PASSED [ 33%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_cache_read_price_cny_per_million-inf-INVALID] PASSED [ 34%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[peak_cache_read_price_cny_per_million-None-INVALID] PASSED [ 35%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[as_of-None-DATE_INVALID] PASSED [ 36%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[as_of-invalid-date-DATE_INVALID] PASSED [ 37%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_invalid_fields_without_writing[as_of-2026-01-01T00:00:00-DATE_INVALID] PASSED [ 38%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_stale_or_future_dates_without_writing[offset0-STALE] PASSED [ 40%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_rejects_stale_or_future_dates_without_writing[offset1-DATE_INVALID] PASSED [ 41%]
+apps/api/tests/test_tidal_echo_connection.py::test_price_schedule_refresh_does_not_create_spend_control PASSED [ 42%]
+apps/api/tests/test_tidal_echo_connection.py::test_concurrent_process_spend_reservations_cannot_exceed_shared_limit PASSED [ 43%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_provider_ledger_cannot_be_disabled_by_environment_flag PASSED [ 44%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_connection_ledger_records_failure_and_requires_configuration_change PASSED [ 45%]
+apps/api/tests/test_tidal_echo_connection.py::test_unexpected_provider_exception_finishes_capability_ledger_as_unknown PASSED [ 46%]
+apps/api/tests/test_tidal_echo_connection.py::test_usage_unknown_continuation_authorization_cannot_exceed_existing_limit PASSED [ 47%]
+apps/api/tests/test_tidal_echo_connection.py::test_multiple_unknown_calls_remain_unresolved_until_each_is_reconciled PASSED [ 48%]
+apps/api/tests/test_tidal_echo_connection.py::test_aggregate_account_total_reconciles_unknown_cost_without_per_call_allocation PASSED [ 49%]
+apps/api/tests/test_tidal_echo_connection.py::test_aggregate_account_reconciliation_requires_matching_reported_baseline PASSED [ 50%]
+apps/api/tests/test_tidal_echo_connection.py::test_active_account_total_records_explicit_call_coverage_without_per_call_costs PASSED [ 51%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_critic_options_lower_request_reservation_and_are_recorded PASSED [ 52%]
+apps/api/tests/test_tidal_echo_connection.py::test_additional_spend_limit_blocks_a_request_before_provider_call PASSED [ 53%]
+apps/api/tests/test_tidal_echo_connection.py::test_streaming_request_also_obeys_additional_spend_limit PASSED [ 54%]
+apps/api/tests/test_tidal_echo_connection.py::test_known_usage_is_charged_at_peak_rates_and_stays_within_budget PASSED [ 55%]
+apps/api/tests/test_tidal_echo_connection.py::test_connection_test_reserves_the_same_additional_spend_budget PASSED [ 56%]
+apps/api/tests/test_tidal_echo_connection.py::test_unknown_connection_usage_holds_budget_until_billed_cost_reconciliation PASSED [ 57%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_project_connection_test_records_one_unlimited_output_request PASSED [ 58%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_connection_test_rejects_conflicting_ledger_roots PASSED [ 60%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_project_connection_test_respects_additional_spend_limit PASSED [ 61%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_embedding_test_is_blocked_by_unknown_usage PASSED [ 62%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_memory_embedding_index_routes_are_blocked_by_unknown_usage[index-missing] PASSED [ 63%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_memory_embedding_index_routes_are_blocked_by_unknown_usage[rebuild] PASSED [ 64%]
+apps/api/tests/test_tidal_echo_connection.py::test_tidal_echo_embedding_recorder_blocks_before_provider_call PASSED [ 65%]
+apps/api/tests/test_phase1_model_gateway.py::test_phase1_defaults_point_all_generation_roles_at_deepseek PASSED [ 66%]
+apps/api/tests/test_phase1_model_gateway.py::test_local_tidal_echo_origin_can_use_api_with_cors_preflight PASSED [ 67%]
+apps/api/tests/test_phase1_model_gateway.py::test_api_security_headers_are_present_on_health_and_cors_preflight PASSED [ 68%]
+apps/api/tests/test_phase1_model_gateway.py::test_api_rejects_untrusted_cross_origin_simple_mutations PASSED [ 69%]
+apps/api/tests/test_phase1_model_gateway.py::test_project_override_can_use_one_model_for_all_generation_roles PASSED [ 70%]
+apps/api/tests/test_phase1_model_gateway.py::test_embedding_configuration_is_independent_from_generation_defaults PASSED [ 71%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage0-1-expected0] PASSED [ 72%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage1-1-expected1] PASSED [ 73%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage2-1-expected2] PASSED [ 74%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage3-1-expected3] PASSED [ 75%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage4-3-expected4] PASSED [ 76%]
+apps/api/tests/test_phase1_model_gateway.py::test_usage_classification_preserves_missing_and_retried_calls[usage5-0-expected5] PASSED [ 77%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_preserves_missing_usage_and_successful_internal_retry PASSED [ 78%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_redacts_api_key_from_success_request_id PASSED [ 80%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_applies_frozen_sampling_and_output_limit PASSED [ 81%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_can_disable_optional_reasoning_and_bound_critic_output PASSED [ 82%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_provider_factory_passes_sampling_settings_to_generation_requests PASSED [ 83%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_provider_factory_does_not_count_requests_when_no_provider_call_can_start[disabled-MODEL_PROVIDER_NOT_CONFIGURED] PASSED [ 84%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_provider_factory_does_not_count_requests_when_no_provider_call_can_start[openai_compatible-MODEL_PROVIDER_NOT_CONFIGURED] PASSED [ 85%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_provider_factory_does_not_count_requests_when_no_provider_call_can_start[unsupported-provider-MODEL_PROVIDER_UNSUPPORTED] PASSED [ 86%]
+apps/api/tests/test_phase1_model_gateway.py::test_invalid_project_credential_is_not_counted_as_a_provider_call PASSED [ 87%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_normalizes_ipv6_loopback_no_proxy_cidr PASSED [ 88%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_connection_limit_makes_only_one_request_on_rate_limit PASSED [ 89%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_auth_failure_keeps_safe_diagnostics_and_one_call PASSED [ 90%]
+apps/api/tests/test_phase1_model_gateway.py::test_openai_provider_reports_accounted_retry_calls_on_final_failure PASSED [ 91%]
+apps/api/tests/test_phase1_model_gateway.py::test_generation_connection_test_is_read_only PASSED [ 92%]
+apps/api/tests/test_phase1_model_gateway.py::test_phase07_connection_test_is_single_use_and_writes_only_safe_ledger PASSED [ 93%]
+apps/api/tests/test_phase1_model_gateway.py::test_generation_preview_can_run_before_project_creation PASSED [ 94%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_setup_loads_credential_master_key_from_settings_env_file PASSED [ 95%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_preflight_reports_unavailable_credential_storage_before_provider_call[False] PASSED [ 96%]
+apps/api/tests/test_phase1_model_gateway.py::test_model_preflight_reports_unavailable_credential_storage_before_provider_call[True] PASSED [ 97%]
+apps/api/tests/test_phase1_model_gateway.py::test_project_model_preflight_without_key_returns_actionable_error PASSED [ 98%]
+apps/api/tests/test_phase1_model_gateway.py::test_generation_preflight_reports_lost_master_key_for_saved_credential PASSED [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+apps\api\app\main.py:53
+  D:\AI Narrative World Engine\apps/api\app\main.py:53: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+.venv\Lib\site-packages\fastapi\applications.py:4681
+.venv\Lib\site-packages\fastapi\applications.py:4681
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\applications.py:4681: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+apps\api\app\main.py:58
+  D:\AI Narrative World Engine\apps/api\app\main.py:58: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+apps/api/tests/test_phase1_model_gateway.py: 10 warnings
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\httpx\_models.py:408: DeprecationWarning: Use 'content=<...>' to upload raw bytes/text content.
+    headers, stream = encode_request(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 95 passed, 15 warnings in 8.63s =======================
+
+finished_at_utc=2026-12-06T06:34:34.095473+00:00
+source_sha256_after={"apps/api/app/ai/provider.py": "968dcdebb0ef83b074a10d0b0c6a8a51091eb0ef0cdef2d4fdf34b579a12e838", "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56", "apps/api/tests/test_phase1_model_gateway.py": "c827e8716a16737e90dcb1f968b0d28384d341ce3ceb3d45c7d200cd0e54353c", "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8", "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5"}
+tested_sources_unchanged=true
+exit_code=0

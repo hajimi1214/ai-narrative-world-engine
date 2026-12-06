@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import subprocess
 import sys
 import time
@@ -22,6 +22,7 @@ from app.models import Character, CharacterMemory, MemoryRetrievalMode, Project,
 from app.tidal_echo_connection import (
     authorize_usage_unknown_continuation,
     configure_additional_spend_limit,
+    update_additional_spend_price_schedule,
     connection_attempt_status,
     finish_capability_call,
     finish_connection_attempt,
@@ -82,6 +83,194 @@ def ledger(
                 "peak_cache_read_price_cny_per_million": 0.04,
             },
         )
+
+
+def test_price_schedule_refresh_preserves_unknown_spend_and_historical_estimates(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = json.loads(ledger_path.read_text(encoding="utf-8"))
+    control = before["additional_spend_control"]
+    control["status"] = "USAGE_UNKNOWN"
+    control["estimated_spend_micros"] = 19_417_538
+    control["reserved_spend_micros"] = 564_982
+    control["usage_unknown_continuation_authorization"] = {
+        "additional_limit_micros": control["additional_limit_micros"],
+        "scope": "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT",
+    }
+    before["capability_calls"] = [{
+        "status": "FAILED",
+        "estimated_cost_micros": 1234,
+        "provider_cost_status": "UNKNOWN",
+        "usage": {"unknown_usage_calls": 1},
+    }]
+    ledger_path.write_text(json.dumps(before, ensure_ascii=False), encoding="utf-8")
+    before = json.loads(ledger_path.read_text(encoding="utf-8"))
+
+    schedule = {
+        "source_url": "https://tokenrhythm.studio/api/v3/model-price-schedules",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "version": 3,
+        "model_id": MODEL_ID,
+        "currency": "CNY",
+        "billing_unit": 1_000_000,
+        "peak_input_price_cny_per_million": 2,
+        "peak_output_price_cny_per_million": 8,
+        "peak_cache_read_price_cny_per_million": 0.04,
+    }
+    updated_snapshot = update_additional_spend_price_schedule(
+        workspace,
+        project_id="tidal-project",
+        price_schedule=schedule,
+    )
+
+    after = json.loads(ledger_path.read_text(encoding="utf-8"))
+    prior_control = before["additional_spend_control"]
+    updated_control = after["additional_spend_control"]
+    assert updated_snapshot["as_of"] == schedule["as_of"]
+    assert updated_snapshot["peak_input_price_cny_per_million"] == 2
+    assert updated_snapshot["peak_output_price_cny_per_million"] == 8
+    assert updated_control["status"] == "USAGE_UNKNOWN"
+    assert updated_control["additional_limit_micros"] == prior_control["additional_limit_micros"] == 20_000_000
+    assert updated_control["estimated_spend_micros"] == prior_control["estimated_spend_micros"] == 19_417_538
+    assert updated_control["reserved_spend_micros"] == prior_control["reserved_spend_micros"] == 564_982
+    assert updated_control["usage_unknown_continuation_authorization"] == prior_control[
+        "usage_unknown_continuation_authorization"
+    ]
+    assert after["capability_calls"] == before["capability_calls"]
+
+    before_without_snapshot_metadata = json.loads(json.dumps(before))
+    after_without_snapshot_metadata = json.loads(json.dumps(after))
+    before_without_snapshot_metadata.pop("updated_at", None)
+    after_without_snapshot_metadata.pop("updated_at", None)
+    before_without_snapshot_metadata["additional_spend_control"].pop("price_schedule", None)
+    after_without_snapshot_metadata["additional_spend_control"].pop("price_schedule", None)
+    assert after_without_snapshot_metadata == before_without_snapshot_metadata
+
+
+@pytest.mark.parametrize("collection", ["attempts", "capability_calls"])
+def test_price_schedule_refresh_rejects_in_flight_calls_without_writing(tmp_path: Path, collection: str):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record[collection] = [{"status": "IN_FLIGHT"}]
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_PRICE_SCHEDULE_HAS_IN_FLIGHT_CALL"):
+        update_additional_spend_price_schedule(
+            workspace,
+            project_id="tidal-project",
+            price_schedule={
+                "source_url": "https://tokenrhythm.studio/api/v3/model-price-schedules",
+                "as_of": datetime.now(timezone.utc).isoformat(),
+                "version": 3,
+                "model_id": MODEL_ID,
+                "currency": "CNY",
+                "billing_unit": 1_000_000,
+                "peak_input_price_cny_per_million": 2,
+                "peak_output_price_cny_per_million": 8,
+                "peak_cache_read_price_cny_per_million": 0.04,
+            },
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("currency", "USD", "MODEL_MISMATCH"),
+        ("model_id", "another-model", "MODEL_MISMATCH"),
+        ("billing_unit", "1000000", "UNIT_INVALID"),
+        ("billing_unit", 1_000_000.0, "UNIT_INVALID"),
+        ("billing_unit", True, "UNIT_INVALID"),
+        ("source_url", "http://tokenrhythm.studio/prices", "SOURCE_INVALID"),
+        ("source_url", "https://another-provider.example/prices", "SOURCE_MISMATCH"),
+        ("version", 0, "VERSION_INVALID"),
+        ("version", True, "VERSION_INVALID"),
+        ("peak_input_price_cny_per_million", True, "INVALID"),
+        ("peak_input_price_cny_per_million", 1.5, "INVALID"),
+        ("peak_input_price_cny_per_million", float("nan"), "INVALID"),
+        ("peak_input_price_cny_per_million", float("inf"), "INVALID"),
+        ("peak_output_price_cny_per_million", 0, "INVALID"),
+        ("peak_output_price_cny_per_million", -1, "INVALID"),
+        ("peak_output_price_cny_per_million", "8", "INVALID"),
+        ("peak_cache_read_price_cny_per_million", -0.01, "INVALID"),
+        ("peak_cache_read_price_cny_per_million", float("nan"), "INVALID"),
+        ("peak_cache_read_price_cny_per_million", float("inf"), "INVALID"),
+        ("peak_cache_read_price_cny_per_million", None, "INVALID"),
+        ("as_of", None, "DATE_INVALID"),
+        ("as_of", "invalid-date", "DATE_INVALID"),
+        ("as_of", "2026-01-01T00:00:00", "DATE_INVALID"),
+    ],
+)
+def test_price_schedule_refresh_rejects_invalid_fields_without_writing(
+    tmp_path: Path, field: str, value, reason: str
+):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+    record = json.loads(before)
+    schedule = {**record["additional_spend_control"]["price_schedule"], "model_id": MODEL_ID}
+    schedule[field] = value
+
+    with pytest.raises(ValueError, match=f"TIDAL_ECHO_PRICE_SCHEDULE_{reason}$"):
+        update_additional_spend_price_schedule(
+            workspace, project_id="tidal-project", price_schedule=schedule
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("offset", "reason"),
+    [(timedelta(days=-8), "STALE"), (timedelta(days=1), "DATE_INVALID")],
+)
+def test_price_schedule_refresh_rejects_stale_or_future_dates_without_writing(
+    tmp_path: Path, offset: timedelta, reason: str
+):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+    record = json.loads(before)
+    schedule = {**record["additional_spend_control"]["price_schedule"], "model_id": MODEL_ID}
+    schedule["as_of"] = (datetime.now(timezone.utc) + offset).isoformat()
+
+    with pytest.raises(ValueError, match=f"TIDAL_ECHO_PRICE_SCHEDULE_{reason}$"):
+        update_additional_spend_price_schedule(
+            workspace, project_id="tidal-project", price_schedule=schedule
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_price_schedule_refresh_does_not_create_spend_control(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+    schedule = {
+        "source_url": "https://tokenrhythm.studio/api/v3/model-price-schedules",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "version": 3,
+        "model_id": MODEL_ID,
+        "currency": "CNY",
+        "billing_unit": 1_000_000,
+        "peak_input_price_cny_per_million": 2,
+        "peak_output_price_cny_per_million": 8,
+        "peak_cache_read_price_cny_per_million": 0.04,
+    }
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_SPEND_CONTROL_NOT_CONFIGURED"):
+        update_additional_spend_price_schedule(
+            workspace, project_id="tidal-project", price_schedule=schedule
+        )
+
+    assert ledger_path.read_bytes() == before
 
 
 def test_concurrent_process_spend_reservations_cannot_exceed_shared_limit(tmp_path: Path):

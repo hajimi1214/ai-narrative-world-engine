@@ -1,0 +1,211 @@
+{
+  "loading": {
+    "width": 320,
+    "visible": true,
+    "pageWidth": 320,
+    "bodyWidth": 320
+  },
+  "errorState": {
+    "visible": true,
+    "accessible": true,
+    "messageVisible": true
+  },
+  "readerViewports": [
+    {
+      "width": 320,
+      "pageWidth": 320,
+      "bodyWidth": 320,
+      "readerVisible": true,
+      "editActionVisible": true
+    },
+    {
+      "width": 390,
+      "pageWidth": 390,
+      "bodyWidth": 390,
+      "readerVisible": true,
+      "editActionVisible": true
+    },
+    {
+      "width": 768,
+      "pageWidth": 768,
+      "bodyWidth": 768,
+      "readerVisible": true,
+      "editActionVisible": true
+    },
+    {
+      "width": 1024,
+      "pageWidth": 1024,
+      "bodyWidth": 1024,
+      "readerVisible": true,
+      "editActionVisible": true
+    },
+    {
+      "width": 1440,
+      "pageWidth": 1440,
+      "bodyWidth": 1440,
+      "readerVisible": true,
+      "editActionVisible": true
+    },
+    {
+      "width": 1920,
+      "pageWidth": 1920,
+      "bodyWidth": 1920,
+      "readerVisible": true,
+      "editActionVisible": true
+    }
+  ],
+  "editorViewports": [
+    {
+      "width": 320,
+      "pageWidth": 320,
+      "bodyWidth": 320,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 847
+    },
+    {
+      "width": 390,
+      "pageWidth": 390,
+      "bodyWidth": 390,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 847
+    },
+    {
+      "width": 768,
+      "pageWidth": 768,
+      "bodyWidth": 768,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 836
+    },
+    {
+      "width": 1024,
+      "pageWidth": 1024,
+      "bodyWidth": 1024,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 836
+    },
+    {
+      "width": 1440,
+      "pageWidth": 1440,
+      "bodyWidth": 1440,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 836
+    },
+    {
+      "width": 1920,
+      "pageWidth": 1920,
+      "bodyWidth": 1920,
+      "textLength": 11340,
+      "saveVisible": true,
+      "saveTop": 836
+    }
+  ],
+  "keyboardFocus": {
+    "cancel": {
+      "focusedControl": "取消修改",
+      "visible": true,
+      "top": 847,
+      "bottom": 883,
+      "pageScrollY": 1336,
+      "outlineStyle": "solid"
+    },
+    "save": {
+      "focusedControl": "保存工作稿",
+      "visible": true,
+      "top": 847,
+      "bottom": 883,
+      "pageScrollY": 1336,
+      "outlineStyle": "solid"
+    }
+  },
+  "cancelDismiss": {
+    "editorPreserved": true,
+    "textPreserved": true
+  },
+  "cancelAccept": {
+    "editorClosed": true,
+    "readerVisible": true
+  },
+  "saveLoading": {
+    "textareaDisabled": true,
+    "saveDisabled": true,
+    "cancelDisabled": true
+  },
+  "saveFailure": {
+    "alertAccessible": true,
+    "editorPreserved": true,
+    "contentPreserved": true,
+    "retryEnabled": true
+  },
+  "saveRetry": {
+    "calls": 2,
+    "editorClosed": true,
+    "successVisible": true
+  },
+  "navigation": [
+    {
+      "width": 320,
+      "pageWidth": 320,
+      "bodyWidth": 320,
+      "menuVisible": true,
+      "opened": true,
+      "closedByToggle": true,
+      "closedByBackdrop": true
+    },
+    {
+      "width": 390,
+      "pageWidth": 390,
+      "bodyWidth": 390,
+      "menuVisible": true,
+      "opened": true,
+      "closedByToggle": true,
+      "closedByBackdrop": true
+    },
+    {
+      "width": 768,
+      "pageWidth": 768,
+      "bodyWidth": 768,
+      "menuVisible": true,
+      "opened": true,
+      "closedByToggle": true,
+      "closedByBackdrop": true
+    },
+    {
+      "width": 1024,
+      "pageWidth": 1024,
+      "bodyWidth": 1024,
+      "menuVisible": false,
+      "opened": null,
+      "closedByToggle": null,
+      "closedByBackdrop": null
+    },
+    {
+      "width": 1440,
+      "pageWidth": 1440,
+      "bodyWidth": 1440,
+      "menuVisible": false,
+      "opened": null,
+      "closedByToggle": null,
+      "closedByBackdrop": null
+    },
+    {
+      "width": 1920,
+      "pageWidth": 1920,
+      "bodyWidth": 1920,
+      "menuVisible": false,
+      "opened": null,
+      "closedByToggle": null,
+      "closedByBackdrop": null
+    }
+  ],
+  "providerDisabled": true,
+  "writerEditIntercepted": true,
+  "writerEditResponseStatuses": [
+    503,
+    200
+  ]
+}

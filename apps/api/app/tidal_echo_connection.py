@@ -676,6 +676,86 @@ def configure_additional_spend_limit(
         return deepcopy(control)
 
 
+def update_additional_spend_price_schedule(
+    workspace: Path,
+    *,
+    project_id: str,
+    price_schedule: dict[str, Any],
+) -> dict[str, Any]:
+    """Refresh the active public price snapshot without reconciling or changing spend state."""
+    if not isinstance(price_schedule, dict):
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    if price_schedule.get("currency") != "CNY":
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_MODEL_MISMATCH")
+    if type(price_schedule.get("billing_unit")) is not int or price_schedule["billing_unit"] != 1_000_000:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_UNIT_INVALID")
+    source_url = price_schedule.get("source_url")
+    if not isinstance(source_url, str) or not source_url.startswith("https://"):
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_SOURCE_INVALID")
+    if type(price_schedule.get("version")) is not int or price_schedule["version"] <= 0:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_VERSION_INVALID")
+    for field in ("peak_input_price_cny_per_million", "peak_output_price_cny_per_million"):
+        if type(price_schedule.get(field)) not in {int, float}:
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+        rate = Decimal(str(price_schedule[field]))
+        if not rate.is_finite() or rate <= 0 or rate != rate.to_integral_value():
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    cache_rate = price_schedule.get("peak_cache_read_price_cny_per_million")
+    if type(cache_rate) not in {int, float}:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    cache_rate_decimal = Decimal(str(cache_rate))
+    if not cache_rate_decimal.is_finite() or cache_rate_decimal < 0:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_INVALID")
+    as_of = price_schedule.get("as_of")
+    if not isinstance(as_of, str):
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID")
+    try:
+        rate_timestamp = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID") from exc
+    if rate_timestamp.tzinfo is None:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID")
+    age_seconds = (datetime.now(timezone.utc) - rate_timestamp).total_seconds()
+    if age_seconds < 0:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID")
+    if age_seconds > 7 * 24 * 60 * 60:
+        raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_STALE")
+
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict):
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_NOT_CONFIGURED")
+        if price_schedule.get("model_id") != control.get("model_id"):
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_MODEL_MISMATCH")
+        current_schedule = control.get("price_schedule")
+        if not isinstance(current_schedule, dict) or source_url != current_schedule.get("source_url"):
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_SOURCE_MISMATCH")
+
+        all_calls = [*(record.get("attempts") or []), *(record.get("capability_calls") or [])]
+        if any(item.get("status") == "IN_FLIGHT" for item in all_calls if isinstance(item, dict)):
+            raise ValueError("TIDAL_ECHO_PRICE_SCHEDULE_HAS_IN_FLIGHT_CALL")
+
+        updated_schedule = {
+            "source_url": source_url,
+            "as_of": as_of,
+            "version": price_schedule["version"],
+            "billing_unit": 1_000_000,
+            "currency": "CNY",
+            "peak_input_price_cny_per_million": int(price_schedule["peak_input_price_cny_per_million"]),
+            "peak_output_price_cny_per_million": int(price_schedule["peak_output_price_cny_per_million"]),
+            "peak_cache_read_price_cny_per_million": float(
+                price_schedule["peak_cache_read_price_cny_per_million"]
+            ),
+        }
+        control["price_schedule"] = updated_schedule
+        record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(updated_schedule)
+
+
 def _request_fingerprint(
     provider: str,
     base_url: str,

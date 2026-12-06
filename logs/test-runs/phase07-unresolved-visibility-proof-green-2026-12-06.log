@@ -1,0 +1,70 @@
+Synthetic in-memory regression. Providers and dotenv disabled.
+started_at_utc=2026-12-06T07:24:10.642009+00:00
+pytest_arguments=["-vv", "--tb=short", "--color=no", "apps/api/tests/test_critic_unresolved_context.py"]
+source_sha256_before={"apps/api/app/quality.py": "bda1805719568fb27850a05930502a2b14f27a3fc09c589a786ea6819b008c6a", "apps/api/tests/test_critic_unresolved_context.py": "b759e96826c38fa4ff9c89998bcddbdb9d8a83b79cadef4c3d02c1cca7b01f71"}
+============================= test session starts =============================
+platform win32 -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0 -- D:\AI Narrative World Engine\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\AI Narrative World Engine
+configfile: pyproject.toml
+plugins: anyio-4.14.2
+collecting ... collected 29 items
+
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing0-False] PASSED [  3%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing0-True] PASSED [  6%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing1-False] PASSED [ 10%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing1-True] PASSED [ 13%]
+apps/api/tests/test_critic_unresolved_context.py::test_resolved_projection_and_pov_contract_keep_existing_behavior PASSED [ 17%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_text_remains_user_data_under_explicit_critic_boundary_rules PASSED [ 20%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[None] PASSED [ 24%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[malformed] PASSED [ 27%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[missing2] PASSED [ 31%]
+apps/api/tests/test_critic_unresolved_context.py::test_normal_quality_context_withholds_unproven_unknowns_without_mutating_writer_context PASSED [ 34%]
+apps/api/tests/test_critic_unresolved_context.py::test_unknown_boundary_updates_quality_fingerprint_without_rebinding_writer[0] PASSED [ 37%]
+apps/api/tests/test_critic_unresolved_context.py::test_unknown_boundary_updates_quality_fingerprint_without_rebinding_writer[1] PASSED [ 41%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_lookup_is_project_and_performance_scoped[foreign_project] PASSED [ 44%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_lookup_is_project_and_performance_scoped[different_performance] PASSED [ 48%]
+apps/api/tests/test_critic_unresolved_context.py::test_deterministic_only_context_keeps_unresolved_review_input_out PASSED [ 51%]
+apps/api/tests/test_critic_unresolved_context.py::test_resolved_normal_context_keeps_existing_critic_fingerprint_inputs PASSED [ 55%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[ordinary_unknown] PASSED [ 58%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[locked_secret] PASSED [ 62%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[paraphrased_secret] PASSED [ 65%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[forbidden_reveal] PASSED [ 68%]
+apps/api/tests/test_critic_unresolved_context.py::test_withheld_secret_paraphrase_changes_do_not_leak_through_quality_fingerprint PASSED [ 72%]
+apps/api/tests/test_critic_unresolved_context.py::test_formally_visible_unknown_is_preserved_with_withheld_details PASSED [ 75%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[public_observation] PASSED [ 79%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[pov_actor_observation] PASSED [ 82%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[pov_knowledge] PASSED [ 86%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[unresolved_observation] PASSED [ 89%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[nonrenderable_observation] PASSED [ 93%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[other_actor] PASSED [ 96%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[other_knowledge] PASSED [100%]
+
+============================== warnings summary ===============================
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+  D:\AI Narrative World Engine\apps/api\app\narrative_structure.py:544: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    revision = NarrativeStructureRevision(project_id=project_id, active=True, protocol_version=1, source_history_fingerprint=preview["source_fingerprint"], source_max_sequence=preview["source_max_sequence"], config=preview["config"], config_fingerprint=preview["config_fingerprint"], rebuild_from_sequence=rebuild_from, structure_fingerprint=preview["structure_fingerprint"], completed_at=datetime.utcnow())
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+  D:\AI Narrative World Engine\apps/api\app\narrative_structure_projection.py:235: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    projection.dirty_from_sequence = None; projection.dirty_reason = None; projection.last_rebuilt_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:937: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.validation_report = report; draft.completed_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:1039: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.word_count = draft.word_count; chapter.writer_content_fingerprint = draft.content_fingerprint; chapter.writer_context_fingerprint = draft.writer_context_fingerprint; chapter.current_writer_draft_id = draft.id; chapter.written_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:1041: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.ADOPTED; draft.adopted_at = datetime.utcnow(); db.flush(); WriterProjectionAudit().audit(db, chapter.id)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 29 passed, 65 warnings in 5.21s =======================
+
+finished_at_utc=2026-12-06T07:24:16.281892+00:00
+source_sha256_after={"apps/api/app/quality.py": "bda1805719568fb27850a05930502a2b14f27a3fc09c589a786ea6819b008c6a", "apps/api/tests/test_critic_unresolved_context.py": "b759e96826c38fa4ff9c89998bcddbdb9d8a83b79cadef4c3d02c1cca7b01f71"}
+tested_sources_unchanged=true
+exit_code=0

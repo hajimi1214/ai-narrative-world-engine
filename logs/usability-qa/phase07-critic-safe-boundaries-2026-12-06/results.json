@@ -1,0 +1,1298 @@
+{
+  "recorded_at": "2026-12-06T07:44:22.395086+00:00",
+  "scope": "final isolated Web acceptance after the P1 Critic visible-provenance boundary repair",
+  "viewport_widths": [
+    320,
+    390,
+    768,
+    1024,
+    1440,
+    1920
+  ],
+  "viewport_height": 1000,
+  "provider": "disabled",
+  "embedding_provider": "disabled",
+  "real_model_calls": 0,
+  "author_or_creation_database_accesses": 0,
+  "screenshot_count": 0,
+  "synthetic_database_project_count": 0,
+  "web_tests": {
+    "tests": 22,
+    "pass": 22,
+    "fail": 0
+  },
+  "web_validation": {
+    "web_test_exit": 0,
+    "typecheck_exit": 0,
+    "build_exit": 0
+  },
+  "assertion_count": 205,
+  "passed_assertions": 205,
+  "failed_assertions": [],
+  "assertions": [
+    {
+      "name": "wizard.project_not_submitted",
+      "passed": true
+    },
+    {
+      "name": "library.widths",
+      "passed": true
+    },
+    {
+      "name": "library.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.320.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.390.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.768.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1024.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1440.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1920.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "wizard.widths",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.widths",
+      "passed": true
+    },
+    {
+      "name": "reader.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.320.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.320.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.390.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.390.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.768.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.768.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.widths",
+      "passed": true
+    },
+    {
+      "name": "editor.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.320.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.320.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.320.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.390.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.390.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.390.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.768.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.768.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.768.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.zero_write_requests",
+      "passed": true
+    },
+    {
+      "name": "navigation.320.opened",
+      "passed": true
+    },
+    {
+      "name": "navigation.320.escape_closed_and_focus_restored",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.widths",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.widths",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.widths",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.reader.320.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.390.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.768.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.320.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.390.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.768.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "states.loading",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.visible",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.accessible",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.messageVisible",
+      "passed": true
+    },
+    {
+      "name": "states.cancelDismiss.editorPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.cancelDismiss.textPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.cancelAccept.editorClosed",
+      "passed": true
+    },
+    {
+      "name": "states.cancelAccept.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.textareaDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.saveDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.cancelDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.alertAccessible",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.editorPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.contentPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.retryEnabled",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.label",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.visible",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.outline",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.label",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.visible",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.outline",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.save_retry",
+      "passed": true
+    },
+    {
+      "name": "states.intercepted_statuses",
+      "passed": true
+    },
+    {
+      "name": "states.provider_disabled",
+      "passed": true
+    },
+    {
+      "name": "states.writer_intercepted",
+      "passed": true
+    },
+    {
+      "name": "synthetic_database.no_project_created",
+      "passed": true
+    },
+    {
+      "name": "cleanup.ports_clear",
+      "passed": true
+    },
+    {
+      "name": "cleanup.browser_closed",
+      "passed": true
+    },
+    {
+      "name": "console.only_synthetic_fixture_http_errors",
+      "passed": true
+    }
+  ],
+  "library_wizard": {
+    "fixture": "synthetic home wizard",
+    "project_submitted": false,
+    "library": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visibleOffscreenControls": 0
+      }
+    ],
+    "wizard": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      }
+    ]
+  },
+  "reader_editor": {
+    "fixture": "synthetic route fixtures",
+    "provider": "disabled",
+    "write_requests": 0,
+    "reader": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editor": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      }
+    ],
+    "mobile_navigation": {
+      "width": 320,
+      "opened": true,
+      "escape_closed_and_focus_restored": true
+    }
+  },
+  "states": {
+    "loading": {
+      "width": 320,
+      "visible": true,
+      "pageWidth": 320,
+      "bodyWidth": 320
+    },
+    "errorState": {
+      "visible": true,
+      "accessible": true,
+      "messageVisible": true
+    },
+    "readerViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editorViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      }
+    ],
+    "keyboardFocus": {
+      "cancel": {
+        "focusedControl": "取消修改",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      },
+      "save": {
+        "focusedControl": "保存工作稿",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      }
+    },
+    "cancelDismiss": {
+      "editorPreserved": true,
+      "textPreserved": true
+    },
+    "cancelAccept": {
+      "editorClosed": true,
+      "readerVisible": true
+    },
+    "saveLoading": {
+      "textareaDisabled": true,
+      "saveDisabled": true,
+      "cancelDisabled": true
+    },
+    "saveFailure": {
+      "alertAccessible": true,
+      "editorPreserved": true,
+      "contentPreserved": true,
+      "retryEnabled": true
+    },
+    "saveRetry": {
+      "calls": 2,
+      "editorClosed": true,
+      "successVisible": true
+    },
+    "navigation": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      }
+    ],
+    "providerDisabled": true,
+    "writerEditIntercepted": true,
+    "writerEditResponseStatuses": [
+      503,
+      200
+    ]
+  },
+  "console_audit": {
+    "source_log_count": 1,
+    "error_count": 29,
+    "synthetic_503_count": 3,
+    "synthetic_missing_project_404_count": 26,
+    "all_errors_reference_synthetic_project_urls": true
+  },
+  "cleanup": {
+    "checked_at": "2026-12-06T15:44:21.9980547+08:00",
+    "browser_session": "phase07-critic-safe-20261206",
+    "browser_closed": true,
+    "api_session_interrupted": true,
+    "web_session_interrupted": true,
+    "listeners_remaining": [],
+    "ports_clear": true
+  },
+  "source_start": {
+    "recorded_at": "2026-12-06T07:28:21.974588+00:00",
+    "sha256": {
+      "apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333",
+      "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56"
+    }
+  },
+  "source_end": {
+    "recorded_at": "2026-12-06T07:44:22.193663+00:00",
+    "sha256": {
+      "apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333",
+      "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56"
+    }
+  },
+  "source_unchanged_during_acceptance": true,
+  "limitations": [
+    "The new-book wizard was opened and checked without submitting project creation.",
+    "Chapter flows used synthetic route fixtures. Save 503 and 200 responses were intercepted.",
+    "The synthetic backend had no persisted project. Ancillary requests after route release can return fixture 404s.",
+    "Backend POV and provenance semantics are covered by separate API regression evidence."
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "started_at": "2026-12-06T07:59:51.728233+00:00",
+  "finished_at": "2026-12-06T08:11:32.785855+00:00",
+  "elapsed_seconds": 701.058,
+  "source_sha256_before": {
+    "apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333",
+    "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56",
+    "apps/api/tests/test_critic_unresolved_context.py": "5e52f3046b83c21b623802d5c63a023b050750a8e29002d6d6fd1f178be76771",
+    "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8",
+    "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5"
+  },
+  "source_sha256_after": {
+    "apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333",
+    "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56",
+    "apps/api/tests/test_critic_unresolved_context.py": "5e52f3046b83c21b623802d5c63a023b050750a8e29002d6d6fd1f178be76771",
+    "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8",
+    "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5"
+  },
+  "source_tree_sha256_before": "8297d7cd8bfb180d872c23b2fc539909de6ef8ce8185d05ff1dc363021d5469a",
+  "source_tree_sha256_after": "8297d7cd8bfb180d872c23b2fc539909de6ef8ce8185d05ff1dc363021d5469a",
+  "source_tree_file_count_before": 146,
+  "source_tree_file_count_after": 146,
+  "changed_source_paths": [],
+  "tested_sources_unchanged": true,
+  "pytest_exit_code": 0,
+  "wrapper_exit_code": 0
+}

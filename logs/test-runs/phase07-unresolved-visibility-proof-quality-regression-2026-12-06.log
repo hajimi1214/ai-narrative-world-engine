@@ -1,0 +1,344 @@
+Synthetic regression. Providers and dotenv disabled.
+started_at_utc=2026-12-06T07:28:53.427643+00:00
+pytest_arguments=["-vv", "--tb=short", "--color=no", "apps/api/tests/test_critic_unresolved_context.py", "apps/api/tests/test_quality_gate.py", "apps/api/tests/test_phase4_quality_continuity.py"]
+source_sha256_before={"apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333", "apps/api/tests/test_critic_unresolved_context.py": "5e52f3046b83c21b623802d5c63a023b050750a8e29002d6d6fd1f178be76771"}
+============================= test session starts =============================
+platform win32 -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0 -- D:\AI Narrative World Engine\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\AI Narrative World Engine
+configfile: pyproject.toml
+plugins: anyio-4.14.2
+collecting ... collected 196 items
+
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing0-False] PASSED [  0%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing0-True] PASSED [  1%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing1-False] PASSED [  1%]
+apps/api/tests/test_critic_unresolved_context.py::test_critic_preserves_unresolved_boundary_without_fact_or_render_authority[missing1-True] PASSED [  2%]
+apps/api/tests/test_critic_unresolved_context.py::test_resolved_projection_and_pov_contract_keep_existing_behavior PASSED [  2%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_text_remains_user_data_under_explicit_critic_boundary_rules PASSED [  3%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[None] PASSED [  3%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[malformed] PASSED [  4%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_retains_only_missing_information_strings[missing2] PASSED [  4%]
+apps/api/tests/test_critic_unresolved_context.py::test_normal_quality_context_withholds_unproven_unknowns_without_mutating_writer_context PASSED [  5%]
+apps/api/tests/test_critic_unresolved_context.py::test_unknown_boundary_updates_quality_fingerprint_without_rebinding_writer[0] PASSED [  5%]
+apps/api/tests/test_critic_unresolved_context.py::test_unknown_boundary_updates_quality_fingerprint_without_rebinding_writer[1] PASSED [  6%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_lookup_is_project_and_performance_scoped[foreign_project] PASSED [  6%]
+apps/api/tests/test_critic_unresolved_context.py::test_unresolved_boundary_lookup_is_project_and_performance_scoped[different_performance] PASSED [  7%]
+apps/api/tests/test_critic_unresolved_context.py::test_deterministic_only_context_keeps_unresolved_review_input_out PASSED [  7%]
+apps/api/tests/test_critic_unresolved_context.py::test_resolved_normal_context_keeps_existing_critic_fingerprint_inputs PASSED [  8%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[ordinary_unknown] PASSED [  8%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[locked_secret] PASSED [  9%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[paraphrased_secret] PASSED [  9%]
+apps/api/tests/test_critic_unresolved_context.py::test_public_turn_missing_information_requires_formal_visible_proof[forbidden_reveal] PASSED [ 10%]
+apps/api/tests/test_critic_unresolved_context.py::test_withheld_secret_paraphrase_changes_do_not_leak_through_quality_fingerprint PASSED [ 10%]
+apps/api/tests/test_critic_unresolved_context.py::test_formally_visible_unknown_is_preserved_with_withheld_details PASSED [ 11%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[public_observation] PASSED [ 11%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[pov_actor_observation] PASSED [ 12%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_accepts_existing_writer_pov_visible_proof[pov_knowledge] PASSED [ 12%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[unresolved_observation] PASSED [ 13%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[nonrenderable_observation] PASSED [ 13%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[other_actor] PASSED [ 14%]
+apps/api/tests/test_critic_unresolved_context.py::test_missing_information_rejects_hidden_or_unresolved_proof[other_knowledge] PASSED [ 14%]
+apps/api/tests/test_quality_gate.py::test_default_anti_ai_bible_is_read_only PASSED [ 15%]
+apps/api/tests/test_quality_gate.py::test_anti_ai_bible_fingerprint_includes_version PASSED [ 15%]
+apps/api/tests/test_quality_gate.py::test_multiple_active_anti_ai_bibles_fail_closed PASSED [ 16%]
+apps/api/tests/test_quality_gate.py::test_invalid_frequency_schema_is_rejected[limits0] PASSED [ 16%]
+apps/api/tests/test_quality_gate.py::test_invalid_frequency_schema_is_rejected[limits1] PASSED [ 17%]
+apps/api/tests/test_quality_gate.py::test_invalid_frequency_schema_is_rejected[limits2] PASSED [ 17%]
+apps/api/tests/test_quality_gate.py::test_invalid_frequency_schema_is_rejected[limits3] PASSED [ 18%]
+apps/api/tests/test_quality_gate.py::test_disabled_expression_is_blocking PASSED [ 18%]
+apps/api/tests/test_quality_gate.py::test_warning_expression_is_nonblocking PASSED [ 19%]
+apps/api/tests/test_quality_gate.py::test_expression_frequency_limit_is_deterministic PASSED [ 19%]
+apps/api/tests/test_quality_gate.py::test_punctuation_frequency_limit_is_deterministic PASSED [ 20%]
+apps/api/tests/test_quality_gate.py::test_unicode_normalization_detects_fullwidth_expression PASSED [ 20%]
+apps/api/tests/test_quality_gate.py::test_whitespace_normalization_is_stable PASSED [ 21%]
+apps/api/tests/test_quality_gate.py::test_repeated_exact_sentence_is_detected PASSED [ 21%]
+apps/api/tests/test_quality_gate.py::test_repeated_paragraph_opening_is_detected PASSED [ 22%]
+apps/api/tests/test_quality_gate.py::test_normal_name_repetition_does_not_block PASSED [ 22%]
+apps/api/tests/test_quality_gate.py::test_prose_statistics_are_reported PASSED [ 23%]
+apps/api/tests/test_quality_gate.py::test_quality_accepts_scoped_legacy_marker_for_author_preserved_unknowns PASSED [ 23%]
+apps/api/tests/test_quality_gate.py::test_single_rare_word_is_not_misclassified PASSED [ 24%]
+apps/api/tests/test_quality_gate.py::test_rare_word_overuse_is_reported PASSED [ 25%]
+apps/api/tests/test_quality_gate.py::test_low_information_scenery_is_reported_but_actionable_scene_passes PASSED [ 25%]
+apps/api/tests/test_quality_gate.py::test_repeated_dialogue_information_is_reported PASSED [ 26%]
+apps/api/tests/test_quality_gate.py::test_ai_style_density_metrics_and_rules_are_reported PASSED [ 26%]
+apps/api/tests/test_quality_gate.py::test_finding_fingerprint_ignores_random_identity PASSED [ 27%]
+apps/api/tests/test_quality_gate.py::test_quality_config_uses_project_defaults PASSED [ 27%]
+apps/api/tests/test_quality_gate.py::test_quality_config_request_overrides_project PASSED [ 28%]
+apps/api/tests/test_quality_gate.py::test_invalid_quality_config_is_rejected[config0] PASSED [ 28%]
+apps/api/tests/test_quality_gate.py::test_invalid_quality_config_is_rejected[config1] PASSED [ 29%]
+apps/api/tests/test_quality_gate.py::test_invalid_quality_config_is_rejected[config2] PASSED [ 29%]
+apps/api/tests/test_quality_gate.py::test_critic_parser_accepts_strict_payload PASSED [ 30%]
+apps/api/tests/test_quality_gate.py::test_critic_parser_accepts_single_wrapped_json_object PASSED [ 30%]
+apps/api/tests/test_quality_gate.py::test_malformed_critic_is_rejected[not json] PASSED [ 31%]
+apps/api/tests/test_quality_gate.py::test_malformed_critic_is_rejected[```json\n{}\n```] PASSED [ 31%]
+apps/api/tests/test_quality_gate.py::test_malformed_critic_is_rejected[{"decision": "PASS"}] PASSED [ 32%]
+apps/api/tests/test_quality_gate.py::test_malformed_critic_is_rejected[{"decision": "PASS", "scores": {"factual_grounding": 95, "pov_compliance": 95, "reveal_safety": 95, "style_naturalness": 95, "repetition": 95, "pacing": 95, "voice_consistency": 95, "overall": 101}, "findings": []}] PASSED [ 32%]
+apps/api/tests/test_quality_gate.py::test_critic_unknown_category_is_rejected PASSED [ 33%]
+apps/api/tests/test_quality_gate.py::test_critic_invalid_optional_finding_span_is_dropped_without_changing_the_finding PASSED [ 33%]
+apps/api/tests/test_quality_gate.py::test_critic_invalid_finding_source_ref_is_still_rejected PASSED [ 34%]
+apps/api/tests/test_quality_gate.py::test_critic_source_ref_repair_prompt_removes_unsupported_reference PASSED [ 34%]
+apps/api/tests/test_quality_gate.py::test_critic_source_ref_failure_persists_only_safe_validation_counts PASSED [ 35%]
+apps/api/tests/test_quality_gate.py::test_critic_unique_exact_excerpt_normalizes_incorrect_offsets PASSED [ 35%]
+apps/api/tests/test_quality_gate.py::test_critic_near_exact_excerpt_uses_the_reported_source_span PASSED [ 36%]
+apps/api/tests/test_quality_gate.py::test_critic_wrong_quote_is_not_replaced_from_the_reported_span PASSED [ 36%]
+apps/api/tests/test_quality_gate.py::test_critic_ambiguous_exact_excerpt_does_not_normalize_offsets PASSED [ 37%]
+apps/api/tests/test_quality_gate.py::test_critic_hidden_ref_is_rejected PASSED [ 37%]
+apps/api/tests/test_quality_gate.py::test_critic_visible_ref_is_accepted PASSED [ 38%]
+apps/api/tests/test_quality_gate.py::test_critic_voice_review_uses_only_supplied_preferences_without_forcing_tics PASSED [ 38%]
+apps/api/tests/test_quality_gate.py::test_critic_prompt_freezes_exact_runtime_score_and_finding_schema PASSED [ 39%]
+apps/api/tests/test_quality_gate.py::test_quality_prompts_do_not_repeat_full_scene_data_in_source_manifest[CriticPromptBuilder-None] PASSED [ 39%]
+apps/api/tests/test_quality_gate.py::test_quality_prompts_do_not_repeat_full_scene_data_in_source_manifest[QualityRepairPromptBuilder-findings1] PASSED [ 40%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_projection_removes_large_duplicate_scene_payload[CriticPromptBuilder-None] PASSED [ 40%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_projection_removes_large_duplicate_scene_payload[QualityRepairPromptBuilder-findings1] PASSED [ 41%]
+apps/api/tests/test_quality_gate.py::test_critic_prompt_compacts_history_and_retains_grounding_evidence PASSED [ 41%]
+apps/api/tests/test_quality_gate.py::test_critic_prompt_keeps_chinese_context_unescaped PASSED [ 42%]
+apps/api/tests/test_quality_gate.py::test_critic_prompt_keeps_event_contracts_once_and_preserves_repair_task PASSED [ 42%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_preserves_distinct_source_manifest_task[CriticPromptBuilder-None] PASSED [ 43%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_preserves_distinct_source_manifest_task[QualityRepairPromptBuilder-findings1] PASSED [ 43%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_deduplicates_task_in_legacy_manifest_without_scenes[CriticPromptBuilder-None] PASSED [ 44%]
+apps/api/tests/test_quality_gate.py::test_quality_prompt_deduplicates_task_in_legacy_manifest_without_scenes[QualityRepairPromptBuilder-findings1] PASSED [ 44%]
+apps/api/tests/test_quality_gate.py::test_critic_prompt_includes_literal_event_locator_hints_without_treating_them_as_proof PASSED [ 45%]
+apps/api/tests/test_quality_gate.py::test_critic_required_event_review_requires_exact_prose_evidence PASSED [ 45%]
+apps/api/tests/test_quality_gate.py::test_critic_confirmation_without_span_is_unconfirmed_not_retried_as_invalid PASSED [ 46%]
+apps/api/tests/test_quality_gate.py::test_event_review_near_match_quote_is_not_silently_corrected[mandatory] PASSED [ 46%]
+apps/api/tests/test_quality_gate.py::test_event_review_near_match_quote_is_not_silently_corrected[forbidden] PASSED [ 47%]
+apps/api/tests/test_quality_gate.py::test_critic_confirmation_without_span_cannot_pass_required_event_gate PASSED [ 47%]
+apps/api/tests/test_quality_gate.py::test_unconfirmed_required_event_wrong_quote_is_discarded_without_confirmation PASSED [ 48%]
+apps/api/tests/test_quality_gate.py::test_critic_normalizes_wrong_offset_for_unique_exact_event_quote PASSED [ 48%]
+apps/api/tests/test_quality_gate.py::test_critic_forbidden_event_review_requires_exact_prose_evidence PASSED [ 49%]
+apps/api/tests/test_quality_gate.py::test_unconfirmed_required_event_persists_as_repair_required PASSED [ 50%]
+apps/api/tests/test_quality_gate.py::test_forbidden_event_evidence_controls_quality_gate_and_is_auditable[\u5979\u628a\u6863\u6848\u9501\u8fdb\u67dc\u4e2d\u3002-False-PASS] PASSED [ 50%]
+apps/api/tests/test_quality_gate.py::test_forbidden_event_evidence_controls_quality_gate_and_is_auditable[\u5979\u70e7\u6bc1\u6863\u6848\u3002-True-REPAIR_REQUIRED] PASSED [ 51%]
+apps/api/tests/test_quality_gate.py::test_forbidden_event_presence_without_exact_evidence_fails_closed PASSED [ 51%]
+apps/api/tests/test_quality_gate.py::test_forbidden_event_evidence_is_bound_to_exact_prose_and_review PASSED [ 52%]
+apps/api/tests/test_quality_gate.py::test_quality_audit_rejects_removed_forbidden_event_protocol PASSED [ 52%]
+apps/api/tests/test_quality_gate.py::test_required_event_evidence_blocks_adoption_without_critic_confirmation PASSED [ 53%]
+apps/api/tests/test_quality_gate.py::test_current_continuity_protocol_blocks_prose_below_writer_length_contract PASSED [ 53%]
+apps/api/tests/test_quality_gate.py::test_current_continuity_protocol_enforces_length_without_a_planning_task PASSED [ 54%]
+apps/api/tests/test_quality_gate.py::test_historical_short_pass_becomes_stale_and_reassesses_under_current_length_contract PASSED [ 54%]
+apps/api/tests/test_quality_gate.py::test_quality_current_reports_source_rebuild_failure_and_current_length_violation PASSED [ 55%]
+apps/api/tests/test_quality_gate.py::test_required_event_evidence_is_reviewed_content_bound_and_fail_closed PASSED [ 55%]
+apps/api/tests/test_quality_gate.py::test_quality_repair_adoption_cannot_bypass_pending_chapter_world_branch PASSED [ 56%]
+apps/api/tests/test_quality_gate.py::test_quality_context_uses_current_adopted_draft PASSED [ 56%]
+apps/api/tests/test_quality_gate.py::test_quality_context_contains_safe_writer_context_only PASSED [ 57%]
+apps/api/tests/test_quality_gate.py::test_quality_preview_is_read_only PASSED [ 57%]
+apps/api/tests/test_quality_gate.py::test_critic_pass_creates_pass_assessment PASSED [ 58%]
+apps/api/tests/test_quality_gate.py::test_assessment_does_not_auto_approve PASSED [ 58%]
+apps/api/tests/test_quality_gate.py::test_assessment_idempotency_skips_second_critic PASSED [ 59%]
+apps/api/tests/test_quality_gate.py::test_assessment_repairs_one_invalid_critic_response PASSED [ 59%]
+apps/api/tests/test_quality_gate.py::test_assessment_gives_event_evidence_a_targeted_critic_repair PASSED [ 60%]
+apps/api/tests/test_quality_gate.py::test_required_critic_failure_never_passes_and_can_be_retried PASSED [ 60%]
+apps/api/tests/test_quality_gate.py::test_assessment_keeps_critic_finding_and_audits_dropped_span_warning PASSED [ 61%]
+apps/api/tests/test_quality_gate.py::test_deepseek_critic_uses_non_thinking_mode_and_bounded_json_output PASSED [ 61%]
+apps/api/tests/test_quality_gate.py::test_legacy_required_critic_fallback_cannot_authorize_adoption PASSED [ 62%]
+apps/api/tests/test_quality_gate.py::test_decision_engine_requires_critic_evidence_when_enabled PASSED [ 62%]
+apps/api/tests/test_quality_gate.py::test_assessment_request_mismatch_is_rejected PASSED [ 63%]
+apps/api/tests/test_quality_gate.py::test_current_context_fast_path_reuses_assessment PASSED [ 63%]
+apps/api/tests/test_quality_gate.py::test_deterministic_block_dominates_critic_pass PASSED [ 64%]
+apps/api/tests/test_quality_gate.py::test_low_critic_score_requires_repair PASSED [ 64%]
+apps/api/tests/test_quality_gate.py::test_blocking_grounding_findings_require_repair[FACTUAL_GROUNDING] PASSED [ 65%]
+apps/api/tests/test_quality_gate.py::test_blocking_grounding_findings_require_repair[POV_COMPLIANCE] PASSED [ 65%]
+apps/api/tests/test_quality_gate.py::test_blocking_grounding_findings_require_repair[REVEAL_SAFETY] PASSED [ 66%]
+apps/api/tests/test_quality_gate.py::test_provider_failure_persists_failed_assessment PASSED [ 66%]
+apps/api/tests/test_quality_gate.py::test_trace_does_not_store_raw_prose PASSED [ 67%]
+apps/api/tests/test_quality_gate.py::test_findings_have_contiguous_ordinals PASSED [ 67%]
+apps/api/tests/test_quality_gate.py::test_quality_assessment_audit_passes PASSED [ 68%]
+apps/api/tests/test_quality_gate.py::test_quality_finding_tamper_fails_audit PASSED [ 68%]
+apps/api/tests/test_quality_gate.py::test_explicit_approval_sets_quality_approved PASSED [ 69%]
+apps/api/tests/test_quality_gate.py::test_nonpass_assessment_cannot_be_approved PASSED [ 69%]
+apps/api/tests/test_quality_gate.py::test_content_tamper_blocks_approval PASSED [ 70%]
+apps/api/tests/test_quality_gate.py::test_stale_approval_marks_assessment_stale PASSED [ 70%]
+apps/api/tests/test_quality_gate.py::test_new_writer_adopt_invalidates_quality PASSED [ 71%]
+apps/api/tests/test_quality_gate.py::test_repair_is_candidate_only PASSED [ 71%]
+apps/api/tests/test_quality_gate.py::test_quality_repair_can_refine_validated_candidate_without_replacing_current_draft PASSED [ 72%]
+apps/api/tests/test_quality_gate.py::test_quality_repair_rejects_candidate_below_writer_length_contract PASSED [ 72%]
+apps/api/tests/test_quality_gate.py::test_repair_adoption_respects_sealed_volume_and_idempotency[True] PASSED [ 73%]
+apps/api/tests/test_quality_gate.py::test_repair_adoption_respects_sealed_volume_and_idempotency[False] PASSED [ 73%]
+apps/api/tests/test_quality_gate.py::test_repair_provenance_is_auditable PASSED [ 74%]
+apps/api/tests/test_quality_gate.py::test_repair_foreign_source_ref_is_rejected PASSED [ 75%]
+apps/api/tests/test_quality_gate.py::test_repair_retries_once_when_model_output_does_not_match_writer_protocol PASSED [ 75%]
+apps/api/tests/test_quality_gate.py::test_repair_trace_records_exhausted_output_correction_without_response_text PASSED [ 76%]
+apps/api/tests/test_quality_gate.py::test_repair_retries_once_when_writer_changes_the_locked_pov_id PASSED [ 76%]
+apps/api/tests/test_quality_gate.py::test_repair_limit_is_enforced PASSED [ 77%]
+apps/api/tests/test_quality_gate.py::test_author_run_repair_attempt_limit_can_use_project_configured_budget PASSED [ 77%]
+apps/api/tests/test_quality_gate.py::test_repair_request_is_idempotent PASSED [ 78%]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_requires_pass_assessment PASSED [ 78%]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_is_explicit_and_atomic PASSED [ 79%]
+apps/api/tests/test_quality_gate.py::test_quality_api_preview_is_safe_and_read_only PASSED [ 79%]
+apps/api/tests/test_quality_gate.py::test_quality_api_assess_and_detail PASSED [ 80%]
+apps/api/tests/test_quality_gate.py::test_quality_api_cross_project_is_404 PASSED [ 80%]
+apps/api/tests/test_quality_gate.py::test_assessment_unique_active_constraint_sqlite PASSED [ 81%]
+apps/api/tests/test_quality_gate.py::test_writer_draft_origin_defaults_to_writer PASSED [ 81%]
+apps/api/tests/test_quality_gate.py::test_no_ai_probability_field_exists_in_report PASSED [ 82%]
+apps/api/tests/test_quality_gate.py::test_warning_finding_does_not_prevent_pass PASSED [ 82%]
+apps/api/tests/test_quality_gate.py::test_auto_repair_config_never_auto_creates_draft PASSED [ 83%]
+apps/api/tests/test_quality_gate.py::test_quality_context_fingerprint_is_timestamp_independent PASSED [ 83%]
+apps/api/tests/test_quality_gate.py::test_assessment_payload_never_contains_prose_or_safe_context PASSED [ 84%]
+apps/api/tests/test_quality_gate.py::test_decision_engine_is_single_authority_for_score_tamper PASSED [ 84%]
+apps/api/tests/test_quality_gate.py::test_audit_rejects_major_minor_and_critic_policy_tamper PASSED [ 85%]
+apps/api/tests/test_quality_gate.py::test_current_quality_api_is_freshness_aware_and_excludes_candidate PASSED [ 85%]
+apps/api/tests/test_quality_gate.py::test_approved_bible_version_change_is_effectively_stale PASSED [ 86%]
+apps/api/tests/test_quality_gate.py::test_failed_reassessment_keeps_prior_approved_state_consistent PASSED [ 86%]
+apps/api/tests/test_quality_gate.py::test_repair_chain_budget_and_lineage_are_root_bounded PASSED [ 87%]
+apps/api/tests/test_quality_gate.py::test_repair_provider_failure_is_counted_and_idempotent PASSED [ 87%]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_failure_rolls_back_in_fresh_session PASSED [ 88%]
+apps/api/tests/test_quality_gate.py::test_child_repair_retry_honors_root_budget PASSED [ 88%]
+apps/api/tests/test_quality_gate.py::test_repair_idempotency_rejects_semantic_request_change PASSED [ 89%]
+apps/api/tests/test_quality_gate.py::test_deterministic_report_tamper_fails_read_only_audit PASSED [ 89%]
+apps/api/tests/test_quality_gate.py::test_current_approval_audit_detects_bible_freshness_change PASSED [ 90%]
+apps/api/tests/test_quality_gate.py::test_freshness_reports_writer_context_component_names_only PASSED [ 90%]
+apps/api/tests/test_quality_gate.py::test_legacy_draft_freshness_keeps_generic_writer_source_changed PASSED [ 91%]
+apps/api/tests/test_quality_gate.py::test_deterministic_only_assessment_skips_critic_and_audits PASSED [ 91%]
+apps/api/tests/test_quality_gate.py::test_deterministic_only_disabled_expression_requires_repair_and_never_calls_critic PASSED [ 92%]
+apps/api/tests/test_quality_gate.py::test_deterministic_only_pass_can_be_explicitly_approved PASSED [ 92%]
+apps/api/tests/test_quality_gate.py::test_project_inherited_quality_config_change_marks_assessment_stale PASSED [ 93%]
+apps/api/tests/test_quality_gate.py::test_explicit_quality_override_remains_fresh_across_project_default_change PASSED [ 93%]
+apps/api/tests/test_quality_gate.py::test_partial_quality_override_stales_when_other_project_setting_changes PASSED [ 94%]
+apps/api/tests/test_quality_gate.py::test_inherited_require_critic_change_stales_assessment PASSED [ 94%]
+apps/api/tests/test_phase4_quality_continuity.py::test_phase4_continuity_checker_catches_task_timeline_location_and_knowledge_errors PASSED [ 95%]
+apps/api/tests/test_phase4_quality_continuity.py::test_continuity_checker_accepts_only_recipient_visible_world_observation_refs PASSED [ 95%]
+apps/api/tests/test_phase4_quality_continuity.py::test_continuity_checker_uses_persisted_private_observation_when_writer_projection_redacts_it PASSED [ 96%]
+apps/api/tests/test_phase4_quality_continuity.py::test_phase4_checker_is_disabled_for_legacy_projects PASSED [ 96%]
+apps/api/tests/test_phase4_quality_continuity.py::test_scene_beats_must_flow_from_action_to_continuity_gate PASSED [ 97%]
+apps/api/tests/test_phase4_quality_continuity.py::test_continuity_gate_matches_stable_scene_beat_refs_and_reports_only_missing_or_unknown_refs PASSED [ 97%]
+apps/api/tests/test_phase4_quality_continuity.py::test_legacy_continuity_protocol_retains_its_original_scene_beat_audit_semantics PASSED [ 98%]
+apps/api/tests/test_phase4_quality_continuity.py::test_scene_beat_action_reference_is_required_and_must_be_planned PASSED [ 98%]
+apps/api/tests/test_phase4_quality_continuity.py::test_scene_action_must_reference_a_beat_currently_in_director_focus PASSED [ 99%]
+apps/api/tests/test_phase4_quality_continuity.py::test_scene_action_requires_no_beat_reference_when_director_focus_is_empty PASSED [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+apps\api\app\main.py:53
+  D:\AI Narrative World Engine\apps/api\app\main.py:53: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("startup")
+
+.venv\Lib\site-packages\fastapi\applications.py:4681
+.venv\Lib\site-packages\fastapi\applications.py:4681
+  D:\AI Narrative World Engine\.venv\Lib\site-packages\fastapi\applications.py:4681: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    return self.router.on_event(event_type)  # ty: ignore[deprecated]
+
+apps\api\app\main.py:58
+  D:\AI Narrative World Engine\apps/api\app\main.py:58: DeprecationWarning: 
+          on_event is deprecated, use lifespan event handlers instead.
+  
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+          
+    @app.on_event("shutdown")
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+apps/api/tests/test_quality_gate.py: 96 warnings
+  D:\AI Narrative World Engine\apps/api\app\narrative_structure.py:544: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    revision = NarrativeStructureRevision(project_id=project_id, active=True, protocol_version=1, source_history_fingerprint=preview["source_fingerprint"], source_max_sequence=preview["source_max_sequence"], config=preview["config"], config_fingerprint=preview["config_fingerprint"], rebuild_from_sequence=rebuild_from, structure_fingerprint=preview["structure_fingerprint"], completed_at=datetime.utcnow())
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+apps/api/tests/test_quality_gate.py: 96 warnings
+  D:\AI Narrative World Engine\apps/api\app\narrative_structure_projection.py:235: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    projection.dirty_from_sequence = None; projection.dirty_reason = None; projection.last_rebuilt_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+apps/api/tests/test_quality_gate.py: 105 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:937: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.validation_report = report; draft.completed_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+apps/api/tests/test_quality_gate.py: 105 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:1039: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.word_count = draft.word_count; chapter.writer_content_fingerprint = draft.content_fingerprint; chapter.writer_context_fingerprint = draft.writer_context_fingerprint; chapter.current_writer_draft_id = draft.id; chapter.written_at = datetime.utcnow()
+
+apps/api/tests/test_critic_unresolved_context.py: 13 warnings
+apps/api/tests/test_quality_gate.py: 105 warnings
+  D:\AI Narrative World Engine\apps/api\app\writer.py:1041: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.ADOPTED; draft.adopted_at = datetime.utcnow(); db.flush(); WriterProjectionAudit().audit(db, chapter.id)
+
+apps/api/tests/test_quality_gate.py: 93 warnings
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2109: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    assessment.status = status; assessment.decision_reason_codes = reasons; assessment.completed_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_critic_source_ref_failure_persists_only_safe_validation_counts
+apps/api/tests/test_quality_gate.py::test_required_critic_failure_never_passes_and_can_be_retried
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2061: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    assessment.completed_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_forbidden_event_evidence_controls_quality_gate_and_is_auditable[\u5979\u628a\u6863\u6848\u9501\u8fdb\u67dc\u4e2d\u3002-False-PASS]
+apps/api/tests/test_quality_gate.py::test_quality_current_reports_source_rebuild_failure_and_current_length_violation
+apps/api/tests/test_quality_gate.py::test_explicit_approval_sets_quality_approved
+apps/api/tests/test_quality_gate.py::test_new_writer_adopt_invalidates_quality
+apps/api/tests/test_quality_gate.py::test_approved_bible_version_change_is_effectively_stale
+apps/api/tests/test_quality_gate.py::test_failed_reassessment_keeps_prior_approved_state_consistent
+apps/api/tests/test_quality_gate.py::test_current_approval_audit_detects_bible_freshness_change
+apps/api/tests/test_quality_gate.py::test_deterministic_only_pass_can_be_explicitly_approved
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2148: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.current_quality_assessment_id = assessment.id; chapter.quality_status = "PASS"; chapter.quality_content_fingerprint = assessment.content_fingerprint; chapter.quality_approved_at = datetime.utcnow(); chapter.status = "QUALITY_APPROVED"; assessment.approved_at = chapter.quality_approved_at
+
+apps/api/tests/test_quality_gate.py::test_historical_short_pass_becomes_stale_and_reassesses_under_current_length_contract
+  D:\AI Narrative World Engine\apps/api\app\authoring.py:97: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    now = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_historical_short_pass_becomes_stale_and_reassesses_under_current_length_contract
+  D:\AI Narrative World Engine\apps/api\app\quality.py:1952: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    existing.stale_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_provider_failure_persists_failed_assessment
+apps/api/tests/test_quality_gate.py::test_failed_reassessment_keeps_prior_approved_state_consistent
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2047: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    assessment.status = QualityAssessmentStatus.FAILED; assessment.active = False; assessment.decision_reason_codes = [exc.code]; assessment.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status); db.flush(); return assessment
+
+apps/api/tests/test_quality_gate.py::test_content_tamper_blocks_approval
+apps/api/tests/test_quality_gate.py::test_stale_approval_marks_assessment_stale
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2143: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    assessment.status = QualityAssessmentStatus.STALE; assessment.active = False; assessment.stale_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_new_writer_adopt_invalidates_quality
+  D:\AI Narrative World Engine\apps/api\app\writer.py:1029: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    quality.stale_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py: 21 warnings
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2462: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.validation_report = report; draft.completed_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_repair_adoption_respects_sealed_volume_and_idempotency[False]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_is_explicit_and_atomic
+apps/api/tests/test_quality_gate.py::test_repair_adopt_failure_rolls_back_in_fresh_session
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2515: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.content = draft.content; chapter.word_count = draft.word_count; chapter.writer_content_fingerprint = draft.content_fingerprint; chapter.writer_context_fingerprint = draft.writer_context_fingerprint; chapter.current_writer_draft_id = draft.id; chapter.written_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_repair_adoption_respects_sealed_volume_and_idempotency[False]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_is_explicit_and_atomic
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2528: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.ADOPTED; draft.adopted_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_repair_adoption_respects_sealed_volume_and_idempotency[False]
+apps/api/tests/test_quality_gate.py::test_repair_adopt_is_explicit_and_atomic
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2529: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    chapter.current_quality_assessment_id = assessment.id; chapter.quality_status = "PASS"; chapter.quality_content_fingerprint = assessment.content_fingerprint; chapter.quality_approved_at = datetime.utcnow(); chapter.status = "QUALITY_APPROVED"; assessment.approved_at = chapter.quality_approved_at
+
+apps/api/tests/test_quality_gate.py::test_repair_trace_records_exhausted_output_correction_without_response_text
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2486: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
+
+apps/api/tests/test_quality_gate.py::test_repair_provider_failure_is_counted_and_idempotent
+  D:\AI Narrative World Engine\apps/api\app\quality.py:2483: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+    draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+===================== 196 passed, 717 warnings in 46.73s ======================
+
+finished_at_utc=2026-12-06T07:29:41.605258+00:00
+source_sha256_after={"apps/api/app/quality.py": "8a0c5fc39f7810ab545251d3314d72d2f68fbffc3b785dd7f1cacec843efa333", "apps/api/tests/test_critic_unresolved_context.py": "5e52f3046b83c21b623802d5c63a023b050750a8e29002d6d6fd1f178be76771"}
+tested_sources_unchanged=true
+exit_code=0

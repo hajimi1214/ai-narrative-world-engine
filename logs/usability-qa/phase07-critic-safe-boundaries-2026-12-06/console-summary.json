@@ -1,0 +1,7 @@
+{
+  "source_log_count": 1,
+  "error_count": 29,
+  "synthetic_503_count": 3,
+  "synthetic_missing_project_404_count": 26,
+  "all_errors_reference_synthetic_project_urls": true
+}
