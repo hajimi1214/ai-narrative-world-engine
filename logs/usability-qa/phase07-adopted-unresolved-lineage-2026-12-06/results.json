@@ -1,0 +1,1699 @@
+{
+  "recorded_at": "2026-12-06T11:40:33.170433+00:00",
+  "scope": "final isolated Web acceptance after the adopted-unresolved lineage repair",
+  "viewport_widths": [
+    320,
+    390,
+    768,
+    1024,
+    1440,
+    1920
+  ],
+  "viewport_height": 1000,
+  "provider": "disabled",
+  "embedding_provider": "disabled",
+  "real_model_calls": 0,
+  "author_or_creation_database_accesses": 0,
+  "screenshot_count": 0,
+  "synthetic_database_project_count": 0,
+  "web_tests": {
+    "tests": 22,
+    "pass": 22,
+    "fail": 0
+  },
+  "web_validation": {
+    "web_test_exit": 0,
+    "typecheck_exit": 0,
+    "build_exit": 0
+  },
+  "assertion_count": 205,
+  "passed_assertions": 205,
+  "failed_assertions": [],
+  "assertions": [
+    {
+      "name": "wizard.project_not_submitted",
+      "passed": true
+    },
+    {
+      "name": "library.widths",
+      "passed": true
+    },
+    {
+      "name": "library.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "library.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "library.320.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.390.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.768.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1024.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1440.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "library.1920.offscreen_controls",
+      "passed": true
+    },
+    {
+      "name": "wizard.widths",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.320.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.390.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.768.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1024.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1440.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.fitsViewportWidth",
+      "passed": true
+    },
+    {
+      "name": "wizard.1920.submitVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.widths",
+      "passed": true
+    },
+    {
+      "name": "reader.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "reader.320.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.320.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.390.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.390.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.768.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.768.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1024.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1440.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.1920.editActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.widths",
+      "passed": true
+    },
+    {
+      "name": "editor.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "editor.320.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.320.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.320.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.390.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.390.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.390.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.768.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.768.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.768.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1024.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1440.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.content_length",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.textareaWidthMatches",
+      "passed": true
+    },
+    {
+      "name": "editor.1920.saveActionVisible",
+      "passed": true
+    },
+    {
+      "name": "reader.zero_write_requests",
+      "passed": true
+    },
+    {
+      "name": "navigation.320.opened",
+      "passed": true
+    },
+    {
+      "name": "navigation.320.escape_closed_and_focus_restored",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.widths",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.readerViewports.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.widths",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.editorViewports.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.widths",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.document_width",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.body_width",
+      "passed": true
+    },
+    {
+      "name": "states.reader.320.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.390.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.768.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "states.reader.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.320.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.390.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.768.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1024.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1440.visible",
+      "passed": true
+    },
+    {
+      "name": "states.editor.1920.visible",
+      "passed": true
+    },
+    {
+      "name": "states.loading",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.visible",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.accessible",
+      "passed": true
+    },
+    {
+      "name": "states.errorState.messageVisible",
+      "passed": true
+    },
+    {
+      "name": "states.cancelDismiss.editorPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.cancelDismiss.textPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.cancelAccept.editorClosed",
+      "passed": true
+    },
+    {
+      "name": "states.cancelAccept.readerVisible",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.textareaDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.saveDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveLoading.cancelDisabled",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.alertAccessible",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.editorPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.contentPreserved",
+      "passed": true
+    },
+    {
+      "name": "states.saveFailure.retryEnabled",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.label",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.visible",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.cancel.outline",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.label",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.visible",
+      "passed": true
+    },
+    {
+      "name": "states.keyboard.save.outline",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.320.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.390.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.menuVisible",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.opened",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.closedByToggle",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.768.closedByBackdrop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1024.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1440.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.navigation.1920.desktop",
+      "passed": true
+    },
+    {
+      "name": "states.save_retry",
+      "passed": true
+    },
+    {
+      "name": "states.intercepted_statuses",
+      "passed": true
+    },
+    {
+      "name": "states.provider_disabled",
+      "passed": true
+    },
+    {
+      "name": "states.writer_intercepted",
+      "passed": true
+    },
+    {
+      "name": "synthetic_database.no_project_created",
+      "passed": true
+    },
+    {
+      "name": "cleanup.ports_clear",
+      "passed": true
+    },
+    {
+      "name": "cleanup.browser_closed",
+      "passed": true
+    },
+    {
+      "name": "console.only_synthetic_fixture_http_errors",
+      "passed": true
+    }
+  ],
+  "library_wizard": {
+    "fixture": "synthetic home wizard",
+    "project_submitted": false,
+    "library": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visibleOffscreenControls": 0
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visibleOffscreenControls": 0
+      }
+    ],
+    "wizard": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "visible": true,
+        "fitsViewportWidth": true,
+        "submitVisible": true
+      }
+    ]
+  },
+  "reader_editor": {
+    "fixture": "synthetic route fixtures",
+    "provider": "disabled",
+    "write_requests": 0,
+    "reader": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editor": [
+      {
+        "width": 320,
+        "document": 320,
+        "body": 320,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 390,
+        "document": 390,
+        "body": 390,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 768,
+        "document": 768,
+        "body": 768,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1024,
+        "document": 1024,
+        "body": 1024,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1440,
+        "document": 1440,
+        "body": 1440,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      },
+      {
+        "width": 1920,
+        "document": 1920,
+        "body": 1920,
+        "textLength": 11340,
+        "textareaWidthMatches": true,
+        "saveActionVisible": true
+      }
+    ],
+    "mobile_navigation": {
+      "width": 320,
+      "opened": true,
+      "escape_closed_and_focus_restored": true
+    }
+  },
+  "states": {
+    "loading": {
+      "width": 320,
+      "visible": true,
+      "pageWidth": 320,
+      "bodyWidth": 320
+    },
+    "errorState": {
+      "visible": true,
+      "accessible": true,
+      "messageVisible": true
+    },
+    "readerViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "readerVisible": true,
+        "editActionVisible": true
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "readerVisible": true,
+        "editActionVisible": true
+      }
+    ],
+    "editorViewports": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 847
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "textLength": 11340,
+        "saveVisible": true,
+        "saveTop": 836
+      }
+    ],
+    "keyboardFocus": {
+      "cancel": {
+        "focusedControl": "取消修改",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      },
+      "save": {
+        "focusedControl": "保存工作稿",
+        "visible": true,
+        "top": 847,
+        "bottom": 883,
+        "pageScrollY": 1336,
+        "outlineStyle": "solid"
+      }
+    },
+    "cancelDismiss": {
+      "editorPreserved": true,
+      "textPreserved": true
+    },
+    "cancelAccept": {
+      "editorClosed": true,
+      "readerVisible": true
+    },
+    "saveLoading": {
+      "textareaDisabled": true,
+      "saveDisabled": true,
+      "cancelDisabled": true
+    },
+    "saveFailure": {
+      "alertAccessible": true,
+      "editorPreserved": true,
+      "contentPreserved": true,
+      "retryEnabled": true
+    },
+    "saveRetry": {
+      "calls": 2,
+      "editorClosed": true,
+      "successVisible": true
+    },
+    "navigation": [
+      {
+        "width": 320,
+        "pageWidth": 320,
+        "bodyWidth": 320,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 390,
+        "pageWidth": 390,
+        "bodyWidth": 390,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 768,
+        "pageWidth": 768,
+        "bodyWidth": 768,
+        "menuVisible": true,
+        "opened": true,
+        "closedByToggle": true,
+        "closedByBackdrop": true
+      },
+      {
+        "width": 1024,
+        "pageWidth": 1024,
+        "bodyWidth": 1024,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1440,
+        "pageWidth": 1440,
+        "bodyWidth": 1440,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      },
+      {
+        "width": 1920,
+        "pageWidth": 1920,
+        "bodyWidth": 1920,
+        "menuVisible": false,
+        "opened": null,
+        "closedByToggle": null,
+        "closedByBackdrop": null
+      }
+    ],
+    "providerDisabled": true,
+    "writerEditIntercepted": true,
+    "writerEditResponseStatuses": [
+      503,
+      200
+    ]
+  },
+  "console_audit": {
+    "source_log_count": 1,
+    "error_count": 17,
+    "synthetic_503_count": 3,
+    "synthetic_missing_project_404_count": 14,
+    "all_errors_reference_synthetic_project_urls": true
+  },
+  "cleanup": {
+    "recorded_at": "2026-12-06T11:34:52.7998538Z",
+    "browser_closed": true,
+    "ports_checked": [
+      8036,
+      3036
+    ],
+    "ports_clear": true,
+    "listeners_remaining": []
+  },
+  "source_start": {
+    "recorded_at": "2026-12-06T11:21:09.999413+00:00",
+    "sha256": {
+      "apps/api/app/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "apps/api/app/ai/__init__.py": "97d58633fdc742eafb2d20c2011111b8c21750fd11cef44f4c5799f56fea96f9",
+      "apps/api/app/ai/errors.py": "770e6103e53eb54c83be4f07d88166d56f8bde364c19d42f71c1c0b44acc9947",
+      "apps/api/app/ai/factory.py": "f8ef85f1beebff6440e85a79f76cad6f72c6b538a012baef41f5c78747933118",
+      "apps/api/app/ai/fake.py": "75d33b72767077418bba9a395d6aeee4d72eff39501303687ee65e2ecba81cf1",
+      "apps/api/app/ai/openai_compatible.py": "22224d280396acd05063966d66178e985850c28df15ab9ea159fdac4e981b103",
+      "apps/api/app/ai/provider.py": "968dcdebb0ef83b074a10d0b0c6a8a51091eb0ef0cdef2d4fdf34b579a12e838",
+      "apps/api/app/api.py": "5942d44cc98ceac0244fe11da8525e022b3d3277fda8fcbdc5c9793a42261a8d",
+      "apps/api/app/api_types.py": "7712629d518af9d2365dc8e19d8ecda2a1293c1670a6d192708c8dd302866dd0",
+      "apps/api/app/author_guided_volume.py": "0b9003b70b5e108cc6db21ab04fa683a6e04260ed366722f53f5aa4c5c3f3d6f",
+      "apps/api/app/author_recovery.py": "444e87f6aff7d81a500aea5d5df936466ba333341b5ff4ba3c0c27616b12811d",
+      "apps/api/app/authoring.py": "da502c19c2d772e154e0ad241b3d1db17dea9e49c6084b5031648e08c8009cb1",
+      "apps/api/app/auto_director.py": "451c1e3114221782306455beab10a90e06f8f4c2ce32a59d2dbed1dc556939ff",
+      "apps/api/app/auto_director_worker.py": "03c22506eb2373b2912eda15a16eee338f367f1950b32e9590b6b80c8446ea75",
+      "apps/api/app/autonomy.py": "095a41cc18617988450f587c2806b4fe94508e66b506c1aaf034b768cd6a433b",
+      "apps/api/app/backup.py": "aee7e15b31485cdafff393a05cec9f7913ac67598a07fe4b98a956fc100f52f7",
+      "apps/api/app/candidate_authoring.py": "160e8feeea0e9839e4987d8d9d99e2715fa9b5a0a1f77f00d46733049eff0dde",
+      "apps/api/app/causal_ledger.py": "5a1087589b1e17df60577d716bf434b7ff558e8413add6af325685615a7dc923",
+      "apps/api/app/chapter_world_branch.py": "796b3a5f75fc671270eb9e8b2f38868f5772d4b54be57e1b79adcc48ddb3d2fc",
+      "apps/api/app/character_mind.py": "fe86b9522e3034d934db23a1eb9c0f0a422c891bd32cfe5b4451f6ca4e08646f",
+      "apps/api/app/creation.py": "b0f452a4d590a2a1b8b421e0e1e25357883eaef27cdb1cd0c5fc477bfe6ad89b",
+      "apps/api/app/db.py": "dd76976d2c8a64c94c182019d4a63ff9f2038f6b16dc619b9208e24d7289b127",
+      "apps/api/app/director.py": "c0021a716c3bc42776631462f3198f1da5130522d4bd2de91d7b604e770689d5",
+      "apps/api/app/embeddings.py": "0ca3f72f1080e6c7ff322adcab2d98711a46d079787c53b8a63e83d2699768a6",
+      "apps/api/app/execution_trace.py": "a2504c3daaf2779b4cd84269bd111bf9124c1b0f0245e4e2cbeb82aacf07a25d",
+      "apps/api/app/formal_state.py": "d4ba89cd867127d1e5de164aae0e2fee07c416103b8cf9d36b9695350360650c",
+      "apps/api/app/golden_baseline.py": "616528dd8c4da5b5afd70fda74e3d34a0c69b353c4aa72bab6c89ea2188dd868",
+      "apps/api/app/historical.py": "a74697bc62093315310e8c12cae6683fb9acc77164cff3317c1ab46583360ab2",
+      "apps/api/app/literary_evaluation.py": "f29e12bbdf923d2ab7ab83d62d19b27c020ef3520881923e377427c4ca4cecd0",
+      "apps/api/app/literary_experiment_runner.py": "0312301146634c9a0edcb55c1a35f33f6ccd2e5e38b6659980158d8fea86f6df",
+      "apps/api/app/live_execution.py": "6af2c230f74d338f406e1e848fe4cee5e3a2db1e2a7961f0913611b26bb3171a",
+      "apps/api/app/llm_actor.py": "da17aa220980c26428d202a52ff5b013a345fbddc1a2cce67bc77dde50785964",
+      "apps/api/app/local_db.py": "dc084c556281669b8c7ec7ad65eedae4762ac9187f9996920048d6af899a4ca9",
+      "apps/api/app/long_form.py": "14b5f8716259592d7c0acfaffe9dcf14de9b8749ff4150f74bed14c3ff9d74a4",
+      "apps/api/app/main.py": "e86c0a7ccb775a5fbc972828cd7ea4f87b6dbfd36d53a82c60fcd8beceb2178a",
+      "apps/api/app/model_router.py": "7acff1ffa08a601d5adfedfeea3d0714ba72e0ec37806ef85b7c51434d3212b3",
+      "apps/api/app/models.py": "3589d887c9a456a441fcdbcd680c53a5d4bfe5210e7c9b3a2a897861f16542f9",
+      "apps/api/app/narrative_structure.py": "6b37157acfcd6d5b435e5e5984b3c23a5701c555d29ed6fdd2c07de20bdf26bb",
+      "apps/api/app/narrative_structure_projection.py": "2e67696ed9a67019036c294183c80de9757b48688ba7fcda3ee47caf70ef2e66",
+      "apps/api/app/performance.py": "8e84bf97924a76df89453988909506c9646e221fba3b947cfd6a0d47154b5007",
+      "apps/api/app/planning.py": "e148e5abde05791cadb01c8208020e6f3bc8c8775387756a31a615959ce2b2da",
+      "apps/api/app/quality.py": "3e4f0731922d78e35363be46c9aa98f5a70c49ce9767aae500a1460f6fd83c8f",
+      "apps/api/app/recovery.py": "495c28eb026cf315135463e23cca1eb6c7a87d7eb25a10b1c409beffaca20210",
+      "apps/api/app/replay.py": "b6172d6a4a413a68cb2f079d4fb03c91b8fc22b11a64cddded4966b4b9dd6024",
+      "apps/api/app/research.py": "6324fb6f35a51e81bc4bf3874bec7cc55ebdc99a74aea60aca0d8205ae675bea",
+      "apps/api/app/retcon.py": "351942d817a5f8b0bcbbccf915792e3b111cb7bc22f0fa4ec4bf257289050f38",
+      "apps/api/app/retcon_apply.py": "f23df4f4a2c5daaf6f7c6c3b26d771e60ce6f1c1bcb2e9055726902d43649560",
+      "apps/api/app/retrieval_index.py": "9a838401ab340f94d407cb72dc1e77724c2f39d1f7f2968c44078e0f1acdfb13",
+      "apps/api/app/revision.py": "9ce455ede038d3c91c1a49d0d9767f399203e79060349d0ba237a94aba5781cf",
+      "apps/api/app/routes/__init__.py": "657b3a194f09776bd667ae50a14c4bc9401ca50ec0fd6259ee18f0fee56cf26b",
+      "apps/api/app/routes/author_guided_volume.py": "2e3a9f5156353de1e7edcdf56536118d5082b53e0eb7eeaba1192056ef65f8ef",
+      "apps/api/app/routes/auto_director.py": "f618b9f97c2ddf1678ffc7843359323205d2877bc276cd53f88172fb2b237275",
+      "apps/api/app/routes/common.py": "30e9325703af1e6e2fde2098d4de729aa282b69272d397876b0b58c5aeed79fc",
+      "apps/api/app/routes/manuscript.py": "d5781eecea381a67baae6a898d465c7c829ef5048c61e15f6ac8dd15f3d25934",
+      "apps/api/app/routes/research.py": "f98b9a7844084ce81cfa5efbc165eb9f9f1d91100d4c10a9fd4434329956ef28",
+      "apps/api/app/routes/scaling.py": "c29cba7fa3bb90ab0d4d9cb8bb044a28c625f214b40a1c999b8c271deb8ba65a",
+      "apps/api/app/routes/state_history.py": "ce75873b603b76e872d76f58a4f665c26220a926a9ca3927a59779db4abb22fe",
+      "apps/api/app/routes/writer.py": "cc059370b63ef1cf601c63b2dbbd94cdb53297ccbfee1bc601055975c360805c",
+      "apps/api/app/runtime.py": "523d1bc49626c2e13c99994d72d89cbec5ea28920299d4c8e226dc296fd8c758",
+      "apps/api/app/scaling.py": "d997ff0de4b355bbb0cd9d8603d8628d971b7cbe707b5b793daae07acdf15336",
+      "apps/api/app/scene_commit.py": "174ae762ffe8722dbfe3de58f83b2e1d7bf4c4caf2bd18a2f330ac6095bb83e9",
+      "apps/api/app/services.py": "512c9b9356cdd960bdec5cd680dc2395803a1473fe925ac36d8f3006fe7e3b9b",
+      "apps/api/app/settings.py": "66f586415845bc16422c3aad7bce8ba1be494f14a1c7178af5a6e1bc193dfe8a",
+      "apps/api/app/snapshot_storage.py": "b148f6f663ef64e6a47b2082ff1891bdb53907a2e498c70e4b1b141ee2f53285",
+      "apps/api/app/state_delta.py": "1755f48637bc4a16af6e8cb768ef3ab47d83d30557e7a45285995a16d22a16de",
+      "apps/api/app/state_delta_validation.py": "8ded920f88f37d025cad1afad0d76b2b5dc6a1c3772711351642c5841682bda4",
+      "apps/api/app/state_effect_contract.py": "35c97f1cccde95355dca24c0c725644e4cca7a0f867383f1e6114c0dfd547262",
+      "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56",
+      "apps/api/app/versioning.py": "1761732211d19b21f6c67cc1ded643f41f0a361d6b8a3a05f04c22093e99ff48",
+      "apps/api/app/world_resolution.py": "ca1a29d28ffe73119fe2ed77064c7c0c4c7f6e35f7e4e8f2af99b71d10488132",
+      "apps/api/app/writer.py": "a1d79216c95d08700b574ac36026a32f38e8ebff2a2525386769833c43ee2cde",
+      "apps/api/tests/golden_novel_fixture.py": "1567187330b18a418271a09dde168e30b68ef17df2efddbafaf4f5ced18c1766",
+      "apps/api/tests/test_author_guided_constraints.py": "1ea964c5979196cee50071a4899b57073e713d50cd7ee5f468d53a2b888e073d",
+      "apps/api/tests/test_author_guided_volume.py": "c294a353d27542036be28b7a03c868fe042c4119f8ec09daa93bba6904c80689",
+      "apps/api/tests/test_author_guided_volume_controls.py": "13909cd269e74d7e37080b6343a7ac898b90b83cacb5ea6a1d8df9baba665d36",
+      "apps/api/tests/test_author_recovery_stages.py": "3d0d799573b06ad4587179f40e0d6da05e2539d1dcde3a4a378a8f5bc9f3b7bd",
+      "apps/api/tests/test_author_recovery_worker.py": "9a3147918609430a98d5fc4b6eb333bf100379ed0ba3a6f4ab9fb3d9213a64c9",
+      "apps/api/tests/test_authoring.py": "c76d821f0d125a620f43d12f15d14a0dc37caabbeab1a21c029aeae975a483c0",
+      "apps/api/tests/test_auto_director.py": "bfe10a811f28e32a04523418eaff573106751171d5a0da7bd148a31d1ef82ee6",
+      "apps/api/tests/test_autonomous_world_loop.py": "0add35a9169aaef49ec15c44360204c9f783119005646f41950d44d7f43738d7",
+      "apps/api/tests/test_backup.py": "089b7a0de3745f24eda7c660118aff03ea920bad119486d2bea19b8facaf7553",
+      "apps/api/tests/test_backup_roundtrip.py": "9710d5929dc840e0d31957e25ac640f89fb444c181998c0d0d22bc73b237623a",
+      "apps/api/tests/test_candidate_turn_authoring.py": "4a6a508806ee6e3b125312d310da82321b36a7bab6e82849a4be90a5907e5e2b",
+      "apps/api/tests/test_causal_ledger.py": "930751a378b1b7b299f7ebdac1403ebaa7b438d327649dd5798c8586ba10a33e",
+      "apps/api/tests/test_chapter_world_branch.py": "c206008571304554cb20551aa7180e64206743a7905258e8a46b18c9dbde34a1",
+      "apps/api/tests/test_character_mind.py": "0cc82f2e4df8e39a6ae6b22c739fb4779eaf4a489faf6767ab2eeb702924b785",
+      "apps/api/tests/test_compact_scene_checkpoints.py": "c34a0a39b48c9e70fc1e0107bbe7681e96dfb496c1c34fe8ef6cc176868ade21",
+      "apps/api/tests/test_compact_scene_checkpoints_postgres.py": "829be222e2e9a9152f931750b8ef12e6855e5158f7b445994f8dc55c3fd12247",
+      "apps/api/tests/test_core_models.py": "446aa6bd92e646c02f97c77f305bc83547ed72cdd22a7aec5198837e70400f9a",
+      "apps/api/tests/test_critic_unresolved_context.py": "4e2485d9615196e9adaeb79d4c6a39cd9e7bd39f0ea8357a9941d0a483c7ce53",
+      "apps/api/tests/test_director_foundation.py": "382d73f2793d64049edc6c850bbe71aaf46f2b7e34d8af34afe92bcd1703ef98",
+      "apps/api/tests/test_formal_state_identity.py": "aebfd26310e676984f1dc9796927c876c1d5f13660e4d9afbed4bdc036257598",
+      "apps/api/tests/test_golden_novel_baseline.py": "57082936d5ee9021358b44f808010740273808f4e94c258eb4f1af941e9fe98e",
+      "apps/api/tests/test_literary_evaluation.py": "327068f64983e48f11cf4196a276c1c2116594c34d1d01a6cfb8c543d123759f",
+      "apps/api/tests/test_literary_experiment_runner.py": "9d91c96f2224cc4cff2354b144ea248e1b55f636b17a5f2341234fb6ce3d2c14",
+      "apps/api/tests/test_live_execution.py": "4bd6a8e9ec949e13ad052caed3df8fa818b946a564cdc64de3411137f5fd6e48",
+      "apps/api/tests/test_llm_character_actor.py": "4f26335d50d541888f834b0dc9eae5b9c0e4511eb56576bca2794c01d07d245d",
+      "apps/api/tests/test_local_db_migration.py": "77cc9dfdf2017d538e6a2b8e855e7cc11107404ce9d84c4d22944d69c5ca35ed",
+      "apps/api/tests/test_long_term_character_mind.py": "1a4fa39b1d55472862e3b404cd185bfa35ad299ca33d41ec15ef07cbbc548177",
+      "apps/api/tests/test_memory_embeddings.py": "4e0d51a542e6ee040834fd08d951743c4d1243f531f29db7dcf894aec375dd78",
+      "apps/api/tests/test_memory_embeddings_postgres.py": "0cac7d46b7567a8d6bbce17200af7b9b1e95fd2094d07631518b16255add6837",
+      "apps/api/tests/test_narrative_structure.py": "af813bc29938f481cbbc62344c87c33b3c85bc6ecf556a20986c6372aae87a96",
+      "apps/api/tests/test_narrative_structure_projection.py": "e2b338d3f1a0ac5020f6776d3747fc88e5ea72279ad1d6867a46b63e57d05747",
+      "apps/api/tests/test_narrative_structure_projection_postgres.py": "0bdc189da8eb018eff732e093773f41e92ab2865d07edeafc93ee5ad032e19e6",
+      "apps/api/tests/test_phase1_model_gateway.py": "c827e8716a16737e90dcb1f968b0d28384d341ce3ceb3d45c7d200cd0e54353c",
+      "apps/api/tests/test_phase2_creation_wizard.py": "0960f62fb730a3b9c3dc901db8c1b6be95f9a487a0b61d2af4f2de44c0b7bf21",
+      "apps/api/tests/test_phase2_planning.py": "9c15ba7498a112b7ca69c8c3c32c4ed129567b2870cb881d41c4f8351193d63c",
+      "apps/api/tests/test_phase3_planning_integration.py": "1f16d116045ccfc1d32fcbe7a981007271229ec777fb752df94972bb3ed6c3d9",
+      "apps/api/tests/test_phase4_quality_continuity.py": "1fbf3f05122adf987d84d069ce812107241b7a46507c24d5759af5d3cbff2309",
+      "apps/api/tests/test_phase5_long_form.py": "10aaac8eb522aefcd8b268a20c18144e5aec55324f33095a43be32409ff46d34",
+      "apps/api/tests/test_phase9_runtime_integration.py": "89d6ab8020a05891b2d2cc003d373d92ce8b9df3a81ca7468c2b05eb307b6df5",
+      "apps/api/tests/test_planning_state_boundary_audit.py": "a602e236bd1709d4389cdbcb32c7b2d3c1007e4e7ff5831cabc069f0a2dd21ac",
+      "apps/api/tests/test_quality_adopted_unresolved_lineage.py": "761185ab47dc6423c25631434805951bb6ad63a4a3583d47aab27c7bec1c59bd",
+      "apps/api/tests/test_quality_gate.py": "d5b1c57c3dba8e89cc4621a6d32838b0e89cd73448a587021a20e8c998fc6173",
+      "apps/api/tests/test_quality_gate_postgres.py": "bacb837a46ea9e7fd0f85f9f83be44863dbe9aa760d3a0c7611587dc92928864",
+      "apps/api/tests/test_recovery_candidate.py": "8058586de9e068c24f7b3d463e1de474195cf37cac22af707712d14ba7dab384",
+      "apps/api/tests/test_research.py": "172dee060d08e355e6efcc521923a61eca2b0ae842270a017c1d4eb0e0b43ab4",
+      "apps/api/tests/test_research_embeddings.py": "e596df62c5db1d97acbec77116904aeffeac0dd6806020ebbb8de693a16b3579",
+      "apps/api/tests/test_research_postgres.py": "c68a3bcf531a8836700c3b3b14c62d2a0082a440129a5bc9bc4ac7e00ac54c2d",
+      "apps/api/tests/test_retcon_apply.py": "be36afe853cb1b6c2169407a26f7e248701fd16b497508978319c82014f81a48",
+      "apps/api/tests/test_retcon_planning.py": "52ebc43f169261f873ad211139d0383abcba967d573d3f9e1c01c80baea1c82b",
+      "apps/api/tests/test_retcon_replay.py": "72d1c10212aa715a8662966a5bcae3f2b5b0a1c56ab6dc88476ed288005e48bf",
+      "apps/api/tests/test_retrieval_index.py": "17e76d39f039bc3394df4c482edb57265d8f935d8e8d1606c7b604d1a2f71f63",
+      "apps/api/tests/test_retrieval_index_postgres.py": "059cdbe75fc18f4f2e0a95a6b874b27a586917fe35ed2d521622837eab76dabe",
+      "apps/api/tests/test_scaling.py": "ff011bc7b12119a5df8fcaca6fe8ff914109c46a44d8967af77f309bce8c0540",
+      "apps/api/tests/test_scaling_postgres.py": "a019ff7d5fbb3798e6f5873d5ac2fbbfdc2698595e23c8f4d0f15dc150c35a1e",
+      "apps/api/tests/test_scene_checkpoint_unification.py": "4c4cf9631519214429f33d564355e690aa0e0964bac18fe3e4ab9c2d50961c7b",
+      "apps/api/tests/test_scene_commit.py": "e49e3de8f992e2cf6e310639f595a7463eb2fa7cc419632e0ba6eb1df71749f7",
+      "apps/api/tests/test_scene_performance.py": "3d01199ae61daf53fbbeb27cde1455f31f58a599d8b7794bee47c7f4ee11b530",
+      "apps/api/tests/test_settings_workspace.py": "57239519e6135e767039c7a9b74f2e41ee8b77b612d3bb78c2c9fec98559206f",
+      "apps/api/tests/test_snapshot_api.py": "969439d9abb20abf16ff9800103d8a42c690029c153fdc40883d79c634e1555a",
+      "apps/api/tests/test_state_delta.py": "1b5d43b0a75f01fe0dcc47ffb8f294a996791913ee92acf820a79682f3591d23",
+      "apps/api/tests/test_state_delta_validation.py": "3ef9d2fd8c576af2683c1ee3bf03a547cc50fc39bc6e3238fba11de6324751f0",
+      "apps/api/tests/test_story_gravity.py": "adaf1a798b6e9f41d964e6db4743fcd5b0dd5bcbc8c9386de05a96df93b19479",
+      "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8",
+      "apps/api/tests/test_tidal_echo_foundation.py": "10262c8972e6a68fb202a407fe148253fa8a890b787bf0960c17f686078fba89",
+      "apps/api/tests/test_tidal_echo_metadata_exports.py": "2a5e049f4f42d6d5e0b707364be9ac7817c683c964802334ba3538c7918472ae",
+      "apps/api/tests/test_tidal_echo_provenance_manifest.py": "84523bdd7e56d091073258e1e644d46293b1e544e0582cbd683dae15469c7fac",
+      "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5",
+      "apps/api/tests/test_tidal_echo_structured_export.py": "026fdfcf9f89b63f6b1d8f585722a89268d51ab0d049bbbac0cd5aad0c119d8a",
+      "apps/api/tests/test_volume_snapshot_api.py": "edb4fcc180b31d4ec803985e93adb668b41e9e55b3dfc2133627261897c3b709",
+      "apps/api/tests/test_world_resolution.py": "3ea20226481218dcc145ee0a56e7477bc378a05c663a65bbf90be11a8c5e979b",
+      "apps/api/tests/test_world_revision.py": "2655ca2365397d95534d7620e2aa28e10d7f39d9e8058c33bd3fc1b0c035344a",
+      "apps/api/tests/test_world_version.py": "5ab8e4d9f60c399fed34cc8778b0444a54208cc812f8320198101268e6ae3c78",
+      "apps/api/tests/test_writer.py": "d62d00491858fd3963ba4da7bbe4674df2973e13d184d85b31d0686fa28ee988",
+      "apps/api/tests/test_writer_postgres.py": "368868c23d016dc08d053186c0484ef0ce7f53017b8dbc62856b17515feb693e",
+      "apps/web/app/characters/[id]/page.tsx": "56ceec8065d82133cd124cbf87cd750280325f086de644cb72ddd6975e2fd323",
+      "apps/web/app/draft-diff.test.cjs": "344e9942a3cb21b8fd136d77eba1961108712961db34058c438670d8127d4a63",
+      "apps/web/app/draft-diff.ts": "62f9da6f08c6a399a80518295a7f669bb84757bf66ecd979b1e479500b6e0126",
+      "apps/web/app/event-evidence.test.cjs": "7ec6dbba4bbbd4221724ce6aa309c346791fd8f253e2f0946d84bb206d30cb3f",
+      "apps/web/app/event-evidence.ts": "d537c2c61ce83400cfec7baad982ed5b7b6abf99c34f85de078dc46a8a67da43",
+      "apps/web/app/finding-span.test.cjs": "1c42ea988184fa1a844f7d9a1abfbeaaa892d46490d9e65463cd6d2f488bdfbf",
+      "apps/web/app/finding-span.ts": "16143420f03f3cb8f00115d140b019fae35dc53f4d60fcfd2dd9b6e4e64cca22",
+      "apps/web/app/globals.css": "ffc558c3396d40256caf1a39e1699a1bf9df7f5a43e852c572b890dd40219608",
+      "apps/web/app/layout.tsx": "4242de857cdb99741de2cc060bcbe7047eb2ebaf23a154183f1f3f7e8ce408fc",
+      "apps/web/app/lib.ts": "c52ea182f92fb494ef7e70126949b9299855ccfd9a02a9bc9cff41ac360d7015",
+      "apps/web/app/page.tsx": "84280b6679811da1a80395e0a4423ff24c89adf2737a1da6ede3183b74ace045",
+      "apps/web/app/projects/[id]/[resource]/page.tsx": "835aaee56b5f1357bfa42cecf9b744545a48ce956306fb37996dfafaceb4568c",
+      "apps/web/app/projects/[id]/chapters/authoring.module.css": "2c70b77af0bbc86cbc5dc111df46e6978b282a8b4c10b08d090db02767f2cc0b",
+      "apps/web/app/projects/[id]/chapters/page.tsx": "3c157d0c4b8eb32063daddeec398d95ffbd0ab54ba3b1d24769b52ae22aa597d",
+      "apps/web/app/projects/[id]/characters/[characterId]/page.tsx": "3ea42a84f0ff26e6899b6b22768c5e788ed1374d4c6696c853f155b7f7ec4d35",
+      "apps/web/app/projects/[id]/continuity/page.tsx": "fadd5450bca015b71240ff4334942844870b49959ebddc69e86fb4a03a2116cd",
+      "apps/web/app/projects/[id]/director/auto/page.tsx": "2eea334351712bae238f14a6652cbf2343656969579e042fbcbcfb4071cb1a7f",
+      "apps/web/app/projects/[id]/director/page.tsx": "16ea47e8bbcb9bcf69799907146ef048c0a8942137c438c250f11be482deb81f",
+      "apps/web/app/projects/[id]/director/volume/page.tsx": "1689313f4d57e841c8be6bc65710f1c67a1a2dbecee4032638626fb1214603f0",
+      "apps/web/app/projects/[id]/layout.tsx": "87736da455daed0bad6d90cfa015cb7e3256bf5398a79f318b62d1c029fe36a1",
+      "apps/web/app/projects/[id]/model-config/model-config.module.css": "d79a67b2ccf65821708d6dd6971046ef18399d34ed9c7da86d613ecf7894f7e2",
+      "apps/web/app/projects/[id]/model-config/page.tsx": "9f770e26269ccfccf096d89fb7df128a2dff079cd7874d79268e390afae70bd8",
+      "apps/web/app/projects/[id]/page.tsx": "4a8c6e9c76c40b00f3a5abe06512180ed49427a714104fc2f64a56a97bf4f20c",
+      "apps/web/app/projects/[id]/planning/page.tsx": "2f117fe37ea4ed781e43498cd0b43e3cffd7e3185bce51bd0a2b0b07fda00399",
+      "apps/web/app/projects/[id]/recovery-candidates/[candidateId]/page.tsx": "984fd57993e30924913b92efb8cde54b3232828f192b4bb14fe97f383579c099",
+      "apps/web/app/projects/[id]/recovery-candidates/page.tsx": "0f9dd0e88ceb26e82c9894050eb47938088a8e1e02ed2c404aacc4fbf904ef85",
+      "apps/web/app/projects/[id]/retcon/page.tsx": "2669a5b785698502bb183c11005d07ee1d1bce0592c329de96d1d3385e442fb6",
+      "apps/web/app/projects/[id]/retcon/plans/[planId]/page.tsx": "a2c38a088dbf9990c6bdba93c2d7e0c46dfe45100dee9313b3c12d521daf9d70",
+      "apps/web/app/projects/[id]/retcon/replay/[sessionId]/page.tsx": "fefdb5f378d1ddfa37c6b14928f20f24eba7c27b090ef7372dd11689a930f10d",
+      "apps/web/app/projects/[id]/safety/page.tsx": "af0949c47558c6a5a3ab98c045dd9927ea76b73f39280cd2255443f66a7f6bc5",
+      "apps/web/app/projects/[id]/volumes/page.tsx": "45f40e0010e6c248a9219abbb8a3e13c9cfb80af38b281f95e0d86bb33413947",
+      "apps/web/app/projects/[id]/world-entities/[entityId]/page.tsx": "e8fda2af0d5c4788472fdae418ad1625a871d796fac50796c2dd3c826b1eeed4",
+      "apps/web/app/projects/[id]/world-run/page.tsx": "a5c69e367230af5ad8128c7a55cdec02515e8033ccd73ded83fd350cae60806c",
+      "apps/web/app/providers.tsx": "92d783f5326f3e281ce5fe091d2697224275ec02c241b57fe6d7ef88c61761db",
+      "apps/web/app/run-recovery.test.cjs": "f8cd3240eda85433e00e140616cdf29a8ffb23b12babe44518f0bbc2f6fa71ed",
+      "apps/web/app/run-recovery.ts": "d7b59bf02f4f42d8002693ccbe3d3ad24cdf9c6e35ac03acf29d24c775b66c3c",
+      "apps/web/app/terminology.ts": "69613ba081958143b076238f099705b7c27928c701c9e7fb3d082c50f2244895",
+      "apps/web/app/visual-refresh.css": "5880e638e58cb4129a09c462f72c8a7efe876ba911dc7c0bd8be91b442e28c97",
+      "apps/web/components/author/auto-cross-volume-setting.tsx": "c2325c2db628de596aedf853c9b56b3299e26cc90a363fc8fc868a612a742c07",
+      "apps/web/components/characters/character-detail.tsx": "23b2e2f2543f8293a7ec00e3a44b61b706b0f03965835964fe24f93dc95423e7",
+      "apps/web/components/dashboard/project-dashboard.tsx": "743ee7821422fd228c374a560dbd545b8d4b14c60d8e667cecaf794db9161152",
+      "apps/web/components/experience/visual-experience.tsx": "a556b54cac3d140a9b652f81d57db941bf3c07bf282702766c44465a14ec8485",
+      "apps/web/components/home/creation-showcase.tsx": "297621f3c76b2e7502736cc862f7c132c2e30629961d553ceccfd60bcf9a5d35",
+      "apps/web/components/layout/project-shell.tsx": "e54bb25e33b5bd87e9ee1968b632bb47bc7a8df65d19bca830d97dda5201a625",
+      "apps/web/components/live/ai-live-panel.tsx": "f28ebcd13dc1078c670323195bbae2646d49dc2d7f5b2aa0add0cdac7b1b0e2e",
+      "apps/web/components/live/live-poller.test.cjs": "864a0c8b931aef9f9b21f2001449bf1dc70e5e37954c28594ddd0109414d778d",
+      "apps/web/components/live/live-poller.ts": "2c2c00b8d8cab4e3a3796321830bbfcd523e4dd8d527b7240dd695c300913a03",
+      "apps/web/components/live/run-recovery-panel.tsx": "5bda7ea16657046e796e52f26ede3b2433cdeeacaa9e657f3bdcee633b331c3d",
+      "apps/web/components/live/use-project-live.ts": "b4ff2400b5ff6209018940ec003882d1edd57e8451d2210a852c20ede5fae1dc",
+      "apps/web/components/resources/resource-workspace.tsx": "f00c2ffbadf950241b8d1256031527fc4c9cf9a4fe33a9a25a7a475bf8393734",
+      "apps/web/components/retcon/retcon-workspace.tsx": "ba3eabe7ee58668e0add65e10c5bb5b5506c28d3a738ddb2631e86ac200dca16",
+      "apps/web/components/ui/primitives.tsx": "2731b57a113087992ef44a623519fe31e331f5bfd69270ea23072e5c77fd441b",
+      "apps/web/components/world/entity-detail.tsx": "60b961d5957a5e7631c083488155ab08fc6f2e72a250306138d4941dfaa9af00",
+      "apps/web/next.config.mjs": "208f035fb08d1e10747d40dda18f706671186dc5444cbb987da493a5ceafb838",
+      "apps/web/package.json": "ee59618a666c7e04bd5f5547b6c8d2e4310fda04ad7b86ca6f4c70e9c450f2c1",
+      "apps/web/tsconfig.json": "b893c755aed1dda7b2653e87ab269a01d27e8e3b9f852c087bd474e37f69acf3"
+    }
+  },
+  "source_end": {
+    "recorded_at": "2026-12-06T11:36:42.492069+00:00",
+    "sha256": {
+      "apps/api/app/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "apps/api/app/ai/__init__.py": "97d58633fdc742eafb2d20c2011111b8c21750fd11cef44f4c5799f56fea96f9",
+      "apps/api/app/ai/errors.py": "770e6103e53eb54c83be4f07d88166d56f8bde364c19d42f71c1c0b44acc9947",
+      "apps/api/app/ai/factory.py": "f8ef85f1beebff6440e85a79f76cad6f72c6b538a012baef41f5c78747933118",
+      "apps/api/app/ai/fake.py": "75d33b72767077418bba9a395d6aeee4d72eff39501303687ee65e2ecba81cf1",
+      "apps/api/app/ai/openai_compatible.py": "22224d280396acd05063966d66178e985850c28df15ab9ea159fdac4e981b103",
+      "apps/api/app/ai/provider.py": "968dcdebb0ef83b074a10d0b0c6a8a51091eb0ef0cdef2d4fdf34b579a12e838",
+      "apps/api/app/api.py": "5942d44cc98ceac0244fe11da8525e022b3d3277fda8fcbdc5c9793a42261a8d",
+      "apps/api/app/api_types.py": "7712629d518af9d2365dc8e19d8ecda2a1293c1670a6d192708c8dd302866dd0",
+      "apps/api/app/author_guided_volume.py": "0b9003b70b5e108cc6db21ab04fa683a6e04260ed366722f53f5aa4c5c3f3d6f",
+      "apps/api/app/author_recovery.py": "444e87f6aff7d81a500aea5d5df936466ba333341b5ff4ba3c0c27616b12811d",
+      "apps/api/app/authoring.py": "da502c19c2d772e154e0ad241b3d1db17dea9e49c6084b5031648e08c8009cb1",
+      "apps/api/app/auto_director.py": "451c1e3114221782306455beab10a90e06f8f4c2ce32a59d2dbed1dc556939ff",
+      "apps/api/app/auto_director_worker.py": "03c22506eb2373b2912eda15a16eee338f367f1950b32e9590b6b80c8446ea75",
+      "apps/api/app/autonomy.py": "095a41cc18617988450f587c2806b4fe94508e66b506c1aaf034b768cd6a433b",
+      "apps/api/app/backup.py": "aee7e15b31485cdafff393a05cec9f7913ac67598a07fe4b98a956fc100f52f7",
+      "apps/api/app/candidate_authoring.py": "160e8feeea0e9839e4987d8d9d99e2715fa9b5a0a1f77f00d46733049eff0dde",
+      "apps/api/app/causal_ledger.py": "5a1087589b1e17df60577d716bf434b7ff558e8413add6af325685615a7dc923",
+      "apps/api/app/chapter_world_branch.py": "796b3a5f75fc671270eb9e8b2f38868f5772d4b54be57e1b79adcc48ddb3d2fc",
+      "apps/api/app/character_mind.py": "fe86b9522e3034d934db23a1eb9c0f0a422c891bd32cfe5b4451f6ca4e08646f",
+      "apps/api/app/creation.py": "b0f452a4d590a2a1b8b421e0e1e25357883eaef27cdb1cd0c5fc477bfe6ad89b",
+      "apps/api/app/db.py": "dd76976d2c8a64c94c182019d4a63ff9f2038f6b16dc619b9208e24d7289b127",
+      "apps/api/app/director.py": "c0021a716c3bc42776631462f3198f1da5130522d4bd2de91d7b604e770689d5",
+      "apps/api/app/embeddings.py": "0ca3f72f1080e6c7ff322adcab2d98711a46d079787c53b8a63e83d2699768a6",
+      "apps/api/app/execution_trace.py": "a2504c3daaf2779b4cd84269bd111bf9124c1b0f0245e4e2cbeb82aacf07a25d",
+      "apps/api/app/formal_state.py": "d4ba89cd867127d1e5de164aae0e2fee07c416103b8cf9d36b9695350360650c",
+      "apps/api/app/golden_baseline.py": "616528dd8c4da5b5afd70fda74e3d34a0c69b353c4aa72bab6c89ea2188dd868",
+      "apps/api/app/historical.py": "a74697bc62093315310e8c12cae6683fb9acc77164cff3317c1ab46583360ab2",
+      "apps/api/app/literary_evaluation.py": "f29e12bbdf923d2ab7ab83d62d19b27c020ef3520881923e377427c4ca4cecd0",
+      "apps/api/app/literary_experiment_runner.py": "0312301146634c9a0edcb55c1a35f33f6ccd2e5e38b6659980158d8fea86f6df",
+      "apps/api/app/live_execution.py": "6af2c230f74d338f406e1e848fe4cee5e3a2db1e2a7961f0913611b26bb3171a",
+      "apps/api/app/llm_actor.py": "da17aa220980c26428d202a52ff5b013a345fbddc1a2cce67bc77dde50785964",
+      "apps/api/app/local_db.py": "dc084c556281669b8c7ec7ad65eedae4762ac9187f9996920048d6af899a4ca9",
+      "apps/api/app/long_form.py": "14b5f8716259592d7c0acfaffe9dcf14de9b8749ff4150f74bed14c3ff9d74a4",
+      "apps/api/app/main.py": "e86c0a7ccb775a5fbc972828cd7ea4f87b6dbfd36d53a82c60fcd8beceb2178a",
+      "apps/api/app/model_router.py": "7acff1ffa08a601d5adfedfeea3d0714ba72e0ec37806ef85b7c51434d3212b3",
+      "apps/api/app/models.py": "3589d887c9a456a441fcdbcd680c53a5d4bfe5210e7c9b3a2a897861f16542f9",
+      "apps/api/app/narrative_structure.py": "6b37157acfcd6d5b435e5e5984b3c23a5701c555d29ed6fdd2c07de20bdf26bb",
+      "apps/api/app/narrative_structure_projection.py": "2e67696ed9a67019036c294183c80de9757b48688ba7fcda3ee47caf70ef2e66",
+      "apps/api/app/performance.py": "8e84bf97924a76df89453988909506c9646e221fba3b947cfd6a0d47154b5007",
+      "apps/api/app/planning.py": "e148e5abde05791cadb01c8208020e6f3bc8c8775387756a31a615959ce2b2da",
+      "apps/api/app/quality.py": "3e4f0731922d78e35363be46c9aa98f5a70c49ce9767aae500a1460f6fd83c8f",
+      "apps/api/app/recovery.py": "495c28eb026cf315135463e23cca1eb6c7a87d7eb25a10b1c409beffaca20210",
+      "apps/api/app/replay.py": "b6172d6a4a413a68cb2f079d4fb03c91b8fc22b11a64cddded4966b4b9dd6024",
+      "apps/api/app/research.py": "6324fb6f35a51e81bc4bf3874bec7cc55ebdc99a74aea60aca0d8205ae675bea",
+      "apps/api/app/retcon.py": "351942d817a5f8b0bcbbccf915792e3b111cb7bc22f0fa4ec4bf257289050f38",
+      "apps/api/app/retcon_apply.py": "f23df4f4a2c5daaf6f7c6c3b26d771e60ce6f1c1bcb2e9055726902d43649560",
+      "apps/api/app/retrieval_index.py": "9a838401ab340f94d407cb72dc1e77724c2f39d1f7f2968c44078e0f1acdfb13",
+      "apps/api/app/revision.py": "9ce455ede038d3c91c1a49d0d9767f399203e79060349d0ba237a94aba5781cf",
+      "apps/api/app/routes/__init__.py": "657b3a194f09776bd667ae50a14c4bc9401ca50ec0fd6259ee18f0fee56cf26b",
+      "apps/api/app/routes/author_guided_volume.py": "2e3a9f5156353de1e7edcdf56536118d5082b53e0eb7eeaba1192056ef65f8ef",
+      "apps/api/app/routes/auto_director.py": "f618b9f97c2ddf1678ffc7843359323205d2877bc276cd53f88172fb2b237275",
+      "apps/api/app/routes/common.py": "30e9325703af1e6e2fde2098d4de729aa282b69272d397876b0b58c5aeed79fc",
+      "apps/api/app/routes/manuscript.py": "d5781eecea381a67baae6a898d465c7c829ef5048c61e15f6ac8dd15f3d25934",
+      "apps/api/app/routes/research.py": "f98b9a7844084ce81cfa5efbc165eb9f9f1d91100d4c10a9fd4434329956ef28",
+      "apps/api/app/routes/scaling.py": "c29cba7fa3bb90ab0d4d9cb8bb044a28c625f214b40a1c999b8c271deb8ba65a",
+      "apps/api/app/routes/state_history.py": "ce75873b603b76e872d76f58a4f665c26220a926a9ca3927a59779db4abb22fe",
+      "apps/api/app/routes/writer.py": "cc059370b63ef1cf601c63b2dbbd94cdb53297ccbfee1bc601055975c360805c",
+      "apps/api/app/runtime.py": "523d1bc49626c2e13c99994d72d89cbec5ea28920299d4c8e226dc296fd8c758",
+      "apps/api/app/scaling.py": "d997ff0de4b355bbb0cd9d8603d8628d971b7cbe707b5b793daae07acdf15336",
+      "apps/api/app/scene_commit.py": "174ae762ffe8722dbfe3de58f83b2e1d7bf4c4caf2bd18a2f330ac6095bb83e9",
+      "apps/api/app/services.py": "512c9b9356cdd960bdec5cd680dc2395803a1473fe925ac36d8f3006fe7e3b9b",
+      "apps/api/app/settings.py": "66f586415845bc16422c3aad7bce8ba1be494f14a1c7178af5a6e1bc193dfe8a",
+      "apps/api/app/snapshot_storage.py": "b148f6f663ef64e6a47b2082ff1891bdb53907a2e498c70e4b1b141ee2f53285",
+      "apps/api/app/state_delta.py": "1755f48637bc4a16af6e8cb768ef3ab47d83d30557e7a45285995a16d22a16de",
+      "apps/api/app/state_delta_validation.py": "8ded920f88f37d025cad1afad0d76b2b5dc6a1c3772711351642c5841682bda4",
+      "apps/api/app/state_effect_contract.py": "35c97f1cccde95355dca24c0c725644e4cca7a0f867383f1e6114c0dfd547262",
+      "apps/api/app/tidal_echo_connection.py": "513cb3f14b168d5da67a4cae8212a612ee31addcad47bd61113472579ab31f56",
+      "apps/api/app/versioning.py": "1761732211d19b21f6c67cc1ded643f41f0a361d6b8a3a05f04c22093e99ff48",
+      "apps/api/app/world_resolution.py": "ca1a29d28ffe73119fe2ed77064c7c0c4c7f6e35f7e4e8f2af99b71d10488132",
+      "apps/api/app/writer.py": "a1d79216c95d08700b574ac36026a32f38e8ebff2a2525386769833c43ee2cde",
+      "apps/api/tests/golden_novel_fixture.py": "1567187330b18a418271a09dde168e30b68ef17df2efddbafaf4f5ced18c1766",
+      "apps/api/tests/test_author_guided_constraints.py": "1ea964c5979196cee50071a4899b57073e713d50cd7ee5f468d53a2b888e073d",
+      "apps/api/tests/test_author_guided_volume.py": "c294a353d27542036be28b7a03c868fe042c4119f8ec09daa93bba6904c80689",
+      "apps/api/tests/test_author_guided_volume_controls.py": "13909cd269e74d7e37080b6343a7ac898b90b83cacb5ea6a1d8df9baba665d36",
+      "apps/api/tests/test_author_recovery_stages.py": "3d0d799573b06ad4587179f40e0d6da05e2539d1dcde3a4a378a8f5bc9f3b7bd",
+      "apps/api/tests/test_author_recovery_worker.py": "9a3147918609430a98d5fc4b6eb333bf100379ed0ba3a6f4ab9fb3d9213a64c9",
+      "apps/api/tests/test_authoring.py": "c76d821f0d125a620f43d12f15d14a0dc37caabbeab1a21c029aeae975a483c0",
+      "apps/api/tests/test_auto_director.py": "bfe10a811f28e32a04523418eaff573106751171d5a0da7bd148a31d1ef82ee6",
+      "apps/api/tests/test_autonomous_world_loop.py": "0add35a9169aaef49ec15c44360204c9f783119005646f41950d44d7f43738d7",
+      "apps/api/tests/test_backup.py": "089b7a0de3745f24eda7c660118aff03ea920bad119486d2bea19b8facaf7553",
+      "apps/api/tests/test_backup_roundtrip.py": "9710d5929dc840e0d31957e25ac640f89fb444c181998c0d0d22bc73b237623a",
+      "apps/api/tests/test_candidate_turn_authoring.py": "4a6a508806ee6e3b125312d310da82321b36a7bab6e82849a4be90a5907e5e2b",
+      "apps/api/tests/test_causal_ledger.py": "930751a378b1b7b299f7ebdac1403ebaa7b438d327649dd5798c8586ba10a33e",
+      "apps/api/tests/test_chapter_world_branch.py": "c206008571304554cb20551aa7180e64206743a7905258e8a46b18c9dbde34a1",
+      "apps/api/tests/test_character_mind.py": "0cc82f2e4df8e39a6ae6b22c739fb4779eaf4a489faf6767ab2eeb702924b785",
+      "apps/api/tests/test_compact_scene_checkpoints.py": "c34a0a39b48c9e70fc1e0107bbe7681e96dfb496c1c34fe8ef6cc176868ade21",
+      "apps/api/tests/test_compact_scene_checkpoints_postgres.py": "829be222e2e9a9152f931750b8ef12e6855e5158f7b445994f8dc55c3fd12247",
+      "apps/api/tests/test_core_models.py": "446aa6bd92e646c02f97c77f305bc83547ed72cdd22a7aec5198837e70400f9a",
+      "apps/api/tests/test_critic_unresolved_context.py": "4e2485d9615196e9adaeb79d4c6a39cd9e7bd39f0ea8357a9941d0a483c7ce53",
+      "apps/api/tests/test_director_foundation.py": "382d73f2793d64049edc6c850bbe71aaf46f2b7e34d8af34afe92bcd1703ef98",
+      "apps/api/tests/test_formal_state_identity.py": "aebfd26310e676984f1dc9796927c876c1d5f13660e4d9afbed4bdc036257598",
+      "apps/api/tests/test_golden_novel_baseline.py": "57082936d5ee9021358b44f808010740273808f4e94c258eb4f1af941e9fe98e",
+      "apps/api/tests/test_literary_evaluation.py": "327068f64983e48f11cf4196a276c1c2116594c34d1d01a6cfb8c543d123759f",
+      "apps/api/tests/test_literary_experiment_runner.py": "9d91c96f2224cc4cff2354b144ea248e1b55f636b17a5f2341234fb6ce3d2c14",
+      "apps/api/tests/test_live_execution.py": "4bd6a8e9ec949e13ad052caed3df8fa818b946a564cdc64de3411137f5fd6e48",
+      "apps/api/tests/test_llm_character_actor.py": "4f26335d50d541888f834b0dc9eae5b9c0e4511eb56576bca2794c01d07d245d",
+      "apps/api/tests/test_local_db_migration.py": "77cc9dfdf2017d538e6a2b8e855e7cc11107404ce9d84c4d22944d69c5ca35ed",
+      "apps/api/tests/test_long_term_character_mind.py": "1a4fa39b1d55472862e3b404cd185bfa35ad299ca33d41ec15ef07cbbc548177",
+      "apps/api/tests/test_memory_embeddings.py": "4e0d51a542e6ee040834fd08d951743c4d1243f531f29db7dcf894aec375dd78",
+      "apps/api/tests/test_memory_embeddings_postgres.py": "0cac7d46b7567a8d6bbce17200af7b9b1e95fd2094d07631518b16255add6837",
+      "apps/api/tests/test_narrative_structure.py": "af813bc29938f481cbbc62344c87c33b3c85bc6ecf556a20986c6372aae87a96",
+      "apps/api/tests/test_narrative_structure_projection.py": "e2b338d3f1a0ac5020f6776d3747fc88e5ea72279ad1d6867a46b63e57d05747",
+      "apps/api/tests/test_narrative_structure_projection_postgres.py": "0bdc189da8eb018eff732e093773f41e92ab2865d07edeafc93ee5ad032e19e6",
+      "apps/api/tests/test_phase1_model_gateway.py": "c827e8716a16737e90dcb1f968b0d28384d341ce3ceb3d45c7d200cd0e54353c",
+      "apps/api/tests/test_phase2_creation_wizard.py": "0960f62fb730a3b9c3dc901db8c1b6be95f9a487a0b61d2af4f2de44c0b7bf21",
+      "apps/api/tests/test_phase2_planning.py": "9c15ba7498a112b7ca69c8c3c32c4ed129567b2870cb881d41c4f8351193d63c",
+      "apps/api/tests/test_phase3_planning_integration.py": "1f16d116045ccfc1d32fcbe7a981007271229ec777fb752df94972bb3ed6c3d9",
+      "apps/api/tests/test_phase4_quality_continuity.py": "1fbf3f05122adf987d84d069ce812107241b7a46507c24d5759af5d3cbff2309",
+      "apps/api/tests/test_phase5_long_form.py": "10aaac8eb522aefcd8b268a20c18144e5aec55324f33095a43be32409ff46d34",
+      "apps/api/tests/test_phase9_runtime_integration.py": "89d6ab8020a05891b2d2cc003d373d92ce8b9df3a81ca7468c2b05eb307b6df5",
+      "apps/api/tests/test_planning_state_boundary_audit.py": "a602e236bd1709d4389cdbcb32c7b2d3c1007e4e7ff5831cabc069f0a2dd21ac",
+      "apps/api/tests/test_quality_adopted_unresolved_lineage.py": "761185ab47dc6423c25631434805951bb6ad63a4a3583d47aab27c7bec1c59bd",
+      "apps/api/tests/test_quality_gate.py": "d5b1c57c3dba8e89cc4621a6d32838b0e89cd73448a587021a20e8c998fc6173",
+      "apps/api/tests/test_quality_gate_postgres.py": "bacb837a46ea9e7fd0f85f9f83be44863dbe9aa760d3a0c7611587dc92928864",
+      "apps/api/tests/test_recovery_candidate.py": "8058586de9e068c24f7b3d463e1de474195cf37cac22af707712d14ba7dab384",
+      "apps/api/tests/test_research.py": "172dee060d08e355e6efcc521923a61eca2b0ae842270a017c1d4eb0e0b43ab4",
+      "apps/api/tests/test_research_embeddings.py": "e596df62c5db1d97acbec77116904aeffeac0dd6806020ebbb8de693a16b3579",
+      "apps/api/tests/test_research_postgres.py": "c68a3bcf531a8836700c3b3b14c62d2a0082a440129a5bc9bc4ac7e00ac54c2d",
+      "apps/api/tests/test_retcon_apply.py": "be36afe853cb1b6c2169407a26f7e248701fd16b497508978319c82014f81a48",
+      "apps/api/tests/test_retcon_planning.py": "52ebc43f169261f873ad211139d0383abcba967d573d3f9e1c01c80baea1c82b",
+      "apps/api/tests/test_retcon_replay.py": "72d1c10212aa715a8662966a5bcae3f2b5b0a1c56ab6dc88476ed288005e48bf",
+      "apps/api/tests/test_retrieval_index.py": "17e76d39f039bc3394df4c482edb57265d8f935d8e8d1606c7b604d1a2f71f63",
+      "apps/api/tests/test_retrieval_index_postgres.py": "059cdbe75fc18f4f2e0a95a6b874b27a586917fe35ed2d521622837eab76dabe",
+      "apps/api/tests/test_scaling.py": "ff011bc7b12119a5df8fcaca6fe8ff914109c46a44d8967af77f309bce8c0540",
+      "apps/api/tests/test_scaling_postgres.py": "a019ff7d5fbb3798e6f5873d5ac2fbbfdc2698595e23c8f4d0f15dc150c35a1e",
+      "apps/api/tests/test_scene_checkpoint_unification.py": "4c4cf9631519214429f33d564355e690aa0e0964bac18fe3e4ab9c2d50961c7b",
+      "apps/api/tests/test_scene_commit.py": "e49e3de8f992e2cf6e310639f595a7463eb2fa7cc419632e0ba6eb1df71749f7",
+      "apps/api/tests/test_scene_performance.py": "3d01199ae61daf53fbbeb27cde1455f31f58a599d8b7794bee47c7f4ee11b530",
+      "apps/api/tests/test_settings_workspace.py": "57239519e6135e767039c7a9b74f2e41ee8b77b612d3bb78c2c9fec98559206f",
+      "apps/api/tests/test_snapshot_api.py": "969439d9abb20abf16ff9800103d8a42c690029c153fdc40883d79c634e1555a",
+      "apps/api/tests/test_state_delta.py": "1b5d43b0a75f01fe0dcc47ffb8f294a996791913ee92acf820a79682f3591d23",
+      "apps/api/tests/test_state_delta_validation.py": "3ef9d2fd8c576af2683c1ee3bf03a547cc50fc39bc6e3238fba11de6324751f0",
+      "apps/api/tests/test_story_gravity.py": "adaf1a798b6e9f41d964e6db4743fcd5b0dd5bcbc8c9386de05a96df93b19479",
+      "apps/api/tests/test_tidal_echo_connection.py": "bae54b29138bb2eb2bd3d24b9d5b7d1364cc72be8b0c6f61caffc48c581c74c8",
+      "apps/api/tests/test_tidal_echo_foundation.py": "10262c8972e6a68fb202a407fe148253fa8a890b787bf0960c17f686078fba89",
+      "apps/api/tests/test_tidal_echo_metadata_exports.py": "2a5e049f4f42d6d5e0b707364be9ac7817c683c964802334ba3538c7918472ae",
+      "apps/api/tests/test_tidal_echo_provenance_manifest.py": "84523bdd7e56d091073258e1e644d46293b1e544e0582cbd683dae15469c7fac",
+      "apps/api/tests/test_tidal_echo_spend_arithmetic.py": "e4917632874fc6a1cbd4a117c4126f0498381724177208c00aff2fcd047ccbd5",
+      "apps/api/tests/test_tidal_echo_structured_export.py": "026fdfcf9f89b63f6b1d8f585722a89268d51ab0d049bbbac0cd5aad0c119d8a",
+      "apps/api/tests/test_volume_snapshot_api.py": "edb4fcc180b31d4ec803985e93adb668b41e9e55b3dfc2133627261897c3b709",
+      "apps/api/tests/test_world_resolution.py": "3ea20226481218dcc145ee0a56e7477bc378a05c663a65bbf90be11a8c5e979b",
+      "apps/api/tests/test_world_revision.py": "2655ca2365397d95534d7620e2aa28e10d7f39d9e8058c33bd3fc1b0c035344a",
+      "apps/api/tests/test_world_version.py": "5ab8e4d9f60c399fed34cc8778b0444a54208cc812f8320198101268e6ae3c78",
+      "apps/api/tests/test_writer.py": "d62d00491858fd3963ba4da7bbe4674df2973e13d184d85b31d0686fa28ee988",
+      "apps/api/tests/test_writer_postgres.py": "368868c23d016dc08d053186c0484ef0ce7f53017b8dbc62856b17515feb693e",
+      "apps/web/app/characters/[id]/page.tsx": "56ceec8065d82133cd124cbf87cd750280325f086de644cb72ddd6975e2fd323",
+      "apps/web/app/draft-diff.test.cjs": "344e9942a3cb21b8fd136d77eba1961108712961db34058c438670d8127d4a63",
+      "apps/web/app/draft-diff.ts": "62f9da6f08c6a399a80518295a7f669bb84757bf66ecd979b1e479500b6e0126",
+      "apps/web/app/event-evidence.test.cjs": "7ec6dbba4bbbd4221724ce6aa309c346791fd8f253e2f0946d84bb206d30cb3f",
+      "apps/web/app/event-evidence.ts": "d537c2c61ce83400cfec7baad982ed5b7b6abf99c34f85de078dc46a8a67da43",
+      "apps/web/app/finding-span.test.cjs": "1c42ea988184fa1a844f7d9a1abfbeaaa892d46490d9e65463cd6d2f488bdfbf",
+      "apps/web/app/finding-span.ts": "16143420f03f3cb8f00115d140b019fae35dc53f4d60fcfd2dd9b6e4e64cca22",
+      "apps/web/app/globals.css": "ffc558c3396d40256caf1a39e1699a1bf9df7f5a43e852c572b890dd40219608",
+      "apps/web/app/layout.tsx": "4242de857cdb99741de2cc060bcbe7047eb2ebaf23a154183f1f3f7e8ce408fc",
+      "apps/web/app/lib.ts": "c52ea182f92fb494ef7e70126949b9299855ccfd9a02a9bc9cff41ac360d7015",
+      "apps/web/app/page.tsx": "84280b6679811da1a80395e0a4423ff24c89adf2737a1da6ede3183b74ace045",
+      "apps/web/app/projects/[id]/[resource]/page.tsx": "835aaee56b5f1357bfa42cecf9b744545a48ce956306fb37996dfafaceb4568c",
+      "apps/web/app/projects/[id]/chapters/authoring.module.css": "2c70b77af0bbc86cbc5dc111df46e6978b282a8b4c10b08d090db02767f2cc0b",
+      "apps/web/app/projects/[id]/chapters/page.tsx": "3c157d0c4b8eb32063daddeec398d95ffbd0ab54ba3b1d24769b52ae22aa597d",
+      "apps/web/app/projects/[id]/characters/[characterId]/page.tsx": "3ea42a84f0ff26e6899b6b22768c5e788ed1374d4c6696c853f155b7f7ec4d35",
+      "apps/web/app/projects/[id]/continuity/page.tsx": "fadd5450bca015b71240ff4334942844870b49959ebddc69e86fb4a03a2116cd",
+      "apps/web/app/projects/[id]/director/auto/page.tsx": "2eea334351712bae238f14a6652cbf2343656969579e042fbcbcfb4071cb1a7f",
+      "apps/web/app/projects/[id]/director/page.tsx": "16ea47e8bbcb9bcf69799907146ef048c0a8942137c438c250f11be482deb81f",
+      "apps/web/app/projects/[id]/director/volume/page.tsx": "1689313f4d57e841c8be6bc65710f1c67a1a2dbecee4032638626fb1214603f0",
+      "apps/web/app/projects/[id]/layout.tsx": "87736da455daed0bad6d90cfa015cb7e3256bf5398a79f318b62d1c029fe36a1",
+      "apps/web/app/projects/[id]/model-config/model-config.module.css": "d79a67b2ccf65821708d6dd6971046ef18399d34ed9c7da86d613ecf7894f7e2",
+      "apps/web/app/projects/[id]/model-config/page.tsx": "9f770e26269ccfccf096d89fb7df128a2dff079cd7874d79268e390afae70bd8",
+      "apps/web/app/projects/[id]/page.tsx": "4a8c6e9c76c40b00f3a5abe06512180ed49427a714104fc2f64a56a97bf4f20c",
+      "apps/web/app/projects/[id]/planning/page.tsx": "2f117fe37ea4ed781e43498cd0b43e3cffd7e3185bce51bd0a2b0b07fda00399",
+      "apps/web/app/projects/[id]/recovery-candidates/[candidateId]/page.tsx": "984fd57993e30924913b92efb8cde54b3232828f192b4bb14fe97f383579c099",
+      "apps/web/app/projects/[id]/recovery-candidates/page.tsx": "0f9dd0e88ceb26e82c9894050eb47938088a8e1e02ed2c404aacc4fbf904ef85",
+      "apps/web/app/projects/[id]/retcon/page.tsx": "2669a5b785698502bb183c11005d07ee1d1bce0592c329de96d1d3385e442fb6",
+      "apps/web/app/projects/[id]/retcon/plans/[planId]/page.tsx": "a2c38a088dbf9990c6bdba93c2d7e0c46dfe45100dee9313b3c12d521daf9d70",
+      "apps/web/app/projects/[id]/retcon/replay/[sessionId]/page.tsx": "fefdb5f378d1ddfa37c6b14928f20f24eba7c27b090ef7372dd11689a930f10d",
+      "apps/web/app/projects/[id]/safety/page.tsx": "af0949c47558c6a5a3ab98c045dd9927ea76b73f39280cd2255443f66a7f6bc5",
+      "apps/web/app/projects/[id]/volumes/page.tsx": "45f40e0010e6c248a9219abbb8a3e13c9cfb80af38b281f95e0d86bb33413947",
+      "apps/web/app/projects/[id]/world-entities/[entityId]/page.tsx": "e8fda2af0d5c4788472fdae418ad1625a871d796fac50796c2dd3c826b1eeed4",
+      "apps/web/app/projects/[id]/world-run/page.tsx": "a5c69e367230af5ad8128c7a55cdec02515e8033ccd73ded83fd350cae60806c",
+      "apps/web/app/providers.tsx": "92d783f5326f3e281ce5fe091d2697224275ec02c241b57fe6d7ef88c61761db",
+      "apps/web/app/run-recovery.test.cjs": "f8cd3240eda85433e00e140616cdf29a8ffb23b12babe44518f0bbc2f6fa71ed",
+      "apps/web/app/run-recovery.ts": "d7b59bf02f4f42d8002693ccbe3d3ad24cdf9c6e35ac03acf29d24c775b66c3c",
+      "apps/web/app/terminology.ts": "69613ba081958143b076238f099705b7c27928c701c9e7fb3d082c50f2244895",
+      "apps/web/app/visual-refresh.css": "5880e638e58cb4129a09c462f72c8a7efe876ba911dc7c0bd8be91b442e28c97",
+      "apps/web/components/author/auto-cross-volume-setting.tsx": "c2325c2db628de596aedf853c9b56b3299e26cc90a363fc8fc868a612a742c07",
+      "apps/web/components/characters/character-detail.tsx": "23b2e2f2543f8293a7ec00e3a44b61b706b0f03965835964fe24f93dc95423e7",
+      "apps/web/components/dashboard/project-dashboard.tsx": "743ee7821422fd228c374a560dbd545b8d4b14c60d8e667cecaf794db9161152",
+      "apps/web/components/experience/visual-experience.tsx": "a556b54cac3d140a9b652f81d57db941bf3c07bf282702766c44465a14ec8485",
+      "apps/web/components/home/creation-showcase.tsx": "297621f3c76b2e7502736cc862f7c132c2e30629961d553ceccfd60bcf9a5d35",
+      "apps/web/components/layout/project-shell.tsx": "e54bb25e33b5bd87e9ee1968b632bb47bc7a8df65d19bca830d97dda5201a625",
+      "apps/web/components/live/ai-live-panel.tsx": "f28ebcd13dc1078c670323195bbae2646d49dc2d7f5b2aa0add0cdac7b1b0e2e",
+      "apps/web/components/live/live-poller.test.cjs": "864a0c8b931aef9f9b21f2001449bf1dc70e5e37954c28594ddd0109414d778d",
+      "apps/web/components/live/live-poller.ts": "2c2c00b8d8cab4e3a3796321830bbfcd523e4dd8d527b7240dd695c300913a03",
+      "apps/web/components/live/run-recovery-panel.tsx": "5bda7ea16657046e796e52f26ede3b2433cdeeacaa9e657f3bdcee633b331c3d",
+      "apps/web/components/live/use-project-live.ts": "b4ff2400b5ff6209018940ec003882d1edd57e8451d2210a852c20ede5fae1dc",
+      "apps/web/components/resources/resource-workspace.tsx": "f00c2ffbadf950241b8d1256031527fc4c9cf9a4fe33a9a25a7a475bf8393734",
+      "apps/web/components/retcon/retcon-workspace.tsx": "ba3eabe7ee58668e0add65e10c5bb5b5506c28d3a738ddb2631e86ac200dca16",
+      "apps/web/components/ui/primitives.tsx": "2731b57a113087992ef44a623519fe31e331f5bfd69270ea23072e5c77fd441b",
+      "apps/web/components/world/entity-detail.tsx": "60b961d5957a5e7631c083488155ab08fc6f2e72a250306138d4941dfaa9af00",
+      "apps/web/next.config.mjs": "208f035fb08d1e10747d40dda18f706671186dc5444cbb987da493a5ceafb838",
+      "apps/web/package.json": "ee59618a666c7e04bd5f5547b6c8d2e4310fda04ad7b86ca6f4c70e9c450f2c1",
+      "apps/web/tsconfig.json": "b893c755aed1dda7b2653e87ab269a01d27e8e3b9f852c087bd474e37f69acf3"
+    }
+  },
+  "source_unchanged_during_acceptance": true,
+  "limitations": [
+    "The new-book wizard was opened and checked without submitting project creation.",
+    "Chapter flows used synthetic route fixtures. Save 503 and 200 responses were intercepted.",
+    "The synthetic backend had no persisted project. Ancillary requests after route release can return fixture 404s.",
+    "Backend adopted-unresolved lineage decisions require separate API regression evidence."
+  ]
+}

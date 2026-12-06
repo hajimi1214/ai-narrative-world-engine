@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import datetime
 import json
 
 import pytest
@@ -8,7 +9,9 @@ from sqlalchemy.orm import Session
 from app.ai.fake import FakeModelProvider
 from app.db import Base
 from app.models import (
-    CanonFact, CanonType, Chapter, ChapterQualityAssessment, Character, CharacterDecision, Project, RevealConstraint,
+    AutoDirectorRun, CanonFact, CanonType, Chapter, ChapterQualityAssessment, ChapterWorldBranch,
+    ChapterWorldBranchStatus,
+    Character, CharacterDecision, Project, RevealConstraint,
     RevealStatus, Scene, SceneExecutionBinding,
     ScenePerformance, ScenePerformanceTurn, SceneProposal, SceneStateCheckpoint, WorldResolution,
 )
@@ -17,6 +20,10 @@ from app.quality import (
     CriticPromptBuilder, QualityAssessmentFreshnessChecker, QualityContextBuilder, _critic_prompt_context,
 )
 from app.writer import WriterChapterSourceBuilder, WriterContextBuilder, WriterProjectionService
+from app.world_resolution import (
+    AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+    AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+)
 
 
 def prompt_context(resolutions):
@@ -243,6 +250,104 @@ def test_unknown_boundary_updates_quality_fingerprint_without_rebinding_writer(s
     freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)
     assert freshness["fresh"] == (resolution_index == 1)
     assert ("QUALITY_SOURCE_CHANGED" in freshness["reasons"]) == (resolution_index == 0)
+
+
+@pytest.mark.parametrize("mutation", ["author_marker", "adoption_time", "resolution_effect"])
+def test_durable_lineage_changes_invalidate_quality_without_rebinding_writer(synthetic_chapter, mutation):
+    db, project, observer, chapter, resolutions = synthetic_chapter
+    turn = db.get(ScenePerformanceTurn, resolutions[0].performance_turn_id)
+    turn.requires_world_resolution = True
+    db.flush()
+    source = WriterChapterSourceBuilder().build(db, chapter.id)
+    run = AutoDirectorRun(
+        project_id=project.id, idempotency_key="synthetic-adopted-lineage",
+        run_mode="AUTHOR_GUIDED_VOLUME", status="PAUSED",
+        context={"plan_id": "synthetic-plan", "current_chapter_number": 8},
+    )
+    db.add(run)
+    db.flush()
+    branch = ChapterWorldBranch(
+        project_id=project.id, run_id=run.id, chapter_id=chapter.id,
+        chapter_number=chapter.number, status=ChapterWorldBranchStatus.ADOPTED,
+        adopted_at=datetime(2026, 1, 1),
+        base_world_fingerprint="synthetic-world", base_history_fingerprint="synthetic-history",
+        current_fingerprint="synthetic-branch", source_fingerprint="synthetic-source",
+        chapter_structure_fingerprint=chapter.structure_fingerprint,
+        scene_ids=source["source_scene_ids"], performance_ids=[turn.performance_id],
+    )
+    db.add(branch)
+    db.flush()
+    branch.writer_source_manifest = {
+        **source["manifest"], "world_branch_id": branch.id,
+        "world_branch_fingerprint": branch.current_fingerprint,
+        "source_fingerprint": branch.source_fingerprint,
+    }
+    chapter.source_world_branch_id = branch.id
+    turn.validation_result = {AUTHOR_ACCEPTED_UNRESOLVED_MARKER: {
+        "authorized": True, "auto_director_run_id": run.id,
+        "plan_id": "synthetic-plan", "chapter_number": chapter.number,
+        "branch_id": branch.id, "performance_turn_id": turn.id,
+        "resolution_id": resolutions[0].id, "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        "reason_code": AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+    }}
+    db.commit()
+    draft = adopt_synthetic_draft(db, observer, chapter)
+    before = QualityContextBuilder().build(db, chapter.id, critic_provider="synthetic", critic_model="synthetic")
+    assessment = ChapterQualityAssessment(
+        project_id=project.id, chapter_id=chapter.id, writer_draft_id=draft.id,
+        critic_provider="synthetic", critic_model="synthetic", quality_config=before["quality_config"],
+        quality_context_fingerprint=before["quality_context_fingerprint"],
+        **{field: before["source_fingerprints"][field] for field in (
+            "content_fingerprint", "writer_context_fingerprint", "chapter_source_fingerprint",
+            "anti_ai_bible_fingerprint", "quality_config_fingerprint", "writing_bible_fingerprint",
+        )},
+    )
+    assert before["source_fingerprints"]["continuity_protocol"] == "novel-continuity-v4"
+    assert QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)["fresh"]
+    if mutation == "author_marker":
+        marker = {**turn.validation_result[AUTHOR_ACCEPTED_UNRESOLVED_MARKER], "authorized": False}
+        turn.validation_result = {AUTHOR_ACCEPTED_UNRESOLVED_MARKER: marker}
+    elif mutation == "adoption_time":
+        branch.adopted_at = None
+    else:
+        resolutions[0].state_effects = [{"unsupported": True}]
+    db.commit()
+
+    after = QualityContextBuilder().build(db, chapter.id, critic_provider="synthetic", critic_model="synthetic")
+
+    assert before["source_fingerprints"]["unresolved_lineage_fingerprint"] != after["source_fingerprints"]["unresolved_lineage_fingerprint"]
+    assert draft.writer_context_fingerprint == after["source_fingerprints"]["writer_context_fingerprint"]
+    freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)
+    assert freshness["fresh"] is False
+    assert "QUALITY_SOURCE_CHANGED" in freshness["reasons"]
+    assert not db.new and not db.dirty and not db.deleted
+
+
+def test_pre_v4_quality_context_requires_new_assessment(synthetic_chapter):
+    from app.quality import _fp
+
+    db, project, observer, chapter, _ = synthetic_chapter
+    draft = adopt_synthetic_draft(db, observer, chapter)
+    context = QualityContextBuilder().build(db, chapter.id, critic_provider="synthetic", critic_model="synthetic")
+    historical_semantics = {
+        key: value for key, value in context["source_fingerprints"].items()
+        if key not in {"continuity_protocol", "unresolved_lineage_fingerprint"}
+    }
+    assessment = ChapterQualityAssessment(
+        project_id=project.id, chapter_id=chapter.id, writer_draft_id=draft.id,
+        critic_provider="synthetic", critic_model="synthetic", quality_config=context["quality_config"],
+        quality_context_fingerprint=_fp(historical_semantics, QualityContextBuilder.protocol),
+        **{field: context["source_fingerprints"][field] for field in (
+            "content_fingerprint", "writer_context_fingerprint", "chapter_source_fingerprint",
+            "anti_ai_bible_fingerprint", "quality_config_fingerprint", "writing_bible_fingerprint",
+        )},
+    )
+
+    freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)
+
+    assert freshness["fresh"] is False
+    assert "QUALITY_SOURCE_CHANGED" in freshness["reasons"]
+    assert not db.new and not db.dirty and not db.deleted
 
 
 @pytest.mark.parametrize("scope", ["foreign_project", "different_performance"])

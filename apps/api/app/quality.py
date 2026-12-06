@@ -634,7 +634,7 @@ class AntiAIStyleRuleEngine:
 class NovelContinuityQualityChecker:
     """Deterministic continuity checks that complement prose/style analysis."""
 
-    protocol = "novel-continuity-v3"
+    protocol = "novel-continuity-v4"
 
     @staticmethod
     def _authorized_unresolved_noop(
@@ -643,6 +643,8 @@ class NovelContinuityQualityChecker:
         source_manifest: dict[str, Any],
         scene: dict[str, Any],
         turn: dict[str, Any],
+        *,
+        allow_adopted: bool = False,
     ) -> bool:
         from .world_resolution import (
             AUTHOR_ACCEPTED_UNRESOLVED_MODE,
@@ -672,6 +674,7 @@ class NovelContinuityQualityChecker:
             or persisted_turn.performance_id != performance_id
             or resolution.project_id != chapter.project_id
             or resolution.performance_id != performance_id
+            or resolution.performance_turn_id != persisted_turn.id
             or not parent_run
             or parent_run.project_id != chapter.project_id
             or parent_run.run_mode not in {"AUTHOR_GUIDED_VOLUME", "FULL_AUTO"}
@@ -680,22 +683,48 @@ class NovelContinuityQualityChecker:
             or branch.chapter_id != chapter.id
             or branch.chapter_number != chapter.number
             or branch.run_id != parent_run.id
-            or branch.status.value not in {"OPEN", "READY"}
             or scene.get("scene_id") not in (branch.scene_ids or [])
             or performance_id not in (branch.performance_ids or [])
-            or not isinstance(policy, dict)
-            or policy.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
-            or policy.get("reason_code") != AUTHOR_ACCEPTED_UNRESOLVED_REASON
-            or policy.get("chapter_number") != chapter.number
-            or policy.get("plan_id") != (parent_run.context or {}).get("plan_id")
-            or policy.get("plan_id") != marker.get("plan_id")
-            or policy.get("branch_id") != branch.id
-            or policy.get("branch_id") != marker.get("branch_id")
+            or marker.get("plan_id") != (parent_run.context or {}).get("plan_id")
+            or marker.get("branch_id") != branch.id
             or marker.get("chapter_number") != chapter.number
             or marker.get("performance_turn_id") != persisted_turn.id
             or marker.get("resolution_id") != resolution.id
             or marker.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
             or marker.get("reason_code") not in {None, AUTHOR_ACCEPTED_UNRESOLVED_REASON}
+        ):
+            return False
+        if allow_adopted and _value(branch.status) == "ADOPTED":
+            # The director removes its chapter-local policy when it advances.
+            # Published history retains the scoped per-turn authorization and
+            # frozen source. Recheck those durable bindings for later reviews.
+            frozen = branch.writer_source_manifest or {}
+            frozen_scene = next((
+                item for item in frozen.get("scenes", [])
+                if item.get("scene_id") == scene.get("scene_id")
+                and item.get("performance_id") == performance_id
+            ), {})
+            if (
+                chapter.source_world_branch_id != branch.id
+                or not branch.adopted_at
+                or not branch.current_fingerprint
+                or not branch.source_fingerprint
+                or frozen.get("world_branch_id") != branch.id
+                or frozen.get("world_branch_fingerprint") != branch.current_fingerprint
+                or frozen.get("source_fingerprint") != branch.source_fingerprint
+                or source_manifest.get("world_branch_fingerprint") != branch.current_fingerprint
+                or source_manifest.get("source_fingerprint") != branch.source_fingerprint
+                or not any(item.get("id") == turn_id for item in frozen_scene.get("turns", []))
+            ):
+                return False
+        elif (
+            _value(branch.status) not in {"OPEN", "READY"}
+            or not isinstance(policy, dict)
+            or policy.get("mode") != AUTHOR_ACCEPTED_UNRESOLVED_MODE
+            or policy.get("reason_code") != AUTHOR_ACCEPTED_UNRESOLVED_REASON
+            or policy.get("chapter_number") != chapter.number
+            or policy.get("plan_id") != marker.get("plan_id")
+            or policy.get("branch_id") != branch.id
         ):
             return False
         return is_author_accepted_unresolved_noop(
@@ -706,7 +735,7 @@ class NovelContinuityQualityChecker:
 
     def evaluate(self, db: Session, context: dict[str, Any], *, protocol: str | None = None, mandatory_event_reviews: list[dict[str, Any]] | None = None, forbidden_event_reviews: list[dict[str, Any]] | None = None, reviewer_enabled: bool = False, review_forbidden_events: bool = False) -> dict[str, Any]:
         active_protocol = protocol or self.protocol
-        if active_protocol not in {"novel-continuity-v1", "novel-continuity-v2", self.protocol}:
+        if active_protocol not in {"novel-continuity-v1", "novel-continuity-v2", "novel-continuity-v3", self.protocol}:
             raise QualityDomainError("QUALITY_CONTINUITY_PROTOCOL_UNSUPPORTED")
         chapter = context["chapter"]
         task = context.get("writer_safe_context", {}).get("planning_task")
@@ -715,7 +744,7 @@ class NovelContinuityQualityChecker:
         validation = (draft.validation_report or {}) if draft else {}
         findings: list[dict[str, Any]] = []
         length_metrics: dict[str, Any] = {}
-        if active_protocol == self.protocol:
+        if active_protocol in {"novel-continuity-v3", self.protocol}:
             source_manifest = (context.get("writer_safe_context", {}).get("source_manifest") or {})
             rendering_config = source_manifest.get("rendering_config") or {}
             length_metrics = _writer_length_metrics(prose, rendering_config)
@@ -859,7 +888,10 @@ class NovelContinuityQualityChecker:
                 if not turn.get("id") or not (turn.get("decision") or {}).get("id"):
                     findings.append(_finding(source="DETERMINISTIC", category="CAUSAL_GROUNDING", severity="BLOCKING", rule_code="TURN_DECISION_LINEAGE_MISSING", message="角色行动缺少可追溯的决策记录。", source_refs=[{"source_type": "SCENE", "source_id": scene_id}]))
                 if turn.get("requires_world_resolution") and not turn.get("resolution_id") and not turn.get("resolution"):
-                    if self._authorized_unresolved_noop(db, chapter, source_manifest, scene, turn):
+                    if self._authorized_unresolved_noop(
+                        db, chapter, source_manifest, scene, turn,
+                        allow_adopted=active_protocol == self.protocol,
+                    ):
                         authorized_unresolved_noop_count += 1
                     else:
                         findings.append(_finding(source="DETERMINISTIC", category="CAUSAL_GROUNDING", severity="BLOCKING", rule_code="WORLD_RESOLUTION_LINEAGE_MISSING", message="角色行动声明需要世界裁决，但来源场景没有对应裁决记录。", source_refs=[{"source_type": "TURN", "source_id": str(turn.get("id"))}]))
@@ -1600,6 +1632,23 @@ class QualityContextBuilder:
             critic_protocol = "critic-output-v1"
         route = {"provider": critic_provider, "model": critic_model, "protocol": critic_protocol} if config_value["require_critic"] else None
         semantic = {"content_fingerprint": draft.content_fingerprint, "writer_context_fingerprint": draft.writer_context_fingerprint, "chapter_source_fingerprint": draft.chapter_source_fingerprint, "writing_bible_fingerprint": draft.writing_bible_fingerprint, "anti_ai_bible_fingerprint": anti_ai["fingerprint"], "quality_config_fingerprint": config_fp, "critic": route}
+        continuity_checker = NovelContinuityQualityChecker()
+        lineage_manifest = safe_writer.get("source_manifest") or {}
+        lineage_proof = [
+            {
+                "turn_id": turn.get("id"),
+                "authorized": continuity_checker._authorized_unresolved_noop(
+                    db, chapter, lineage_manifest, scene, turn, allow_adopted=True,
+                ),
+            }
+            for scene in lineage_manifest.get("scenes", [])
+            for turn in scene.get("turns", [])
+            if turn.get("requires_world_resolution")
+            and not turn.get("resolution_id") and not turn.get("resolution")
+        ]
+        semantic["continuity_protocol"] = continuity_checker.protocol
+        if lineage_proof:
+            semantic["unresolved_lineage_fingerprint"] = _fp(lineage_proof, "quality-unresolved-lineage-v1")
         if unresolved_boundaries:
             semantic["unresolved_information_fingerprint"] = _fp(unresolved_boundaries, "quality-unresolved-boundaries-v1")
         return {"chapter": chapter, "writer_draft": draft, "prose": draft.content, "writer_safe_context": safe_writer, "writing_rules": writer_context["writing_rules"], "anti_ai_rules": anti_ai["rules"], "anti_ai_bible": anti_ai, "quality_contract": {"prose_is_truth": False, "critic_may_rewrite": False, "formal_mutation": False}, "source_fingerprints": semantic, "quality_config": config_envelope, "resolved_quality_config": config_value, "quality_config_fingerprint": config_fp, "quality_context_fingerprint": _fp(semantic, self.protocol), "renderable_source_refs": writer_context["renderable_source_refs"]}

@@ -35,16 +35,23 @@
 
 详见 `docs/diagnostics/2026-11/phase-07-critic-unresolved-context-2026-12-06.md`、`phase-07-current-v8-support-materials-2026-12-06.md` 和 `phase-07-spend-arithmetic-audit-2026-12-06.md`。
 
-## 当前正文修订与导出（2026-12-06 17:37）
+## 当前正文修订与导出（2026-12-06 20:16）
 
 - 第6章v8已完成32段、130句与18项未决裁定92条细节的私有语义审阅。32处句级替换经独立复核后，通过正常AuthorDraftService保存为v9，3,236 WriterWordCounter单位、3,131汉字。实际落库正文与已审候选一致，旧v8保留，6项目标问题已处理，另有1项非阻断开篇重复待审。
 - 第4章v3的长度与证据边界修订经第二独立复核，17项验收通过。12处段落补丁中，3处扩写既有动作，相关来源收束解决目录题名和时间码存放答复两项缺口。已通过正规作者入口保存为v4，2,835 WriterWordCounter单位、2,814汉字，旧v3保留，达到最低2,700单位合同。
 - 两次保存均有私有写前备份，保存后重新连接读回。除章节、Writer草稿和质量评估外的表摘要及异章指针一致，账本摘要一致，Provider调用0。两章保持DRAFT，当前正式评估为空，有效质量均为NOT_ASSESSED。批准计划仍为v8，第4至6章具体排程继续保留未知。
-- 私有 `export-snapshots/20261206T093656Z/` 已刷新84份Writer版本、64条审核和有效质量快照。11项来源摘要与12项产物库存验证通过。当前7章工作稿合计20,495 WriterWordCounter单位、19,662汉字。通过原生导出入口另保存七章工作稿Markdown/TXT至 `working-manuscript-snapshots/20261206T093656Z/`，说明和清单标记第8至12章未完成及正式质量待审。
-- 当前有效质量为第1至3章STALE、第4章NOT_ASSESSED、第5章FAILED、第6章NOT_ASSESSED、第7章STALE、第8章NOT_ASSESSED且无当前稿。第4、6章实际完整Critic提示分别估计23,435和23,467输入tokens，即使只预留1个输出token，单次费用也分别需70,314和70,410微元，高于现有17,448微元余量。只读费用核验无模型调用。
-- 已读取11个自定义角色配置并持久记录优先使用与显式agent_type要求。当前客户端启动schema缺少agent_type参数，未新建角色代理。现有在途审查及Git代理分别读取test-engineer与devops-engineer职责，不能据此声称完成了自定义agent_type启动。
+- 私有 `export-snapshots/20261206T093656Z/` 快照当时收录84份Writer版本、64条审核和有效质量投影。11项来源摘要与12项产物库存验证通过。该次第1至7章工作稿合计20,495 WriterWordCounter单位、19,662汉字，早于本节后续修订，最终导出时需刷新。
+- 第1章v34的两段有证据支持的最小修订，经独立复核后通过正常 `AuthorDraftService.save` 保存为v35。该次保存后第1至7章合计20,451 WriterWordCounter单位、19,618汉字，共85份Writer草稿。父版保留、其他章节指针与受保护表摘要不变、费用账本不变、Provider调用0。第1章有效质量状态为NOT_ASSESSED。私有保存证据位于 `phase07-runs/tidal-echo/evidence/author-edit-saves/chapter01-v35-20261206T110918Z/`。
+- 修复已采用分支上的“作者确认保留未知”检查。章节发布后 Auto Director 会清除逐章策略并把分支标为ADOPTED，旧质量检查因此把仍有原始授权标记、但未知世界事实/效果为空的条目报为缺失lineage。连续性协议v4核验采用章节指针、冻结来源指纹、场景/性能/回合/裁定归属和授权标记。v1–v3回放语义保留，v3字数合同检查保留。质量上下文指纹纳入协议及授权状态布尔值。新增的来源链路证明只包含回合ID与授权布尔值，不包含缺失信息文本或其内容哈希。原有已由POV来源证明的可见未决信息指纹仍保留，以便这些安全审核输入变化后触发重评。三文件专项241 passed。
+- 对隔离实验库只读预览确认第6章18条和第7章3条均有合法采用分支授权。两章仍分别有2项和5项必需事件待审，未产生正式评估。当前有效质量为第1章NOT_ASSESSED、第2–3章STALE、第4–6章NOT_ASSESSED、第7章STALE、第8章NOT_ASSESSED且无当前稿；数据库和账本未被本轮审计修改。现有长提示单次预留70,314及70,410微元，高于本地剩余17,448微元。没有调用真实Provider或询问账单。
+- 第5章v18的9段12处最小修订已通过另一名审查员的增量复核，并经正常 `AuthorDraftService.save` 保存为v19，2,876 WriterWordCounter单位、2,787汉字。新增P007/P010/P011收束保留成因、记录与附件状态未知，既有时标未作为结构化完成时间。必需事件的语义证据已独立审阅，整章正式质量仍为NOT_ASSESSED。候选、保存payload与落库正文摘要一致，父版保留，私有证据位于 `phase07-runs/tidal-echo/evidence/author-edit-saves/chapter05-author-edit-20261206T120359Z/`。
+- 第6章v9的P001既有地点明示修订经独立复核和正常作者入口保存为v10，3,240 WriterWordCounter单位、3,135汉字。32段仅首段改变，地点与批准任务及正式场景一致，未新增出发、抵达、耗时或时间桥接。正式场景world_time仍为空，整章正式质量为NOT_ASSESSED。两次保存均重新连接读回，其他章节指针、87张受保护表和费用账本保持一致，Provider调用0。现共87份Writer草稿、64条质量审核，第1至7章合计20,431 WriterWordCounter单位、19,596汉字。第6章私有证据位于 `phase07-runs/tidal-echo/evidence/author-edit-saves/chapter06-author-edit-20261206T120723Z/`。
+- 最新私有结构化快照 `export-snapshots/20261206T121218Z/` 与第1至7章 Markdown/TXT 工作稿 `working-manuscript-snapshots/20261206T121218Z/` 经独立只读复验44/44通过、0失败。核验包括11项来源摘要、12份结构化产物、4份工作稿文件及6项清单绑定，并用只读快照数据库重建原生导出，Markdown/TXT均与现有工作稿逐字节匹配。快照汇总87份Writer草稿、64条质量审核和8条章节记录；第1至7章共20,431 WriterWordCounter单位、19,596汉字。第8至12章、正式质量批准、全书连续性审查、最终文学修订及完整成书导出仍未完成。
+- 自动化Web/响应式验收在新建合成数据库、独立端口和禁用Provider的环境完成。六档视口覆盖书库、向导、章节阅读/编辑、加载/错误/重试/键盘焦点/导航，共205/205浏览器断言。Web测试22/22，TypeScript检查、production build均退出码0。构建日志包含现有的三条Autoprefixer flex对齐兼容性提示。202份受测API/Web源码及配置的start/end SHA-256完全一致。Provider与embedding关闭，真实调用0，合成数据库无项目，未提交建书；保存503/200均由合成路由拦截。17条console错误均是合成项目URL，其中3条刻意注入503、14条合成缺资源404。未生成截图。服务和浏览器关闭，8036/3036无残留监听。详细记录见 [responsive acceptance report](logs/usability-qa/phase07-adopted-unresolved-lineage-2026-12-06/report.md)。
+- 冻结源码的完整Provider-disabled API回归终态为1,847 passed、41 skipped、0 failed，4,969 warnings，耗时1,080.20秒，pytest和wrapper退出码均为0。测试前后147个API app/tests Python文件及根pyproject树哈希一致，值为 `0c34991bdf54cdafe79566ae1742e1dec6d3c0ebc90d7554c12a77d2b0daefd3`。日志/结果敏感形态扫描0命中，未访问实验库、账本或正文，未调用真实Provider。详细见 `logs/test-runs/phase07-full-provider-disabled-api-regression-post-adopted-lineage-v4-2026-12-06.log` 与同名 `.result.json`。
+- 本轮分别显式使用`debugger`、`test-engineer`、`code-reviewer`三个自定义角色完成根因修复/验证、隔离验收和独立审查。它们均以匹配的`agent_type`启动。Git子代理负责本轮通过验收后的精确白名单分批推送。
 
-详见 `docs/diagnostics/2026-11/phase-07-author-revisions-2026-12-06.md`。正文、补丁、备份和原始费用账本均留在私有隔离工作区。
+详见 `docs/diagnostics/2026-11/phase-07-author-revisions-2026-12-06.md` 和 `docs/diagnostics/2026-11/phase-07-adopted-unresolved-lineage-fix-2026-12-06.md`。正文、补丁、备份和原始费用账本均留在私有隔离工作区。
 
 ## 目标（原始任务书）
 

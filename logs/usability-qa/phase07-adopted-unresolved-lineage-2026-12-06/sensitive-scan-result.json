@@ -1,0 +1,15 @@
+{
+  "recorded_at": "2026-12-06T11:40:32.376763+00:00",
+  "scope": "new QA directory and Playwright console log only",
+  "scanned_file_count": 31,
+  "pattern_labels": [
+    "openai_style_key",
+    "bearer_credential",
+    "assigned_api_key_value"
+  ],
+  "api_key_pattern_hit_count": 0,
+  "hits": [],
+  "manuscript_text_read": "none, browser fixtures contain synthetic content only",
+  "source_hashes_equal": true,
+  "source_file_count": 202
+}

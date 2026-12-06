@@ -1397,7 +1397,7 @@ def test_current_continuity_protocol_blocks_prose_below_writer_length_contract(q
         if item["rule_code"] == "WRITER_WORD_COUNT_OUT_OF_RANGE"
     ]
 
-    assert report["protocol"] == "novel-continuity-v3"
+    assert report["protocol"] == "novel-continuity-v4"
     assert len(length_findings) == 1
     assert length_findings[0]["severity"] == "BLOCKING"
     assert length_findings[0]["metadata"]["prose_word_count"] == 3

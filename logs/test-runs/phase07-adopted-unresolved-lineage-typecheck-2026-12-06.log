@@ -1,0 +1,2 @@
+pnpm exec tsc --noEmit produced no diagnostics.
+Exit code: 0

@@ -1,0 +1,81 @@
+
+> @0.4.0-rc.1 build D:\AI Narrative World Engine\apps\web
+> next build
+
+  ▲ Next.js 14.2.15
+
+   Creating an optimized production build ...
+<w> [webpack.cache.PackFileCacheStrategy] Skipped not serializable cache item 'Compilation/modules|D:\AI Narrative World Engine\apps\web\node_modules\.pnpm\next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1\node_modules\next\dist\build\webpack\loaders\css-loader\src\index.js??ruleSet[1].rules[14].oneOf[12].use[2]!D:\AI Narrative World Engine\apps\web\node_modules\.pnpm\next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1\node_modules\next\dist\build\webpack\loaders\postcss-loader\src\index.js??ruleSet[1].rules[14].oneOf[12].use[3]!D:\AI Narrative World Engine\apps\web\app\globals.css': No serializer registered for Warning
+<w> while serializing webpack/lib/cache/PackFileCacheStrategy.PackContentItems -> webpack/lib/NormalModule -> Array { 3 items } -> webpack/lib/ModuleWarning -> Warning
+ ⚠ Compiled with warnings
+
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+Warning
+
+(6:1377) autoprefixer: start value has mixed support, consider using flex-start instead
+
+Import trace for requested module:
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+./app/globals.css
+
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+Warning
+
+(7:947) autoprefixer: start value has mixed support, consider using flex-start instead
+
+Import trace for requested module:
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+./app/globals.css
+
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+Warning
+
+(20:35) autoprefixer: end value has mixed support, consider using flex-end instead
+
+Import trace for requested module:
+./app/globals.css.webpack[javascript/auto]!=!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/css-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[2]!./node_modules/.pnpm/next@14.2.15_react-dom@18.3.1_react@18.3.1__react@18.3.1/node_modules/next/dist/build/webpack/loaders/postcss-loader/src/index.js??ruleSet[1].rules[14].oneOf[12].use[3]!./app/globals.css
+./app/globals.css
+
+ ✓ Compiled successfully
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/6) ...
+   Generating static pages (1/6)
+   Generating static pages (2/6)
+   Generating static pages (4/6)
+ ✓ Generating static pages (6/6)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                           Size     First Load JS
+┌ ○ /                                                 19.2 kB         106 kB
+├ ○ /_not-found                                       870 B            88 kB
+├ ƒ /characters/[id]                                  2.13 kB        89.2 kB
+├ ○ /icon.svg                                         0 B                0 B
+├ ƒ /projects/[id]                                    8.83 kB         112 kB
+├ ƒ /projects/[id]/[resource]                         35.1 kB         149 kB
+├ ƒ /projects/[id]/chapters                           11.5 kB         109 kB
+├ ƒ /projects/[id]/characters/[characterId]           8.24 kB         104 kB
+├ ƒ /projects/[id]/continuity                         6.99 kB        94.1 kB
+├ ƒ /projects/[id]/director                           6.67 kB         101 kB
+├ ƒ /projects/[id]/director/auto                      7.12 kB         107 kB
+├ ƒ /projects/[id]/director/volume                    6.31 kB         106 kB
+├ ƒ /projects/[id]/model-config                       9.53 kB        96.6 kB
+├ ƒ /projects/[id]/planning                           9.21 kB        96.3 kB
+├ ƒ /projects/[id]/recovery-candidates                2.81 kB        96.8 kB
+├ ƒ /projects/[id]/recovery-candidates/[candidateId]  3.57 kB        90.7 kB
+├ ƒ /projects/[id]/retcon                             181 B           122 kB
+├ ƒ /projects/[id]/retcon/plans/[planId]              182 B           122 kB
+├ ƒ /projects/[id]/retcon/replay/[sessionId]          4.45 kB         101 kB
+├ ƒ /projects/[id]/safety                             2.93 kB        93.7 kB
+├ ƒ /projects/[id]/volumes                            7.75 kB         102 kB
+├ ƒ /projects/[id]/world-entities/[entityId]          4.53 kB         101 kB
+└ ƒ /projects/[id]/world-run                          4.81 kB        91.9 kB
++ First Load JS shared by all                         87.1 kB
+  ├ chunks/330-711bc8c42a48f862.js                    31.6 kB
+  ├ chunks/c56bfed3-8ef39dc007fa1a4b.js               53.6 kB
+  └ other shared chunks (total)                       1.91 kB
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
