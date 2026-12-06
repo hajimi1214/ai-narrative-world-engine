@@ -47,6 +47,7 @@
 - 第5章v18的9段12处最小修订已通过另一名审查员的增量复核，并经正常 `AuthorDraftService.save` 保存为v19，2,876 WriterWordCounter单位、2,787汉字。新增P007/P010/P011收束保留成因、记录与附件状态未知，既有时标未作为结构化完成时间。必需事件的语义证据已独立审阅，整章正式质量仍为NOT_ASSESSED。候选、保存payload与落库正文摘要一致，父版保留，私有证据位于 `phase07-runs/tidal-echo/evidence/author-edit-saves/chapter05-author-edit-20261206T120359Z/`。
 - 第6章v9的P001既有地点明示修订经独立复核和正常作者入口保存为v10，3,240 WriterWordCounter单位、3,135汉字。32段仅首段改变，地点与批准任务及正式场景一致，未新增出发、抵达、耗时或时间桥接。正式场景world_time仍为空，整章正式质量为NOT_ASSESSED。两次保存均重新连接读回，其他章节指针、87张受保护表和费用账本保持一致，Provider调用0。现共87份Writer草稿、64条质量审核，第1至7章合计20,431 WriterWordCounter单位、19,596汉字。第6章私有证据位于 `phase07-runs/tidal-echo/evidence/author-edit-saves/chapter06-author-edit-20261206T120723Z/`。
 - 最新私有结构化快照 `export-snapshots/20261206T121218Z/` 与第1至7章 Markdown/TXT 工作稿 `working-manuscript-snapshots/20261206T121218Z/` 经独立只读复验44/44通过、0失败。核验包括11项来源摘要、12份结构化产物、4份工作稿文件及6项清单绑定，并用只读快照数据库重建原生导出，Markdown/TXT均与现有工作稿逐字节匹配。快照汇总87份Writer草稿、64条质量审核和8条章节记录；第1至7章共20,431 WriterWordCounter单位、19,596汉字。第8至12章、正式质量批准、全书连续性审查、最终文学修订及完整成书导出仍未完成。
+- 第1章v35保存修订的窄范围审计未发现新增无依据断言、POV变化或批准v8计划冲突，仍不是正式质量批准。第1→2与第2→3章场景序号、地点、参与者和批准时间窗未发现确定性结构断裂，但相关`world_time`均为空，实际时间线仍未验证。第3章v15发现`BLOCKING/MAJOR`来源上下文不一致：正文15个段落涉及方岑，而当前writer-safe角色档案/实体标签、场景参与者和回合actor/recipient均无方岑；批准v8却将方岑列入cast并要求旧港务档案馆协作。正式质量审核前先诊断并修复绑定或证明其为受来源支持的间接提及。形式质量状态保持第1章`NOT_ASSESSED`、第2章`STALE`、第3章`STALE`，本次未写数据库或调用Provider。
 - 自动化Web/响应式验收在新建合成数据库、独立端口和禁用Provider的环境完成。六档视口覆盖书库、向导、章节阅读/编辑、加载/错误/重试/键盘焦点/导航，共205/205浏览器断言。Web测试22/22，TypeScript检查、production build均退出码0。构建日志包含现有的三条Autoprefixer flex对齐兼容性提示。202份受测API/Web源码及配置的start/end SHA-256完全一致。Provider与embedding关闭，真实调用0，合成数据库无项目，未提交建书；保存503/200均由合成路由拦截。17条console错误均是合成项目URL，其中3条刻意注入503、14条合成缺资源404。未生成截图。服务和浏览器关闭，8036/3036无残留监听。详细记录见 [responsive acceptance report](logs/usability-qa/phase07-adopted-unresolved-lineage-2026-12-06/report.md)。
 - 冻结源码的完整Provider-disabled API回归终态为1,847 passed、41 skipped、0 failed，4,969 warnings，耗时1,080.20秒，pytest和wrapper退出码均为0。测试前后147个API app/tests Python文件及根pyproject树哈希一致，值为 `0c34991bdf54cdafe79566ae1742e1dec6d3c0ebc90d7554c12a77d2b0daefd3`。日志/结果敏感形态扫描0命中，未访问实验库、账本或正文，未调用真实Provider。详细见 `logs/test-runs/phase07-full-provider-disabled-api-regression-post-adopted-lineage-v4-2026-12-06.log` 与同名 `.result.json`。
 - 本轮分别显式使用`debugger`、`test-engineer`、`code-reviewer`三个自定义角色完成根因修复/验证、隔离验收和独立审查。它们均以匹配的`agent_type`启动。Git子代理负责本轮通过验收后的精确白名单分批推送。
@@ -713,7 +714,7 @@ EXPORT_STATUS
 ## 下一步
 
 1. 2026-12-06已恢复工作区凭据读取并经正常Writer路由完成最小真实中文认证。当前追加授权20元上限内可预留0.017448元，默认长篇Writer及正式Critic请求的预留仍超出余量。公开价格快照已有新鲜证据，未知预留继续保留。后续真实续写及正式审核继续遵守现有费用合同，不重复逐笔询问账单。
-2. 完成第1至7章跨章连续性审读及作者修订证据边界核验。费用闸门允许后重建第1–3章当前Writer上下文并重新评估。第4章v4需新正式质量评估；针对批准v8的第5章v19必需事件完成正式审核；第6章v10正式重评；第7章基于新的安全未决边界输入重新评估。第4至6章排程仍未解决，日期不明信息继续保留未知，不擅自批准新剧情计划或选定时间方案。
+2. 先诊断并修复第3章v15的方岑来源上下文绑定问题，或取得可审计的间接提及来源证明。随后完成第1至7章跨章连续性审读及作者修订证据边界核验。费用闸门允许后重建第1–3章当前Writer上下文并重新评估。第4章v4需新正式质量评估；针对批准v8的第5章v19必需事件完成正式审核；第6章v10正式重评；第7章基于新的安全未决边界输入重新评估。第4至6章排程仍未解决，日期不明信息继续保留未知，不擅自批准新剧情计划或选定时间方案。
 3. 费用闸门允许后从第8章继续真实模型创作，逐章审核，每三章检查连续性，完成第8–12章。
 4. 完成整本审校、证据支持的修订、独立实验目录导出和最终验收报告。
 5. 已完成并验证的任务进展可由子代理定期汇总提交并推送到当前 GitHub 分支；每次推送后核验远端 HEAD，不得强推或改写远端历史。
