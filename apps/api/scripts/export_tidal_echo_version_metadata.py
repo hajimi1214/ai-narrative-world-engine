@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,23 @@ def _project_identity(workspace: Path) -> str:
     if not isinstance(project_id, str) or not project_id:
         raise ValueError("TIDAL_ECHO_PROJECT_ID_MISSING")
     return project_id
+
+
+def _publish_no_clobber(path: Path, data: str, *, encoding: str) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding=encoding, newline="") as handle:
+            if data:
+                handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary_path, path)
+        except FileExistsError as exc:
+            raise FileExistsError("TIDAL_ECHO_VERSION_EXPORT_EXISTS") from exc
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def export_version_metadata(workspace: Path) -> tuple[Path, Path, dict[str, Any]]:
@@ -192,14 +211,17 @@ def export_version_metadata(workspace: Path) -> tuple[Path, Path, dict[str, Any]
         "content_included": False,
     }
 
-    json_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    json_data = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
     fieldnames = [key for key in records[0] if key != "assessments"] if records else []
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+    with io.StringIO(newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         if fieldnames:
             writer.writeheader()
             for record in records:
                 writer.writerow(record)
+        csv_data = handle.getvalue()
+    _publish_no_clobber(json_path, json_data, encoding="utf-8")
+    _publish_no_clobber(csv_path, csv_data, encoding="utf-8-sig")
     return json_path, csv_path, metadata
 
 

@@ -432,8 +432,10 @@ EXPORT_STATUS
 
 ---
 
-## 当前状态（自动生成，2026-11-29）
+## 当前状态（自动生成，2026-12-06）
 
+- 2026-12-06 11:41 +08:00：按「下一步」第1条推进 Provider-disabled 元数据审计，沿用 `USAGE_UNKNOWN` 费用闸门，真实模型继续暂停。合成回归先复现 JSON/CSV 检查后竞争覆盖（2 failed、4 passed），再将版本元数据改为同目录临时文件、flush/fsync、硬链接不覆盖发布；最终元数据/来源清单/结构化导出回归13 passed，Python编译和差异检查通过。Web测试22 passed、类型检查和生产构建通过。未调用真实Provider，未访问作者/创作数据库、实际账本、正文或凭据，未刷新实际导出。详见 `docs/diagnostics/2026-11/phase-07-version-metadata-no-clobber-audit-2026-12-06.md`；本轮仅本地提交，不push。JSON/CSV仍为逐文件发布，冲突失败不冒充两文件事务成功；全书任务未完成，不写DONE。
+- 本轮响应式补充验收：六视口下合成书库空态、向导、章节阅读/编辑几何与主要动作可见性通过，320px项目导航Escape关闭和焦点恢复通过；加载/错误/保存重试脚本超时，相关流程不声称通过，编辑数据来自合成响应。自启API/Web及浏览器已关闭；脱敏证据见 `logs/usability-qa/phase07-metadata-publication-2026-12-06/report.md`。
 - 用户报告已花费约 ¥23，认为偏高。供应商账单回执未在本机找到，费用字段仍为 `UNKNOWN`。
 - Provider 账本约 82% 为输入 tokens，76 次调用超过 100,000 tokens。以约 ¥23 除以账本总 tokens 得到约 ¥1.54/百万记录 tokens，但这只是算术比值，不能代表真实费率或实际账单。
 - 隔离运行按步骤阶段归属的用量中，QUALITY_REVIEW 为 40 次调用、4,821,405 tokens，QUALITY_REPAIR 为 32 次调用、3,876,131 tokens。合计占步骤账本已归属 tokens 的 73.0%，其中 86.8% 是输入 tokens，平均每次约 120,799 tokens，约为章节细化单次用量的 11.7 倍。运行账本仍有 36 次调用、1,632,696 tokens 未分配到步骤，不能据此精确计算账单占比。

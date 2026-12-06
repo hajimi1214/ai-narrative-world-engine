@@ -1,0 +1,7 @@
+{
+  "api_port": 8023,
+  "web_port": 3023,
+  "stopped_owned_process_count": 6,
+  "listening_after_cleanup": 0,
+  "browser_closed": true
+}

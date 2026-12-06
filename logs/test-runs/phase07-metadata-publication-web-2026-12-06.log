@@ -1,0 +1,84 @@
+
+> @0.4.0-rc.1 test D:\AI Narrative World Engine\apps\web
+> node --test
+
+✔ diff identifies preserved, removed and restored Chinese lines (2.3389ms)
+✔ diff normalizes CRLF and keeps identical text unchanged (0.4568ms)
+✔ very long chapters use a bounded summary instead of quadratic alignment (0.3347ms)
+✔ confirmed evidence is actionable only for the matching draft and exact quote (2.3317ms)
+✔ unconfirmed and stale event reviews never authorize a text jump (0.5244ms)
+✔ event evidence maps code-point offsets after supplementary characters (0.3432ms)
+✔ every required event and foreshadow payoff gets a row even when review is missing (0.7318ms)
+✔ finding span converts Unicode code points to UTF-16 after supplementary characters (1.9574ms)
+✔ finding span refuses stale offsets and partial or invalid ranges (0.4565ms)
+✔ finding span handles the first code point and the end of the text (0.4572ms)
+✔ finding span keeps newlines in exact prose offsets (0.296ms)
+✔ links retain the exact run and keep query delimiters inside its value (2.1461ms)
+✔ an automatically scheduled retry is distinct from a historical failed run (0.2667ms)
+✔ budget and completed window pauses explain why work stopped (0.1696ms)
+✔ a direction awaiting approval needs an explicit choice before resuming (0.1382ms)
+✔ saved UTC times agree with explicit ISO offsets and invalid values are hidden (26.8794ms)
+✔ remaining budgets include committed chapter progress and uncertain token reserves (0.9223ms)
+✔ unconfigured budgets stay unspecified instead of showing false zero remaining (0.3955ms)
+✔ serial polling coalesces refreshes and waits for completion (3.475ms)
+✔ failures back off, retain the last update, and reset after success (3.1804ms)
+✔ hidden tabs abort and resume without overlapping, disposal ignores late results (2.1613ms)
+✔ timed out requests are cancelled before a retry is scheduled (1.7484ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 857.4599
+
+> @0.4.0-rc.1 build D:\AI Narrative World Engine\apps\web
+> next build
+
+  ▲ Next.js 14.2.15
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/6) ...
+   Generating static pages (1/6)
+   Generating static pages (2/6)
+   Generating static pages (4/6)
+ ✓ Generating static pages (6/6)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                           Size     First Load JS
+┌ ○ /                                                 20 kB           107 kB
+├ ○ /_not-found                                       870 B            88 kB
+├ ƒ /characters/[id]                                  2.99 kB        90.2 kB
+├ ○ /icon.svg                                         0 B                0 B
+├ ƒ /projects/[id]                                    8.88 kB         113 kB
+├ ƒ /projects/[id]/[resource]                         35.2 kB         150 kB
+├ ƒ /projects/[id]/chapters                           11.5 kB         110 kB
+├ ƒ /projects/[id]/characters/[characterId]           9.1 kB          105 kB
+├ ƒ /projects/[id]/continuity                         7.81 kB          95 kB
+├ ƒ /projects/[id]/director                           6.71 kB         101 kB
+├ ƒ /projects/[id]/director/auto                      7.12 kB         108 kB
+├ ƒ /projects/[id]/director/volume                    6.31 kB         107 kB
+├ ƒ /projects/[id]/model-config                       10.4 kB        97.5 kB
+├ ƒ /projects/[id]/planning                           10 kB          97.2 kB
+├ ƒ /projects/[id]/recovery-candidates                2.86 kB        97.6 kB
+├ ƒ /projects/[id]/recovery-candidates/[candidateId]  4.45 kB        91.6 kB
+├ ƒ /projects/[id]/retcon                             181 B           123 kB
+├ ƒ /projects/[id]/retcon/plans/[planId]              182 B           123 kB
+├ ƒ /projects/[id]/retcon/replay/[sessionId]          5.29 kB         101 kB
+├ ƒ /projects/[id]/safety                             3.75 kB        94.6 kB
+├ ƒ /projects/[id]/volumes                            7.79 kB         103 kB
+├ ƒ /projects/[id]/world-entities/[entityId]          5.37 kB         102 kB
+└ ƒ /projects/[id]/world-run                          5.63 kB        92.8 kB
++ First Load JS shared by all                         87.2 kB
+  ├ chunks/330-711bc8c42a48f862.js                    31.6 kB
+  ├ chunks/c56bfed3-8ef39dc007fa1a4b.js               53.6 kB
+  └ other shared chunks (total)                       1.97 kB
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand

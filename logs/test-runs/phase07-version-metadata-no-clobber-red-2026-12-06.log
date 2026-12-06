@@ -1,0 +1,16 @@
+....FF                                                                   [100%]
+================================== FAILURES ===================================
+_____ test_version_metadata_export_publish_is_no_clobber_under_race[json] _____
+apps\api\tests\test_tidal_echo_metadata_exports.py:240: in test_version_metadata_export_publish_is_no_clobber_under_race
+    with pytest.raises(FileExistsError, match="TIDAL_ECHO_VERSION_EXPORT_EXISTS"):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE FileExistsError
+_____ test_version_metadata_export_publish_is_no_clobber_under_race[csv] ______
+apps\api\tests\test_tidal_echo_metadata_exports.py:240: in test_version_metadata_export_publish_is_no_clobber_under_race
+    with pytest.raises(FileExistsError, match="TIDAL_ECHO_VERSION_EXPORT_EXISTS"):
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   Failed: DID NOT RAISE FileExistsError
+=========================== short test summary info ===========================
+FAILED apps/api/tests/test_tidal_echo_metadata_exports.py::test_version_metadata_export_publish_is_no_clobber_under_race[json]
+FAILED apps/api/tests/test_tidal_echo_metadata_exports.py::test_version_metadata_export_publish_is_no_clobber_under_race[csv]
+2 failed, 4 passed in 19.62s

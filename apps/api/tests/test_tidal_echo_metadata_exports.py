@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import Base
 from app.models import Chapter, ChapterWriterDraft, Project, WriterDraftOrigin, WriterDraftStatus, WriterPOVMode
+from scripts import export_tidal_echo_version_metadata as version_metadata_module
 from scripts.export_tidal_echo_progress_snapshot import build_progress_snapshot
 from scripts.export_tidal_echo_version_metadata import export_version_metadata
 
@@ -165,6 +167,9 @@ def test_version_metadata_export_contains_only_structured_metadata(tmp_path):
     assert not _contains_private_payload_fields(metadata)
     assert SYNTHETIC_PROSE_MARKER not in exported_json
     assert SYNTHETIC_PROSE_MARKER not in exported_csv
+    assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert b"\r\r\n" not in csv_path.read_bytes()
+    assert not list((workspace / "output").glob("*.tmp"))
     assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
 
 
@@ -191,4 +196,107 @@ def test_progress_snapshot_reports_draft_and_unassessed_status_without_prose(tmp
     assert "content" not in chapter
     assert not _contains_private_payload_fields(snapshot)
     assert SYNTHETIC_PROSE_MARKER not in exported_snapshot
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+@pytest.mark.parametrize("extension", ["json", "csv"])
+def test_version_metadata_export_refuses_existing_output(tmp_path, extension):
+    workspace = _synthetic_workspace(tmp_path)
+    output = workspace / "output"
+    target = output / f"tidal-echo-version-metadata.{extension}"
+    existing_bytes = b"existing metadata must remain unchanged\n"
+    target.write_bytes(existing_bytes)
+    database_path = workspace / "tidal-echo.sqlite"
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+
+    with pytest.raises(FileExistsError, match="TIDAL_ECHO_VERSION_EXPORT_EXISTS"):
+        export_version_metadata(workspace)
+
+    assert target.read_bytes() == existing_bytes
+    other_extension = "csv" if extension == "json" else "json"
+    assert not (output / f"tidal-echo-version-metadata.{other_extension}").exists()
+    assert not list(output.glob("*.tmp"))
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+@pytest.mark.parametrize("operation", ["fsync", "link"])
+def test_version_metadata_export_cleans_temporary_file_after_publish_failure(tmp_path, monkeypatch, operation):
+    workspace = _synthetic_workspace(tmp_path)
+    output = workspace / "output"
+    database_path = workspace / "tidal-echo.sqlite"
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+
+    def fail_publish(*args, **kwargs):
+        raise OSError("synthetic publish failure")
+
+    monkeypatch.setattr(version_metadata_module.os, operation, fail_publish)
+
+    with pytest.raises(OSError, match="synthetic publish failure"):
+        export_version_metadata(workspace)
+
+    assert not (output / "tidal-echo-version-metadata.json").exists()
+    assert not (output / "tidal-echo-version-metadata.csv").exists()
+    assert not list(output.glob("*.tmp"))
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+def test_version_metadata_export_preserves_empty_csv_without_bom(tmp_path):
+    workspace = _synthetic_workspace(tmp_path)
+    database_path = workspace / "tidal-echo.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}")
+    try:
+        with Session(engine) as db:
+            chapter = db.get(Chapter, "synthetic-chapter")
+            chapter.current_writer_draft_id = None
+            db.flush()
+            db.delete(db.get(ChapterWriterDraft, "synthetic-draft"))
+            db.flush()
+            db.delete(chapter)
+            db.commit()
+    finally:
+        engine.dispose()
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+
+    json_path, csv_path, metadata = export_version_metadata(workspace)
+
+    assert metadata["record_count"] == 0
+    assert json.loads(json_path.read_text(encoding="utf-8"))["records"] == []
+    assert csv_path.read_bytes() == b""
+    assert not list((workspace / "output").glob("*.tmp"))
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+@pytest.mark.parametrize("extension", ["json", "csv"])
+def test_version_metadata_export_publish_is_no_clobber_under_race(tmp_path, monkeypatch, extension):
+    workspace = _synthetic_workspace(tmp_path)
+    output = workspace / "output"
+    target = output / f"tidal-echo-version-metadata.{extension}"
+    competing_bytes = b"metadata published by another process\n"
+    original_exists = Path.exists
+    raced = False
+    database_path = workspace / "tidal-echo.sqlite"
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+
+    def competing_writer_after_check(path):
+        nonlocal raced
+        exists = original_exists(path)
+        if path == target and not exists and not raced:
+            target.write_bytes(competing_bytes)
+            raced = True
+        return exists
+
+    monkeypatch.setattr(Path, "exists", competing_writer_after_check)
+
+    with pytest.raises(FileExistsError, match="TIDAL_ECHO_VERSION_EXPORT_EXISTS"):
+        export_version_metadata(workspace)
+
+    assert raced is True
+    assert target.read_bytes() == competing_bytes
+    if extension == "json":
+        assert not (output / "tidal-echo-version-metadata.csv").exists()
+    else:
+        published_json = json.loads((output / "tidal-echo-version-metadata.json").read_text(encoding="utf-8"))
+        assert published_json["record_count"] == 1
+        assert published_json["content_included"] is False
+    assert not list(output.glob("*.tmp"))
     assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
