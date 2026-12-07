@@ -4,15 +4,15 @@ Date 2026-12-07, Asia/Shanghai.
 
 ## Current manuscript
 
-Seven chapters have saved current working drafts. Together they contain 20,191 WriterWordCounter units and 19,354 Han characters. Chapter 8 has an empty chapter record and an open branch. Chapters 8–12 still require prose.
+Seven chapters have saved current working drafts. Together they contain 20,186 WriterWordCounter units and 19,339 Han characters. Chapter 8 has an empty chapter record and an open branch. Chapters 8–12 still require prose.
 
-The approved story plan remains v8. The current database contains 88 Writer draft versions and 64 historical quality assessments.
+The approved story plan remains v8. The current database contains 89 Writer draft versions and 64 historical quality assessments.
 
 | Chapter | Current draft | Stored quality | Effective quality | Freshness finding |
 |---:|---:|---|---|---|
 | 1 | v35 | STALE | NOT_ASSESSED | Current draft requires assessment |
 | 2 | v2 | PASS | STALE | WRITER_SOURCE_CHANGED |
-| 3 | v16 | STALE | NOT_ASSESSED | Current draft requires assessment |
+| 3 | v17 | STALE | NOT_ASSESSED | Current draft requires assessment |
 | 4 | v4 | STALE | NOT_ASSESSED | Current draft requires assessment |
 | 5 | v19 | STALE | NOT_ASSESSED | Current draft requires assessment |
 | 6 | v10 | STALE | NOT_ASSESSED | Current draft requires assessment |
@@ -22,15 +22,18 @@ The existing progress snapshot builder supplied the effective quality states. Al
 
 ## Completed private artifacts
 
-- Refreshed version-history JSON and CSV include all 88 draft versions and 64 assessment records. Current chapter versions and word counts match the latest seven-chapter manuscript snapshot, including chapter 3 v16.
+- Refreshed version-history JSON and CSV include all 89 draft versions and 64 assessment records. Current chapter versions and word counts match the latest seven-chapter manuscript snapshot, including chapter 3 v17.
 - A new private structured export snapshot contains 12 files. Its provenance manifest binds 11 source and index files, with every recorded SHA-256 checked against the written bytes.
 - The export index records current counts and effective quality states. Existing character, world, timeline, approved-plan and foreshadowing exports retain their source boundaries.
 - A chapter 8 continuation package binds the existing run, chapter, branch and approved chapter task. It includes the available Canon, character, memory, world and thread sources, with unresolved dependencies preserved.
-- Realized summaries now cover the current seven chapter drafts, with 65 sentence-level source locators and per-chapter draft and content bindings. Chapters 8–12 retain the UNWRITTEN state.
-- A private revision matrix binds five saved author revisions to parent versions, actual textual differences, source constraints, review records and save verification. Its 41 input fingerprints matched during generation. Chapter 3's final-candidate independent semantic-review binding remains a separately tracked gap at this snapshot.
-- The real-model runtime report, engineering issue register and next-upgrade roadmap have been written and read back. Their source manifest records 34 inputs. They retain the current seven-chapter and pending-review completion boundaries.
+- Realized summaries now cover the current seven chapter drafts, including chapter 3 v17, with 65 sentence-level source locators and per-chapter draft and content bindings. Of the prior locators, 63 remain valid. Two deleted chapter 3 locators were replaced with current source-grounded actions. Chapters 8–12 retain the UNWRITTEN state.
+- A private revision matrix binds revisions in five chapters to parent versions, textual differences, source constraints, review records and save verification. Its 41 input fingerprints matched during generation. A subsequent independent chapter 3 review identified quote damage and attribution fragments in v16. The corrected v17 passed an exact-candidate local review and was saved through the normal author-editing service.
+- The real-model runtime report, engineering issue register and next-upgrade roadmap have been incrementally rebound to v17 and read back. Their source manifest tracks the latest snapshot, saved revision and review records. They retain the current seven-chapter and pending-review completion boundaries.
+- A v17 revision addendum and chapter 8 readiness overlay reconcile 13 source digests. They bind the accepted candidate, independent review, saved draft and unchanged chapter 8 run, task, branch and approved v8 plan.
 
 The new export snapshot uses a consistent SQLite backup from a source connection opened with `mode=ro` and `PRAGMA query_only=ON`. The live chapter pointers match the snapshot. Source database, ledger and workspace-summary hashes remained unchanged during finalization.
+
+Chapter 3 v17 contains 2,703 WriterWordCounter units against its 2,700–3,600 rendering contract. Its 13 local patches address deletion remnants, dialogue punctuation, action placement and a dangling response. The independent review replayed the registered patches against the exact candidate. The save preserved the parent version, other chapters, existing unrelated drafts, 87 protected tables and the Provider ledger. Six preexisting dialogue-source risks and one source-location conflict remain open. Formal chapter quality still requires assessment.
 
 The continuation must target `chapter_task_context(..., 8, required=True)` through the existing run's normal resume route. An unscoped maximum-chapter-plus-one lookup would select chapter 9 because the empty chapter 8 record already exists.
 
