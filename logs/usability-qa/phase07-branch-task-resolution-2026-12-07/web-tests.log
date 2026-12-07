@@ -1,0 +1,30 @@
+✔ diff identifies preserved, removed and restored Chinese lines (3.3432ms)
+✔ diff normalizes CRLF and keeps identical text unchanged (0.6184ms)
+✔ very long chapters use a bounded summary instead of quadratic alignment (0.3828ms)
+✔ confirmed evidence is actionable only for the matching draft and exact quote (3.3009ms)
+✔ unconfirmed and stale event reviews never authorize a text jump (0.4316ms)
+✔ event evidence maps code-point offsets after supplementary characters (1.0118ms)
+✔ every required event and foreshadow payoff gets a row even when review is missing (1.1235ms)
+✔ finding span converts Unicode code points to UTF-16 after supplementary characters (3.5382ms)
+✔ finding span refuses stale offsets and partial or invalid ranges (0.4207ms)
+✔ finding span handles the first code point and the end of the text (0.3447ms)
+✔ finding span keeps newlines in exact prose offsets (1.7056ms)
+✔ links retain the exact run and keep query delimiters inside its value (3.3904ms)
+✔ an automatically scheduled retry is distinct from a historical failed run (0.4759ms)
+✔ budget and completed window pauses explain why work stopped (0.271ms)
+✔ a direction awaiting approval needs an explicit choice before resuming (0.2709ms)
+✔ saved UTC times agree with explicit ISO offsets and invalid values are hidden (39.3654ms)
+✔ remaining budgets include committed chapter progress and uncertain token reserves (0.78ms)
+✔ unconfigured budgets stay unspecified instead of showing false zero remaining (0.3227ms)
+✔ serial polling coalesces refreshes and waits for completion (5.1051ms)
+✔ failures back off, retain the last update, and reset after success (3.0584ms)
+✔ hidden tabs abort and resume without overlapping, disposal ignores late results (3.3525ms)
+✔ timed out requests are cancelled before a retry is scheduled (3.3307ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1148.4519

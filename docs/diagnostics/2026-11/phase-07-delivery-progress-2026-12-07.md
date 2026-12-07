@@ -30,6 +30,7 @@ The existing progress snapshot builder supplied the effective quality states. Al
 - A private revision matrix binds revisions in five chapters to parent versions, textual differences, source constraints, review records and save verification. Its 41 input fingerprints matched during generation. A subsequent independent chapter 3 review identified quote damage and attribution fragments in v16. The corrected v17 passed an exact-candidate local review and was saved through the normal author-editing service.
 - The real-model runtime report, engineering issue register and next-upgrade roadmap have been incrementally rebound to v17 and read back. Their source manifest tracks the latest snapshot, saved revision and review records. They retain the current seven-chapter and pending-review completion boundaries.
 - A v17 revision addendum and chapter 8 readiness overlay reconcile 13 source digests. They bind the accepted candidate, independent review, saved draft and unchanged chapter 8 run, task, branch and approved v8 plan.
+- The private seven-of-twelve stage package maps all 12 requested deliverable categories to current stage files. Its 31 source copies and 34 files passed digest checks and UTF-8 readback. The three refreshed reports bind 44 matching source digests. The package records the remaining novel and final-acceptance work.
 
 The new export snapshot uses a consistent SQLite backup from a source connection opened with `mode=ro` and `PRAGMA query_only=ON`. The live chapter pointers match the snapshot. Source database, ledger and workspace-summary hashes remained unchanged during finalization.
 
@@ -47,9 +48,19 @@ Remaining work includes chapters 8–12, current quality approval, realized fore
 
 ## Verification scope
 
-This delivery increment used source reconciliation, file readback, record-count checks and digest verification. It added zero Provider requests and zero product-test runs.
+Private delivery packaging used source reconciliation, file readback, record-count checks and digest verification. Packaging added zero Provider requests and zero product-test runs.
 
 The earlier 10-case targeted API regression and completed six-width Web acceptance remain recorded in the beat-actor contract report. The latest attempted full API regression was interrupted. Final acceptance still requires an accurately scoped engineering verification result for the eventual final source state.
+
+## Active-branch task selection repair
+
+Two synthetic normal-entry reproductions showed an implicit task lookup selecting chapter 9 while the active branch was chapter 8 and an empty chapter 8 record existed. Director context construction and autonomous advancement now resolve the same-project active branch's chapter task. Explicitly supplied tasks have precedence. Calls without an active branch retain the existing next-chapter rule.
+
+Director's shared read context leaves the task list empty when the branch has no matching approved task. Autonomous scheduling requires the matching task and follows its existing pause path when it is absent. This preserves explicit-task operation through internal history reads and prevents a missing branch task from selecting the next chapter.
+
+The final focused regression passed 10 cases, with 104 deselected and 53 warnings, in 7.04 seconds. The run used in-memory SQLite and isolated settings, with Provider calls and socket connections blocked. Independent review found no remaining blocking issue. The API full suite was not rerun for this repair.
+
+Web verification passed 22 unit tests, TypeScript checking and the production build. Responsive acceptance passed 24 groups across the library, new-book wizard, project navigation and chapter reader/editor at 320, 390, 768, 1024, 1440 and 1920 CSS pixels. Three additional 320px groups covered navigation, loading/error/retry and keyboard focus. A keyboard fixture initially omitted the edit required to enable Save. Only that subtest was rerun after correcting its setup. All 27 final groups passed. A fresh synthetic database and isolated services were used. Browser and service cleanup completed. Evidence is under `logs/usability-qa/phase07-branch-task-resolution-2026-12-07/`.
 
 ## Six acceptance statuses
 

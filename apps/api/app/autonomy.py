@@ -34,7 +34,7 @@ from .model_router import ModelRouter
 from .settings import get_settings
 from .ai.factory import get_model_provider
 from .runtime import PerformanceRuntimeService, RuntimeFailure, WorldResolutionRuntimeService, persisted_turns
-from .planning import event_match, task_event_specs, normalize_event_text, next_chapter_task_context
+from .planning import chapter_task_context, event_match, task_event_specs, normalize_event_text, next_chapter_task_context
 
 
 def _safe_exception_detail(exc: Exception) -> dict[str, Any]:
@@ -659,6 +659,8 @@ class AutonomousWorldLoopService:
                     "chapter_plan_id": (run.config or {}).get("plan_chapter_id"),
                     "chapter_number": (run.config or {}).get("chapter_number"),
                 }
+            elif branch:
+                planning_task = chapter_task_context(db, run.project_id, branch.chapter_number, required=True)
             else:
                 implicit_task = next_chapter_task_context(db, run.project_id)
                 if implicit_task and any(

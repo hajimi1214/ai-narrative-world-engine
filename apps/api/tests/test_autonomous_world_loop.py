@@ -118,6 +118,144 @@ def create_service_run(session, world, budget=1):
     return run
 
 
+def create_planned_chapter_branch(session, world):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.models import AutoDirectorRun, AutoDirectorRunStatus
+
+    plan = persist_plan(session, world.project, {"chapters": [
+        {
+            "number": number,
+            "objective": f"Inspect chapter {number} register",
+            "conflict": "The record must be checked before time runs out",
+            "cast_refs": [world.actor.id],
+            "location": world.location.name,
+            "scene_beats": [f"Inspect chapter {number} register"],
+        }
+        for number in (8, 9)
+    ]})
+    plan.status = StoryPlanStatus.APPROVED
+    author_run = AutoDirectorRun(
+        project_id=world.project.id,
+        idempotency_key="synthetic-branch-task",
+        status=AutoDirectorRunStatus.RUNNING,
+        context={"current_chapter_number": 8},
+    )
+    session.add(author_run)
+    session.flush()
+    branch = ChapterWorldBranchService().get_or_create(
+        session, world.project.id, author_run.id, 8,
+        history_fingerprint="synthetic-branch-history",
+    )
+    session.commit()
+    return plan, branch
+
+
+@pytest.mark.parametrize("task_source,expected_number", [
+    ("branch", 8), ("explicit", 9), ("no_branch", 9), ("foreign_branch", 9),
+])
+def test_director_resolves_implicit_task_from_same_project_branch(
+    session, world, task_source, expected_number,
+):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.planning import chapter_task_context
+
+    _, branch = create_planned_chapter_branch(session, world)
+    branch_service = ChapterWorldBranchService()
+    if task_source == "foreign_branch":
+        from app.models import AutoDirectorRun
+
+        other_project = Project(name="Foreign active chapter branch")
+        session.add(other_project)
+        session.flush()
+        other_run = AutoDirectorRun(project_id=other_project.id, idempotency_key="foreign-branch-task")
+        session.add(other_run)
+        session.flush()
+        branch = branch_service.get_or_create(
+            session, other_project.id, other_run.id, 4,
+            history_fingerprint="synthetic-foreign-branch-history",
+        )
+    if task_source != "no_branch":
+        branch_service.activate(session, branch)
+    explicit_task = chapter_task_context(session, world.project.id, 9) if task_source == "explicit" else None
+
+    context = DirectorContextBuilder().build(
+        session, world.project.id, planning_task=explicit_task,
+    )
+
+    assert [task["chapter_number"] for task in context["planning_chapter_tasks"]] == [expected_number]
+
+
+@pytest.mark.parametrize("explicit_task,remove_branch_task", [(False, False), (True, False), (True, True)])
+def test_branch_autonomy_uses_current_task_without_actor_contract(
+    session, world, explicit_task, remove_branch_task,
+):
+    from app.models import StoryPlanChapter
+    from app.planning import chapter_task_context
+
+    plan, branch = create_planned_chapter_branch(session, world)
+    config = {"chapter_world_branch_id": branch.id}
+    expected_number = 8
+    if explicit_task:
+        task = chapter_task_context(session, world.project.id, 9)
+        config.update({
+            "planning_task": task,
+            "plan_id": plan.id,
+            "plan_chapter_id": task["chapter_plan_id"],
+            "chapter_number": 9,
+        })
+        expected_number = 9
+    if remove_branch_task:
+        branch_task = session.scalar(select(StoryPlanChapter).where(
+            StoryPlanChapter.plan_id == plan.id, StoryPlanChapter.number == 8,
+        ))
+        session.delete(branch_task)
+        session.commit()
+    service = AutonomousWorldLoopService()
+    run = service.create_run(
+        session, world.project.id, scene_budget=1, max_turns_per_scene=1, config=config,
+    )
+    session.commit()
+
+    result = service.advance(session, run.id, request_key="implicit-branch-task")
+
+    assert result["steps"][0]["status"] == "COMMITTED"
+    proposal = session.get(SceneProposal, result["steps"][0]["proposal_id"])
+    assert proposal.entry_state["planning_task"]["chapter_number"] == expected_number
+    assert proposal.scene_goal == f"Inspect chapter {expected_number} register"
+
+
+@pytest.mark.parametrize("entrypoint", ["director", "autonomy"])
+def test_branch_task_missing_from_approved_plan_does_not_select_next_chapter(session, world, entrypoint):
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.models import StoryPlanChapter
+
+    plan, branch = create_planned_chapter_branch(session, world)
+    task = session.scalar(select(StoryPlanChapter).where(
+        StoryPlanChapter.plan_id == plan.id, StoryPlanChapter.number == 8,
+    ))
+    session.delete(task)
+    session.commit()
+    if entrypoint == "director":
+        ChapterWorldBranchService().activate(session, branch)
+        context = DirectorContextBuilder().build(session, world.project.id)
+        assert context["planning_chapter_tasks"] == []
+    else:
+        service = AutonomousWorldLoopService()
+        run = service.create_run(
+            session, world.project.id, scene_budget=1,
+            config={"chapter_world_branch_id": branch.id},
+        )
+        session.commit()
+        with pytest.raises(ValueError, match="^AUTONOMY_SCENE_FAILED:PLAN_CHAPTER_MISSING$"):
+            service.advance(session, run.id, request_key="missing-branch-task")
+        session.refresh(run)
+        assert run.status == AutonomousRunStatus.PAUSED
+        assert run.last_error_code == "PLAN_CHAPTER_MISSING"
+        assert session.scalar(select(func.count(SceneProposal.id))) == 0
+
+
 def test_branch_runtime_focuses_director_on_uncovered_scene_beats():
     beats = ["监测曲线抬升", "三条警报出现", "许峤要求合并广播"]
     specs = [event_spec(beat, "scene_beats") for beat in beats]

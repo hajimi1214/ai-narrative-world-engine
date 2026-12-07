@@ -1,0 +1,26 @@
+[
+  {
+    "name": "library-wizard",
+    "source_sha256": "5f08df8597d3a4aae261f72b6d9bc0092f7edbd92f18ca1efccb69b952e916e1",
+    "source": "D:\\AI Narrative World Engine\\logs\\usability-qa\\phase07-critic-safe-boundaries-2026-12-06\\library-wizard.cjs",
+    "replacements": [
+      "3026 -> 3047",
+      "8026 -> 8047"
+    ]
+  },
+  {
+    "name": "chapter-reader-editor",
+    "source_sha256": "34d62b92da8b72ef07d27b6c8c8eb7662fa465ab598755a9c632166f87abdfdc",
+    "source": "D:\\AI Narrative World Engine\\logs\\usability-qa\\phase07-critic-safe-boundaries-2026-12-06\\chapter-reader-editor.cjs",
+    "replacements": [
+      "3026 -> 3047",
+      "8026 -> 8047"
+    ]
+  },
+  {
+    "scope": "Reuse fixture, loading and error retry prefix only; check two keyboard focus actions",
+    "name": "states-320",
+    "source_sha256": "3da09b8f315a85a79a529a0fb6d2d173cd007bb997bbc11dfeab1d815f5f11bf",
+    "source": "D:\\AI Narrative World Engine\\logs\\usability-qa\\phase07-critic-safe-boundaries-2026-12-06\\chapter-editor-states.cjs"
+  }
+]

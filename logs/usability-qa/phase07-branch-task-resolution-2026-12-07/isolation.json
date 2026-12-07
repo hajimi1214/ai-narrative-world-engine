@@ -1,0 +1,10 @@
+{
+  "fresh_synthetic_database": true,
+  "dotenv_enabled": false,
+  "providers_disabled": true,
+  "keys_empty": true,
+  "author_database_accesses": 0,
+  "real_model_calls": 0,
+  "api_port": 8047,
+  "web_port": 3047
+}

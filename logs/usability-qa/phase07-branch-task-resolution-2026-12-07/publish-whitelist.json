@@ -1,0 +1,77 @@
+{
+  "files": [
+    {
+      "file": "report.md",
+      "sha256": "215298bc9d397283649949521d5a84bb94be00aca9e104d11f70dc50911d6163",
+      "bytes": 3067
+    },
+    {
+      "file": "results.json",
+      "sha256": "ef31527432204bd246aa579d22e38c4fe8ac97657c9222c6b9341eaed9046839",
+      "bytes": 4137
+    },
+    {
+      "file": "web-tests.log",
+      "sha256": "89e52112c4e91a9a21317e177ee7af594956888b42ea5d0bdcd615079021c6e5",
+      "bytes": 2003
+    },
+    {
+      "file": "web-types.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "file": "web-build.log",
+      "sha256": "b96bfea12f3667ba52dd3b4e29a8306705009a753018a9215198079e15809fb9",
+      "bytes": 2723
+    },
+    {
+      "file": "web-validation-result.json",
+      "sha256": "d42455ad676119a9c42131ae477098246106c706fdab7e6675af3144d99e637e",
+      "bytes": 50
+    },
+    {
+      "file": "library-wizard-result.json",
+      "sha256": "d080063add674b90b5ebf3977554e19dd927ce06a42bfc99037dc2ffea79f5f2",
+      "bytes": 1838
+    },
+    {
+      "file": "chapter-reader-editor-result.json",
+      "sha256": "1b6218805de4913b090d50856d1a1b71847a6947eb440d72c2b00c38baabedce",
+      "bytes": 2200
+    },
+    {
+      "file": "states-320-result.json",
+      "sha256": "3236d3a4f785eb160df3bbc5548a0477c6f5c8246fcfb97a3cd939e178db21e6",
+      "bytes": 558
+    },
+    {
+      "file": "states-320-initial-result.json",
+      "sha256": "3722995e08afc0992b90b63135969772bd725650e86b840317574dc824a1cf43",
+      "bytes": 559
+    },
+    {
+      "file": "cleanup.json",
+      "sha256": "06720e661086142c3363a94b2e1d4dfb84d90f3d3f9714071c8f3b4c031d842c",
+      "bytes": 114
+    },
+    {
+      "file": "verify-results.py",
+      "sha256": "d2d4c399df3f4f33f99ed9164096fce21bd082664d0ae93ea1fac665f2ce3ad9",
+      "bytes": 6125
+    },
+    {
+      "file": "browser-reuse.json",
+      "sha256": "d09105454af292c392a1bb43b1cff4de039108b2b7d3829c80ffeb44cb3898d2",
+      "bytes": 1062
+    },
+    {
+      "file": "isolation.json",
+      "sha256": "48db434ed6e1a07b64a26feaea3b89c1add8ee03b2ab457dc24a1772f59f0c70",
+      "bytes": 226
+    }
+  ],
+  "sensitive_shape_findings": [],
+  "database_included": false,
+  "raw_browser_logs_included": false
+}

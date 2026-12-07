@@ -1,0 +1,30 @@
+{
+  "loading": {
+    "width": 320,
+    "visible": true,
+    "pageWidth": 320,
+    "bodyWidth": 320
+  },
+  "errorState": {
+    "visible": true,
+    "accessible": true,
+    "messageVisible": true
+  },
+  "retriedReader": true,
+  "focus": [
+    {
+      "label": "取消修改",
+      "matching": true,
+      "visible": true,
+      "outlined": true
+    },
+    {
+      "label": "保存工作稿",
+      "matching": false,
+      "visible": true,
+      "outlined": true
+    }
+  ],
+  "providerDisabled": true,
+  "actualSaveRequests": 0
+}

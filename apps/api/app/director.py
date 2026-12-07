@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from .models import AntiAIBible, CanonFact, CanonType, Character, CharacterKnowledge, CharacterMemory, Chapter, EntityType, KnowledgeStatus, Project, ProposalStatus, ProposalType, RevealConstraint, RevealStatus, Scene, SceneProposal, SceneStatus, SceneExecutionBinding, ScenePerformance, StoryArc, StoryThread, ThreadStatus, TimelineEvent, TimelineEventType, CausalLink, CausalResourceType, CausalRelationType, WorldEntity, WritingBible, StoryPlanChapter
 from .character_mind import ActiveCharacterCognitionReader, CharacterBeliefViewBuilder
-from .planning import approved_plan, next_chapter_task_context
+from .planning import approved_plan, chapter_task_context, next_chapter_task_context
 
 RECENT_SCENE_LIMIT = 10
 
@@ -717,6 +717,11 @@ class DirectorContextBuilder:
         project = session.get(Project, project_id)
         if not project:
             raise ValueError("Project not found")
+        if planning_task is None:
+            if branch and branch.project_id == project_id:
+                planning_task = chapter_task_context(session, project_id, branch.chapter_number)
+            else:
+                planning_task = next_chapter_task_context(session, project_id)
         characters = [branch_service.effective_object(session, row) for row in session.scalars(select(Character).where(Character.project_id == project_id, Character.active.is_(True)).order_by(Character.id)).all()]
         character_ids = [character.id for character in characters]
         open_threads, paused_threads = [], []
@@ -786,8 +791,7 @@ class DirectorContextBuilder:
         if plan:
             # Planning is advisory to the Director candidate; formal scene and character validators remain authoritative.
             context["planning_plan"] = {"plan_id": plan.id, "version": plan.version, "premise": plan.premise, "macro_plan": plan.macro_plan, "style_guide": plan.style_guide, "anti_ai_rules": plan.anti_ai_rules}
-            next_task = planning_task if planning_task is not None else next_chapter_task_context(session, project_id)
-            context["planning_chapter_tasks"] = [next_task] if next_task else []
+            context["planning_chapter_tasks"] = [planning_task] if planning_task else []
         gravity_context = StoryGravityContextBuilder().build(session, project_id)
         gravity_report = StoryGravityEngine().build(gravity_context)
         context["current_sequence"] = gravity_context["current_sequence"]

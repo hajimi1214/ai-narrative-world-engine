@@ -1,0 +1,177 @@
+{
+  "recorded_at_utc": "2026-12-07T07:03:40.074861+00:00",
+  "status": "PASSED_WITH_SYNTHETIC_UI_SCOPE",
+  "case_count": 27,
+  "passed_cases": 27,
+  "failed_cases": [],
+  "cases": [
+    {
+      "case": "library.320",
+      "passed": true
+    },
+    {
+      "case": "library.390",
+      "passed": true
+    },
+    {
+      "case": "library.768",
+      "passed": true
+    },
+    {
+      "case": "library.1024",
+      "passed": true
+    },
+    {
+      "case": "library.1440",
+      "passed": true
+    },
+    {
+      "case": "library.1920",
+      "passed": true
+    },
+    {
+      "case": "wizard.320",
+      "passed": true
+    },
+    {
+      "case": "wizard.390",
+      "passed": true
+    },
+    {
+      "case": "wizard.768",
+      "passed": true
+    },
+    {
+      "case": "wizard.1024",
+      "passed": true
+    },
+    {
+      "case": "wizard.1440",
+      "passed": true
+    },
+    {
+      "case": "wizard.1920",
+      "passed": true
+    },
+    {
+      "case": "reader.320",
+      "passed": true
+    },
+    {
+      "case": "reader.390",
+      "passed": true
+    },
+    {
+      "case": "reader.768",
+      "passed": true
+    },
+    {
+      "case": "reader.1024",
+      "passed": true
+    },
+    {
+      "case": "reader.1440",
+      "passed": true
+    },
+    {
+      "case": "reader.1920",
+      "passed": true
+    },
+    {
+      "case": "editor.320",
+      "passed": true
+    },
+    {
+      "case": "editor.390",
+      "passed": true
+    },
+    {
+      "case": "editor.768",
+      "passed": true
+    },
+    {
+      "case": "editor.1024",
+      "passed": true
+    },
+    {
+      "case": "editor.1440",
+      "passed": true
+    },
+    {
+      "case": "editor.1920",
+      "passed": true
+    },
+    {
+      "case": "mobile_navigation.320",
+      "passed": true
+    },
+    {
+      "case": "loading_error_retry.320",
+      "passed": true
+    },
+    {
+      "case": "keyboard_focus.320",
+      "passed": true
+    }
+  ],
+  "viewport_widths": [
+    320,
+    390,
+    768,
+    1024,
+    1440,
+    1920
+  ],
+  "viewport_height": 1000,
+  "web_tests": {
+    "tests": 22,
+    "pass": 22,
+    "fail": 0
+  },
+  "web_command_exit_codes": {
+    "tests": 0,
+    "types": 0,
+    "build": 0
+  },
+  "backend_source_sha256": {
+    "apps/api/app/director.py": "b30eecad90051c8e299e4826b102e8e5a177683dd68364d31eb192d52fe9a328",
+    "apps/api/app/autonomy.py": "b4a59add5fe2ff3a41fa6e497e2093934dbd06411d1b469199f24013cf252017"
+  },
+  "frontend_binding": {
+    "tracked_file_count": 60,
+    "tracked_tree_sha256": "ae068c8824b6ed0968c3c124a5246a56ce1242d993c57f3ae50a61e7b3dc84bb",
+    "worktree_diff_empty": true,
+    "evidence": "Tracked Web source matches Git HEAD after the successful checks. No Web source was edited by this task."
+  },
+  "isolation": {
+    "fresh_synthetic_database": true,
+    "dotenv_enabled": false,
+    "providers_disabled": true,
+    "keys_empty": true,
+    "author_database_accesses": 0,
+    "real_model_calls": 0,
+    "api_port": 8047,
+    "web_port": 3047
+  },
+  "synthetic_database_project_count": 0,
+  "screenshot_count": 0,
+  "image_view_count": 0,
+  "cleanup": {
+    "browser_closed": true,
+    "listeners_remaining": [],
+    "browser_close_exit": 0,
+    "ports_clear": true
+  },
+  "fixture_correction": {
+    "initial_keyboard_case": "Save was correctly disabled because the shortened fixture had no edit.",
+    "change": "Fill the synthetic textarea before testing Tab traversal.",
+    "rerun_scope": "Only the 320px state and focus subcase was rerun once."
+  },
+  "limitations": [
+    "The wizard was opened without submitting project creation.",
+    "Chapter content, loading and errors use synthetic intercepted routes.",
+    "This run exercised no save request or backend persistence.",
+    "Backend branch-task semantics are covered by the developer's separate targeted API regression.",
+    "A service-start health request during the 320px rerun occurred before the API listener was ready. The browser's intercepted state flow completed."
+  ]
+}
