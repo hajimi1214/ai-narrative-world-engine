@@ -474,7 +474,13 @@ class DirectorCandidateEngine:
             for value in planning_task.get("author_required_participant_refs", [])
             if isinstance(value, str) and value in characters
         }
+        focused_beat_participants = {
+            str(value)
+            for value in planning_task.get("focus_scene_beat_actor_refs", [])
+            if isinstance(value, str) and value in characters
+        }
         cast_ids.update(author_required_participants)
+        cast_ids.update(focused_beat_participants)
         if not cast_ids:
             return candidates
 
@@ -528,7 +534,11 @@ class DirectorCandidateEngine:
             elif not participants:
                 participants.append(sorted(cast_ids)[0])
 
-            participants = list(dict.fromkeys([*participants, *sorted(author_required_participants)]))
+            participants = list(dict.fromkeys([
+                *participants,
+                *sorted(author_required_participants),
+                *sorted(focused_beat_participants),
+            ]))
 
             proposal_type = candidate.proposal_type
             expected_progress = dict(candidate.expected_progress or {})

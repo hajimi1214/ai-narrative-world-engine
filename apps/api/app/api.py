@@ -816,6 +816,12 @@ def _regenerate_story_plan_scope(project_id: str, plan_id: str, db: Session, *, 
     merged["chapters"] = [generated_chapters.get(item.get("number"), item) if item.get("number") in selected_numbers and not item.get("locked") else item for item in merged["chapters"]]
     if instruction:
         merged["generation_instruction"] = instruction
+    actor_errors = [
+        error for error in validate_plan_references(db, project_id, merged)
+        if error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    ]
+    if actor_errors:
+        raise HTTPException(status_code=422, detail={"code": "PLAN_REFERENCE_INVALID", "errors": actor_errors})
     new_plan = persist_plan(db, project, merged, provider=getattr(result, "provider", None), model=getattr(result, "model", None), request_id=getattr(result, "request_id", None), report={"scope": "volume" if volume_number is not None else "chapter", "source_plan_id": source.id, "instruction": instruction})
     db.commit(); db.refresh(new_plan)
     affected = sorted({item["number"] for item in merged["chapters"] if item["number"] in selected_numbers or (volume_number is not None and item["volume_number"] == volume_number and item["number"] >= min(selected_numbers))})
@@ -829,7 +835,15 @@ def patch_story_plan_chapter(project_id: str, plan_id: str, chapter_id: str, pay
         raise HTTPException(status_code=404, detail="Chapter plan not found")
     if chapter.locked or db.get(StoryPlan, plan_id).status == StoryPlanStatus.APPROVED:
         raise HTTPException(status_code=409, detail={"code": "CHAPTER_PLAN_LOCKED" if chapter.locked else "PLAN_IMMUTABLE"})
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    updates = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
+    candidate = {column.name: getattr(chapter, column.name) for column in chapter.__table__.columns} | updates
+    actor_errors = [
+        error for error in validate_plan_references(db, project_id, {"chapters": [candidate]})
+        if error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    ]
+    if actor_errors:
+        raise HTTPException(status_code=422, detail={"code": "PLAN_REFERENCE_INVALID", "errors": actor_errors})
+    for key, value in updates.items():
         if value is not None:
             setattr(chapter, key, value)
     refresh_plan_state_boundary_audit(db, db.get(StoryPlan, plan_id))
@@ -845,6 +859,13 @@ def approve_story_plan(project_id: str, plan_id: str, db: Session = Depends(get_
     chapters = db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id).order_by(StoryPlanChapter.number)).all()
     if not chapters:
         raise HTTPException(status_code=409, detail={"code": "PLAN_HAS_NO_CHAPTERS"})
+    chapter_payloads = [{column.name: getattr(chapter, column.name) for column in chapter.__table__.columns} for chapter in chapters]
+    actor_errors = [
+        error for error in validate_plan_references(db, project_id, {"chapters": chapter_payloads})
+        if error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    ]
+    if actor_errors:
+        raise HTTPException(status_code=422, detail={"code": "PLAN_REFERENCE_INVALID", "errors": actor_errors})
     missing = [chapter.number for chapter in chapters if not chapter.objective or not chapter.conflict or not chapter.end_state]
     if missing:
         raise HTTPException(status_code=409, detail={"code": "CHAPTER_TASK_INCOMPLETE", "chapters": missing})

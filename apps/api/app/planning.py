@@ -116,7 +116,10 @@ def event_spec(value: Any, field: str) -> dict[str, Any]:
     label = event_label(value)
     aliases = value.get("aliases", []) if isinstance(value, dict) else []
     aliases = [str(item).strip() for item in aliases if str(item).strip()]
-    return {"event_ref": event_ref(value, field), "label": label, "aliases": aliases}
+    spec = {"event_ref": event_ref(value, field), "label": label, "aliases": aliases}
+    if isinstance(value, dict) and "responsible_actor_ref" in value:
+        spec["responsible_actor_ref"] = value.get("responsible_actor_ref")
+    return spec
 
 
 def task_event_specs(task: dict[str, Any] | None, field: str) -> list[dict[str, Any]]:
@@ -187,6 +190,14 @@ def chapter_task_context(db: Session, project_id: str, chapter_number: int, *, r
         if required:
             raise ValueError("PLAN_CHAPTER_MISSING")
         return None
+    if any(isinstance(beat, dict) and "responsible_actor_ref" in beat for beat in task.scene_beats or []):
+        actor_errors = [
+            error
+            for error in validate_plan_references(db, project_id, {"chapters": [_chapter_payload(task)]})
+            if error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+        ]
+        if actor_errors:
+            raise ValueError("PLAN_BEAT_ACTOR_REFERENCE_INVALID")
     event_contracts = {field: [event_spec(item, field) for item in (getattr(task, field) or [])] for field in ("must_events", "forbidden_events", "scene_beats")}
     return {
         "plan_id": plan.id, "plan_version": plan.version, "plan_fingerprint": plan.source_fingerprint,
@@ -223,6 +234,24 @@ def validate_plan_references(db: Session, project_id: str, data: dict[str, Any])
             for ref in _as_list(chapter.get(field)):
                 if isinstance(ref, str) and ref in known and ref not in character_ids:
                     errors.append({"path": f"chapters[{chapter.get('number')}].{field}", "code": "REFERENCE_TYPE_MISMATCH"})
+        cast_refs = {
+            ref for ref in _as_list(chapter.get("cast_refs"))
+            if isinstance(ref, str)
+        }
+        for beat_index, beat in enumerate(_as_list(chapter.get("scene_beats"))):
+            if not isinstance(beat, dict) or "responsible_actor_ref" not in beat:
+                continue
+            actor_ref = beat.get("responsible_actor_ref")
+            if (
+                not isinstance(actor_ref, str)
+                or not actor_ref.strip()
+                or actor_ref not in character_ids
+                or actor_ref not in cast_refs
+            ):
+                errors.append({
+                    "path": f"chapters[{chapter.get('number')}].scene_beats[{beat_index}].responsible_actor_ref",
+                    "code": "PLAN_BEAT_ACTOR_REFERENCE_INVALID",
+                })
     for arc in data.get("arcs", []):
         for ref in _as_list(arc.get("thread_refs")):
             if isinstance(ref, str) and ref in known and ref not in thread_ids:

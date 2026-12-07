@@ -13,8 +13,9 @@ from app.db import Base
 from app.main import app
 import app.api as api
 from app.autonomy import AutonomousWorldLoopService
-from app.planning import event_spec, task_event_specs
+from app.planning import event_spec, task_event_specs, persist_plan
 from app.performance import LLMCharacterPerformer
+from app.models import StoryPlan, StoryPlanStatus
 from app.models import AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, CausalLink, Character, CharacterDecision, CharacterKnowledge, CharacterMemory, PerformanceMode, PerformanceStatus, Project, ProposalStatus, ProposalType, RecoveryCandidate, ResolverMode, ResolutionOutcome, ResolutionStatus, RetconApplication, RetconApplicationStatus, Scene, SceneCommit, ScenePerformance, ScenePerformanceTurn, SceneProposal, SceneStateCheckpoint, StateDeltaBatch, StateDeltaItem, StoryThread, TimelineEvent, WorldEntity, WorldResolution, WorldSnapshot
 from app.runtime import persisted_turns
 from app.versioning import WorldSnapshotBuilder
@@ -143,7 +144,72 @@ def test_branch_runtime_focuses_director_on_uncovered_scene_beats():
     assert {item["event_ref"] for item in task_event_specs(focused, "scene_beats")} == {item["event_ref"] for item in specs}
     assert focused["must_events"] == task["must_events"]
     assert focused["forbidden_events"] == task["forbidden_events"]
+    assert focused.get("focus_scene_beat_actor_refs", []) == []
     assert task["scene_beats"] == beats
+
+
+def test_branch_runtime_focuses_only_the_responsible_actor_for_uncovered_beats():
+    beats = [
+        {
+            "event_ref": "beat-reviewed",
+            "label": "Review the register",
+            "responsible_actor_ref": "reviewer-id",
+        },
+        {
+            "event_ref": "beat-signature",
+            "label": "Verify the signature",
+            "responsible_actor_ref": "verifier-id",
+        },
+        {
+            "event_ref": "beat-archive",
+            "label": "Record the archive discrepancy",
+            "responsible_actor_ref": "recorder-id",
+        },
+    ]
+    specs = [event_spec(beat, "scene_beats") for beat in beats]
+    task = {"scene_beats": beats, "event_contracts": {"scene_beats": specs}}
+
+    focused = AutonomousWorldLoopService._focus_uncovered_scene_beats(
+        task,
+        {"beat-reviewed"},
+        {("beat-reviewed", "reviewer-id")},
+    )
+
+    assert focused["scene_beats"] == ["Verify the signature"]
+    assert focused["focus_scene_beat_actor_refs"] == ["verifier-id"]
+    assert set(focused["focus_scene_beat_refs"]) == {"beat-signature", "Verify the signature"}
+    assert focused["event_contracts"]["scene_beats"] == specs
+    assert task["scene_beats"] == beats
+
+    completed = AutonomousWorldLoopService._focus_uncovered_scene_beats(
+        task,
+        {"beat-reviewed", "beat-signature", "beat-archive"},
+        {("beat-reviewed", "reviewer-id"), ("beat-signature", "verifier-id"), ("beat-archive", "recorder-id")},
+    )
+
+    assert completed["scene_beats"] == []
+    assert completed["focus_scene_beat_refs"] == []
+    assert completed["focus_scene_beat_actor_refs"] == []
+    assert completed["event_contracts"]["scene_beats"] == specs
+
+
+def test_branch_runtime_keeps_explicit_actor_beat_uncovered_after_other_actor_cites_it():
+    beat = {
+        "event_ref": "beat-signature",
+        "label": "Verify the signature",
+        "responsible_actor_ref": "verifier-id",
+    }
+    task = {"scene_beats": [beat]}
+
+    focused = AutonomousWorldLoopService._focus_uncovered_scene_beats(
+        task,
+        {"beat-signature"},
+        {("beat-signature", "other-actor")},
+    )
+
+    assert focused["scene_beats"] == ["Verify the signature"]
+    assert focused["focus_scene_beat_actor_refs"] == ["verifier-id"]
+    assert focused["event_contracts"]["scene_beats"][0]["responsible_actor_ref"] == "verifier-id"
 
 
 def test_branch_runtime_focuses_all_scene_beats_before_the_first_scene():
@@ -498,6 +564,302 @@ def test_final_chapter_task_validation_aggregates_pov_visible_world_evidence(ses
     assert set(report["performance_ids"]) == {first_performance.id, second_performance.id}
     assert report["matched_by"]["three-alerts-conflict"] == "ALIAS"
     assert report["uncovered_scene_beats"] == []
+
+
+@pytest.mark.parametrize(
+    "turn_actor,proposal_participants,performance_participants,missing_actor",
+    [
+        (None, ["lead-actor", "responsible-actor", "other-actor"], ["lead-actor", "responsible-actor", "other-actor"], True),
+        ("other-actor", ["lead-actor", "responsible-actor", "other-actor"], ["lead-actor", "responsible-actor", "other-actor"], True),
+        ("responsible-actor", ["lead-actor", "other-actor"], ["lead-actor", "responsible-actor", "other-actor"], True),
+        ("responsible-actor", ["lead-actor", "responsible-actor", "other-actor"], ["lead-actor", "other-actor"], True),
+        ("responsible-actor", ["lead-actor", "responsible-actor", "other-actor"], ["lead-actor", "responsible-actor", "other-actor"], False),
+    ],
+)
+def test_final_chapter_requires_responsible_actor_on_the_cited_beat_turn(
+    turn_actor,
+    proposal_participants,
+    performance_participants,
+    missing_actor,
+):
+    beat = {
+        "event_ref": "beat-verify-signature",
+        "label": "Verify the signature",
+        "aliases": ["Check the signature"],
+        "responsible_actor_ref": "responsible-actor",
+    }
+    task = {
+        "must_events": [],
+        "forbidden_events": [],
+        "scene_beats": [beat],
+        "event_contracts": {"scene_beats": [event_spec(beat, "scene_beats")]},
+    }
+    turn = SimpleNamespace(
+        actor_character_id=turn_actor,
+        performance_id="performance-1",
+        project_id="project-1",
+        observable_action="The signature was checked.",
+        spoken_content="Check the signature.",
+        scene_beat_refs=["beat-verify-signature"],
+    )
+    performance = SimpleNamespace(
+        id="performance-1",
+        project_id="project-1",
+        scene_proposal_id="proposal-1",
+        participant_order=performance_participants,
+    )
+    proposal = SimpleNamespace(
+        id="proposal-1",
+        project_id="project-1",
+        participants=proposal_participants,
+        entry_state={"planning_task": task},
+        expected_progress={"task_fingerprint": "task-1"},
+    )
+
+    turns = [] if turn_actor is None else [turn]
+
+    class DB:
+        def __init__(self):
+            self.query_count = 0
+
+        def scalars(self, _query):
+            self.query_count += 1
+            rows = turns if self.query_count == 1 else [proposal]
+            return SimpleNamespace(all=lambda: rows)
+
+    valid, report = AutonomousWorldLoopService._validate_chapter_task(
+        DB(), performance, proposal, require_complete=True,
+    )
+
+    expected_missing = [{
+        "event_ref": "beat-verify-signature",
+        "responsible_actor_ref": "responsible-actor",
+    }] if missing_actor else []
+    assert valid is (not missing_actor)
+    assert report["uncovered_scene_beats"] == (["Verify the signature"] if missing_actor else [])
+    assert report["uncovered_scene_beat_actors"] == expected_missing
+    assert report["chapter_complete"] is (not missing_actor)
+    assert report["status"] == ("IN_PROGRESS" if missing_actor else "PASS")
+
+
+def test_intermediate_scene_validation_defers_missing_responsible_actor():
+    beat = {
+        "event_ref": "beat-verify-signature",
+        "label": "Verify the signature",
+        "responsible_actor_ref": "responsible-actor",
+    }
+    turn = SimpleNamespace(
+        actor_character_id="other-actor",
+        performance_id="performance-1",
+        project_id="project-1",
+        observable_action="The signature was checked.",
+        spoken_content="",
+        scene_beat_refs=["beat-verify-signature"],
+    )
+    performance = SimpleNamespace(
+        id="performance-1",
+        project_id="project-1",
+        scene_proposal_id="proposal-1",
+        participant_order=["lead-actor", "responsible-actor", "other-actor"],
+    )
+    proposal = SimpleNamespace(
+        id="proposal-1",
+        project_id="project-1",
+        participants=["lead-actor", "responsible-actor", "other-actor"],
+        entry_state={"planning_task": {
+            "must_events": [],
+            "forbidden_events": [],
+            "scene_beats": [beat],
+            "event_contracts": {"scene_beats": [event_spec(beat, "scene_beats")]},
+        }},
+        expected_progress={},
+    )
+
+    class DB:
+        def __init__(self):
+            self.query_count = 0
+
+        def scalars(self, _query):
+            self.query_count += 1
+            rows = [turn] if self.query_count == 1 else [proposal]
+            return SimpleNamespace(all=lambda: rows)
+
+    valid, report = AutonomousWorldLoopService._validate_chapter_task(
+        DB(), performance, proposal, require_complete=False,
+    )
+
+    assert valid
+    assert report["status"] == "IN_PROGRESS"
+    assert report["chapter_complete"] is False
+    assert report["uncovered_scene_beat_actors"] == [{
+        "event_ref": "beat-verify-signature",
+        "responsible_actor_ref": "responsible-actor",
+    }]
+
+
+def create_actor_contract_task(session, world):
+    session.add(StoryPlan(project_id=world.project.id, version=1, status=StoryPlanStatus.APPROVED,
+                          source_fingerprint="synthetic-actor-contract-plan"))
+    session.flush()
+    return {
+        "objective": "Inspect the register and verify the signature",
+        "conflict": "The record must be checked before time runs out",
+        "cast_refs": [world.actor.id],
+        "location": world.location.name,
+        "scene_beats": [
+            {"event_ref": "inspect-register", "label": "Inspect the register", "responsible_actor_ref": world.actor.id},
+            {"event_ref": "verify-signature", "label": "Verify the signature", "responsible_actor_ref": world.actor.id},
+        ],
+    }
+
+
+def test_nonbranch_final_actor_contract_keeps_prior_committed_scene(session, world):
+    service = AutonomousWorldLoopService()
+    run = service.create_run(session, world.project.id, scene_budget=2, max_turns_per_scene=1,
+                             config={"planning_task": create_actor_contract_task(session, world)})
+    session.commit()
+
+    result = service.advance(session, run.id, max_scenes=2, request_key="actor-contract-two-scenes")
+
+    assert [step["status"] for step in result["steps"]] == ["COMMITTED", "COMMITTED"]
+    assert run.status == AutonomousRunStatus.COMPLETED
+    proposal = session.get(SceneProposal, result["steps"][-1]["proposal_id"])
+    report = proposal.expected_progress["task_validation"]
+    assert report["status"] == "PASS"
+    assert report["uncovered_scene_beat_actors"] == []
+    assert set(report["performance_ids"]) == {step["performance_id"] for step in result["steps"]}
+
+
+def test_nonbranch_implicit_approved_actor_task_keeps_prior_committed_scene(session, world):
+    service = AutonomousWorldLoopService()
+    warmup = service.create_run(session, world.project.id, scene_budget=1, max_turns_per_scene=1)
+    session.commit()
+    service.advance(session, warmup.id, request_key="implicit-task-warmup")
+    task = create_actor_contract_task(session, world)
+    task["scene_beats"].append("Keep the remaining question open")
+    plan = persist_plan(session, world.project, {"chapters": [{**task, "number": 2}]})
+    plan.status = StoryPlanStatus.APPROVED
+    session.commit()
+    run = service.create_run(session, world.project.id, scene_budget=2, max_turns_per_scene=1, config={})
+    session.commit()
+
+    result = service.advance(session, run.id, max_scenes=2, request_key="implicit-actor-task")
+
+    assert [step["status"] for step in result["steps"]] == ["COMMITTED", "COMMITTED"]
+    proposals = [session.get(SceneProposal, step["proposal_id"]) for step in result["steps"]]
+    assert {proposal.entry_state["planning_task"]["chapter_number"] for proposal in proposals} == {2}
+    assert len({proposal.entry_state["planning_task"]["chapter_plan_id"] for proposal in proposals}) == 1
+    report = proposals[-1].expected_progress["task_validation"]
+    assert report["uncovered_scene_beat_actors"] == []
+    assert set(report["performance_ids"]) == {step["performance_id"] for step in result["steps"]}
+
+
+@pytest.mark.parametrize("excluded_history", ["other_run", "uncommitted", "other_project", "other_chapter"])
+def test_nonbranch_actor_contract_ignores_unrelated_or_uncommitted_history(session, world, excluded_history):
+    service = AutonomousWorldLoopService()
+    run = service.create_run(session, world.project.id, scene_budget=2, max_turns_per_scene=1,
+                             config={"planning_task": create_actor_contract_task(session, world)})
+    session.commit()
+    first = service.advance(session, run.id, request_key="actor-contract-first")
+    first_step = session.get(AutonomousWorldStep, first["steps"][0]["id"])
+    if excluded_history == "other_run":
+        run.active = False
+        other_run = service.create_run(session, world.project.id, scene_budget=1)
+        other_run.active = False
+        session.flush()
+        run.active = True
+        first_step.run_id = other_run.id
+    elif excluded_history == "uncommitted":
+        first_step.status = AutonomousStepStatus.PAUSED
+    elif excluded_history == "other_chapter":
+        proposal = session.get(SceneProposal, first_step.proposal_id)
+        proposal.entry_state = {**proposal.entry_state, "planning_task": {
+            **proposal.entry_state["planning_task"], "chapter_plan_id": "another-chapter-plan",
+        }}
+    else:
+        other_project = Project(name="Separate actor contract history")
+        session.add(other_project)
+        session.flush()
+        first_step.project_id = other_project.id
+    session.commit()
+
+    result = service.advance(session, run.id, request_key="actor-contract-final")
+
+    final_step = result["steps"][0]
+    assert final_step["status"] == "PAUSED"
+    assert final_step["stop_reason"] == "CHAPTER_TASK_CONTRACT_FAILED"
+    report = session.get(SceneProposal, final_step["proposal_id"]).expected_progress["task_validation"]
+    assert report["performance_ids"] == [final_step["performance_id"]]
+    assert report["uncovered_scene_beat_actors"] == [{
+        "event_ref": "verify-signature", "responsible_actor_ref": world.actor.id,
+    }]
+
+
+@pytest.mark.parametrize("missing_final_beat,budget,other_chapter", [
+    (False, 2, False), (True, 2, False), (True, 3, False), (False, 2, True),
+])
+def test_nonbranch_resume_validates_actor_contract_with_prior_scenes(
+    session, world, monkeypatch, missing_final_beat, budget, other_chapter,
+):
+    service = AutonomousWorldLoopService()
+    run = service.create_run(session, world.project.id, scene_budget=budget, max_turns_per_scene=1,
+                             config={"planning_task": create_actor_contract_task(session, world)})
+    session.commit()
+    original_drive = service._drive_performance
+
+    def pause_second_scene(db, current_run, step, performance, proposal, **kwargs):
+        ready = original_drive(db, current_run, step, performance, proposal, **kwargs)
+        if ready and step.ordinal == 2:
+            if missing_final_beat:
+                turn = db.scalar(select(ScenePerformanceTurn).where(ScenePerformanceTurn.performance_id == performance.id))
+                turn.scene_beat_refs = ["inspect-register"]
+            service._blocked(step, current_run, "AUTHOR_PAUSE", stage="PERFORMANCE")
+            return False
+        return ready
+
+    monkeypatch.setattr(service, "_drive_performance", pause_second_scene)
+    paused = service.advance(session, run.id, max_scenes=2, request_key="resume-actor-contract")
+    assert [step["status"] for step in paused["steps"]] == ["COMMITTED", "PAUSED"]
+    paused_identity = (paused["steps"][-1]["id"], paused["steps"][-1]["performance_id"])
+    if other_chapter:
+        prior_proposal = session.get(SceneProposal, paused["steps"][0]["proposal_id"])
+        prior_proposal.entry_state = {**prior_proposal.entry_state, "planning_task": {
+            **prior_proposal.entry_state["planning_task"], "chapter_plan_id": "another-chapter-plan",
+        }}
+        session.commit()
+    monkeypatch.setattr(service, "_drive_performance", original_drive)
+    service.resume(session, run.id)
+
+    result = service.advance(session, run.id, max_scenes=2, request_key="resume-actor-contract")
+
+    resumed = result["steps"][-1]
+    assert (resumed["id"], resumed["performance_id"]) == paused_identity
+    proposal = session.get(SceneProposal, resumed["proposal_id"])
+    report = proposal.expected_progress["task_validation"]
+    if other_chapter:
+        assert report["performance_ids"] == [resumed["performance_id"]]
+        assert report["uncovered_scene_beat_actors"] == [{
+            "event_ref": "inspect-register", "responsible_actor_ref": world.actor.id,
+        }]
+        assert resumed["status"] == "PAUSED"
+        assert resumed["stop_reason"] == "CHAPTER_TASK_CONTRACT_FAILED"
+    else:
+        assert set(report["performance_ids"]) == {step["performance_id"] for step in result["steps"]}
+    if missing_final_beat:
+        assert report["status"] == "IN_PROGRESS"
+        assert report["chapter_complete"] is False
+        assert report["uncovered_scene_beat_actors"] == [{
+            "event_ref": "verify-signature", "responsible_actor_ref": world.actor.id,
+        }]
+        assert resumed["status"] == ("PAUSED" if budget == 2 else "COMMITTED")
+        assert session.scalar(select(func.count(Scene.id))) == (1 if budget == 2 else 2)
+        if budget == 2:
+            assert resumed["stop_reason"] == "CHAPTER_TASK_CONTRACT_FAILED"
+    elif not other_chapter:
+        assert resumed["status"] == "COMMITTED"
+        assert report["status"] == "PASS"
+        assert report["uncovered_scene_beat_actors"] == []
+        assert run.status == AutonomousRunStatus.COMPLETED
 
 
 def test_advance_one_scene_creates_formal_pipeline(session, world):

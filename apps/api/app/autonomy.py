@@ -34,7 +34,7 @@ from .model_router import ModelRouter
 from .settings import get_settings
 from .ai.factory import get_model_provider
 from .runtime import PerformanceRuntimeService, RuntimeFailure, WorldResolutionRuntimeService, persisted_turns
-from .planning import event_match, task_event_specs, normalize_event_text
+from .planning import event_match, task_event_specs, normalize_event_text, next_chapter_task_context
 
 
 def _safe_exception_detail(exc: Exception) -> dict[str, Any]:
@@ -68,27 +68,97 @@ class AutonomousWorldLoopService:
         return branch
 
     @staticmethod
-    def _focus_uncovered_scene_beats(task: dict[str, Any], completed_refs: set[str]) -> dict[str, Any]:
+    def _scene_beat_actor_evidence(
+        db: Session,
+        performances: list[ScenePerformance],
+        turns: list[ScenePerformanceTurn],
+    ) -> set[tuple[str, str]]:
+        proposal_ids = {
+            item.scene_proposal_id for item in performances if item.scene_proposal_id
+        }
+        proposals = db.scalars(
+            select(SceneProposal).where(SceneProposal.id.in_(proposal_ids))
+        ).all() if proposal_ids else []
+        proposal_by_id = {item.id: item for item in proposals}
+        performance_by_id = {item.id: item for item in performances}
+        evidence: set[tuple[str, str]] = set()
+        for turn in turns:
+            performance = performance_by_id.get(turn.performance_id)
+            proposal = proposal_by_id.get(performance.scene_proposal_id) if performance else None
+            if (
+                not performance
+                or not proposal
+                or proposal.project_id != performance.project_id
+                or turn.project_id != performance.project_id
+                or turn.actor_character_id not in (proposal.participants or [])
+                or turn.actor_character_id not in (performance.participant_order or [])
+            ):
+                continue
+            for reference in turn.scene_beat_refs or []:
+                if isinstance(reference, str) and reference:
+                    evidence.add((reference, turn.actor_character_id))
+        return evidence
+
+    @staticmethod
+    def _focus_uncovered_scene_beats(
+        task: dict[str, Any],
+        completed_refs: set[str],
+        completed_actor_refs: set[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
         specs = task_event_specs(task, "scene_beats")
         if not specs:
             return task
 
-        uncovered = [
-            spec for spec in specs
-            if not any(
-                reference in completed_refs
+        completed_actor_refs = completed_actor_refs or set()
+
+        def covered(spec: dict[str, Any]) -> bool:
+            references = [
+                reference
                 for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
                 if isinstance(reference, str) and reference
-            )
+            ]
+            actor_ref = spec.get("responsible_actor_ref")
+            if "responsible_actor_ref" in spec:
+                return isinstance(actor_ref, str) and any(
+                    (reference, actor_ref) in completed_actor_refs for reference in references
+                )
+            return any(reference in completed_refs for reference in references)
+
+        uncovered = [
+            spec for spec in specs
+            if not covered(spec)
         ]
+        focused_specs = uncovered
+        responsible_actors = [
+            spec.get("responsible_actor_ref")
+            for spec in uncovered
+            if isinstance(spec.get("responsible_actor_ref"), str)
+            and spec.get("responsible_actor_ref")
+        ]
+        if responsible_actors:
+            # Keep participant scheduling local to one explicit beat owner.
+            focused_specs = [
+                spec for spec in uncovered
+                if spec.get("responsible_actor_ref") == responsible_actors[0]
+            ]
         focused = dict(task)
-        focused["scene_beats"] = [spec.get("label") or spec.get("event_ref") for spec in uncovered]
+        has_actor_contract = any("responsible_actor_ref" in spec for spec in specs)
+        if has_actor_contract:
+            focused["event_contracts"] = {
+                **(task.get("event_contracts") or {}),
+                "scene_beats": specs,
+            }
+        focused["scene_beats"] = [spec.get("label") or spec.get("event_ref") for spec in focused_specs]
         focused["focus_scene_beat_refs"] = [
             str(reference)
-            for spec in uncovered
+            for spec in focused_specs
             for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
             if isinstance(reference, str) and reference
         ]
+        if has_actor_contract:
+            focused["focus_scene_beat_actor_refs"] = responsible_actors[:1]
+        else:
+            focused.pop("focus_scene_beat_actor_refs", None)
         return focused
 
     @staticmethod
@@ -116,6 +186,7 @@ class AutonomousWorldLoopService:
             ).order_by(ScenePerformanceTurn.created_at, ScenePerformanceTurn.sequence, ScenePerformanceTurn.id)).all() if ordered_performance_ids else []
         else:
             ordered_performance_ids = [performance.id]
+            performances = [performance]
             turns = db.scalars(select(ScenePerformanceTurn).where(
                 ScenePerformanceTurn.performance_id == performance.id,
             ).order_by(ScenePerformanceTurn.sequence)).all()
@@ -145,6 +216,11 @@ class AutonomousWorldLoopService:
                     evidence_text.append(resolution.actor_observation)
         text = "\n".join(evidence_text)
         beat_refs = {str(ref) for turn in turns for ref in (turn.scene_beat_refs or [])}
+        scene_beat_specs = task_event_specs(task, "scene_beats")
+        has_beat_actor_contract = any("responsible_actor_ref" in spec for spec in scene_beat_specs)
+        beat_actor_refs = AutonomousWorldLoopService._scene_beat_actor_evidence(
+            db, performances, turns,
+        ) if has_beat_actor_contract else set()
         matched_by: dict[str, str] = {}
         missing = []
         for spec in task_event_specs(task, "must_events"):
@@ -156,15 +232,37 @@ class AutonomousWorldLoopService:
             matched = event_match(spec, beat_refs, text)
             if matched: forbidden.append(spec["label"]); matched_by[spec["event_ref"]] = matched
         uncovered_beats = []
-        for spec in task_event_specs(task, "scene_beats"):
-            matched = event_match(spec, beat_refs, text)
+        uncovered_scene_beat_actors = []
+        for spec in scene_beat_specs:
+            responsible_actor_ref = spec.get("responsible_actor_ref")
+            if "responsible_actor_ref" in spec:
+                references = {
+                    reference
+                    for reference in (spec.get("event_ref"), spec.get("label"), *(spec.get("aliases") or []))
+                    if isinstance(reference, str) and reference
+                }
+                matched = (
+                    "ACTOR_SCENE_BEAT_REF"
+                    if isinstance(responsible_actor_ref, str) and any(
+                        (reference, responsible_actor_ref) in beat_actor_refs for reference in references
+                    )
+                    else None
+                )
+                if not matched:
+                    uncovered_scene_beat_actors.append({
+                        "event_ref": spec["event_ref"],
+                        "responsible_actor_ref": responsible_actor_ref,
+                    })
+            else:
+                matched = event_match(spec, beat_refs, text)
             if matched: matched_by[spec["event_ref"]] = matched
             else: uncovered_beats.append(spec["label"])
-        complete = not missing and not uncovered_beats
+        required_actor_missing = bool(uncovered_scene_beat_actors)
+        complete = not missing and not uncovered_beats and not required_actor_missing
         status = "BLOCKED" if forbidden else "PASS" if complete else "IN_PROGRESS"
         report = {
             "status": status,
-            "chapter_complete": require_complete,
+            "chapter_complete": require_complete and not required_actor_missing,
             "performance_ids": ordered_performance_ids,
             "matched_by": matched_by,
             "missing_must_events": missing,
@@ -172,11 +270,13 @@ class AutonomousWorldLoopService:
             "uncovered_scene_beats": uncovered_beats,
             "task_fingerprint": (proposal.expected_progress or {}).get("task_fingerprint"),
         }
-        # Scene simulations may leave chapter-level requirements for the
-        # Writer and evidence-review stages. Only forbidden events block
-        # staging here. The formal chapter cannot be adopted until its
-        # body-level mandatory-event evidence passes quality review.
-        return not forbidden, report
+        if has_beat_actor_contract:
+            report["uncovered_scene_beat_actors"] = uncovered_scene_beat_actors
+        # Keep ordinary chapter requirements in progress for Writer and review.
+        # Explicit beat actors are also checked at the final chapter boundary,
+        # because prose or another character's beat ref cannot prove that role's action.
+        final_actor_contract_failed = require_complete and required_actor_missing
+        return not forbidden and not final_actor_contract_failed, report
 
     @staticmethod
     def _author_accepts_unresolved_noop(db, runtime_run, turn, resolution) -> bool:
@@ -477,13 +577,31 @@ class AutonomousWorldLoopService:
         performance.proposal_context_fingerprint = current["fingerprint"]
         if not self._drive_performance(db, run, step, performance, proposal, usage_collector=usage_collector):
             return step
-        if branch:
-            task = (proposal.entry_state or {}).get("planning_task") or {}
-            prior_performance_ids = [
-                performance_id
-                for performance_id in (branch.performance_ids or [])
-                if performance_id != performance.id
-            ]
+        task = (proposal.entry_state or {}).get("planning_task") or {}
+        has_beat_actor_contract = any(
+            "responsible_actor_ref" in spec
+            for spec in task_event_specs(task, "scene_beats")
+        )
+        if branch or has_beat_actor_contract:
+            if branch:
+                prior_performance_ids = [
+                    performance_id
+                    for performance_id in (branch.performance_ids or [])
+                    if performance_id != performance.id
+                ]
+            else:
+                prior_performance_ids = db.scalars(select(AutonomousWorldStep.performance_id).join(
+                    ScenePerformance, ScenePerformance.id == AutonomousWorldStep.performance_id,
+                ).join(SceneProposal, SceneProposal.id == ScenePerformance.scene_proposal_id).where(
+                    AutonomousWorldStep.run_id == run.id,
+                    AutonomousWorldStep.project_id == run.project_id,
+                    AutonomousWorldStep.status == AutonomousStepStatus.COMMITTED,
+                    AutonomousWorldStep.performance_id.is_not(None),
+                    AutonomousWorldStep.performance_id != performance.id,
+                    ScenePerformance.project_id == run.project_id,
+                    SceneProposal.project_id == run.project_id,
+                    SceneProposal.entry_state["planning_task"]["chapter_plan_id"].as_string() == task.get("chapter_plan_id"),
+                )).all()
             task_valid, task_report = self._validate_chapter_task(
                 db,
                 performance,
@@ -497,7 +615,12 @@ class AutonomousWorldLoopService:
                 "task_validation": task_report,
             }
             if not task_valid:
-                return self._blocked(step, run, "CHAPTER_FORBIDDEN_EVENT_DETECTED", stage="TASK_VALIDATION")
+                reason = (
+                    "CHAPTER_FORBIDDEN_EVENT_DETECTED"
+                    if task_report.get("forbidden_events")
+                    else "CHAPTER_TASK_CONTRACT_FAILED"
+                )
+                return self._blocked(step, run, reason, stage="TASK_VALIDATION")
         performance_stop_reason = performance.stop_reason
         result = SceneCommitService().stage(db, run.project_id, performance.id) if branch else SceneCommitService().commit(db, run.project_id, performance.id)
         if self.failure_injector:
@@ -528,6 +651,7 @@ class AutonomousWorldLoopService:
         try:
             configured_task = (run.config or {}).get("planning_task")
             planning_task = None
+            prior_performance_ids = list(branch.performance_ids or []) if branch else []
             if configured_task is not None:
                 planning_task = {
                     **configured_task,
@@ -535,17 +659,56 @@ class AutonomousWorldLoopService:
                     "chapter_plan_id": (run.config or {}).get("plan_chapter_id"),
                     "chapter_number": (run.config or {}).get("chapter_number"),
                 }
+            else:
+                implicit_task = next_chapter_task_context(db, run.project_id)
+                if implicit_task and any(
+                    "responsible_actor_ref" in spec
+                    for spec in task_event_specs(implicit_task, "scene_beats")
+                ):
+                    planning_task = implicit_task
+            if planning_task is not None:
+                has_beat_actor_contract = any(
+                    "responsible_actor_ref" in spec
+                    for spec in task_event_specs(planning_task, "scene_beats")
+                )
                 if branch:
-                    prior_turns = db.scalars(select(ScenePerformanceTurn).where(
-                        ScenePerformanceTurn.performance_id.in_(branch.performance_ids or []),
+                    prior_performance_ids = list(branch.performance_ids or [])
+                elif has_beat_actor_contract:
+                    prior_performance_ids = db.scalars(select(AutonomousWorldStep.performance_id).join(
+                        ScenePerformance, ScenePerformance.id == AutonomousWorldStep.performance_id,
+                    ).join(SceneProposal, SceneProposal.id == ScenePerformance.scene_proposal_id).where(
+                        AutonomousWorldStep.run_id == run.id,
+                        AutonomousWorldStep.project_id == run.project_id,
+                        AutonomousWorldStep.status == AutonomousStepStatus.COMMITTED,
+                        AutonomousWorldStep.performance_id.is_not(None),
+                        ScenePerformance.project_id == run.project_id,
+                        SceneProposal.project_id == run.project_id,
+                        SceneProposal.entry_state["planning_task"]["chapter_plan_id"].as_string() == planning_task.get("chapter_plan_id"),
                     )).all()
-                    completed_refs = {
-                        str(reference)
-                        for turn in prior_turns
-                        for reference in (turn.scene_beat_refs or [])
-                        if isinstance(reference, str) and reference
-                    }
-                    planning_task = self._focus_uncovered_scene_beats(planning_task, completed_refs)
+                else:
+                    prior_performance_ids = []
+                prior_performances = db.scalars(select(ScenePerformance).where(
+                    ScenePerformance.id.in_(prior_performance_ids),
+                    ScenePerformance.project_id == run.project_id,
+                )).all() if prior_performance_ids else []
+                prior_turns = db.scalars(select(ScenePerformanceTurn).where(
+                    ScenePerformanceTurn.performance_id.in_([item.id for item in prior_performances]),
+                )).all() if prior_performances else []
+                completed_refs = {
+                    str(reference)
+                    for turn in prior_turns
+                    for reference in (turn.scene_beat_refs or [])
+                    if isinstance(reference, str) and reference
+                }
+                completed_actor_refs = self._scene_beat_actor_evidence(
+                    db, prior_performances, prior_turns,
+                ) if has_beat_actor_contract else set()
+                if branch or has_beat_actor_contract:
+                    planning_task = self._focus_uncovered_scene_beats(
+                        planning_task,
+                        completed_refs,
+                        completed_actor_refs,
+                    )
             context = DirectorContextBuilder().build(db, run.project_id, planning_task=planning_task)
             gravity_context = StoryGravityContextBuilder().build(
                 db,
@@ -593,7 +756,6 @@ class AutonomousWorldLoopService:
                 return step
             if performance.turn_count == 0:
                 return self._blocked(step, run, "EMPTY_PERFORMANCE", stage="PERFORMANCE")
-            prior_performance_ids = list(branch.performance_ids or []) if branch else []
             chapter_complete = run.committed_scene_count + 1 >= run.scene_budget
             task_valid, task_report = self._validate_chapter_task(
                 db,

@@ -2474,8 +2474,8 @@ class AutoDirectorOrchestrator:
         volume = db.scalar(select(StoryPlanVolume).where(StoryPlanVolume.plan_id == plan.id, StoryPlanVolume.start_chapter <= chapter_number, StoryPlanVolume.end_chapter >= chapter_number))
         arc = db.scalar(select(StoryPlanArc).where(StoryPlanArc.plan_id == plan.id, StoryPlanArc.volume_number == (volume.number if volume else 1)).order_by(StoryPlanArc.number))
         previous = db.scalar(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id, StoryPlanChapter.number == chapter_number - 1))
-        contract = {"chapter": {"number": chapter_number, "volume_number": "integer", "arc_number": "integer", "title": "string", "summary": "string", "pov_mode": "string", "objective": "string", "conflict": "string", "start_state": "object", "end_state": "object", "must_events": ["string"], "forbidden_events": ["string"], "allowed_reveals": ["string"], "forbidden_reveals": ["string"], "foreshadow_create": ["string"], "foreshadow_payoff": ["string"], "character_changes": ["string"], "consequences": ["string"], "scene_beats": ["string"]}}
-        context = {"book": plan.macro_plan or {}, "volume": {"number": volume.number, "title": volume.title, "summary": volume.summary, "theme": volume.theme, "core_question": volume.core_question, "major_conflict": volume.major_conflict, "main_thread": volume.main_thread, "ending_turn": volume.ending_turn} if volume else {}, "arc": {"number": arc.number, "title": arc.title, "goal": arc.goal, "summary": arc.summary} if arc else {}, "previous_chapter": {"title": previous.title, "summary": previous.summary, "end_state": previous.end_state} if previous else {}, "direction": {"premise": (run.context.get("selected_direction") or {}).get("premise"), "core_conflict": (run.context.get("selected_direction") or {}).get("core_conflict")}}
+        contract = {"chapter": {"number": chapter_number, "volume_number": "integer", "arc_number": "integer", "title": "string", "summary": "string", "pov_mode": "string", "pov_character_ref": "optional existing project character ID", "cast_refs": ["existing project character IDs"], "objective": "string", "conflict": "string", "start_state": "object", "end_state": "object", "must_events": ["string"], "forbidden_events": ["string"], "allowed_reveals": ["string"], "forbidden_reveals": ["string"], "foreshadow_create": ["string"], "foreshadow_payoff": ["string"], "character_changes": ["string"], "consequences": ["string"], "scene_beats": ["string or {event_ref, label, aliases, optional responsible_actor_ref (existing project character ID in cast_refs)}"]}}
+        context = {"book": plan.macro_plan or {}, "volume": {"number": volume.number, "title": volume.title, "summary": volume.summary, "theme": volume.theme, "core_question": volume.core_question, "major_conflict": volume.major_conflict, "main_thread": volume.main_thread, "ending_turn": volume.ending_turn} if volume else {}, "arc": {"number": arc.number, "title": arc.title, "goal": arc.goal, "summary": arc.summary} if arc else {}, "previous_chapter": {"title": previous.title, "summary": previous.summary, "end_state": previous.end_state} if previous else {}, "direction": {"premise": (run.context.get("selected_direction") or {}).get("premise"), "core_conflict": (run.context.get("selected_direction") or {}).get("core_conflict")}, "project_characters": [{"id": character.id, "name": character.name} for character in db.scalars(select(Character).where(Character.project_id == project.id, Character.active.is_(True)).order_by(Character.id)).all()]}
         style = {**_safe_style_guide(plan.style_guide), **_safe_style_guide(framing)}
         context["style_guide"] = style
         context["planning_input"] = {key: framing[key] for key in ("mode", "source_material") if key in framing}
@@ -2493,6 +2493,12 @@ class AutoDirectorOrchestrator:
         task["volume_number"] = volume.number if volume else int(task.get("volume_number") or 1)
         task["arc_number"] = arc.number if arc else int(task.get("arc_number") or 1)
         task["forbidden_events"] = _merge_forbidden_events(task["forbidden_events"], style.get("forbidden_content", []))
+        actor_errors = [
+            error for error in validate_plan_references(db, project.id, {"chapters": [task]})
+            if error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+        ]
+        if actor_errors:
+            raise AutoDirectorError("PLAN_BEAT_ACTOR_REFERENCE_INVALID", str(actor_errors))
         row = StoryPlanChapter(project_id=project.id, plan_id=plan.id, **task)
         db.add(row); db.flush()
         refresh_plan_state_boundary_audit(db, plan)

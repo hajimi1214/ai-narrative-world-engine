@@ -33,7 +33,7 @@ from app.auto_director_worker import AutoDirectorWorker
 from app.author_recovery import utc_now
 from app.auto_director import AutoDirectorError, AutoDirectorOrchestrator, _UsageTrackingProvider, fingerprint
 from app.autonomy import AutonomousWorldLoopService
-from app.planning import persist_plan
+from app.planning import persist_plan, validate_plan_references
 from app.narrative_structure import NarrativeStructureService
 from app.runtime import _emit_usage
 from app.live_execution import live_execution_broker
@@ -49,6 +49,26 @@ def _client(monkeypatch, directions):
     monkeypatch.setattr(api_module, "SessionLocal", Session)
     monkeypatch.setattr(auto_module, "generate_creation_directions", lambda *args, **kwargs: ({"directions": directions, "provider": "fake", "model": "fake", "request_id": "fake"}, FakeModelProvider().generate([], "fake")))
     return TestClient(app), project_id
+
+
+def _chapter_plan_payload(cast_refs, scene_beats):
+    return {
+        "framing": {"target_chapters": 1, "target_words_per_chapter": 2000},
+        "premise": "Synthetic planning contract test",
+        "chapters": [{
+            "number": 1,
+            "volume_number": 1,
+            "arc_number": 1,
+            "title": "Synthetic chapter",
+            "summary": "A synthetic task sheet.",
+            "objective": "Complete a supported synthetic task.",
+            "conflict": "The source must remain verifiable.",
+            "start_state": {"checkpoint": "open"},
+            "end_state": {"checkpoint": "closed"},
+            "cast_refs": cast_refs,
+            "scene_beats": scene_beats,
+        }],
+    }
 
 
 @pytest.mark.parametrize(
@@ -152,6 +172,221 @@ def test_author_confirmed_chapter_continuation_guidance_is_runtime_only():
     other_chapter_task = {**task, "chapter_number": 7}
     other_chapter_runtime_task = AutoDirectorOrchestrator._runtime_chapter_task(run, other_chapter_task)
     assert "author_guidance" not in other_chapter_runtime_task
+
+
+@pytest.mark.parametrize("actor_scope", ["outside_cast", "outside_project"])
+def test_plan_rejects_invalid_responsible_scene_beat_actor(monkeypatch, actor_scope):
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        cast_character = Character(project_id=project_id, name="Cast member")
+        db.add(cast_character)
+        db.flush()
+        if actor_scope == "outside_cast":
+            responsible_actor = Character(project_id=project_id, name="Unlisted character")
+            db.add(responsible_actor)
+            db.flush()
+        else:
+            other_project = Project(name="Separate project")
+            db.add(other_project)
+            db.flush()
+            responsible_actor = Character(project_id=other_project.id, name="Foreign character")
+            db.add(responsible_actor)
+            db.flush()
+
+        errors = validate_plan_references(db, project_id, {
+            "chapters": [{
+                "number": 1,
+                "cast_refs": [cast_character.id],
+                "scene_beats": [{
+                    "event_ref": "archive-entry",
+                    "label": "Enter the archive",
+                    "responsible_actor_ref": responsible_actor.id,
+                }],
+            }],
+        })
+
+    assert len(errors) == 1
+    assert errors[0]["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    assert errors[0]["path"] == "chapters[1].scene_beats[0].responsible_actor_ref"
+
+
+def test_plan_accepts_responsible_scene_beat_actor_in_chapter_cast(monkeypatch):
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        character = Character(project_id=project_id, name="Cast member")
+        db.add(character)
+        db.flush()
+
+        errors = validate_plan_references(db, project_id, {
+            "chapters": [{
+                "number": 1,
+                "cast_refs": [character.id],
+                "scene_beats": [{
+                    "event_ref": "archive-entry",
+                    "label": "Enter the archive",
+                    "responsible_actor_ref": character.id,
+                }],
+            }],
+        })
+
+    assert errors == []
+
+
+def test_plan_reference_validation_keeps_legacy_beats_without_actor_requirements(monkeypatch):
+    _client_instance, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        errors = validate_plan_references(db, project_id, {
+            "chapters": [{
+                "number": 1,
+                "cast_refs": [],
+                "scene_beats": [
+                    "Legacy string beat",
+                    {"event_ref": "unassigned-beat", "label": "Unassigned structured beat"},
+                ],
+            }],
+        })
+
+    assert errors == []
+
+
+def test_director_adds_only_the_current_focused_scene_beat_actor():
+    from app.director import DirectorCandidateEngine, StoryGravityCandidate, StoryGravityReport
+    from app.planning import event_spec
+
+    beats = [
+        {"event_ref": "beat-one", "label": "First check", "responsible_actor_ref": "first-actor"},
+        {"event_ref": "beat-two", "label": "Second check", "responsible_actor_ref": "second-actor"},
+    ]
+    task = {
+        "pov_character_ref": "pov-actor",
+        "cast_refs": ["pov-actor", "first-actor", "second-actor"],
+        "location": "Archive",
+        "scene_beats": beats,
+        "event_contracts": {"scene_beats": [event_spec(beat, "scene_beats") for beat in beats]},
+    }
+    context = {
+        "characters": [
+            {"id": "pov-actor", "location_id": "office-location"},
+            {"id": "first-actor", "location_id": "office-location"},
+            {"id": "second-actor", "location_id": "office-location"},
+        ],
+        "locations": [{"id": "archive-location", "name": "Archive"}],
+    }
+    candidate = StoryGravityCandidate(
+        candidate_key="candidate",
+        proposal_type=ProposalType.CONTINUE_THREAD.value,
+        primary_thread_id=None,
+        participant_ids=("pov-actor",),
+        location_id="office-location",
+        focus_type="PROJECT",
+        focus_ids=(),
+        pressure_kind="goal",
+        score_components={},
+        score=0,
+    )
+    gravity = StoryGravityReport(
+        protocol_version="synthetic",
+        current_sequence=0,
+        thread_gravity=[],
+        character_gravity=[],
+        consequence_pressure=[],
+        relationship_pressure=[],
+        reveal_opportunities=[],
+        repetition_pressure={"proposal_types": {}, "threads": {}, "participants": {}, "locations": {}},
+        candidate_seeds=[],
+        gravity_fingerprint="synthetic-gravity",
+    )
+    engine = DirectorCandidateEngine()
+
+    first_task = AutonomousWorldLoopService._focus_uncovered_scene_beats(task, set())
+    first_candidates = engine.apply_planning_task_scope([candidate], context, gravity, first_task)
+    second_task = AutonomousWorldLoopService._focus_uncovered_scene_beats(
+        task, {"beat-one"}, {("beat-one", "first-actor")},
+    )
+    second_candidates = engine.apply_planning_task_scope([candidate], context, gravity, second_task)
+
+    assert set(first_candidates[0].participant_ids) == {"pov-actor", "first-actor"}
+    assert set(second_candidates[0].participant_ids) == {"pov-actor", "second-actor"}
+    assert set(first_candidates[0].expected_progress["transition"]["participant_ids"]) == {"pov-actor", "first-actor"}
+    assert set(second_candidates[0].expected_progress["transition"]["participant_ids"]) == {"pov-actor", "second-actor"}
+    assert "focus_scene_beat_actor_refs" not in task
+
+
+def test_chapter_plan_patch_rejects_out_of_cast_responsible_actor_without_mutating_plan(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        chapter_actor = Character(project_id=project_id, name="Synthetic chapter actor")
+        unlisted_actor = Character(project_id=project_id, name="Synthetic unlisted actor")
+        db.add_all([chapter_actor, unlisted_actor])
+        db.flush()
+        original_beats = [
+            {"event_ref": f"beat-{index}", "label": f"Synthetic beat {index}"}
+            for index in range(1, 4)
+        ]
+        plan = persist_plan(
+            db,
+            db.get(Project, project_id),
+            _chapter_plan_payload([chapter_actor.id], original_beats),
+        )
+        chapter = db.scalar(select(auto_module.StoryPlanChapter).where(
+            auto_module.StoryPlanChapter.plan_id == plan.id,
+            auto_module.StoryPlanChapter.number == 1,
+        ))
+        plan_id, chapter_id = plan.id, chapter.id
+        db.commit()
+
+    response = client.patch(
+        f"/projects/{project_id}/planning/plans/{plan_id}/chapters/{chapter_id}",
+        json={"scene_beats": [{
+            "event_ref": "beat-invalid-actor",
+            "label": "A synthetic invalid beat",
+            "responsible_actor_ref": unlisted_actor.id,
+        }]},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "PLAN_REFERENCE_INVALID"
+    error = response.json()["detail"]["errors"][0]
+    assert error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    assert error["path"] == "chapters[1].scene_beats[0].responsible_actor_ref"
+    with api_module.SessionLocal() as db:
+        persisted = db.get(auto_module.StoryPlanChapter, chapter_id)
+        assert persisted.scene_beats == original_beats
+
+
+def test_plan_approval_rejects_stored_invalid_responsible_actor(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    with api_module.SessionLocal() as db:
+        chapter_actor = Character(project_id=project_id, name="Synthetic chapter actor")
+        unlisted_actor = Character(project_id=project_id, name="Synthetic unlisted actor")
+        db.add_all([chapter_actor, unlisted_actor])
+        db.flush()
+        invalid_beats = [
+            {
+                "event_ref": f"beat-{index}",
+                "label": f"Synthetic beat {index}",
+                **({"responsible_actor_ref": unlisted_actor.id} if index == 2 else {}),
+            }
+            for index in range(1, 4)
+        ]
+        plan = persist_plan(
+            db,
+            db.get(Project, project_id),
+            _chapter_plan_payload([chapter_actor.id], invalid_beats),
+        )
+        plan_id = plan.id
+        db.commit()
+
+    response = client.post(f"/projects/{project_id}/planning/plans/{plan_id}/approve")
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "PLAN_REFERENCE_INVALID"
+    error = response.json()["detail"]["errors"][0]
+    assert error["code"] == "PLAN_BEAT_ACTOR_REFERENCE_INVALID"
+    assert error["path"] == "chapters[1].scene_beats[1].responsible_actor_ref"
+    with api_module.SessionLocal() as db:
+        persisted = db.get(auto_module.StoryPlan, plan_id)
+        assert persisted.status == StoryPlanStatus.GENERATED
 
 
 def test_author_resolved_world_information_can_resume_the_same_pending_step():
