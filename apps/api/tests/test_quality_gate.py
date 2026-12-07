@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -743,12 +744,14 @@ def test_critic_prompt_compacts_history_and_retains_grounding_evidence():
     assert body["quality_context"]["renderable_source_refs"] == context_refs
 
 
-def test_critic_prompt_keeps_chinese_context_unescaped():
+@pytest.mark.parametrize("builder", [CriticPromptBuilder, QualityRepairPromptBuilder])
+def test_quality_prompt_keeps_chinese_context_unescaped(builder):
     prose = "她核对原始记录，逐项比较互相冲突的时间戳。" * 120
-    messages = CriticPromptBuilder().build({
+    context = {
         "prose": prose,
         "writer_safe_context": {"planning_task": {"objective": "复核潮镜档案。"}},
-    })
+    }
+    messages = builder().build(context, []) if builder is QualityRepairPromptBuilder else builder().build(context)
     prompt = messages[1]["content"]
     escaped_prompt = json.dumps(
         json.loads(prompt),
@@ -760,6 +763,85 @@ def test_critic_prompt_keeps_chinese_context_unescaped():
     assert prose in prompt
     assert "\\u5979" not in prompt
     assert len(prompt) * 2 < len(escaped_prompt)
+
+
+@pytest.mark.parametrize("refs", [[], [{"source_type": "SCENE", "source_id": "scene-1"}, {"source_type": "TURN", "source_id": "turn-1"}]])
+def test_repair_prompt_deduplicates_equal_refs_without_losing_authority(refs):
+    task = {
+        "objective": "核对合成记录。",
+        "must_events": [{"event_ref": "event-1", "label": "确认记录来源"}],
+        "forbidden_events": [{"event_ref": "event-2", "label": "虚构未发生的事件"}],
+    }
+    history = {"scenes": [{"scene_id": "scene-1", "turns": [{"id": "turn-1", "spoken_content": "合成对白", "observable_action": "对照记录"}]}]}
+    rendering = {"min_words": 2700, "target_words": 3000, "max_words": 3600}
+    context = {
+        "prose": "合成章节文本。",
+        "renderable_source_refs": refs,
+        "writer_safe_context": {
+            "renderable_source_refs": deepcopy(refs),
+            "planning_task": task,
+            "formal_history": history,
+            "rendering_contract": {"pov_mode": "THIRD_PERSON_LIMITED", "pov_character_id": "pov-1"},
+            "source_manifest": {"scenes": [], "rendering_config": rendering},
+        },
+    }
+    findings = [{"source": "CRITIC", "message": "合成中文发现", "source_refs": refs}]
+    before = deepcopy(context)
+    findings_before = deepcopy(findings)
+
+    messages = QualityRepairPromptBuilder().build(context, findings)
+    raw = messages[1]["content"]
+    body = json.loads(raw)
+    safe = body["quality_context"]
+    writer = safe["writer_safe_context"]
+
+    assert "renderable_source_refs" not in writer
+    assert safe["renderable_source_refs"] == refs
+    expected_context = deepcopy(before)
+    expected_context["writer_safe_context"].pop("renderable_source_refs")
+    assert safe == expected_context
+    assert safe["prose"] == context["prose"]
+    assert writer["planning_task"] == task
+    assert writer["formal_history"] == history
+    assert writer["rendering_contract"] == context["writer_safe_context"]["rendering_contract"]
+    assert writer["source_manifest"]["rendering_config"] == rendering
+    assert body["findings"] == findings
+    assert body["OUTPUT_CONTRACT"]["pov_character_id"]["required_exact_value"] == "pov-1"
+    assert body["OUTPUT_CONTRACT"]["prose"]["minimum_chinese_character_count"] == 2700
+    assert body["OUTPUT_CONTRACT"]["prose"]["target_chinese_character_count"] == 3000
+    assert body["OUTPUT_CONTRACT"]["prose"]["maximum_chinese_character_count"] == 3600
+    assert "quality_context.renderable_source_refs" in messages[0]["content"]
+    assert "合成中文发现" in raw and "合成对白" in raw and "\\u" not in raw
+    assert json.loads(json.dumps(body, ensure_ascii=True)) == body
+    assert context == before
+    assert findings == findings_before
+
+
+@pytest.mark.parametrize("top_refs", ["missing", None, [], [{"source_type": "SCENE", "source_id": "other"}], [{"source_type": "TURN", "source_id": "turn-1"}, {"source_type": "SCENE", "source_id": "scene-1"}]])
+def test_repair_prompt_preserves_nested_refs_when_top_level_is_not_identical(top_refs):
+    nested = [{"source_type": "SCENE", "source_id": "scene-1"}, {"source_type": "TURN", "source_id": "turn-1"}]
+    context = {"prose": "合成文本。", "writer_safe_context": {"renderable_source_refs": nested}}
+    if top_refs != "missing":
+        context["renderable_source_refs"] = top_refs
+    before = deepcopy(context)
+
+    body = json.loads(QualityRepairPromptBuilder().build(context, [])[1]["content"])
+
+    assert body["quality_context"]["writer_safe_context"]["renderable_source_refs"] == nested
+    assert ("renderable_source_refs" in body["quality_context"]) == (top_refs != "missing")
+    if top_refs != "missing":
+        assert body["quality_context"]["renderable_source_refs"] == top_refs
+    assert context == before
+
+
+def test_repair_prompt_serialization_preserves_existing_finding_fingerprint():
+    finding = {
+        "source": "CRITIC", "category": "CLARITY", "severity": "MINOR", "rule_code": "SYNTHETIC",
+        "message": "合成中文发现", "source_refs": [{"source_type": "SCENE", "source_id": "合成场景"}],
+    }
+    before = finding_fingerprint(finding)
+    QualityRepairPromptBuilder().build({"prose": "合成文本。"}, [finding])
+    assert finding_fingerprint(finding) == before == "quality-finding-v1:48acbc3c8dbe4ec3c9d82eb4cda54f5410de49c2473b3abba3b9d55ad9966b23"
 
 
 def test_critic_prompt_keeps_event_contracts_once_and_preserves_repair_task():

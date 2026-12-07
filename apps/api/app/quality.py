@@ -2219,6 +2219,14 @@ class QualityRepairPromptBuilder:
     def build(self, context: dict[str, Any], findings: list[dict[str, Any]]) -> list[dict[str, str]]:
         safe = _quality_prompt_context(context)
         writer_context = safe.get("writer_safe_context") or {}
+        source_refs = safe.get("renderable_source_refs")
+        nested_source_refs = writer_context.get("renderable_source_refs")
+        if isinstance(source_refs, list) and isinstance(nested_source_refs, list) and source_refs == nested_source_refs:
+            # Keep one complete ordered list in the prompt, without changing the
+            # original Writer context used by grounding validation and fingerprints.
+            writer_context = dict(writer_context)
+            writer_context.pop("renderable_source_refs")
+            safe["writer_safe_context"] = writer_context
         rendering_contract = writer_context.get("rendering_contract") or {}
         pov_character_id = rendering_contract.get("pov_character_id")
         rendering_config = (writer_context.get("source_manifest") or {}).get("rendering_config") or {}
@@ -2244,9 +2252,9 @@ class QualityRepairPromptBuilder:
         return [
             {
                 "role": "system",
-                "content": "You are a REPAIR prose editor. Correct only the listed prose defects. WRITER_SAFE_CONTEXT is absolute authority. Do not add events, facts, knowledge, secrets, outcomes, or source references. Preserve the chapter planning task and the author's selected POV. Keep prose within the minimum and maximum Chinese-character counts in OUTPUT_CONTRACT. If expanding to meet the minimum, deepen only recorded scene beats, supported sensory details, in-POV attention, and natural dialogue. Do not add events, actions, decisions, knowledge, people, outcomes, locations, or causal facts absent from context. The pov_character_id output must exactly equal OUTPUT_CONTRACT.pov_character_id.required_exact_value. Task coverage fields are optional diagnostics and never evidence that an event happened. The Critic independently reviews forbidden events in the prose. Return exactly one valid JSON object matching OUTPUT_CONTRACT. Include all required fields with their specified types, use JSON null only when the contract explicitly allows it, and use only the exact field names. Do not return Markdown, comments, or text outside the JSON object.",
+                "content": "You are a REPAIR prose editor. Correct only the listed prose defects. WRITER_SAFE_CONTEXT is absolute authority. When its duplicate renderable_source_refs list is omitted, the complete allowed source references remain at quality_context.renderable_source_refs. Do not add events, facts, knowledge, secrets, outcomes, or source references. Preserve the chapter planning task and the author's selected POV. Keep prose within the minimum and maximum Chinese-character counts in OUTPUT_CONTRACT. If expanding to meet the minimum, deepen only recorded scene beats, supported sensory details, in-POV attention, and natural dialogue. Do not add events, actions, decisions, knowledge, people, outcomes, locations, or causal facts absent from context. The pov_character_id output must exactly equal OUTPUT_CONTRACT.pov_character_id.required_exact_value. Task coverage fields are optional diagnostics and never evidence that an event happened. The Critic independently reviews forbidden events in the prose. Return exactly one valid JSON object matching OUTPUT_CONTRACT. Include all required fields with their specified types, use JSON null only when the contract explicitly allows it, and use only the exact field names. Do not return Markdown, comments, or text outside the JSON object.",
             },
-            {"role": "user", "content": _canonical({"quality_context": safe, "findings": findings, "OUTPUT_CONTRACT": output_contract})},
+            {"role": "user", "content": json.dumps({"quality_context": safe, "findings": findings, "OUTPUT_CONTRACT": output_contract}, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)},
         ]
 
 
@@ -2427,10 +2435,10 @@ class QualityRepairService:
                     {"role": "assistant", "content": result.content},
                     {
                         "role": "user",
-                        "content": _canonical({
+                        "content": json.dumps({
                             "instruction": "The previous response did not match OUTPUT_CONTRACT. Return exactly one corrected JSON object with all required fields and no Markdown or surrounding text.",
                             "validation_error": str(first_error) or MODEL_OUTPUT_INVALID,
-                        }),
+                        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str),
                     },
                 ]
                 result, current_attempt = generate_repair_response(repair_prompt, "OUTPUT_CONTRACT_CORRECTION")
@@ -2453,12 +2461,12 @@ class QualityRepairService:
                     {"role": "assistant", "content": result.content},
                     {
                         "role": "user",
-                        "content": _canonical({
+                        "content": json.dumps({
                             "instruction": "The JSON is valid, but it failed Writer grounding. Correct only the listed protocol violations. Set pov_character_id to the exact expected ID below, and preserve scene coverage using only allowed scene IDs. Keep the same POV and story facts. Return one complete valid JSON object with no extra fields or commentary.",
                             "blocking_issue_codes": [item.get("code") for item in report.get("issues", []) if item.get("blocking", True)],
                             "expected_pov_character_id": rendering_contract.get("pov_character_id"),
                             "allowed_scene_ids": [scene.get("scene_id") for scene in source_manifest.get("scenes", [])],
-                        }),
+                        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str),
                     },
                 ]
                 result, current_attempt = generate_repair_response(semantic_repair_prompt, "GROUNDING_CORRECTION")

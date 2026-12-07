@@ -2,6 +2,18 @@
 
 Date 2026-12-07, Asia/Shanghai.
 
+## Latest engineering increment: lossless repair prompt (2026-12-07)
+
+The provider-facing Repair request and its two correction messages now use unescaped Unicode JSON. An equal nested `renderable_source_refs` list is omitted only when both copies are lists and exactly equal, including order; all unique references, task/history/POV/length requirements and the original validation context remain. `_canonical` and `_fp` are unchanged. Independent final code review found no blocking or required-change issue.
+
+A synthetic 100-reference Chinese fixture decreased the user-message character count from 35,603 to 10,916 (69.34%) and all-message characters from 36,733 to 12,194. Parsed payloads differ only by the duplicate list, and the input context remains unchanged. Actual model behavior, token savings and billed savings are unmeasured.
+
+The frozen pre-patch full API baseline passed 1,881 tests with 41 skipped and 5,134 warnings in 898.46 seconds. After this patch, the complete quality module passed 166 tests with 652 warnings in 43.46 seconds. Both pytest/wrapper exits were zero, all 163 API source-file digests stayed stable, and isolation guards reported zero violations. A post-patch full API pass is not claimed.
+
+Current Web tests passed 22/22; TypeScript and production build passed, each command once. Final six-width browser acceptance passed 248/248 assertions across the required product pages, navigation, forms, accessible dialogs and motion controls. Initial harness failures and targeted state/library-extra reruns are retained. Save 503/200 responses were intercepted synthetic fixtures; backend save persistence and wizard submission were not tested. Native unsaved-cancel confirmation and a new browser hidden-tab experiment are not counted as passed. Four existing poller unit tests cover the scoped polling lifecycle. The 56 Web source digests stayed unchanged, synthetic SQLite remained empty, browsers/services closed and ports 8057/3057 cleared. Screenshots and image views were zero.
+
+Evidence and full limitations: `phase-07-repair-prompt-lossless-input-2026-12-07.md`; `logs/test-runs/phase07-current-full-api-20261207T115704Z/`; `logs/test-runs/phase07-repair-prompt-focused-20261207T1231/`; `logs/usability-qa/phase07-critic-prompt-scope-20261207T122637Z/`. This engineering increment made zero paid model calls and did not change the novel, experiment database, ledger, spend authorization or outstanding final acceptance.
+
 ## Current manuscript
 
 Seven chapters have saved current working drafts. Following the chapter 3 v18 save, they contain 20,183 WriterWordCounter units and 19,336 Han characters. The aggregate decreases by the verified three-unit, three-Han-character deletion from the v17 checkpoint. Chapter 8 has an empty chapter record and an open branch. Chapters 8–12 still require prose.
@@ -50,7 +62,7 @@ Remaining work includes chapters 8–12, current quality approval, realized fore
 
 Private delivery packaging used source reconciliation, file readback, record-count checks and digest verification. Packaging added zero Provider requests and zero product-test runs.
 
-The earlier 10-case targeted API regression and completed six-width Web acceptance remain recorded in the beat-actor contract report. The latest attempted full API regression was interrupted. Final acceptance still requires an accurately scoped engineering verification result for the eventual final source state.
+The earlier 10-case targeted API regression and completed six-width Web acceptance remain recorded in the beat-actor contract report. A later frozen full API baseline completed with 1,881 passed and 41 PostgreSQL-only skipped before the repair-prompt patch. The patched quality module then passed 166 tests. These scopes are distinct: the 1,881-test result does not establish a post-patch full API pass. The older interrupted attempt remains historical. Final acceptance still requires accurately scoped verification for the eventual final source state.
 
 ## Active-branch task selection repair
 
