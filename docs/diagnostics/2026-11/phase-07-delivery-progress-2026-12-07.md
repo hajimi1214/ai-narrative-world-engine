@@ -98,6 +98,24 @@ Six newly exported files passed fingerprint verification, with verification reco
 
 Private v18 supplement reports and the stage supplement index are written, with nine source hashes verified and zero frozen v17 source files rewritten. Chapter summaries retain their v17 draft bindings and require review against v18. Refresh of all 12 delivery categories remains incomplete.
 
+### Current v18 stage package (2026-12-07)
+
+The private `stage-delivery/v18-current` package now maps all 12 requested delivery categories to the current seven-chapter stage material. It contains 76 files, with `delivery-verification.json` indexing the other 75. Root independently checked every indexed file's digest and byte count, verified paths remain inside the package and reconciled the complete inventory. Mismatch count is zero.
+
+The package includes current working-manuscript Markdown/TXT, 90-draft version history, progress and revision records, supporting references and current interim reports. It retains a 44-file frozen v17 copy, comprising the original 43-file package and the existing additive v18 supplement index. All original source-tree hashes remain unchanged.
+
+The summaries preserve their existing wording and now bind chapters 1–7 at v35/v2/v18/v4/v19/v10/v2. All 65 sentence anchors match the current prose. Two source-action paragraph anchors and five remaining source-risk line locators also match. The local v18 deletion removes six raw characters and three counting units, with no matching deletion text in the summary fields. Its obsolete current locator is cleared and the former locator is retained as history. Source mapping remains unresolved. Summary semantic reassessment remains `PENDING` and approved-task semantic coverage remains `UNKNOWN`.
+
+The manifest SHA-256 is `c9941cad6abd56e2fb81b98f67b1bf4217cd0ba11693fea67f6c28521c2cd022`. Package verification SHA-256 is `8793f90091b64279c9f740c921b9309a87779d86ea95bf9fb0e3252fefcf4340`. Summary verification SHA-256 is `d679449928c57b53d5035c2e28f247e0cc6eb74756488261a31a8610e995c6c3`. Packaging preserves database and ledger hashes and adds zero Provider calls, database writes or product-test runs.
+
+Independent code review found zero blocking issues and accepted the seven-chapter stage package and the three public progress documents. It checked all 31 category references, the 75-file index, 44 historical copies, current draft counts and summary source anchors. This file-level review leaves literary semantic assessment and formal quality approval pending.
+
+A developer separately reconciled 17 existing chapter 3 candidate files with saved history and review records. The admitted local candidate is already saved as v18, and no additional current-source candidate has a completed adoption evidence chain. Five dialogue-source issues and the location-source conflict remain open. This review adds zero edits or model calls.
+
+The spend-authorization investigation confirms the user's recorded instruction “追加上限20” and finds no subsequent explicit increase or cancellation. The same cost pause appears in the December 2, 4, 6 and 7 checkpoints. Current allowance remains 4,734 micro-CNY, while the normal Writer's output-only reservation lower bound is 262,144 micro-CNY. Real continuation requires additional spending authorization. The current required chapter 8 task resolves and the existing branch is open and empty. No new credential or network probe was attempted. Supplier-balance questions remain unnecessary.
+
+The current public acceptance matrix is refreshed to v18. The preceding matrix update was pushed as `3a162682cb460846ae624051bd018e23f5a5d0b0` and directly verified against remote `main`. The existing 15-minute GitHub progress automation remains active. Final novel completion, current formal quality, whole-book review and complete-book exports remain open.
+
 ## Six acceptance statuses
 
 | Status | Current result |
