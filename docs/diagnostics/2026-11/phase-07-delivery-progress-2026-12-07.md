@@ -62,6 +62,16 @@ The final focused regression passed 10 cases, with 104 deselected and 53 warning
 
 Web verification passed 22 unit tests, TypeScript checking and the production build. Responsive acceptance passed 24 groups across the library, new-book wizard, project navigation and chapter reader/editor at 320, 390, 768, 1024, 1440 and 1920 CSS pixels. Three additional 320px groups covered navigation, loading/error/retry and keyboard focus. A keyboard fixture initially omitted the edit required to enable Save. Only that subtest was rerun after correcting its setup. All 27 final groups passed. A fresh synthetic database and isolated services were used. Browser and service cleanup completed. Evidence is under `logs/usability-qa/phase07-branch-task-resolution-2026-12-07/`.
 
+## Bounded chapter 3 semantic review
+
+The current chapter 3 v17 was kept unchanged after a bounded review of `SOURCE28_LOCATION_CONFLICT`. The prompt used the existing target paragraph, five neighboring paragraphs and source-grounded task, scene and same-POV action fields. The normal Critic generation configuration was applied with a 192-token local cap. One successful call returned `KEEP`; its confirmed usage was 393 input tokens and 43 output tokens. Two earlier attempts failed before producing content because the process proxy path closed TLS, and one intermediate direct attempt completed without usable content. The successful result is auxiliary evidence only. It did not create a quality assessment or change the database.
+
+The approved task and same-POV action support the current paragraph's location, while the formal scene points to a different location entity. The independent review therefore retained `NO_CHANGE` and left the source conflict open. Current draft v17 and its 2,703 WriterWordCounter units are unchanged.
+
+The four Recorder calls added two confirmed-use calls and two unknown-use calls. The private ledger now projects ¥19.421072 estimated spend, ¥0.571594 unknown reservation and ¥0.007334 available reservation. Further real-model calls are paused under the existing local gate. The two transport failures were traced to the process proxy's TLS tunnel. The direct path was used only in the successful call, with the original route, TLS verification and Recorder preserved.
+
+The candidate-review workflow recorded a narrow tool-output event where two location-label metadata values were emitted without the target or neighboring prose. The values are not repeated here. Client retention and retraction cannot be confirmed. The event is recorded in the private review evidence alongside the earlier two privacy incidents.
+
 ## Six acceptance statuses
 
 | Status | Current result |
