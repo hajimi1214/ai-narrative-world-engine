@@ -94,11 +94,11 @@ class ChapterWorldBranchService:
             status=ChapterWorldBranchStatus.OPEN,
             base_world_fingerprint=base_fingerprint,
             base_history_fingerprint=history_fingerprint,
-            current_fingerprint=base_fingerprint,
             state_overrides={},
             scene_ids=[],
             performance_ids=[],
         )
+        branch.current_fingerprint = self.fingerprint(branch)
         db.add(branch)
         db.flush()
         branch.chapter_id = self._chapter_shell(db, project_id, chapter_number, branch).id
@@ -284,7 +284,7 @@ class ChapterWorldBranchService:
             raise ValueError("CHAPTER_WORLD_BRANCH_REBASE_NOT_EMPTY")
         persisted.base_world_fingerprint = world_fingerprint
         persisted.base_history_fingerprint = history_fingerprint
-        persisted.current_fingerprint = world_fingerprint
+        persisted.current_fingerprint = self.fingerprint(persisted)
         self.invalidate_writer_source(persisted)
         db.flush()
 

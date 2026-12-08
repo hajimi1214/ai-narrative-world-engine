@@ -128,7 +128,18 @@ def _world_resolution_target(db: Session, run: AutoDirectorRun) -> dict:
     from ..chapter_world_branch import ChapterWorldBranchService
     branch_ops = ChapterWorldBranchService()
     computed_branch_fingerprint = branch_ops.fingerprint(branch)
-    if branch.current_fingerprint != computed_branch_fingerprint:
+    initial_empty_branch_fingerprint = (
+        branch.current_fingerprint == branch.base_world_fingerprint
+        and not (branch.state_overrides or {})
+        and not (branch.staged_cognition or {})
+        and not (branch.state_changes or [])
+        and not (branch.scene_ids or [])
+        and not (branch.performance_ids or [])
+        and not (branch.writer_source_manifest or {})
+        and branch.source_fingerprint is None
+    )
+    # Legacy empty branches stored the base-world fingerprint before candidate state existed.
+    if branch.current_fingerprint != computed_branch_fingerprint and not initial_empty_branch_fingerprint:
         raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
 
     children = db.scalars(select(AutonomousWorldRun).where(
