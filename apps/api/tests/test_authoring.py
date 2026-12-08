@@ -14,10 +14,11 @@ from app.authoring import AuthorDraftService
 from app.main import app
 from app.models import (
     AutoDirectorRun, Chapter, ChapterWriterDraft, Project, Scene,
-    VolumeContract, VolumeContractStatus,
+    StoryPlanStatus, VolumeContract, VolumeContractStatus,
 )
 from app.narrative_structure import NarrativeStructureService
-from app.quality import QualityGateService
+from app.planning import persist_plan
+from app.quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityGateService
 from app.writer import WriterContextFingerprintBuilder, WriterDomainError, WriterProjectionService
 from test_writer import render, session, writer_project  # shared isolated fixtures
 
@@ -157,9 +158,19 @@ def test_approved_manuscript_excludes_edited_working_text(writer_project, sessio
     assert response.status_code == 409 and response.json()["detail"]["code"] == "MANUSCRIPT_EMPTY"
 
 
-def complete_book(session, writer_project, *, approve_all=True):
+def approved_chapter_plan(session, project, chapter_count):
+    plan = persist_plan(session, project, {
+        "framing": {"target_chapters": chapter_count},
+        "chapters": [{"number": number} for number in range(1, chapter_count + 1)],
+    })
+    plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+    return plan
+
+
+def complete_book(session, writer_project, *, approve_all=True, chapter_count=12, plan_chapter_count=None):
     project, actor, first_scene, _ = writer_project
-    for sequence in range(2, 13):
+    for sequence in range(2, chapter_count + 1):
         session.add(Scene(
             project_id=project.id, sequence=sequence,
             world_time=first_scene.world_time + timedelta(days=sequence - 1),
@@ -175,7 +186,8 @@ def complete_book(session, writer_project, *, approve_all=True):
     chapters = session.scalars(
         select(Chapter).where(Chapter.project_id == project.id, Chapter.active.is_(True)).order_by(Chapter.number),
     ).all()
-    assert len(chapters) == 12
+    assert len(chapters) == chapter_count
+    approved_chapter_plan(session, project, plan_chapter_count or chapter_count)
 
     for index, chapter in enumerate(chapters):
         draft = render(session, chapter)
@@ -228,18 +240,19 @@ def test_complete_manuscript_rejects_stale_quality_assessment(writer_project, se
     assert "The hall remains quiet." not in response.text
 
 def test_complete_manuscript_rejects_active_chapter_out_of_range(writer_project, session, monkeypatch):
-    project, _, _, chapter = writer_project
-    chapter.number = 13
-    chapter.content = "synthetic"
+    chapters = complete_book(session, writer_project, chapter_count=3)
+    project = writer_project[0]
+    session.add(Chapter(project_id=project.id, number=13, active=True))
+    # Isolate the range gate from the structure-fingerprint change caused by this extra row.
+    monkeypatch.setattr(QualityAssessmentFreshnessChecker, "check", lambda self, *args, **kwargs: {"fresh": True})
+    monkeypatch.setattr(QualityAssessmentAudit, "audit", lambda self, *args, **kwargs: None)
     client = client_for(session, monkeypatch)
 
     response = client.get(f"/projects/{project.id}/manuscript", params={"complete": True})
 
     assert response.status_code == 409
     failures = response.json()["detail"]["chapters"]
-    out_of_range = next(item for item in failures if item["chapter_number"] == 13)
-    assert out_of_range["reasons"] == ["CHAPTER_OUT_OF_RANGE"]
-    assert "synthetic" not in response.text
+    assert failures == [{"chapter_number": 13, "reasons": ["CHAPTER_OUT_OF_RANGE"]}]
 
 
 def test_complete_manuscript_rejects_changed_chapter_evidence(writer_project, session, monkeypatch):
@@ -307,6 +320,33 @@ def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifes
             expected = hashlib.sha256(chapter.content.strip().encode("utf-8")).hexdigest()
             assert item["sha256"] == expected
             assert chapter.content.strip().encode("utf-8") in manuscript_bytes
+
+
+@pytest.mark.parametrize("chapter_count", [3, 13])
+def test_complete_manuscript_exports_non_twelve_chapter_approved_plan(writer_project, session, monkeypatch, chapter_count):
+    chapters = complete_book(session, writer_project, chapter_count=chapter_count)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 200
+    assert response.headers["x-manuscript-chapters"] == str(chapter_count)
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["chapter_count"] == chapter_count
+    assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, chapter_count + 1))
+
+
+def test_complete_manuscript_blocks_missing_approved_plan_chapter(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project, chapter_count=2, plan_chapter_count=3)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "MANUSCRIPT_INCOMPLETE"
+    assert detail["chapters"] == [{"chapter_number": 3, "reasons": ["CHAPTER_MISSING"]}]
 
 
 def test_old_approved_version_can_be_restored_as_new_draft_and_reaudited(writer_project, session):

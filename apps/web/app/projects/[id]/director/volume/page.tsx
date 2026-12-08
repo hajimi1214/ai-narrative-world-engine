@@ -10,9 +10,30 @@ import { createLivePoller, type LiveSyncState } from "../../../../../components/
 import { RunRecoveryPanel } from "../../../../../components/live/run-recovery-panel";
 
 type Volume = { id: string; volume_number: number; title?: string; status: string; volume_goal?: string; core_conflict?: string; progress?: Record<string, any>; windows?: Array<Record<string, any>> };
-type WorldResolutionCheckpoint = { available: false; code?: string } | { available: true; decision: "PRESERVE_UNRESOLVED_NOOP"; chapter_number: number; branch_id: string; autonomous_run_id: string; performance_id: string; performance_turn_id: string; turn_sequence?: number; expected_checkpoint_id: string; expected_branch_fingerprint: string; expected_resolution_fingerprint: string };
+type WorldResolutionCheckpoint = { available: false; code?: string } | { available: true; contract_version: "author-guided-world-resolution.v1"; decision: "PRESERVE_UNRESOLVED_NOOP"; chapter_number: number; branch_id: string; autonomous_run_id: string; performance_id: string; performance_turn_id: string; turn_sequence?: number; expected_checkpoint_id: string; expected_branch_fingerprint: string; expected_resolution_fingerprint: string };
 type Run = RunSummary & { status: string; context?: { volume_id?: string; adopted_this_run?: number; adopted_chapters?: number; processed_this_run?: number }; settings?: Record<string, any>; token_usage?: { total_tokens?: number }; usage_summary?: { chapter?: Record<string, any>; window?: Record<string, any>; book?: Record<string, any> }; world_resolution_checkpoint?: WorldResolutionCheckpoint };
 type SafeRunStatus = { id: string; current_chapter_number: number | null; checkpoint_attempt: number | null; world_resolution_checkpoint?: WorldResolutionCheckpoint | null };
+type WorldResolutionPreflightView = { eligible: boolean; reasonCode: string; estimatedInputTokens: number | null; maxOutputTokens: number | null; httpStatus?: number };
+
+function hasSupportedWorldResolutionContract(checkpoint: WorldResolutionCheckpoint | null | undefined): checkpoint is Extract<WorldResolutionCheckpoint, { available: true }> {
+  return checkpoint?.available === true && checkpoint.contract_version === "author-guided-world-resolution.v1";
+}
+
+function normalizeWorldResolutionCostPreflight(value: unknown): WorldResolutionPreflightView {
+  const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const knownVersion = result.version === "world-resolver-cost-preflight-v1";
+  const safeReasonCode = typeof result.reason_code === "string" && /^[A-Z][A-Z0-9_]{0,99}$/.test(result.reason_code)
+    ? result.reason_code
+    : "PREFLIGHT_RESPONSE_INVALID";
+  const safeTokenEstimate = (estimate: unknown) => typeof estimate === "number" && Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null;
+  return {
+    eligible: knownVersion && safeReasonCode !== "PREFLIGHT_RESPONSE_INVALID" && result.eligible === true && result.has_claim === false && result.lease_active === false && result.in_flight_call === false,
+    reasonCode: knownVersion ? safeReasonCode : "PREFLIGHT_VERSION_UNSUPPORTED",
+    estimatedInputTokens: knownVersion ? safeTokenEstimate(result.estimated_input_tokens) : null,
+    maxOutputTokens: knownVersion ? safeTokenEstimate(result.max_output_tokens) : null,
+  };
+}
+
 export default function VolumeDirectorPage({ params, searchParams }: { params: { id: string }; searchParams?: { volume?: string | string[]; run_id?: string | string[] } }) {
   const requestedRunId = typeof searchParams?.run_id === "string" ? searchParams.run_id : searchParams?.run_id?.[0];
   const requestedVolumeId = typeof searchParams?.volume === "string" ? searchParams.volume : searchParams?.volume?.[0];
@@ -79,11 +100,24 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
   const resolutionCheckpoint = statusForRun && "world_resolution_checkpoint" in statusForRun
     ? statusForRun.world_resolution_checkpoint
     : run?.world_resolution_checkpoint;
+  const worldResolutionContractVersion = resolutionCheckpoint?.available ? resolutionCheckpoint.contract_version : null;
   const worldResolutionTarget = run && resolutionCheckpoint?.available
-    ? JSON.stringify([run.id, resolutionCheckpoint.expected_checkpoint_id, resolutionCheckpoint.performance_turn_id, resolutionCheckpoint.turn_sequence, resolutionCheckpoint.expected_branch_fingerprint, resolutionCheckpoint.expected_resolution_fingerprint])
+    ? JSON.stringify([run.id, resolutionCheckpoint.contract_version, resolutionCheckpoint.decision, resolutionCheckpoint.chapter_number, resolutionCheckpoint.branch_id, resolutionCheckpoint.autonomous_run_id, resolutionCheckpoint.performance_id, resolutionCheckpoint.performance_turn_id, resolutionCheckpoint.turn_sequence, resolutionCheckpoint.expected_checkpoint_id, resolutionCheckpoint.expected_branch_fingerprint, resolutionCheckpoint.expected_resolution_fingerprint])
     : "";
-  const worldResolutionGuidance = worldResolutionDraft.target === worldResolutionTarget ? worldResolutionDraft.guidance : "";
-  useEffect(() => { setWorldResolutionDraft({ target: worldResolutionTarget, guidance: "" }); }, [worldResolutionTarget]);
+  const worldResolutionGuidance = hasSupportedWorldResolutionContract(resolutionCheckpoint) && worldResolutionDraft.target === worldResolutionTarget ? worldResolutionDraft.guidance : "";
+  const worldResolutionTargetRef = useRef(worldResolutionTarget);
+  const worldResolutionGuidanceRef = useRef(worldResolutionGuidance);
+  worldResolutionTargetRef.current = worldResolutionTarget;
+  worldResolutionGuidanceRef.current = worldResolutionGuidance;
+  useEffect(() => { setWorldResolutionDraft({ target: worldResolutionTarget, guidance: "" }); setMessage(""); setActionError(""); }, [worldResolutionTarget]);
+  useEffect(() => { setActionError(""); }, [worldResolutionGuidance]);
+  useEffect(() => {
+    if (resolutionCheckpoint?.available && !hasSupportedWorldResolutionContract(resolutionCheckpoint)) {
+      setMessage("");
+      setActionError("检查点契约版本不受支持；未发送恢复请求。");
+    }
+  }, [resolutionCheckpoint?.available, worldResolutionContractVersion]);
+  useEffect(() => { setActionError(""); }, [worldResolutionGuidance]);
   const retrySync = () => { setError(""); setActionError(""); pollerRef.current?.refresh(); };
   const syncLabel = sync.status === "syncing" ? "同步中" : sync.status === "offline" ? "API 连接暂断" : sync.status === "paused" ? "后台暂停同步" : "已同步";
   const lastSync = sync.lastUpdatedAt ? new Date(sync.lastUpdatedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "尚未同步";
@@ -119,24 +153,48 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
   }
   async function resolveWorldInformation() {
     const checkpoint = resolutionCheckpoint;
-    if (!run || !checkpoint?.available || !checkpoint.decision || worldResolutionDraft.target !== worldResolutionTarget || !worldResolutionGuidance.trim() || !canOperate) return;
+    if (!run || !hasSupportedWorldResolutionContract(checkpoint) || !checkpoint.decision || worldResolutionDraft.target !== worldResolutionTarget || !worldResolutionGuidance.trim() || !canOperate) return;
+    const requestedTarget = worldResolutionTarget;
+    const requestedGuidance = worldResolutionGuidance.trim();
+    let preflightSummary = "";
     actionRevision.current += 1;
     setBusy(true); setActionError(""); setError(""); setMessage("");
     try {
+      let preflightResponse: unknown;
+      try {
+        preflightResponse = await api(`/projects/${params.id}/author-guided-volume/runs/${run.id}/resolve-world-information/preflight`);
+      } catch (reason) {
+        const httpStatus = reason instanceof ApiError && Number.isInteger(reason.status) ? ` · HTTP ${reason.status}` : "";
+        setActionError(`费用预检请求失败 · PREFLIGHT_REQUEST_FAILED${httpStatus}；未发送恢复请求。`);
+        return;
+      }
+      if (worldResolutionTargetRef.current !== requestedTarget || worldResolutionGuidanceRef.current !== requestedGuidance) {
+        setActionError("检查点或写作指引已变化；未发送恢复请求，请重新核对后操作。");
+        return;
+      }
+      const preflight = normalizeWorldResolutionCostPreflight(preflightResponse);
+      preflightSummary = `费用预检${preflight.eligible ? "已放行" : "未放行"} · ${preflight.reasonCode}${preflight.estimatedInputTokens !== null ? ` · 预计输入 ${preflight.estimatedInputTokens.toLocaleString()} tokens` : ""}${preflight.maxOutputTokens !== null ? ` · 输出上限 ${preflight.maxOutputTokens.toLocaleString()} tokens` : ""}`;
+      if (!preflight.eligible) {
+        setActionError(`${preflightSummary}；未发送恢复请求。`);
+        return;
+      }
       await api(`/projects/${params.id}/author-guided-volume/runs/${run.id}/resolve-world-information`, {
         method: "POST",
-        body: JSON.stringify({ decision: checkpoint.decision, chapter_number: checkpoint.chapter_number, branch_id: checkpoint.branch_id, autonomous_run_id: checkpoint.autonomous_run_id, performance_id: checkpoint.performance_id, performance_turn_id: checkpoint.performance_turn_id, turn_sequence: checkpoint.turn_sequence, expected_checkpoint_id: checkpoint.expected_checkpoint_id, expected_branch_fingerprint: checkpoint.expected_branch_fingerprint, expected_resolution_fingerprint: checkpoint.expected_resolution_fingerprint, chapter_guidance: worldResolutionGuidance.trim() }),
+        body: JSON.stringify({ contract_version: checkpoint.contract_version, decision: checkpoint.decision, chapter_number: checkpoint.chapter_number, branch_id: checkpoint.branch_id, autonomous_run_id: checkpoint.autonomous_run_id, performance_id: checkpoint.performance_id, performance_turn_id: checkpoint.performance_turn_id, turn_sequence: checkpoint.turn_sequence, expected_checkpoint_id: checkpoint.expected_checkpoint_id, expected_branch_fingerprint: checkpoint.expected_branch_fingerprint, expected_resolution_fingerprint: checkpoint.expected_resolution_fingerprint, chapter_guidance: requestedGuidance }),
       });
-      setWorldResolutionDraft({ target: worldResolutionTarget, guidance: "" });
-      setMessage("已确认该回合保持未决；运行将按原有重试上限从检查点恢复。");
+      setWorldResolutionDraft({ target: requestedTarget, guidance: "" });
+      setMessage(`已确认该回合保持未决；运行将按原有重试上限从检查点恢复。${preflightSummary ? ` ${preflightSummary}。` : ""}`);
     } catch (reason) {
       const code = reason instanceof ApiError ? (reason.detail as { detail?: { code?: string } } | undefined)?.detail?.code : undefined;
       if (code === "WORLD_RESOLUTION_SNAPSHOT_STALE") {
-        setWorldResolutionDraft({ target: "", guidance: "" });
-        setActionError("检查点已更新，请刷新后重新核对本章指引再确认。");
+        setActionError(`${preflightSummary ? `${preflightSummary}；` : ""}检查点已更新，请刷新后重新核对本章指引再确认。`);
       }
-      else if (code === "WORLD_RESOLUTION_ALREADY_CONFIRMED") setActionError("该回合已确认，请刷新查看运行状态，无需重复提交。");
-      else setOperationFailure(reason, "无法确认世界信息处理方式");
+      else if (code === "WORLD_RESOLUTION_ALREADY_CONFIRMED") setActionError(`${preflightSummary ? `${preflightSummary}；` : ""}该回合已确认，请刷新查看运行状态，无需重复提交。`);
+      else {
+        const safeCode = typeof code === "string" && /^[A-Z][A-Z0-9_]{0,99}$/.test(code) ? ` · ${code}` : "";
+        const httpStatus = reason instanceof ApiError && Number.isInteger(reason.status) ? ` · HTTP ${reason.status}` : "";
+        setActionError(`${preflightSummary ? `${preflightSummary}；` : ""}无法确认世界信息处理方式${safeCode}${httpStatus}。`);
+      }
     }
     finally { actionRevision.current += 1; pollerRef.current?.refresh(); setBusy(false); }
   }

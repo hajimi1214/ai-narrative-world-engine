@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
+from ..api_types import AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION, AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
 from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeService, _auto_next_volume_missing_fields, _contract_payload, _enum, _volume_payload, _window_payload
 from ..execution_trace import stable_fingerprint
 from ..character_mind import ContextBudgetController
@@ -439,6 +439,7 @@ def _world_resolution_checkpoint_payload(db: Session, run: AutoDirectorRun) -> d
         return {"available": False, "code": detail.get("code", "WORLD_RESOLUTION_NOT_ELIGIBLE")}
     return {
         "available": True,
+        "contract_version": AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION,
         "decision": "PRESERVE_UNRESOLVED_NOOP",
         "chapter_number": target["chapter_number"],
         "branch_id": target["branch"].id,
@@ -1265,6 +1266,9 @@ def resolve_author_guided_world_information(
     db: Session = Depends(get_db),
 ):
     """Authorize one unresolved world turn, then queue the normal bounded retry."""
+    if payload.contract_version != AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_CONTRACT_UNSUPPORTED")
+
     require_project(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(
         AutoDirectorRun.id == run_id,

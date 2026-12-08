@@ -131,10 +131,14 @@ class VolumeContinuePayload(BaseModel):
     operational_token_budget: int | None = Field(default=None, ge=1, le=10000000)
 
 
+AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION = "author-guided-world-resolution.v1"
+
+
 class AuthorGuidedWorldInformationResolutionPayload(BaseModel):
     """One-shot author decision for the exact unresolved chapter-world turn."""
 
     model_config = ConfigDict(extra="forbid")
+    contract_version: str | None = None
     decision: Literal["PRESERVE_UNRESOLVED_NOOP"]
     chapter_number: int = Field(ge=1, le=100000)
     branch_id: str = Field(min_length=1, max_length=120)

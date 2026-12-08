@@ -11,7 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..authoring import volume_chapter_ranges
-from ..models import Chapter, ChapterQualityAssessment, ChapterWriterDraft, VolumeContract
+from ..models import Chapter, ChapterQualityAssessment, ChapterWriterDraft, StoryPlanChapter, VolumeContract
+from ..planning import approved_plan
 from ..quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityDomainError
 from .common import get_db, require_project
 
@@ -34,6 +35,19 @@ def export_manuscript(
     if volume_id and (not volume or volume.project_id != project_id):
         raise HTTPException(status_code=404, detail="Volume not found")
     if complete:
+        plan = approved_plan(db, project_id)
+        required_numbers = sorted(
+            row.number
+            for row in db.scalars(
+                select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id),
+            ).all()
+        ) if plan else []
+        if not required_numbers:
+            raise HTTPException(status_code=409, detail={
+                "code": "MANUSCRIPT_INCOMPLETE",
+                "message": "完整导出要求存在当前已审批且包含章节的规划。",
+                "chapters": [],
+            })
         chapters = db.scalars(select(Chapter).where(
             Chapter.project_id == project_id, Chapter.active.is_(True),
         ).order_by(Chapter.number, Chapter.id)).all()
@@ -41,7 +55,8 @@ def export_manuscript(
         for chapter in chapters:
             by_number.setdefault(chapter.number, []).append(chapter)
         failures: list[dict[str, object]] = []
-        for number in range(1, 13):
+        required_set = set(required_numbers)
+        for number in required_numbers:
             matches = by_number.get(number, [])
             reasons: list[str] = []
             if not matches:
@@ -90,15 +105,15 @@ def export_manuscript(
                         reasons.append("CURRENT_PASS_ASSESSMENT_INVALID")
             if reasons:
                 failures.append({"chapter_number": number, "reasons": reasons})
-        for number in sorted(set(by_number) - set(range(1, 13))):
+        for number in sorted(set(by_number) - required_set):
             failures.append({"chapter_number": number, "reasons": ["CHAPTER_OUT_OF_RANGE"]})
         if failures:
             raise HTTPException(status_code=409, detail={
                 "code": "MANUSCRIPT_INCOMPLETE",
-                "message": "完整导出要求第 1 至 12 章均有当前正文和有效通过审校。",
+                "message": "完整导出要求当前已审批规划中的每章均有当前正文和有效通过审校。",
                 "chapters": failures,
             })
-        selected = [by_number[number][0] for number in range(1, 13)]
+        selected = [by_number[number][0] for number in required_numbers]
     else:
         chapters = db.scalars(select(Chapter).where(
             Chapter.project_id == project_id, Chapter.active.is_(True),
@@ -137,7 +152,7 @@ def export_manuscript(
     if complete:
         manifest = {
             "manifest_version": 1,
-            "chapter_count": 12,
+            "chapter_count": len(required_numbers),
             "format": format,
             "manuscript_sha256": hashlib.sha256(manuscript_bytes).hexdigest(),
             "chapters": [
@@ -162,7 +177,7 @@ def export_manuscript(
             headers={
                 "Content-Disposition": f"attachment; filename=manuscript.zip; filename*=UTF-8''{quote(filename, safe='')}",
                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                "X-Manuscript-Chapters": "12",
+                "X-Manuscript-Chapters": str(len(required_numbers)),
             },
         )
     filename = title.replace("\r", " ").replace("\n", " ")[:120] + f".{format}"

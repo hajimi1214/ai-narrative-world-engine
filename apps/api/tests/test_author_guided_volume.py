@@ -351,6 +351,7 @@ def _world_information_payload(client, checkpoint, *, decision="PRESERVE_UNRESOL
     assert response.status_code == 200, response.text
     snapshot = response.json()["world_resolution_checkpoint"]
     assert snapshot["available"] is True, snapshot
+    assert snapshot["contract_version"] == "author-guided-world-resolution.v1"
     return {
         **{key: value for key, value in snapshot.items() if key != "available"},
         "decision": decision,
@@ -655,6 +656,27 @@ def test_author_can_preserve_existing_unresolved_no_facts_result(monkeypatch):
         assert resolution.status.value == "UNRESOLVED"
         assert resolution.missing_information
         assert resolution.objective_facts == [] and resolution.state_effects == []
+
+
+@pytest.mark.parametrize("contract_version", [None, "author-guided-world-resolution.v0"])
+def test_world_information_rejects_unsupported_contract_without_writes(monkeypatch, contract_version):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    if contract_version is None:
+        payload.pop("contract_version")
+    else:
+        payload["contract_version"] = contract_version
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_CONTRACT_UNSUPPORTED"
+    assert _world_information_snapshot(Session, checkpoint) == before
 
 
 @pytest.mark.parametrize(
