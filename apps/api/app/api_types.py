@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,6 +36,11 @@ class AutoDirectorResumePayload(BaseModel):
     max_retries: int | None = Field(default=None, ge=0, le=10)
     chapter_continuation_guidance: str | None = Field(default=None, min_length=1, max_length=4000)
     allow_unresolved_world_resolution: bool | None = None
+
+
+class AuthorGuidedRunRetryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    authorization: Literal["MODEL_OUTPUT_INVALID"]
 
 
 class AuthorGuidedRunCreatePayload(BaseModel):

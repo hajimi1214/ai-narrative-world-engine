@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import cast, literal, select, update
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
+from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
 from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeService, _auto_next_volume_missing_fields, _contract_payload, _enum, _volume_payload, _window_payload
-from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, ChapterPlanningWindow, ChapterWindowStatus, Character, ForeshadowingLedger, ForeshadowingStatus, Project, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot
-from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim
+from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, Project, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot
+from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim, utc_now
 from .common import get_db, require_project, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
 
@@ -326,8 +329,216 @@ def continue_author_guided_run(project_id: str, run_id: str, payload: VolumeCont
     db.commit(); return _run_payload(db, run)
 
 
+def _authorize_one_shot_retry_overage(
+    db: Session,
+    run: AutoDirectorRun,
+    checkpoint: AutoDirectorStep | None,
+    payload: AuthorGuidedRunRetryPayload | None,
+) -> dict | None:
+    """Validate a narrowly scoped author override without changing retry settings."""
+    if not payload:
+        return None
+    if payload.authorization != "MODEL_OUTPUT_INVALID" or not checkpoint:
+        return None
+
+    configured_maximum = (run.settings or {}).get("max_retries", 2)
+    maximum = int(configured_maximum if configured_maximum is not None else 2)
+    budget_retries = int((checkpoint.token_usage or {}).get("budget_extension_retries", 0) or 0)
+    context = run.context or {}
+    chapter_number = int(context.get("current_chapter_number") or 0)
+    branch_id = context.get("chapter_world_branch_id")
+    branch = db.get(ChapterWorldBranch, branch_id) if branch_id else None
+    chapter = db.get(Chapter, branch.chapter_id) if branch and branch.chapter_id else None
+
+    active_claim = bool(run.worker_claim_token) or bool(
+        run.worker_lease_until and run.worker_lease_until > utc_now()
+    )
+    prior_overrides = context.get("one_shot_retry_overrides") or []
+    chapter_has_draft = bool(
+        chapter
+        and db.scalar(select(ChapterWriterDraft.id).where(
+            ChapterWriterDraft.chapter_id == chapter.id,
+        ).limit(1))
+    )
+    valid = bool(
+        run.status in {AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED}
+        and run.current_stage in {AutoDirectorStage.FAILED, AutoDirectorStage.BLOCKED}
+        and run.pause_reason in {"MODEL_OUTPUT_INVALID", "MAX_RETRIES_REACHED"}
+        and run.run_mode == "AUTHOR_GUIDED_VOLUME"
+        and not active_claim
+        and checkpoint.stage == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION
+        and checkpoint.status == AutoDirectorStepStatus.FAILED
+        and checkpoint.error_code == "MODEL_OUTPUT_INVALID"
+        and budget_retries == 0
+        and checkpoint.attempt - budget_retries == maximum + 1
+        and chapter_number >= 1
+        and branch is not None
+        and branch.project_id == run.project_id
+        and branch.run_id == run.id
+        and branch.chapter_number == chapter_number
+        and branch.status == ChapterWorldBranchStatus.OPEN
+        and not (branch.scene_ids or [])
+        and not (branch.performance_ids or [])
+        and not (branch.state_changes or [])
+        and not (branch.state_overrides or {})
+        and not (branch.staged_cognition or {})
+        and chapter is not None
+        and chapter.project_id == run.project_id
+        and chapter.number == chapter_number
+        and chapter.active
+        and chapter.pending_world_branch_id == branch.id
+        and chapter.content is None
+        and chapter.current_writer_draft_id is None
+        and chapter.quality_approved_at is None
+        and not chapter_has_draft
+        and not prior_overrides
+    )
+    if not valid:
+        return None
+
+    return {
+        "checkpoint_id": checkpoint.id,
+        "checkpoint_attempt": checkpoint.attempt,
+        "configured_max_retries": maximum,
+        "reason": payload.authorization,
+        "authorized_at": utc_now().isoformat(),
+        "state_before_retry": {
+            "run_status": getattr(run.status, "value", run.status),
+            "run_stage": getattr(run.current_stage, "value", run.current_stage),
+            "pause_reason": run.pause_reason,
+            "chapter_number": chapter_number,
+            "branch_status": getattr(branch.status, "value", branch.status),
+            "branch_scene_count": len(branch.scene_ids or []),
+            "branch_performance_count": len(branch.performance_ids or []),
+            "branch_state_change_count": len(branch.state_changes or []),
+            "chapter_draft_present": chapter_has_draft,
+        },
+    }
+
+
+def _sqlite_lock_conflict(error: OperationalError) -> bool:
+    code = getattr(error.orig, "sqlite_errorcode", None)
+    if code is None:
+        return False
+    primary_code = code & 0xFF
+    return primary_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
+def _queue_one_shot_retry_overage(
+    db: Session,
+    run: AutoDirectorRun,
+    checkpoint: AutoDirectorStep,
+    audit: dict,
+) -> AutoDirectorRun:
+    """Consume the one-shot authorization only if its entire snapshot is current."""
+    previous_context = dict(run.context or {})
+    previous_settings = dict(run.settings or {})
+    chapter_number = int(previous_context.get("current_chapter_number") or 0)
+    branch_id = previous_context.get("chapter_world_branch_id")
+    branch = db.get(ChapterWorldBranch, branch_id) if branch_id else None
+    chapter = db.get(Chapter, branch.chapter_id) if branch and branch.chapter_id else None
+    if not branch or not chapter:
+        db.rollback()
+        raise HTTPException(status_code=409, detail={"code": "ONE_SHOT_RETRY_OVERRIDE_STALE"})
+
+    dialect_name = db.get_bind().dialect.name
+
+    def json_equals(column, value):
+        if dialect_name == "postgresql":
+            return cast(column, JSONB) == cast(literal(value, type_=column.type), JSONB)
+        return column == value
+
+    new_context = dict(previous_context)
+    new_context["one_shot_retry_overrides"] = [
+        *(previous_context.get("one_shot_retry_overrides") or []), audit,
+    ]
+    new_context.update({"execute_window": True, "stop_requested": False})
+
+    checkpoint_is_current = select(1).where(
+        AutoDirectorStep.id == checkpoint.id,
+        AutoDirectorStep.run_id == run.id,
+        AutoDirectorStep.stage == checkpoint.stage,
+        AutoDirectorStep.status == AutoDirectorStepStatus.FAILED,
+        AutoDirectorStep.attempt == checkpoint.attempt,
+        AutoDirectorStep.error_code == "MODEL_OUTPUT_INVALID",
+        json_equals(AutoDirectorStep.token_usage, checkpoint.token_usage or {}),
+    ).exists()
+    branch_is_empty_and_current = select(1).where(
+        ChapterWorldBranch.id == branch.id,
+        ChapterWorldBranch.project_id == run.project_id,
+        ChapterWorldBranch.run_id == run.id,
+        ChapterWorldBranch.chapter_id == chapter.id,
+        ChapterWorldBranch.chapter_number == chapter_number,
+        ChapterWorldBranch.status == ChapterWorldBranchStatus.OPEN,
+        json_equals(ChapterWorldBranch.scene_ids, []),
+        json_equals(ChapterWorldBranch.performance_ids, []),
+        json_equals(ChapterWorldBranch.state_changes, []),
+        json_equals(ChapterWorldBranch.state_overrides, {}),
+        json_equals(ChapterWorldBranch.staged_cognition, {}),
+    ).exists()
+    chapter_is_empty_and_current = select(1).where(
+        Chapter.id == chapter.id,
+        Chapter.project_id == run.project_id,
+        Chapter.number == chapter_number,
+        Chapter.active.is_(True),
+        Chapter.pending_world_branch_id == branch.id,
+        Chapter.content.is_(None),
+        Chapter.current_writer_draft_id.is_(None),
+        Chapter.quality_approved_at.is_(None),
+    ).exists()
+    no_chapter_draft_exists = ~select(1).where(
+        ChapterWriterDraft.chapter_id == chapter.id,
+    ).exists()
+    expected_lease = (
+        AutoDirectorRun.worker_lease_until.is_(None)
+        if run.worker_lease_until is None
+        else AutoDirectorRun.worker_lease_until == run.worker_lease_until
+    )
+    statement = (
+        update(AutoDirectorRun)
+        .where(
+            AutoDirectorRun.id == run.id,
+            AutoDirectorRun.project_id == run.project_id,
+            AutoDirectorRun.run_mode == "AUTHOR_GUIDED_VOLUME",
+            AutoDirectorRun.status == run.status,
+            AutoDirectorRun.current_stage == run.current_stage,
+            AutoDirectorRun.pause_reason == run.pause_reason,
+            json_equals(AutoDirectorRun.settings, previous_settings),
+            json_equals(AutoDirectorRun.context, previous_context),
+            AutoDirectorRun.worker_claim_token.is_(None),
+            expected_lease,
+            checkpoint_is_current,
+            branch_is_empty_and_current,
+            chapter_is_empty_and_current,
+            no_chapter_draft_exists,
+        )
+        .values(
+            context=new_context,
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=checkpoint.stage,
+            pause_reason=None,
+            next_action="已授权一次性人工超限重试，已加入作者卷级队列。",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    try:
+        result = db.execute(statement)
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail={"code": "ONE_SHOT_RETRY_OVERRIDE_STALE"})
+        db.commit()
+    except OperationalError as exc:
+        db.rollback()
+        if _sqlite_lock_conflict(exc):
+            raise HTTPException(status_code=409, detail={"code": "ONE_SHOT_RETRY_OVERRIDE_STALE"}) from exc
+        raise
+
+    db.refresh(run)
+    return run
+
+
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/retry")
-def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
+def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(get_db), payload: AuthorGuidedRunRetryPayload | None = None):
     require_project(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
@@ -342,6 +553,12 @@ def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(
         return _run_payload(db, run)
     checkpoint = _retry_checkpoint(db, run)
     if _retry_limit_reached(run, checkpoint):
+        if payload:
+            audit = _authorize_one_shot_retry_overage(db, run, checkpoint, payload)
+            if audit is None:
+                raise HTTPException(status_code=409, detail={"code": "ONE_SHOT_RETRY_OVERRIDE_NOT_ALLOWED"})
+            run = _queue_one_shot_retry_overage(db, run, checkpoint, audit)
+            return _run_payload(db, run)
         run.status = AutoDirectorRunStatus.BLOCKED; run.current_stage = AutoDirectorStage.BLOCKED; run.pause_reason = "MAX_RETRIES_REACHED"; run.next_action = "请接管运行或重新规划。"
     else:
         context = dict(run.context or {})

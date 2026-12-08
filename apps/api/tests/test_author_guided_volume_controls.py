@@ -1,6 +1,8 @@
 """Control the author volume worker without touching the author's database."""
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,25 +15,30 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.settings import Settings
 Settings.model_config["env_file"] = None
 
 import app.api as api_module
+import app.main as main_module
+from app.routes import author_guided_volume as author_volume_routes
 from app.auto_director_worker import AutoDirectorWorker
 from app.db import Base
 from app.main import app
 from app.models import (
     AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage,
-    AutoDirectorStep, AutoDirectorStepStatus, ChapterPlanningWindow,
-    ChapterWindowStatus, Project, VolumeContract, VolumeContractStatus,
+    AutoDirectorStep, AutoDirectorStepStatus, Chapter, ChapterPlanningWindow,
+    ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus,
+    Project, VolumeContract, VolumeContractStatus, WriterDraftStatus, WriterPOVMode,
+    ChapterWriterDraft, new_id,
 )
 
 
 @pytest.fixture
-def control_api(monkeypatch):
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+def control_api(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module.auto_director_worker, "start", lambda: None)
+    monkeypatch.setattr(main_module.auto_director_worker, "stop", lambda: None)
+    engine = create_engine(f"sqlite:///{tmp_path / 'control.sqlite'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     with session_factory() as db:
@@ -97,6 +104,84 @@ def add_run(context, *, volume_index=0, status=AutoDirectorRunStatus.RUNNING,
             run.context = {**run.context, "failed_step_id": step.id}
         db.commit()
         return run.id
+
+
+def add_over_limit_parse_failure(context, *, attempt=3, max_retries=2,
+                                 pause_reason="MODEL_OUTPUT_INVALID",
+                                 branch_scene_ids=None, worker_claim=False,
+                                 prior_override=False, error_code="MODEL_OUTPUT_INVALID",
+                                 checkpoint_stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+                                 run_status=AutoDirectorRunStatus.FAILED,
+                                 run_stage=AutoDirectorStage.FAILED,
+                                 missing_branch=False, draft_status=None):
+    with context["Session"]() as db:
+        project_id = context["project_id"]
+        volume_id = context["volume_ids"][0]
+        window_id = context["window_ids"][0]
+        run = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key=f"retry-override-{attempt}-{error_code}-{pause_reason}",
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            status=run_status,
+            current_stage=run_stage,
+            pause_reason=pause_reason,
+            settings={"max_retries": max_retries},
+            context={"volume_id": volume_id, "window_id": window_id, "current_chapter_number": 8},
+            worker_claim_token="claimed" if worker_claim else None,
+        )
+        db.add(run)
+        db.flush()
+        chapter_id = new_id()
+        branch = ChapterWorldBranch(
+            id=new_id(), project_id=project_id, run_id=run.id,
+            chapter_id=chapter_id, chapter_number=8,
+            status=ChapterWorldBranchStatus.OPEN,
+            base_world_fingerprint="base-world", base_history_fingerprint="base-history",
+            current_fingerprint="base-world", state_overrides={}, staged_cognition={},
+            state_changes=[], scene_ids=list(branch_scene_ids or []), performance_ids=[],
+        )
+        chapter = Chapter(
+            id=chapter_id, project_id=project_id, world_branch_id=branch.id,
+            pending_world_branch_id=branch.id, number=8, active=True,
+            content=None, current_writer_draft_id=None,
+        )
+        db.add_all([branch, chapter])
+        if draft_status is not None:
+            db.add(ChapterWriterDraft(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                version=1,
+                status=draft_status,
+                request_fingerprint="synthetic-request",
+                chapter_structure_fingerprint="synthetic-structure",
+                chapter_source_fingerprint="synthetic-source",
+                writer_context_fingerprint="synthetic-writer-context",
+                source_structure_status="LEGACY",
+                source_scene_ids=[],
+                source_manifest={},
+                writing_bible_fingerprint="synthetic-bible",
+                pov_mode=WriterPOVMode.THIRD_PERSON_LIMITED,
+                content="synthetic draft body",
+            ))
+        step = AutoDirectorStep(
+            run_id=run.id,
+            stage=checkpoint_stage,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=attempt,
+            input_fingerprint=f"failed-window-{attempt}",
+            error_code=error_code,
+            token_usage={},
+        )
+        db.add(step)
+        db.flush()
+        context_value = {**run.context, "chapter_world_branch_id": branch.id, "failed_step_id": step.id, "failed_stage": checkpoint_stage.value}
+        if missing_branch:
+            context_value.pop("chapter_world_branch_id")
+        if prior_override:
+            context_value["one_shot_retry_overrides"] = [{"checkpoint_id": step.id}]
+        run.context = context_value
+        db.commit()
+        return run.id, step.id
 
 
 def test_pause_volume_stops_worker_and_only_reschedules_the_run_window(control_api):
@@ -190,3 +275,165 @@ def test_volume_controls_do_not_retry_a_run_owned_by_another_volume(control_api)
     assert response.status_code == 200, response.text
     with control_api["Session"]() as db:
         assert db.get(AutoDirectorRun, run_id).status == AutoDirectorRunStatus.FAILED
+
+
+def test_author_can_authorize_exactly_one_structured_output_retry_overage(control_api):
+    run_id, checkpoint_id = add_over_limit_parse_failure(control_api)
+    url = f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry"
+    response = control_api["client"].post(
+        url, json={"authorization": "MODEL_OUTPUT_INVALID"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "RUNNING"
+    assert response.json()["current_stage"] == "CHAPTER_WINDOW_EXECUTION"
+    audit = response.json()["context"]["one_shot_retry_overrides"]
+    assert len(audit) == 1
+    assert audit[0]["checkpoint_id"] == checkpoint_id
+    assert audit[0]["checkpoint_attempt"] == 3
+    assert audit[0]["configured_max_retries"] == 2
+    assert audit[0]["reason"] == "MODEL_OUTPUT_INVALID"
+    assert audit[0]["state_before_retry"]["branch_scene_count"] == 0
+
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.settings["max_retries"] == 2
+        assert len(run.context["one_shot_retry_overrides"]) == 1
+        assert run.status == AutoDirectorRunStatus.RUNNING
+        assert db.get(AutoDirectorStep, checkpoint_id).attempt == 3
+
+
+def test_one_shot_retry_overage_cannot_be_reused(control_api):
+    run_id, _ = add_over_limit_parse_failure(control_api)
+    url = f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry"
+    authorized = control_api["client"].post(
+        url, json={"authorization": "MODEL_OUTPUT_INVALID"},
+    )
+    assert authorized.status_code == 200
+
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.status = AutoDirectorRunStatus.FAILED
+        run.current_stage = AutoDirectorStage.FAILED
+        run.pause_reason = "MODEL_OUTPUT_INVALID"
+        db.commit()
+
+    repeated = control_api["client"].post(
+        url, json={"authorization": "MODEL_OUTPUT_INVALID"},
+    )
+    assert repeated.status_code == 409
+    assert repeated.json()["detail"]["code"] == "ONE_SHOT_RETRY_OVERRIDE_NOT_ALLOWED"
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status == AutoDirectorRunStatus.FAILED
+        assert len(run.context["one_shot_retry_overrides"]) == 1
+
+
+@pytest.mark.parametrize("action", ["retry", "resume"])
+def test_generic_retry_paths_cannot_raise_author_guided_retry_limit(control_api, action):
+    run_id, _ = add_over_limit_parse_failure(control_api)
+    url = f"/projects/{control_api['project_id']}/auto-director/runs/{run_id}/{action}"
+
+    response = control_api["client"].post(url, json={"max_retries": 10})
+
+    assert response.status_code == 409, response.text
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.settings["max_retries"] == 2
+        assert run.status == AutoDirectorRunStatus.FAILED
+        assert run.pause_reason == "MODEL_OUTPUT_INVALID"
+        assert not (run.context or {}).get("one_shot_retry_overrides")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"error_code": "COST_BUDGET_EXCEEDED", "pause_reason": "COST_BUDGET_EXCEEDED"},
+        {"attempt": 4},
+        {"branch_scene_ids": ["staged-scene"]},
+        {"worker_claim": True},
+        {"draft_status": WriterDraftStatus.VALIDATED},
+        {"checkpoint_stage": AutoDirectorStage.CHAPTER_EXECUTION},
+        {"run_status": AutoDirectorRunStatus.PAUSED, "run_stage": AutoDirectorStage.PAUSED},
+        {"missing_branch": True},
+    ],
+    ids=[
+        "wrong-error", "more-than-one-overage", "nonempty-branch", "active-worker-claim",
+        "validated-draft-exists",
+        "wrong-checkpoint-stage", "wrong-run-status", "missing-chapter-branch",
+    ],
+)
+def test_one_shot_retry_overage_rejects_unsafe_checkpoints(control_api, overrides):
+    run_id, _ = add_over_limit_parse_failure(control_api, **overrides)
+    url = f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry"
+    response = control_api["client"].post(
+        url, json={"authorization": "MODEL_OUTPUT_INVALID"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "ONE_SHOT_RETRY_OVERRIDE_NOT_ALLOWED"
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status == overrides.get("run_status", AutoDirectorRunStatus.FAILED)
+        assert not (run.context or {}).get("one_shot_retry_overrides")
+
+
+def test_retry_overage_without_explicit_authorization_remains_blocked(control_api):
+    run_id, _ = add_over_limit_parse_failure(control_api)
+    response = control_api["client"].post(
+        f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry",
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "BLOCKED"
+    assert response.json()["pause_reason"] == "MAX_RETRIES_REACHED"
+    assert not response.json()["context"].get("one_shot_retry_overrides")
+
+
+def test_one_shot_retry_overage_rejects_a_second_explicit_authorization(control_api):
+    run_id, _ = add_over_limit_parse_failure(control_api, prior_override=True)
+    response = control_api["client"].post(
+        f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry",
+        json={"authorization": "MODEL_OUTPUT_INVALID"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "ONE_SHOT_RETRY_OVERRIDE_NOT_ALLOWED"
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status == AutoDirectorRunStatus.FAILED
+        assert len(run.context["one_shot_retry_overrides"]) == 1
+
+
+def test_concurrent_one_shot_retry_authorizations_are_consumed_once(control_api, monkeypatch):
+    run_id, checkpoint_id = add_over_limit_parse_failure(control_api)
+    url = f"/projects/{control_api['project_id']}/author-guided-volume/runs/{run_id}/retry"
+    barrier = Barrier(2)
+    original_authorize = author_volume_routes._authorize_one_shot_retry_overage
+
+    def authorize_after_both_requests_read(*args, **kwargs):
+        audit = original_authorize(*args, **kwargs)
+        barrier.wait(timeout=10)
+        return audit
+
+    monkeypatch.setattr(
+        author_volume_routes,
+        "_authorize_one_shot_retry_overage",
+        authorize_after_both_requests_read,
+    )
+
+    def send_authorization(_):
+        client = TestClient(app)
+        try:
+            return client.post(url, json={"authorization": "MODEL_OUTPUT_INVALID"})
+        finally:
+            client.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(send_authorization, range(2)))
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    conflict = next(response for response in responses if response.status_code == 409)
+    assert conflict.json()["detail"]["code"] == "ONE_SHOT_RETRY_OVERRIDE_STALE"
+    with control_api["Session"]() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status == AutoDirectorRunStatus.RUNNING
+        assert run.context["one_shot_retry_overrides"][0]["checkpoint_id"] == checkpoint_id
+        assert len(run.context["one_shot_retry_overrides"]) == 1
+        assert db.get(AutoDirectorStep, checkpoint_id).attempt == 3

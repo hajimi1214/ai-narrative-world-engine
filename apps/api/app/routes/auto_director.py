@@ -162,6 +162,11 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
         raise HTTPException(status_code=409, detail={"code": "RUN_ALREADY_COMPLETED"})
     if run.status == AutoDirectorRunStatus.RUNNING:
         return _payload(db, run)
+    if run.run_mode == "AUTHOR_GUIDED_VOLUME" and payload and payload.max_retries is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "AUTHOR_GUIDED_RUN_RETRY_LIMIT_MANAGED_BY_DEDICATED_ROUTE",
+            "message": "作者卷级运行不能通过通用恢复接口调整重试上限。",
+        })
     revoke_claim(run)
     if payload and payload.max_retries is not None:
         settings = dict(run.settings or {})
@@ -219,7 +224,8 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
                 usage["budget_extension_retries"] = int(usage.get("budget_extension_retries", 0) or 0) + 1
                 budget_checkpoint.token_usage = usage
     if _retry_checkpoint(db, run) is not None:
-        return retry_run(project_id, run_id, db=db, payload=payload)
+        # Preserve author-guided continuations while applying the existing retry-cap check.
+        return _retry_run(project_id, run_id, db=db, payload=payload, allow_author_guided=True)
     if run.current_stage == AutoDirectorStage.PAUSED:
         run.current_stage = AutoDirectorStage(run.context.get("resume_stage", "DIRECTION_SELECTION" if not run.context.get("selected_direction") else "CAST_PREPARATION"))
     context = dict(run.context or {})
@@ -234,6 +240,17 @@ def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload 
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/retry")
 def retry_run(project_id: str, run_id: str, db: Session = Depends(get_db), payload: AutoDirectorResumePayload | None = Body(default=None)):
+    return _retry_run(project_id, run_id, db=db, payload=payload)
+
+
+def _retry_run(
+    project_id: str,
+    run_id: str,
+    *,
+    db: Session,
+    payload: AutoDirectorResumePayload | None,
+    allow_author_guided: bool = False,
+):
     require_project(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id).with_for_update())
     if not run:
@@ -242,6 +259,11 @@ def retry_run(project_id: str, run_id: str, db: Session = Depends(get_db), paylo
         raise HTTPException(status_code=409, detail={"code": "RUN_ALREADY_COMPLETED", "message": "已采用正文的运行不可重新生成。"})
     if run.status == AutoDirectorRunStatus.RUNNING:
         return _payload(db, run)
+    if run.run_mode == "AUTHOR_GUIDED_VOLUME" and not allow_author_guided:
+        raise HTTPException(status_code=409, detail={
+            "code": "AUTHOR_GUIDED_RUN_RETRY_REQUIRES_DEDICATED_ROUTE",
+            "message": "作者卷级运行请使用作者卷级重试接口。",
+        })
     if run.pause_reason == "TOKEN_BUDGET_EXCEEDED":
         raise HTTPException(status_code=409, detail={"code": "TOKEN_BUDGET_INCREASE_REQUIRED", "message": "Token 预算已到上限。请使用继续操作提交更高预算。", "used_tokens": budget_usage(run), "current_budget": configured_token_budget(run)})
     revoke_claim(run)
