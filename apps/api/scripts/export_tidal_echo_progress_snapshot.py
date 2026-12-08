@@ -29,7 +29,8 @@ from app.models import (
     StoryPlanStatus,
     TimelineEvent,
 )
-from app.quality import QualityAssessmentFreshnessChecker
+from app.quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityDomainError
+from app.writer import WriterDomainError, _fp as _writer_fingerprint
 
 
 def _value(value: Any) -> Any:
@@ -61,6 +62,101 @@ def _current_assessment(db: Session, chapter: Chapter) -> ChapterQualityAssessme
         )
         .order_by(ChapterQualityAssessment.version.desc(), ChapterQualityAssessment.id.desc())
     )
+
+
+def _full_prose_export_eligibility(
+    db: Session,
+    project_id: str,
+    approved_plan: StoryPlan | None,
+    chapters: list[Chapter],
+) -> dict[str, Any]:
+    required_numbers = list(range(1, 13))
+    planned_numbers = db.scalars(
+        select(StoryPlanChapter.number)
+        .where(StoryPlanChapter.plan_id == approved_plan.id)
+        .order_by(StoryPlanChapter.number)
+    ).all() if approved_plan else []
+    active_numbers = [chapter.number for chapter in chapters]
+
+    plan_covers_range = sorted(planned_numbers) == required_numbers
+    active_chapters_cover_range = (
+        len(active_numbers) == len(set(active_numbers))
+        and set(active_numbers) == set(required_numbers)
+    )
+    adopted_drafts_match = active_chapters_cover_range
+    fresh_valid_pass_reviews = active_chapters_cover_range
+    blocking_reasons: set[str] = set()
+
+    if not plan_covers_range:
+        blocking_reasons.add("APPROVED_PLAN_MUST_COVER_CHAPTERS_1_TO_12")
+    if not active_chapters_cover_range:
+        blocking_reasons.add("ACTIVE_CHAPTERS_MUST_BE_UNIQUE_1_TO_12")
+
+    if active_chapters_cover_range:
+        for chapter in chapters:
+            draft = db.get(ChapterWriterDraft, chapter.current_writer_draft_id) if chapter.current_writer_draft_id else None
+            draft_matches = bool(
+                draft
+                and draft.project_id == project_id
+                and draft.chapter_id == chapter.id
+                and _value(draft.status) == "ADOPTED"
+                and draft.adopted_at
+                and isinstance(draft.content, str)
+                and draft.content.strip()
+                and chapter.content == draft.content
+                and chapter.writer_content_fingerprint == draft.content_fingerprint
+                and draft.content_fingerprint == _writer_fingerprint(draft.content, "writer-content-v1")
+                and chapter.writer_context_fingerprint == draft.writer_context_fingerprint
+            )
+            if not draft_matches:
+                adopted_drafts_match = False
+                blocking_reasons.add("CURRENT_ADOPTED_DRAFT_CONTENT_OR_FINGERPRINT_MISMATCH")
+                continue
+
+            assessment = db.get(ChapterQualityAssessment, chapter.current_quality_assessment_id) if chapter.current_quality_assessment_id else None
+            assessment_matches = bool(
+                assessment
+                and assessment.project_id == project_id
+                and assessment.chapter_id == chapter.id
+                and assessment.writer_draft_id == draft.id
+                and assessment.content_fingerprint == draft.content_fingerprint
+                and chapter.quality_content_fingerprint == draft.content_fingerprint
+                and assessment.active
+                and _value(assessment.status) == "PASS"
+            )
+            if not assessment_matches:
+                fresh_valid_pass_reviews = False
+                blocking_reasons.add("CURRENT_ACTIVE_PASS_ASSESSMENT_REQUIRED")
+                continue
+
+            try:
+                audit = QualityAssessmentAudit().audit(db, assessment.id)
+                freshness = QualityAssessmentFreshnessChecker().check(db, assessment, require_current=True)
+            except (QualityDomainError, WriterDomainError):
+                audit = {"valid": False}
+                freshness = {"fresh": False, "current": False}
+            if not audit.get("valid"):
+                fresh_valid_pass_reviews = False
+                blocking_reasons.add("CURRENT_ASSESSMENT_NOT_VALID")
+            if not freshness.get("fresh") or not freshness.get("current"):
+                fresh_valid_pass_reviews = False
+                blocking_reasons.add("CURRENT_ASSESSMENT_NOT_FRESH")
+
+    checks = {
+        "approved_plan_covers_chapters_1_to_12": plan_covers_range,
+        "active_chapters_are_unique_1_to_12": active_chapters_cover_range,
+        "current_adopted_drafts_match": adopted_drafts_match,
+        "current_assessments_are_fresh_valid_pass": fresh_valid_pass_reviews,
+    }
+    eligible = all(checks.values())
+    return {
+        "status": "ELIGIBLE_FOR_FULL_PROSE_EXPORT" if eligible else "BLOCKED",
+        "eligible": eligible,
+        "required_chapter_numbers": required_numbers,
+        "checks": checks,
+        "blocking_reason_codes": sorted(blocking_reasons),
+        "content_included": False,
+    }
 
 
 def build_progress_snapshot(workspace: Path) -> dict[str, Any]:
@@ -144,6 +240,7 @@ def build_progress_snapshot(workspace: Path) -> dict[str, Any]:
             plan_task_count = db.scalar(
                 select(func.count()).select_from(StoryPlanChapter).where(StoryPlanChapter.plan_id == approved_plan.id)
             ) or 0
+        prose_export_eligibility = _full_prose_export_eligibility(db, project_id, approved_plan, chapters)
 
         scene_count = db.scalar(
             select(func.count()).select_from(Scene).where(Scene.project_id == project_id, Scene.history_status == "ACTIVE")
@@ -224,6 +321,7 @@ def build_progress_snapshot(workspace: Path) -> dict[str, Any]:
             "status": _value(approved_plan.status) if approved_plan else None,
             "chapter_task_count": plan_task_count,
         },
+        "prose_export_eligibility": prose_export_eligibility,
         "chapters": chapter_statuses,
         "quality_assessment_status_counts": dict(sorted(assessment_counts.items())),
         "continuity_metadata": {
