@@ -414,6 +414,9 @@ class WorldResolutionRuntimeService:
         if fresh["fingerprint"] != context_fingerprint:
             ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
             raise RuntimeFailure("WORLD_CONTEXT_STALE")
+        # Approved chapter movement is engine-owned, including during a
+        # recovered resolver attempt. Validate the exact payload we persist.
+        payload = apply_approved_chapter_transition_effects(payload, fresh)
         report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
         if not report["valid"] and mode == ResolverMode.LLM and resolver is not None:
             def repair_with_usage():
@@ -445,6 +448,7 @@ class WorldResolutionRuntimeService:
             if fresh["fingerprint"] != context_fingerprint:
                 ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
                 raise RuntimeFailure("WORLD_CONTEXT_STALE")
+            payload = apply_approved_chapter_transition_effects(payload, fresh)
             report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
             issue_codes = {
                 str(item.get("code"))
@@ -473,17 +477,8 @@ class WorldResolutionRuntimeService:
                 if fresh["fingerprint"] != context_fingerprint:
                     ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
                     raise RuntimeFailure("WORLD_CONTEXT_STALE")
+                payload = apply_approved_chapter_transition_effects(payload, fresh)
                 report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
-        if report["valid"]:
-            transition_payload = apply_approved_chapter_transition_effects(payload, fresh)
-            if transition_payload is not payload:
-                payload = transition_payload
-                report = WorldResolutionConstraintChecker().validate(
-                    db,
-                    fresh,
-                    payload,
-                    project_id,
-                )
         status = ResolutionStatus.VALID if report["valid"] and payload.outcome != ResolutionOutcome.UNRESOLVED else (ResolutionStatus.UNRESOLVED if report["valid"] else ResolutionStatus.REJECTED)
         resolution = db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == turn.id))
         if resolution and resolution.status == ResolutionStatus.VALID:

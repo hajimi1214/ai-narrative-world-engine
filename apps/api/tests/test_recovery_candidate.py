@@ -1,17 +1,33 @@
 import pytest
 import json
+from types import SimpleNamespace
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db import Base
 from app.execution_trace import ExecutionTraceRecorder
-from app.models import ExecutionStage, RecoveryCandidate, RecoveryCandidateStatus, CharacterDecision
+import app.api as api
+from app.models import (
+    CharacterDecision,
+    ExecutionStage,
+    PerformanceStatus,
+    ProposalType,
+    RecoveryCandidate,
+    RecoveryCandidateStatus,
+    RecoveryCandidateVersion,
+    ResolutionStatus,
+    ResolverMode,
+    WorldResolution,
+)
 from app.recovery import RecoveryCandidateService, RecoveryActionResolver, RecoveryValidationResult, CandidateRepairAgent
 from app.execution_trace import RecoveryPolicy
 from app.character_mind import CharacterContextBuilder
+from app.revision import target_fingerprint
+from app.world_resolution import WorldResolutionContextBuilder
 from test_llm_character_actor import valid_payload
 from test_scene_performance import approved_setup, client_for, performance_payload
+from test_world_resolution import _pending_world_turn
 
 
 @pytest.fixture()
@@ -20,6 +36,98 @@ def session():
     Base.metadata.create_all(engine)
     with sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)() as db:
         yield db
+
+
+def _transition_candidate_setup(session, monkeypatch):
+    project, location, actor, other, proposal, client = approved_setup(session, monkeypatch)
+    performance, turn = _pending_world_turn(session, project, actor, other, proposal, client)
+    actor.current_state = {"location_id": "synthetic-old-location"}
+    other.current_state = {"location_id": "synthetic-old-location"}
+    proposal.proposal_type = ProposalType.TRANSITION
+    proposal.expected_progress = {"transition": {
+        "participant_ids": [actor.id, other.id],
+        "destination_location_id": location.id,
+    }}
+    session.add_all([actor, other, proposal])
+    session.commit()
+    context = WorldResolutionContextBuilder().build(
+        session,
+        performance,
+        turn,
+        proposal,
+        turn.world_resolution_request,
+    )
+    raw_payload = {
+        "outcome": "PARTIAL",
+        "outcome_summary": "Synthetic approved transition candidate.",
+        "objective_facts": [{
+            "subject_type": "CHARACTER",
+            "subject_id": actor.id,
+            "predicate": "current_location_id",
+            "value": "synthetic-unapproved-location",
+        }],
+        "state_effects": [{
+            "target_type": "CHARACTER",
+            "target_id": actor.id,
+            "domain": "CHARACTER_LOCATION",
+            "operation": "SET",
+            "path": "/current_state/location_id",
+            "value": "synthetic-unapproved-location",
+            "reason": "synthetic resolver location claim",
+            "evidence": {"source": "resolver"},
+        }],
+        "actor_observation": None,
+        "public_observation": None,
+        "canon_fact_ids_used": [],
+        "world_entity_ids_used": [location.id],
+        "resolution_basis_summary": "The approved proposal selects the destination.",
+        "missing_information": ["A synthetic detail remains unknown."],
+    }
+    resolution = WorldResolution(
+        project_id=project.id,
+        performance_id=performance.id,
+        performance_turn_id=turn.id,
+        resolver_mode=ResolverMode.LLM,
+        world_context_fingerprint=context["fingerprint"],
+        status=ResolutionStatus.REJECTED,
+        **raw_payload,
+    )
+    session.add(resolution)
+    session.flush()
+    trace = ExecutionTraceRecorder().start(
+        session,
+        project_id=project.id,
+        stage=ExecutionStage.WORLD_RESOLVER,
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+        input_fingerprint=context["fingerprint"],
+    )
+    service = RecoveryCandidateService()
+    candidate = service.create(
+        session,
+        project_id=project.id,
+        trace=trace,
+        candidate_type="WORLD_RESOLUTION",
+        payload=raw_payload,
+        context_fingerprint=context["fingerprint"],
+        locator={
+            "project_id": project.id,
+            "proposal_id": proposal.id,
+            "performance_id": performance.id,
+            "performance_turn_id": turn.id,
+            "world_resolution_id": resolution.id,
+        },
+        error_code="UNSUPPORTED_TRANSITION_STATE_EFFECT",
+        validation_report={"issues": [{"code": "UNSUPPORTED_TRANSITION_STATE_EFFECT"}]},
+        stage="WORLD_RESOLVER",
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+    )
+    # Candidate creation applies the strict schema's defaults; keep this
+    # persisted raw transition payload as the immutable test baseline.
+    raw_payload = service.current_version(session, candidate).payload
+    session.commit()
+    return project, location, actor, other, proposal, performance, turn, resolution, raw_payload, service, candidate, client
 
 
 def test_character_constraint_candidate_is_structured_and_unique(session, monkeypatch):
@@ -283,3 +391,230 @@ def test_candidate_list_uses_wrapped_api_contract(session, monkeypatch):
     candidate = RecoveryCandidateService().create(session, project_id=project.id, trace=trace, candidate_type="CHARACTER_DECISION", payload=json.loads(valid_payload()), context_fingerprint=context["fingerprint"], locator={"project_id": project.id, "proposal_id": proposal.id, "character_id": actor.id}, error_code="TARGET_MISMATCH", validation_report={}, stage="CHARACTER_ACTOR", source_type="CHARACTER", source_id=actor.id); session.commit()
     body = client.get(f"/projects/{project.id}/recovery-candidates").json()[0]
     assert body["candidate"]["id"] == candidate.id and body["current_version"]["version_number"] == 1 and "available_actions" in body
+
+
+def test_world_resolution_recovery_validation_and_ai_repair_store_canonical_payload(session, monkeypatch):
+    (
+        project,
+        location,
+        actor,
+        other,
+        proposal,
+        performance,
+        turn,
+        resolution,
+        raw_payload,
+        service,
+        candidate,
+        client,
+    ) = _transition_candidate_setup(session, monkeypatch)
+    validation = service.validate(session, candidate, raw_payload)
+    assert validation.constraint_valid
+    assert validation.normalized_payload is not None
+    assert raw_payload["state_effects"][0]["value"] == "synthetic-unapproved-location"
+    assert {item["target_id"] for item in validation.normalized_payload["state_effects"]} == set(proposal.participants)
+    assert all(item["value"] == location.id for item in validation.normalized_payload["state_effects"])
+    assert service.current_version(session, candidate).payload == raw_payload
+
+    class FakeRoute:
+        provider = "synthetic"
+        model = "synthetic-repair"
+        base_url = ""
+
+    monkeypatch.setattr(api.ModelRouter, "resolve", lambda *args, **kwargs: FakeRoute())
+    monkeypatch.setattr(api, "routed_provider", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        api.CandidateRepairAgent,
+        "repair",
+        lambda self, *args, **kwargs: (None, raw_payload, SimpleNamespace(latency_ms=1, request_id="synthetic-repair")),
+    )
+    repaired = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/ai-repair")
+
+    assert repaired.status_code == 200, repaired.json()
+    session.refresh(candidate)
+    v1 = session.scalar(select(RecoveryCandidateVersion).where(
+        RecoveryCandidateVersion.candidate_id == candidate.id,
+        RecoveryCandidateVersion.version_number == 1,
+    ))
+    v2 = service.current_version(session, candidate)
+    assert candidate.status == RecoveryCandidateStatus.VALIDATED.value
+    assert v2.version_number == 2 and v2.origin == "AI_REPAIR"
+    assert v1.payload == raw_payload
+    assert v2.payload == validation.normalized_payload
+    assert resolution.status == ResolutionStatus.REJECTED
+    assert performance.status == PerformanceStatus.AWAITING_WORLD
+
+
+def test_legacy_validated_world_payload_requires_new_manual_version_before_adopt(session, monkeypatch):
+    (
+        project,
+        location,
+        actor,
+        other,
+        proposal,
+        performance,
+        turn,
+        resolution,
+        raw_payload,
+        service,
+        candidate,
+        client,
+    ) = _transition_candidate_setup(session, monkeypatch)
+    v1 = service.current_version(session, candidate)
+    legacy_validated = RecoveryCandidateVersion(
+        candidate_id=candidate.id,
+        version_number=2,
+        origin="AI_REPAIR",
+        parent_version_id=v1.id,
+        payload=raw_payload,
+        payload_fingerprint=target_fingerprint(raw_payload),
+        schema_valid=True,
+        constraint_valid=True,
+        validation_report={"valid": True},
+    )
+    session.add(legacy_validated)
+    candidate.current_version_number = 2
+    candidate.status = RecoveryCandidateStatus.VALIDATED.value
+    session.commit()
+    original_resolution = {
+        "status": resolution.status,
+        "state_effects": resolution.state_effects,
+        "objective_facts": resolution.objective_facts,
+    }
+
+    blocked = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/adopt")
+
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "RECOVERY_NORMALIZATION_REQUIRED"
+    session.refresh(candidate)
+    session.refresh(resolution)
+    session.refresh(performance)
+    assert candidate.status == RecoveryCandidateStatus.VALIDATED.value
+    assert candidate.current_version_number == 2
+    assert resolution.status == original_resolution["status"]
+    assert resolution.state_effects == original_resolution["state_effects"]
+    assert resolution.objective_facts == original_resolution["objective_facts"]
+    assert performance.status == PerformanceStatus.AWAITING_WORLD
+
+    edited = client.post(
+        f"/projects/{project.id}/recovery-candidates/{candidate.id}/edit",
+        json={
+            "base_version": 2,
+            "changes": [{
+                "operation": "SET",
+                "path": "/outcome_summary",
+                "value": "Synthetic manually normalized transition.",
+            }],
+        },
+    )
+    assert edited.status_code == 200, edited.json()
+    session.refresh(candidate)
+    v2 = session.scalar(select(RecoveryCandidateVersion).where(
+        RecoveryCandidateVersion.candidate_id == candidate.id,
+        RecoveryCandidateVersion.version_number == 2,
+    ))
+    v3 = service.current_version(session, candidate)
+    assert candidate.current_version_number == 3
+    assert v2.payload == raw_payload
+    assert v3.version_number == 3 and v3.origin == "MANUAL_EDIT"
+    assert v3.constraint_valid
+    assert {item["target_id"] for item in v3.payload["state_effects"]} == set(proposal.participants)
+    assert all(item["value"] == location.id for item in v3.payload["state_effects"])
+
+    adopted = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/adopt")
+
+    assert adopted.status_code == 200, adopted.json()
+    session.refresh(candidate)
+    session.refresh(resolution)
+    session.refresh(performance)
+    assert candidate.status == RecoveryCandidateStatus.ADOPTED.value
+    assert resolution.status == ResolutionStatus.VALID
+    persisted_payload = {key: getattr(resolution, key) for key in v3.payload}
+    persisted_payload["outcome"] = resolution.outcome.value
+    assert persisted_payload == v3.payload
+    assert performance.status == PerformanceStatus.RUNNING
+    assert actor.current_state["location_id"] == "synthetic-old-location"
+    assert other.current_state["location_id"] == "synthetic-old-location"
+
+
+@pytest.mark.parametrize("domain, path", [
+    ("CHARACTER_EMOTIONAL_STATE", "/emotional_state/fear"),
+    ("CHARACTER_CURRENT_STATE", "/current_state/location_id"),
+])
+def test_world_recovery_keeps_unsupported_participant_effects_rejected(session, monkeypatch, domain, path):
+    (
+        project,
+        _,
+        actor,
+        _,
+        _,
+        _,
+        _,
+        _,
+        raw_payload,
+        service,
+        candidate,
+        _,
+    ) = _transition_candidate_setup(session, monkeypatch)
+    payload = json.loads(json.dumps(raw_payload))
+    payload["state_effects"].append({
+        "target_type": "CHARACTER",
+        "target_id": actor.id,
+        "domain": domain,
+        "operation": "SET",
+        "path": path,
+        "value": "synthetic fear",
+        "reason": "synthetic non-location participant effect",
+        "evidence": {"source": "resolver"},
+    })
+
+    result = service.validate(session, candidate, payload)
+    issue_codes = {item["code"] for item in result.validation_report["issues"]}
+
+    assert result.schema_valid
+    assert not result.constraint_valid
+    assert "UNSUPPORTED_TRANSITION_STATE_EFFECT" in issue_codes
+    assert result.normalized_payload is not None
+    assert any(
+        item["domain"] == domain
+        for item in result.normalized_payload["state_effects"]
+    )
+
+
+def test_world_resolution_adopt_stale_context_does_not_apply_normalized_payload(session, monkeypatch):
+    (
+        project,
+        actor_destination,
+        actor,
+        other,
+        _,
+        performance,
+        _,
+        resolution,
+        raw_payload,
+        service,
+        candidate,
+        client,
+    ) = _transition_candidate_setup(session, monkeypatch)
+    version = service.current_version(session, candidate)
+    original_state_effects = json.loads(json.dumps(resolution.state_effects))
+    version.constraint_valid = True
+    candidate.status = RecoveryCandidateStatus.VALIDATED.value
+    actor.current_state = {"location_id": actor_destination.id}
+    session.add_all([actor, version, candidate])
+    session.commit()
+
+    response = client.post(f"/projects/{project.id}/recovery-candidates/{candidate.id}/adopt")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "RECOVERY_CONTEXT_STALE"
+    session.refresh(candidate)
+    session.refresh(version)
+    session.refresh(resolution)
+    session.refresh(performance)
+    assert candidate.status == RecoveryCandidateStatus.STALE.value
+    assert version.payload == raw_payload
+    assert resolution.status == ResolutionStatus.REJECTED
+    assert resolution.state_effects == original_state_effects
+    assert performance.status == PerformanceStatus.AWAITING_WORLD
+    assert other.current_state["location_id"] == "synthetic-old-location"

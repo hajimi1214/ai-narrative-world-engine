@@ -2058,8 +2058,10 @@ def repair_recovery_candidate(project_id: str, candidate_id: str, db: Session = 
     valid, report = validation.constraint_valid, validation.validation_report
     if validation.context_stale:
         ExecutionTraceRecorder().block(trace, "RECOVERY_CONTEXT_STALE", validation_report=report); db.commit(); raise HTTPException(status_code=409, detail={"code": "RECOVERY_CONTEXT_STALE"})
+    if validation.normalized_payload is not None:
+        safe_payload = validation.normalized_payload
     number = candidate.current_version_number + 1
-    version = RecoveryCandidateVersion(candidate_id=candidate.id, version_number=number, origin=RecoveryVersionOrigin.AI_REPAIR.value, parent_version_id=current.id, payload=safe_payload, payload_fingerprint=target_fingerprint(safe_payload), schema_valid=True, constraint_valid=valid, validation_report=report, repair_trace_id=trace.id)
+    version = RecoveryCandidateVersion(candidate_id=candidate.id, version_number=number, origin=RecoveryVersionOrigin.AI_REPAIR.value, parent_version_id=current.id, payload=safe_payload, payload_fingerprint=target_fingerprint(safe_payload), schema_valid=validation.schema_valid, constraint_valid=valid, validation_report=report, repair_trace_id=trace.id)
     db.add(version); candidate.current_version_number = number; candidate.status = RecoveryCandidateStatus.VALIDATED.value if valid else RecoveryCandidateStatus.OPEN.value
     if valid: ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=stable_fingerprint(safe_payload))
     else: ExecutionTraceRecorder().block(trace, primary_issue(report), validation_report=report, latency_ms=result.latency_ms, request_id=result.request_id)
@@ -2097,6 +2099,14 @@ def adopt_recovery_candidate(project_id: str, candidate_id: str, db: Session = D
     if not validation.constraint_valid:
         db.commit()
         raise HTTPException(status_code=409, detail={"code": "RECOVERY_CONTEXT_STALE" if validation.context_stale else "RECOVERY_VALIDATION_FAILED", "validation_report": validation.validation_report})
+    adopted_payload = validation.normalized_payload
+    if (
+        candidate.candidate_type == RecoveryCandidateType.WORLD_RESOLUTION.value
+        and adopted_payload != version.payload
+    ):
+        # Keep the append-only version history faithful to the resource we
+        # adopt. Legacy raw payloads need a new canonical MANUAL_EDIT version.
+        raise HTTPException(status_code=409, detail={"code": "RECOVERY_NORMALIZATION_REQUIRED"})
     if candidate.candidate_type == RecoveryCandidateType.CHARACTER_DECISION.value:
         loc = candidate.context_locator; decision = CharacterDecision(project_id=project_id, scene_proposal_id=loc["proposal_id"], character_id=loc["character_id"], context_fingerprint=candidate.context_fingerprint, status=CharacterDecisionStatus.VALID, **version.payload); db.add(decision); db.flush(); candidate.adopted_resource_type = "CHARACTER_DECISION"; candidate.adopted_resource_id = decision.id
     elif candidate.candidate_type == RecoveryCandidateType.WORLD_RESOLUTION.value:
@@ -2104,7 +2114,7 @@ def adopt_recovery_candidate(project_id: str, candidate_id: str, db: Session = D
         if not resolution or not performance or not turn or resolution.project_id != project_id or resolution.performance_id != performance.id or resolution.performance_turn_id != turn.id or resolution.status not in {ResolutionStatus.REJECTED, ResolutionStatus.UNRESOLVED} or performance.status != PerformanceStatus.AWAITING_WORLD or not turn.requires_world_resolution or not turn.world_resolution_request or db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == turn.id, WorldResolution.status == ResolutionStatus.VALID)):
             candidate.status = RecoveryCandidateStatus.STALE.value; db.commit(); raise HTTPException(status_code=409, detail={"code": "RECOVERY_CONTEXT_STALE"})
         for key in ("outcome", "outcome_summary", "objective_facts", "state_effects", "actor_observation", "public_observation", "canon_fact_ids_used", "world_entity_ids_used", "resolution_basis_summary", "missing_information"):
-            setattr(resolution, key, version.payload.get(key))
+            setattr(resolution, key, adopted_payload.get(key))
         resolution.status = ResolutionStatus.VALID; resolution.recipient_character_ids = WorldObservationRouter().recipients(performance, turn, resolution); performance.status = PerformanceStatus.RUNNING; performance.stop_reason = None; candidate.adopted_resource_type = "WORLD_RESOLUTION"; candidate.adopted_resource_id = resolution.id
     else:
         loc = candidate.context_locator; turn = db.get(ScenePerformanceTurn, loc["source_turn_id"]); performance = db.get(ScenePerformance, loc["performance_id"]); parsed = CharacterPerformancePayload.model_validate(version.payload)

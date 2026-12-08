@@ -293,16 +293,18 @@ def apply_approved_chapter_transition_effects(
     state_effects = list(payload.state_effects)
     for participant in transition.get("participants", []):
         character_id = participant.get("character_id")
-        if not character_id or participant.get("current_location_id") == destination_id:
+        if not character_id:
             continue
-        # The proposal owns this location change. Replace a resolver's
-        # conflicting location effect with the exact authorized transition so
-        # a missing legacy key can be initialized with UPSERT.
+        # The proposal owns this location change. Remove resolver-authored
+        # location claims for every approved participant, then add only the
+        # exact authorized move when the participant is not already there.
+        # Other effects remain untouched and are still subject to validation.
         state_effects = [
             item for item in state_effects
             if not (
                 item.target_type.value == "CHARACTER"
                 and item.target_id == character_id
+                and item.domain.value == "CHARACTER_LOCATION"
                 and item.path == "/current_state/location_id"
             )
         ]
@@ -314,6 +316,8 @@ def apply_approved_chapter_transition_effects(
                 and fact.predicate == "current_location_id"
             )
         ]
+        if participant.get("current_location_id") == destination_id:
+            continue
         objective_facts.append(WorldFactPayload(
             subject_type="CHARACTER",
             subject_id=character_id,

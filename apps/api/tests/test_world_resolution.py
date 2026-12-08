@@ -53,6 +53,79 @@ def _world_response(*, canon_ids=None):
     }
 
 
+def _approved_transition_runtime_setup(session, monkeypatch):
+    project, location, actor, other, proposal, client = approved_setup(session, monkeypatch)
+    take, turn = _pending_world_turn(session, project, actor, other, proposal, client)
+    actor.current_state = {"location_id": "synthetic-old-location"}
+    other.current_state = {"location_id": "synthetic-old-location"}
+    proposal.proposal_type = ProposalType.TRANSITION
+    proposal.expected_progress = {"transition": {
+        "participant_ids": [actor.id, other.id],
+        "destination_location_id": location.id,
+    }}
+    session.add_all([actor, other, proposal])
+    session.commit()
+    return project, location, actor, other, proposal, take, turn
+
+
+def _approved_transition_response(location, actor, *, canon_ids=None):
+    return {
+        "outcome": "PARTIAL",
+        "outcome_summary": "The scene begins at the approved location.",
+        "objective_facts": [{
+            "subject_type": "CHARACTER",
+            "subject_id": actor.id,
+            "predicate": "current_location_id",
+            "value": "synthetic-unapproved-location",
+        }],
+        "state_effects": [{
+            "target_type": "CHARACTER",
+            "target_id": actor.id,
+            "domain": "CHARACTER_LOCATION",
+            "operation": "SET",
+            "path": "/current_state/location_id",
+            "value": "synthetic-unapproved-location",
+            "reason": "synthetic resolver location claim",
+            "evidence": {"source": "resolver"},
+        }],
+        "actor_observation": None,
+        "public_observation": None,
+        "canon_fact_ids_used": list(canon_ids or []),
+        "world_entity_ids_used": [location.id],
+        "resolution_basis_summary": "The approved proposal selects the destination.",
+        "missing_information": ["A synthetic detail remains unknown."],
+    }
+
+
+def _fake_world_provider(monkeypatch, responses):
+    class Provider:
+        name = "fake"
+
+        def __init__(self):
+            self.responses = list(responses)
+            self.messages = []
+
+        def generate(self, messages, model):
+            self.messages.append(messages)
+            return ModelResult(
+                content=json.dumps(self.responses.pop(0)),
+                latency_ms=1,
+                request_id=f"transition-runtime-{len(self.messages)}",
+                provider="fake",
+                model=model,
+                usage={"total_tokens": 3},
+            )
+
+    provider = Provider()
+    monkeypatch.setattr(
+        runtime_module.ModelRouter,
+        "resolve",
+        lambda *args, **kwargs: SimpleNamespace(provider="fake", base_url="", model="fake-world"),
+    )
+    monkeypatch.setattr(runtime_module, "_routed_provider", lambda *args, **kwargs: provider)
+    return provider
+
+
 def test_llm_world_resolver_repairs_initial_invalid_output_once():
     invalid = _world_response()
     invalid.pop("actor_observation")
@@ -1012,3 +1085,146 @@ def test_approved_transition_updates_all_active_participant_locations_in_branch(
     )
     assert later_context["approved_transition"] is None
     assert later_context["scope"]["transition_character_ids"] == []
+
+
+def test_runtime_normalizes_approved_transition_before_first_constraint_check(session, monkeypatch):
+    project, location, actor, _, proposal, take, _ = _approved_transition_runtime_setup(session, monkeypatch)
+    provider = _fake_world_provider(
+        monkeypatch,
+        [_approved_transition_response(location, actor)],
+    )
+
+    result = WorldResolutionRuntimeService().resolve(
+        session,
+        project.id,
+        take,
+        proposal,
+        ResolverMode.LLM,
+    )
+
+    resolution = result["resolution"]
+    assert len(provider.messages) == 1
+    assert resolution.status == ResolutionStatus.VALID
+    assert {fact["subject_id"] for fact in resolution.objective_facts} == set(proposal.participants)
+    assert {effect["target_id"] for effect in resolution.state_effects} == set(proposal.participants)
+    assert all(effect["value"] == location.id for effect in resolution.state_effects)
+    assert all(effect["evidence"]["source"] == "APPROVED_CHAPTER_TRANSITION" for effect in resolution.state_effects)
+
+
+def test_runtime_normalizes_again_after_world_constraint_repair(session, monkeypatch):
+    project, location, actor, _, proposal, take, _ = _approved_transition_runtime_setup(session, monkeypatch)
+    provider = _fake_world_provider(
+        monkeypatch,
+        [
+            _approved_transition_response(location, actor, canon_ids=["synthetic-missing-canon"]),
+            _approved_transition_response(location, actor),
+        ],
+    )
+
+    result = WorldResolutionRuntimeService().resolve(
+        session,
+        project.id,
+        take,
+        proposal,
+        ResolverMode.LLM,
+    )
+
+    resolution = result["resolution"]
+    assert len(provider.messages) == 2
+    assert resolution.status == ResolutionStatus.VALID
+    assert {effect["target_id"] for effect in resolution.state_effects} == set(proposal.participants)
+    assert all(effect["value"] == location.id for effect in resolution.state_effects)
+
+
+def test_transition_normalizer_only_replaces_approved_location_changes(session, monkeypatch):
+    project, location, actor, other, proposal, take, turn = _approved_transition_runtime_setup(session, monkeypatch)
+    actor.current_state = {"location_id": location.id}
+    proposal.expected_progress = {"transition": {
+        "participant_ids": [actor.id],
+        "destination_location_id": location.id,
+    }}
+    session.add_all([actor, proposal])
+    session.commit()
+    context = WorldResolutionContextBuilder().build(
+        session,
+        take,
+        turn,
+        proposal,
+        turn.world_resolution_request,
+    )
+    raw = WorldResolutionPayload.model_validate(_approved_transition_response(location, actor))
+    raw = raw.model_copy(update={
+        "state_effects": [
+            *raw.state_effects,
+            StateEffectPayload(
+                target_type="CHARACTER",
+                target_id=other.id,
+                domain="CHARACTER_LOCATION",
+                operation="SET",
+                path="/current_state/location_id",
+                value="synthetic-unauthorized-location",
+                reason="synthetic non-participant state claim",
+                evidence={"source": "resolver"},
+            ),
+            StateEffectPayload(
+                target_type="CHARACTER",
+                target_id=actor.id,
+                domain="CHARACTER_EMOTIONAL_STATE",
+                operation="SET",
+                path="/emotional_state/fear",
+                value="synthetic fear",
+                reason="synthetic participant emotion claim",
+                evidence={"source": "resolver"},
+            ),
+            StateEffectPayload(
+                target_type="CHARACTER",
+                target_id=actor.id,
+                domain="CHARACTER_CURRENT_STATE",
+                operation="SET",
+                path="/current_state/location_id",
+                value="synthetic-wrong-domain-location",
+                reason="synthetic wrong-domain location claim",
+                evidence={"source": "resolver"},
+            ),
+        ],
+    })
+
+    normalized = apply_approved_chapter_transition_effects(raw, context)
+    report = WorldResolutionConstraintChecker().validate(session, context, normalized, project.id)
+    issue_codes = {item["code"] for item in report["issues"]}
+
+    assert normalized is not raw
+    assert normalized.objective_facts == []
+    assert [effect.target_id for effect in normalized.state_effects] == [other.id, actor.id, actor.id]
+    assert normalized.state_effects[-1].domain.value == "CHARACTER_CURRENT_STATE"
+    assert normalized.state_effects[-1].path == "/current_state/location_id"
+    assert "UNSUPPORTED_STATE_EFFECT" in issue_codes
+    assert "UNSUPPORTED_TRANSITION_STATE_EFFECT" in issue_codes
+
+
+def test_transition_normalizer_does_not_create_effects_without_authority_or_for_nonapplying_outcomes():
+    transition_context = {"approved_transition": {
+        "proposal_id": "synthetic-proposal",
+        "destination_location_id": "synthetic-location",
+        "participant_ids": ["synthetic-actor"],
+        "participants": [{
+            "character_id": "synthetic-actor",
+            "current_location_id": "synthetic-old-location",
+        }],
+    }}
+    success = WorldResolutionPayload.model_validate({
+        **_world_response(),
+        "outcome": "PARTIAL",
+        "missing_information": ["synthetic unknown"],
+    })
+    no_authority = apply_approved_chapter_transition_effects(success, {"approved_transition": None})
+    assert no_authority is success and no_authority.state_effects == []
+
+    for outcome, missing in (("FAILURE", []), ("UNRESOLVED", ["synthetic unknown"])):
+        payload = WorldResolutionPayload.model_validate({
+            **_world_response(),
+            "outcome": outcome,
+            "missing_information": missing,
+        })
+        normalized = apply_approved_chapter_transition_effects(payload, transition_context)
+        assert normalized is payload and normalized.state_effects == []

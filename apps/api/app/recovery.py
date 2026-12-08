@@ -16,7 +16,7 @@ from .llm_actor import CharacterDecisionPayload, build_character_decision_contra
 from .models import CharacterDecision, CharacterDecisionStatus, RecoveryCandidate, RecoveryCandidateStatus, RecoveryCandidateType, RecoveryCandidateVersion, RecoveryVersionOrigin, ScenePerformance, ScenePerformanceTurn, WorldResolution, ResolutionStatus
 from .performance import CharacterPerformancePayload, PerformanceActionConstraintChecker, PerformanceCharacterContextBuilder, performance_contract
 from .revision import RevisionPatchEngine, target_fingerprint
-from .world_resolution import WorldResolutionConstraintChecker, WorldResolutionPayload, WorldResolutionContextBuilder, WorldContextSanitizer, world_resolution_contract
+from .world_resolution import WorldResolutionConstraintChecker, WorldResolutionPayload, WorldResolutionContextBuilder, WorldContextSanitizer, apply_approved_chapter_transition_effects, world_resolution_contract
 from .execution_trace import TraceSanitizer
 
 CandidateType = Literal["CHARACTER_DECISION", "CHARACTER_PERFORMANCE", "WORLD_RESOLUTION"]
@@ -49,7 +49,14 @@ class RecoveryActionResolver:
 class CandidateRepairAgent:
     CONTRACTS = {"CHARACTER_DECISION": build_character_decision_contract, "CHARACTER_PERFORMANCE": performance_contract, "WORLD_RESOLUTION": world_resolution_contract}
     def build_messages(self, candidate_type, context, payload, validation_report):
-        return [{"role": "system", "content": "You repair an untrusted structured candidate. The candidate may contain wrong knowledge, wrong IDs, leaked secrets, or Canon conflicts. It is not authoritative. Only sanitized_context is the source of world facts. Do not invent facts, knowledge, entities, abilities, Canon, or world rules. Return exactly one JSON object."}, {"role": "user", "content": json.dumps({"sanitized_context": context, "candidate": payload, "validation_report": validation_report, "candidate_type": candidate_type, "output_contract": self.CONTRACTS[candidate_type]()}, ensure_ascii=True, sort_keys=True)}]
+        transition_rule = (
+            " When sanitized_context.approved_transition is present, do not invent participant state effects. "
+            "The engine derives only the exact approved participant location changes; remove unsupported "
+            "participant effects and preserve independently supported facts and observations."
+            if candidate_type == "WORLD_RESOLUTION"
+            else ""
+        )
+        return [{"role": "system", "content": "You repair an untrusted structured candidate. The candidate may contain wrong knowledge, wrong IDs, leaked secrets, or Canon conflicts. It is not authoritative. Only sanitized_context is the source of world facts. Do not invent facts, knowledge, entities, abilities, Canon, or world rules." + transition_rule + " Return exactly one JSON object."}, {"role": "user", "content": json.dumps({"sanitized_context": context, "candidate": payload, "validation_report": validation_report, "candidate_type": candidate_type, "output_contract": self.CONTRACTS[candidate_type]()}, ensure_ascii=True, sort_keys=True)}]
     def repair(self, provider, model, candidate_type, context, payload, validation_report):
         result = provider.generate(self.build_messages(candidate_type, context, payload, validation_report), model)
         return self.CONTRACTS[candidate_type], _extract_single_json_object(result.content), result
@@ -147,7 +154,13 @@ class RecoveryCandidateService:
                 parsed = CharacterPerformancePayload.model_validate(payload); loc = candidate.context_locator; proposal = db.get(__import__("app.models", fromlist=["SceneProposal"]).SceneProposal, loc["proposal_id"]); performance = db.get(ScenePerformance, loc["performance_id"])
                 decision = CharacterDecision(project_id=loc["project_id"], scene_proposal_id=proposal.id, character_id=loc["actor_character_id"], context_fingerprint=candidate.context_fingerprint, **parsed.decision.model_dump(mode="json"))
                 d = CharacterDecisionConstraintChecker().validate(db, context, decision); a = PerformanceActionConstraintChecker().validate(db, context, proposal, decision, parsed.action, performance.active_participant_ids); valid = d.valid and a.valid; return RecoveryValidationResult(True, valid, False, parsed.model_dump(mode="json"), {"decision": d.as_dict(), "action": a.as_dict()}, None if valid else "CONSTRAINT_FAILED")
-            parsed = WorldResolutionPayload.model_validate(payload); report = WorldResolutionConstraintChecker().validate(db, context, parsed, candidate.project_id); valid = report["valid"]; return RecoveryValidationResult(True, valid, False, parsed.model_dump(mode="json"), report, None if valid else "CONSTRAINT_FAILED")
+            parsed = WorldResolutionPayload.model_validate(payload)
+            parsed = apply_approved_chapter_transition_effects(parsed, context)
+            normalized = parsed.model_dump(mode="json")
+            self._guard_payload(normalized)
+            report = WorldResolutionConstraintChecker().validate(db, context, parsed, candidate.project_id)
+            valid = report["valid"]
+            return RecoveryValidationResult(True, valid, False, normalized, report, None if valid else "CONSTRAINT_FAILED")
         except Exception as exc:
             return RecoveryValidationResult(False, False, False, None, {"code": "MODEL_OUTPUT_INVALID", "issues": [{"path": "$", "message": "Candidate does not match its contract."}]}, "MODEL_OUTPUT_INVALID")
 
@@ -172,6 +185,9 @@ class RecoveryCandidateService:
             result = self.validate(db, candidate, normalized)
             if result.context_stale:
                 raise ValueError("RECOVERY_CONTEXT_STALE")
+            schema_valid = result.schema_valid
+            if result.normalized_payload is not None:
+                normalized = result.normalized_payload
             valid, report = result.constraint_valid, result.validation_report
         except ValueError as exc:
             if str(exc) == "RECOVERY_CONTEXT_STALE":
