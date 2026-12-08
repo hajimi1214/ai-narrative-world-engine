@@ -9,6 +9,10 @@ from app.db import Base
 from app.execution_trace import ExecutionTraceRecorder
 import app.api as api
 from app.models import (
+    AutoDirectorRun,
+    AutoDirectorRunStatus,
+    ChapterWorldBranch,
+    ChapterWorldBranchStatus,
     CharacterDecision,
     ExecutionStage,
     PerformanceStatus,
@@ -128,6 +132,109 @@ def _transition_candidate_setup(session, monkeypatch):
     raw_payload = service.current_version(session, candidate).payload
     session.commit()
     return project, location, actor, other, proposal, performance, turn, resolution, raw_payload, service, candidate, client
+
+
+def test_recovery_rebuild_restores_bound_chapter_branch_and_rejects_changes(session, monkeypatch):
+    project, location, actor, _, proposal, performance, turn, _, payload, service, _, _ = _transition_candidate_setup(session, monkeypatch)
+    run = AutoDirectorRun(project_id=project.id, idempotency_key="recovery-branch-context")
+    session.add(run)
+    session.flush()
+    branch = ChapterWorldBranch(
+        project_id=project.id,
+        run_id=run.id,
+        chapter_number=3,
+        status=ChapterWorldBranchStatus.OPEN,
+        base_world_fingerprint="synthetic-base-world",
+        base_history_fingerprint="synthetic-base-history",
+        current_fingerprint="pending",
+        state_overrides={"characters": {actor.id: {"current_state": {"location_id": location.id}}}},
+        staged_cognition={},
+        state_changes=[],
+        scene_ids=[],
+        performance_ids=[],
+    )
+    session.add(branch)
+    session.flush()
+    from app.chapter_world_branch import ChapterWorldBranchService
+
+    branch_service = ChapterWorldBranchService()
+    branch.current_fingerprint = branch_service.fingerprint(branch)
+    branch_service.activate(session, branch)
+    context = WorldResolutionContextBuilder().build(session, performance, turn, proposal, turn.world_resolution_request)
+    trace = ExecutionTraceRecorder().start(
+        session,
+        project_id=project.id,
+        stage=ExecutionStage.WORLD_RESOLVER,
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+        input_fingerprint=context["fingerprint"],
+    )
+    candidate = service.create(
+        session,
+        project_id=project.id,
+        trace=trace,
+        candidate_type="WORLD_RESOLUTION",
+        payload=payload,
+        context_fingerprint=context["fingerprint"],
+        locator={
+            "project_id": project.id,
+            "proposal_id": proposal.id,
+            "performance_id": performance.id,
+            "performance_turn_id": turn.id,
+            "world_resolution_id": "synthetic-branch-resolution",
+        },
+        error_code="UNSUPPORTED_TRANSITION_STATE_EFFECT",
+        validation_report={},
+        stage="WORLD_RESOLVER",
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+    )
+    session.commit()
+
+    assert candidate.context_locator["chapter_world_branch_id"] == branch.id
+    branch_service.clear(session)
+    rebuilt, _ = service.safe_rebuild(session, candidate)
+    assert rebuilt["fingerprint"] == candidate.context_fingerprint
+    assert not service.validate(session, candidate, payload).context_stale
+
+    branch_service.clear(session)
+    base_context = WorldResolutionContextBuilder().build(session, performance, turn, proposal, turn.world_resolution_request)
+    branch_service.activate(session, branch)
+    unrelated_trace = ExecutionTraceRecorder().start(
+        session,
+        project_id=project.id,
+        stage=ExecutionStage.WORLD_RESOLVER,
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+        input_fingerprint=base_context["fingerprint"],
+    )
+    unrelated = service.create(
+        session,
+        project_id=project.id,
+        trace=unrelated_trace,
+        candidate_type="WORLD_RESOLUTION",
+        payload=payload,
+        context_fingerprint=base_context["fingerprint"],
+        locator={
+            "project_id": project.id,
+            "proposal_id": proposal.id,
+            "performance_id": performance.id,
+            "performance_turn_id": turn.id,
+            "world_resolution_id": "synthetic-unrelated-resolution",
+        },
+        error_code="UNSUPPORTED_TRANSITION_STATE_EFFECT",
+        validation_report={},
+        stage="WORLD_RESOLVER",
+        source_type="SCENE_PERFORMANCE_TURN",
+        source_id=turn.id,
+    )
+    assert "chapter_world_branch_id" not in unrelated.context_locator
+
+    branch.state_overrides = {"characters": {actor.id: {"current_state": {"location_id": "changed-synthetic-location"}}}}
+    session.flush()
+    stale = service.validate(session, candidate, payload)
+    assert stale.context_stale and stale.error_code == "RECOVERY_CONTEXT_STALE"
+    assert candidate.status == RecoveryCandidateStatus.STALE.value
 
 
 def test_character_constraint_candidate_is_structured_and_unique(session, monkeypatch):

@@ -1,3 +1,9 @@
+import hashlib
+import io
+import json
+import zipfile
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -10,6 +16,7 @@ from app.models import (
     AutoDirectorRun, Chapter, ChapterWriterDraft, Project, Scene,
     VolumeContract, VolumeContractStatus,
 )
+from app.narrative_structure import NarrativeStructureService
 from app.quality import QualityGateService
 from app.writer import WriterContextFingerprintBuilder, WriterDomainError, WriterProjectionService
 from test_writer import render, session, writer_project  # shared isolated fixtures
@@ -148,6 +155,127 @@ def test_approved_manuscript_excludes_edited_working_text(writer_project, sessio
     session.commit()
     response = client.get(path)
     assert response.status_code == 409 and response.json()["detail"]["code"] == "MANUSCRIPT_EMPTY"
+
+
+def complete_book(session, writer_project, *, approve_all=True):
+    project, actor, first_scene, _ = writer_project
+    for sequence in range(2, 13):
+        session.add(Scene(
+            project_id=project.id, sequence=sequence,
+            world_time=first_scene.world_time + timedelta(days=sequence - 1),
+            location="hall", participants=[actor.id], facts=[], result={},
+            summary=f"Synthetic scene {sequence}", intent="test chapter export",
+            story_threads=[], status="OCCURRED", history_status="ACTIVE",
+        ))
+    NarrativeStructureService().sync(session, project.id, {
+        "chapter_min_scenes": 1,
+        "chapter_target_scenes": 1,
+        "chapter_max_scenes": 1,
+    })
+    chapters = session.scalars(
+        select(Chapter).where(Chapter.project_id == project.id, Chapter.active.is_(True)).order_by(Chapter.number),
+    ).all()
+    assert len(chapters) == 12
+
+    for index, chapter in enumerate(chapters):
+        draft = render(session, chapter)
+        WriterProjectionService().adopt(session, draft.id)
+        assessment = QualityGateService().assess(
+            session, chapter.id, {"config": {"require_critic": False}},
+        )
+        assert assessment.status.value == "PASS"
+        if approve_all or index < len(chapters) - 1:
+            QualityGateService().approve(session, assessment.id)
+    return chapters
+
+
+def test_complete_manuscript_rejects_missing_chapters(writer_project, session, monkeypatch):
+    chapter, _ = adopted(session, writer_project)
+    assessment = QualityGateService().assess(session, chapter.id, {"config": {"require_critic": False}})
+    QualityGateService().approve(session, assessment.id)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapter.project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_INCOMPLETE"
+    assert "The hall remains quiet." not in response.text
+
+
+def test_complete_manuscript_rejects_unapproved_chapter(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project, approve_all=False)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_INCOMPLETE"
+    assert "12" in json.dumps(response.json()["detail"])
+
+
+def test_complete_manuscript_rejects_changed_chapter_evidence(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project)
+    chapters[-1].content = "合成测试中被篡改的正文。"
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_INCOMPLETE"
+    failed_chapters = response.json()["detail"]["chapters"]
+    assert len(failed_chapters) == 1
+    assert failed_chapters[0]["chapter_number"] == 12
+    assert "CURRENT_DRAFT_MISMATCH" in failed_chapters[0]["reasons"]
+
+
+def test_complete_manuscript_rejects_volume_scope(writer_project, session, monkeypatch):
+    chapter, _ = adopted(session, writer_project)
+    volume = VolumeContract(
+        project_id=chapter.project_id, volume_number=1,
+        actual_chapter_start=1, actual_chapter_end=12,
+    )
+    session.add(volume)
+    session.flush()
+    client = client_for(session, monkeypatch)
+
+    response = client.get(
+        f"/projects/{chapter.project_id}/manuscript",
+        params={"complete": True, "volume_id": volume.id},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_COMPLETE_SCOPE_UNSUPPORTED"
+
+
+def test_complete_manuscript_bundles_approved_chapters_and_hash_manifest(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(
+        f"/projects/{chapters[0].project_id}/manuscript",
+        params={"complete": True, "format": "md"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/zip")
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert set(archive.namelist()) == {"manuscript.md", "manifest.json"}
+        manuscript_bytes = archive.read("manuscript.md")
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["manifest_version"] == 1
+    assert manifest["chapter_count"] == 12
+    assert manifest["format"] == "md"
+    assert manifest["manuscript_sha256"] == hashlib.sha256(manuscript_bytes).hexdigest()
+    assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, 13))
+    assert len({item["chapter_id"] for item in manifest["chapters"]}) == 12
+    assert len({item["draft_id"] for item in manifest["chapters"]}) == 12
+    assert len({item["assessment_id"] for item in manifest["chapters"]}) == 12
+    assert [item["draft_id"] for item in manifest["chapters"]] == [chapter.current_writer_draft_id for chapter in chapters]
+    assert [item["assessment_id"] for item in manifest["chapters"]] == [chapter.current_quality_assessment_id for chapter in chapters]
+    for chapter, item in zip(chapters, manifest["chapters"], strict=True):
+        expected = hashlib.sha256(chapter.content.strip().encode("utf-8")).hexdigest()
+        assert item["sha256"] == expected
+        assert chapter.content.strip().encode("utf-8") in manuscript_bytes
 
 
 def test_old_approved_version_can_be_restored_as_new_draft_and_reaudited(writer_project, session):

@@ -6,6 +6,7 @@ validated against a freshly rebuilt, permission-filtered context.
 import copy
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -75,9 +76,9 @@ class RecoveryEditPayload(BaseModel):
 class RecoveryCandidateService:
     MAX_BYTES = 64 * 1024
     LOCATOR_KEYS = {
-        "CHARACTER_DECISION": {"project_id", "proposal_id", "character_id"},
-        "CHARACTER_PERFORMANCE": {"project_id", "proposal_id", "performance_id", "actor_character_id", "source_turn_id", "source_decision_id"},
-        "WORLD_RESOLUTION": {"project_id", "proposal_id", "performance_id", "performance_turn_id", "world_resolution_id"},
+        "CHARACTER_DECISION": {"project_id", "proposal_id", "character_id", "chapter_world_branch_id"},
+        "CHARACTER_PERFORMANCE": {"project_id", "proposal_id", "performance_id", "actor_character_id", "source_turn_id", "source_decision_id", "chapter_world_branch_id"},
+        "WORLD_RESOLUTION": {"project_id", "proposal_id", "performance_id", "performance_turn_id", "world_resolution_id", "chapter_world_branch_id"},
     }
 
     def _safe_locator(self, candidate_type, locator):
@@ -104,7 +105,32 @@ class RecoveryCandidateService:
         existing = db.scalar(select(RecoveryCandidate).where(RecoveryCandidate.source_trace_id == trace.id))
         if existing: return existing
         safe_payload = self._payload(candidate_type, payload)
-        candidate = RecoveryCandidate(project_id=project_id, source_trace_id=trace.id, stage=stage, candidate_type=candidate_type, source_type=source_type, source_id=source_id, context_fingerprint=context_fingerprint, context_locator=self._safe_locator(candidate_type, locator), initial_error_code=error_code, status=RecoveryCandidateStatus.OPEN.value, current_version_number=1)
+        safe_locator = self._safe_locator(
+            candidate_type,
+            {key: value for key, value in locator.items() if key != "chapter_world_branch_id"},
+        )
+        from .chapter_world_branch import ChapterWorldBranchService
+        branch_service = ChapterWorldBranchService()
+        branch = branch_service.active(db)
+        if branch and branch.project_id == project_id:
+            branch_candidate = SimpleNamespace(
+                candidate_type=candidate_type,
+                context_locator={**safe_locator, "chapter_world_branch_id": branch.id},
+            )
+            base_candidate = SimpleNamespace(candidate_type=candidate_type, context_locator=safe_locator)
+            try:
+                branch_context, _ = self.rebuild(db, branch_candidate)
+                base_context, _ = self.rebuild(db, base_candidate)
+                if (
+                    branch_context.get("fingerprint") == context_fingerprint
+                    and base_context.get("fingerprint") != context_fingerprint
+                ):
+                    safe_locator["chapter_world_branch_id"] = branch.id
+            except (AttributeError, KeyError, TypeError):
+                pass
+            finally:
+                branch_service.activate(db, branch)
+        candidate = RecoveryCandidate(project_id=project_id, source_trace_id=trace.id, stage=stage, candidate_type=candidate_type, source_type=source_type, source_id=source_id, context_fingerprint=context_fingerprint, context_locator=safe_locator, initial_error_code=error_code, status=RecoveryCandidateStatus.OPEN.value, current_version_number=1)
         db.add(candidate); db.flush()
         version = RecoveryCandidateVersion(candidate_id=candidate.id, version_number=1, origin=RecoveryVersionOrigin.ORIGINAL.value, payload=safe_payload, payload_fingerprint=target_fingerprint(safe_payload), schema_valid=True, constraint_valid=False, validation_report=TraceSanitizer.clean(validation_report or {}))
         db.add(version); db.flush()
@@ -115,6 +141,20 @@ class RecoveryCandidateService:
 
     def rebuild(self, db, candidate):
         loc = candidate.context_locator
+        from .chapter_world_branch import ChapterWorldBranchService
+        branch_service = ChapterWorldBranchService()
+        branch_service.clear(db)
+        branch_id = loc.get("chapter_world_branch_id")
+        if branch_id:
+            from .models import ChapterWorldBranch
+            branch = db.get(ChapterWorldBranch, branch_id)
+            if (
+                not branch
+                or branch.project_id != loc["project_id"]
+                or str(getattr(branch.status, "value", branch.status)) not in {"OPEN", "READY"}
+            ):
+                raise KeyError("chapter_world_branch_id")
+            branch_service.activate(db, branch)
         if candidate.candidate_type == RecoveryCandidateType.CHARACTER_DECISION.value:
             proposal = db.get(__import__("app.models", fromlist=["SceneProposal"]).SceneProposal, loc["proposal_id"])
             context = CharacterContextBuilder().build(db, loc["project_id"], loc["character_id"], proposal)
