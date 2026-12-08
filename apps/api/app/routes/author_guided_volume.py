@@ -1003,6 +1003,7 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
         AutoDirectorRun.worker_lease_until,
         Chapter.number,
         AutoDirectorRun.context["current_chapter_number"].as_integer().label("context_chapter_number"),
+        AutoDirectorRun.context["failed_step_id"].as_string().label("failed_step_id"),
     ).outerjoin(
         Chapter,
         (Chapter.id == AutoDirectorRun.current_chapter_id)
@@ -1019,17 +1020,14 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
     run_status = _enum(run.status)
     if run_status in {AutoDirectorRunStatus.FAILED.value, AutoDirectorRunStatus.BLOCKED.value}:
         checkpoint_attempt = db.scalar(select(AutoDirectorStep.attempt).where(
+            AutoDirectorStep.id == run.failed_step_id,
             AutoDirectorStep.run_id == run_id,
             AutoDirectorStep.stage == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
             AutoDirectorStep.status.in_([
                 AutoDirectorStepStatus.FAILED,
                 AutoDirectorStepStatus.BLOCKED,
             ]),
-        ).order_by(
-            AutoDirectorStep.updated_at.desc(),
-            AutoDirectorStep.created_at.desc(),
-            AutoDirectorStep.id.desc(),
-        ).limit(1))
+        ))
     elif (
         run_status == AutoDirectorRunStatus.RUNNING.value
         and _enum(run.current_stage) == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value

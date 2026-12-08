@@ -1664,6 +1664,70 @@ def test_author_guided_run_status_endpoint_returns_only_safe_status_fields(monke
     )
 
 
+def test_author_guided_run_status_endpoint_uses_current_checkpoint_over_recently_updated_history(monkeypatch):
+    from datetime import datetime, timedelta
+
+    client, Session, project_id = _setup(monkeypatch)
+    created_at = datetime(2026, 1, 1)
+    with Session() as db:
+        run = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key="status-current-checkpoint",
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            status=AutoDirectorRunStatus.FAILED,
+            current_stage=AutoDirectorStage.FAILED,
+            pause_reason="CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+            settings={"private_status_setting": "STATUS_SETTINGS_SECRET"},
+        )
+        db.add(run)
+        db.flush()
+        historical = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=9,
+            input_fingerprint="status-historical-checkpoint",
+            created_at=created_at,
+            updated_at=created_at + timedelta(days=2),
+        )
+        current = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=2,
+            input_fingerprint="status-current-checkpoint",
+            created_at=created_at + timedelta(days=1),
+            updated_at=created_at + timedelta(days=1),
+            output_payload={"private_status_output": "STATUS_OUTPUT_SECRET"},
+        )
+        db.add_all([historical, current])
+        db.flush()
+        run.context = {
+            "failed_step_id": current.id,
+            "current_chapter_number": 6,
+            "private_status_context": "STATUS_CONTEXT_SECRET",
+        }
+        db.commit()
+        run_id = run.id
+
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{run_id}/status"
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "id": run_id,
+        "project_id": project_id,
+        "status": "FAILED",
+        "current_stage": "FAILED",
+        "pause_reason": "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        "current_chapter_number": 6,
+        "checkpoint_attempt": 2,
+        "has_claim": False,
+        "lease_active": False,
+    }
+
+
 def test_author_guided_run_status_endpoint_hides_unknown_runs(monkeypatch):
     client, _, project_id = _setup(monkeypatch)
 
