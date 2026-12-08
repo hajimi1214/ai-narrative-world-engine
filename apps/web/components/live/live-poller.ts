@@ -47,6 +47,7 @@ export function createLivePoller({ load, onState, intervalMs = 3000, maxBackoffM
       if (active.signal.aborted) throw new Error("LIVE_REQUEST_ABORTED");
       if (!disposed && !paused) publish({ status: "ready", lastUpdatedAt: Date.now(), failures: 0 });
     } catch {
+      active.abort("batch-failed");
       if (!disposed && !paused && active.signal.reason !== "hidden") {
         const failures = state.failures + 1;
         delay = Math.min(maxBackoffMs, intervalMs * 2 ** Math.min(failures, 6));

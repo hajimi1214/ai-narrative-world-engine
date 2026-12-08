@@ -89,3 +89,18 @@ test("timed out requests are cancelled before a retry is scheduled", async () =>
   await h.advance(200); assert.equal(h.requests.length, 2);
   h.poller.dispose();
 });
+
+test("failed request batches cancel remaining work before retrying", async () => {
+  const h = harness(); h.poller.setPaused(false);
+  const failedBatch = h.requests[0];
+  let pendingSibling = true;
+  failedBatch.signal.addEventListener("abort", () => { pendingSibling = false; }, { once: true });
+  failedBatch.reject(new Error("ONE_REQUEST_FAILED")); await flush();
+  assert.equal(failedBatch.signal.aborted, true);
+  assert.equal(pendingSibling, false);
+  assert.equal(h.last().status, "offline");
+  await h.advance(199); assert.equal(h.requests.length, 1);
+  await h.advance(1); assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].signal.aborted, false);
+  h.poller.dispose();
+});
