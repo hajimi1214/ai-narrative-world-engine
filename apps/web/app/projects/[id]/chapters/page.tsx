@@ -16,6 +16,18 @@ type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<str
 
 const display = (value: unknown) => String(value || "未设置");
 const list = (value: unknown) => Array.isArray(value) ? value : [];
+const manuscriptGateReasons: Record<string, string> = {
+  CHAPTER_MISSING: "章节不存在",
+  CHAPTER_DUPLICATE: "章节重复",
+  CHAPTER_CONTENT_EMPTY: "正文为空",
+  CURRENT_DRAFT_MISSING: "缺少当前工作稿",
+  CURRENT_DRAFT_MISMATCH: "当前工作稿与正文不一致",
+  CURRENT_PASS_ASSESSMENT_MISSING: "缺少当前通过的质量审校",
+  CURRENT_PASS_ASSESSMENT_MISMATCH: "质量审校与当前稿件不一致",
+  CURRENT_PASS_ASSESSMENT_STALE: "质量审校已过期",
+  CURRENT_PASS_ASSESSMENT_INVALID: "质量审校记录无效",
+  CHAPTER_OUT_OF_RANGE: "章节号超出全书范围",
+};
 
 export default function ChaptersPage({ params }: { params: { id: string } }) {
   const router = useRouter();
@@ -231,6 +243,25 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     } catch (reason) { setError(reason instanceof Error ? reason.message : "导出失败"); }
     finally { setBusy(false); }
   };
+  const downloadCompleteManuscript = async () => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const query = new URLSearchParams({ format: exportFormat, complete: "true" });
+      const response = await fetch(`${apiUrl}/projects/${params.id}/manuscript?${query}`);
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        const detail = result?.detail;
+        const failedChapters = response.status === 409 && detail?.code === "MANUSCRIPT_INCOMPLETE" && Array.isArray(detail.chapters)
+          ? detail.chapters.map((chapter: { chapter_number?: number; reasons?: string[] }) => `第 ${chapter.chapter_number} 章：${(Array.isArray(chapter.reasons) ? chapter.reasons : []).map((reason) => manuscriptGateReasons[reason] || reason).join("、")}`).join("；")
+          : "";
+        throw new Error([detail?.message || "无法导出全书稿件 ZIP。", failedChapters && `未通过章节：${failedChapters}`].filter(Boolean).join(" "));
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-全书稿件.${exportFormat}.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("全书稿件 ZIP 已下载；仅包含通过全书导出门禁的当前章节正文，不会标记小说完成。");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "全书稿件 ZIP 导出失败"); }
+    finally { setBusy(false); }
+  };
 
   if (!evaluation && !error) return <LoadingState />;
   if (error && !evaluation) return <ErrorState message={error} retry={() => void load()} />;
@@ -239,7 +270,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const summary = evaluation.summary || {};
   return <main className="stack chapter-workspace">
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
-    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="成稿格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button></div>
+    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="成稿格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><span role="note">需全书 12 章均有当前正文且质量审校通过；此下载不会标记小说完成。</span></div>
     {error && <ErrorState message={error} retry={() => setError("")} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
     <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div></section>
     <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{evaluation.chapters.length} 章</span></div>{evaluation.chapters.map((item) => <button type="button" key={item.number} className={`chapter-row ${item.number === selectedNumber ? "active" : ""}`} onClick={() => selectChapter(item.number)}><span>{String(item.number).padStart(2, "0")}</span><div><strong>{item.title || `第 ${item.number} 章`}</strong><small>{item.task_locked ? "任务已锁定" : "任务待锁定"} · {item.quality_status || "未开始"}</small></div><StatusBadge value={item.quality_status || (item.chapter ? item.chapter.status : "未开始")} /></button>)}</section>
