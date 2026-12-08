@@ -82,7 +82,8 @@ def _world_resolution_target(db: Session, run: AutoDirectorRun) -> dict:
         or chapter.number != chapter_number
         or chapter.pending_world_branch_id != branch.id
         or chapter.world_branch_id != branch.id
-        or run.current_chapter_id != chapter.id
+        # The first chapter's world branch exists before the parent run has a current chapter ID.
+        or (run.current_chapter_id is not None and run.current_chapter_id != chapter.id)
     ):
         raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
 
