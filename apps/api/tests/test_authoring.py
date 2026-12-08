@@ -213,6 +213,21 @@ def test_complete_manuscript_rejects_unapproved_chapter(writer_project, session,
     assert "12" in json.dumps(response.json()["detail"])
 
 
+def test_complete_manuscript_rejects_active_chapter_out_of_range(writer_project, session, monkeypatch):
+    project, _, _, chapter = writer_project
+    chapter.number = 13
+    chapter.content = "synthetic"
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{project.id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    failures = response.json()["detail"]["chapters"]
+    out_of_range = next(item for item in failures if item["chapter_number"] == 13)
+    assert out_of_range["reasons"] == ["CHAPTER_OUT_OF_RANGE"]
+    assert "synthetic" not in response.text
+
+
 def test_complete_manuscript_rejects_changed_chapter_evidence(writer_project, session, monkeypatch):
     chapters = complete_book(session, writer_project)
     chapters[-1].content = "合成测试中被篡改的正文。"
