@@ -77,7 +77,7 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
   useEffect(() => { setTokenBudgetIncrease(""); }, [run?.id, run?.pause_reason]);
   const resolutionCheckpoint = run?.world_resolution_checkpoint;
   const worldResolutionTarget = run && resolutionCheckpoint?.available
-    ? `${run.id}:${resolutionCheckpoint.expected_checkpoint_id}:${resolutionCheckpoint.performance_turn_id}`
+    ? JSON.stringify([run.id, resolutionCheckpoint.expected_checkpoint_id, resolutionCheckpoint.performance_turn_id, resolutionCheckpoint.expected_branch_fingerprint, resolutionCheckpoint.expected_resolution_fingerprint])
     : "";
   const worldResolutionGuidance = worldResolutionDraft.target === worldResolutionTarget ? worldResolutionDraft.guidance : "";
   useEffect(() => { setWorldResolutionDraft({ target: worldResolutionTarget, guidance: "" }); }, [worldResolutionTarget]);
@@ -128,7 +128,10 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
       setMessage("已确认该回合保持未决；运行将按原有重试上限从检查点恢复。");
     } catch (reason) {
       const code = reason instanceof ApiError ? (reason.detail as { detail?: { code?: string } } | undefined)?.detail?.code : undefined;
-      if (code === "WORLD_RESOLUTION_SNAPSHOT_STALE") setActionError("检查点已更新，请刷新后重新核对本章指引再确认。");
+      if (code === "WORLD_RESOLUTION_SNAPSHOT_STALE") {
+        setWorldResolutionDraft({ target: "", guidance: "" });
+        setActionError("检查点已更新，请刷新后重新核对本章指引再确认。");
+      }
       else if (code === "WORLD_RESOLUTION_ALREADY_CONFIRMED") setActionError("该回合已确认，请刷新查看运行状态，无需重复提交。");
       else setOperationFailure(reason, "无法确认世界信息处理方式");
     }
