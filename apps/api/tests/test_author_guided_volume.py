@@ -32,6 +32,1115 @@ def _setup(monkeypatch):
     return TestClient(app), Session, project_id
 
 
+def _world_information_checkpoint(Session, project_id, *, with_resolution=False):
+    """Build an isolated, empty chapter branch paused at one world-resolution step."""
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.director import DirectorContextBuilder
+    from app.formal_state import FormalStateIdentityService
+    from app.models import (
+        ActionVisibility,
+        AutoDirectorRunStatus,
+        AutoDirectorStage,
+        AutoDirectorStepStatus,
+        AutonomousRunStatus,
+        AutonomousStepStatus,
+        AutonomousWorldStep,
+        BookContract,
+        ChapterPlanningWindow,
+        ChapterStructureStatus,
+        ChapterWindowStatus,
+        ChapterWorldBranch,
+        ChapterWorldBranchStatus,
+        CharacterDecision,
+        CharacterDecisionType,
+        CharacterDecisionStatus,
+        PerformanceMode,
+        PerformanceStatus,
+        ProposalStatus,
+        ProposalType,
+        ResolutionOutcome,
+        ResolutionStatus,
+        ResolverMode,
+        ScenePerformance,
+        ScenePerformanceTurn,
+        SceneProposal,
+        StoryPlan,
+        StoryPlanChapter,
+        StoryPlanStatus,
+        VolumeContract,
+        VolumeContractStatus,
+        WorldResolution,
+    )
+    from app.autonomy import AutonomousWorldLoopService
+
+    with Session() as db:
+        project = db.get(Project, project_id)
+        character = Character(project_id=project_id, name="隔离测试角色")
+        db.add(character)
+        db.flush()
+
+        book_contract = BookContract(
+            project_id=project_id,
+            title="synthetic fixture",
+            premise="synthetic fixture only",
+        )
+        db.add(book_contract)
+        db.flush()
+        volume = VolumeContract(
+            project_id=project_id,
+            book_contract_id=book_contract.id,
+            volume_number=1,
+            status=VolumeContractStatus.ACTIVE,
+            estimated_chapter_start=6,
+            estimated_chapter_end=6,
+        )
+        db.add(volume)
+        db.flush()
+        window = ChapterPlanningWindow(
+            project_id=project_id,
+            volume_id=volume.id,
+            start_chapter_number=6,
+            end_chapter_number=6,
+            status=ChapterWindowStatus.ACTIVE,
+        )
+        db.add(window)
+        db.flush()
+
+        plan = StoryPlan(
+            project_id=project_id,
+            version=1,
+            status=StoryPlanStatus.APPROVED,
+            framing={},
+            premise="synthetic fixture",
+            source_fingerprint="fixture-plan-fingerprint",
+        )
+        db.add(plan)
+        db.flush()
+        task = StoryPlanChapter(
+            project_id=project_id,
+            plan_id=plan.id,
+            number=6,
+            volume_number=1,
+            arc_number=1,
+            title="fixture chapter",
+            summary="synthetic only",
+            objective="verify a synthetic clue",
+            conflict="synthetic conflict",
+            scene_beats=[],
+            status="LOCKED",
+            locked=True,
+        )
+        db.add(task)
+        db.flush()
+
+        parent = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key="world-context-parent-run",
+            status=AutoDirectorRunStatus.FAILED,
+            current_stage=AutoDirectorStage.FAILED,
+            run_mode="AUTHOR_GUIDED_VOLUME",
+            pause_reason="CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+            settings={"max_retries": 2},
+            context={
+                "book_contract_id": book_contract.id,
+                "volume_id": volume.id,
+                "window_id": window.id,
+                "plan_id": plan.id,
+                "plan_chapter_id": task.id,
+                "current_chapter_number": 6,
+                "execute_window": True,
+            },
+        )
+        db.add(parent)
+        db.flush()
+
+        branch = ChapterWorldBranch(
+            project_id=project_id,
+            run_id=parent.id,
+            chapter_number=6,
+            status=ChapterWorldBranchStatus.OPEN,
+            base_world_fingerprint=FormalStateIdentityService().current(db, project_id)[0],
+            base_history_fingerprint=DirectorContextBuilder().build(db, project_id)["current_history_fingerprint"],
+            current_fingerprint="pending",
+            state_overrides={},
+            staged_cognition={},
+            state_changes=[],
+            scene_ids=[],
+            performance_ids=[],
+        )
+        db.add(branch)
+        db.flush()
+        chapter = Chapter(
+            project_id=project_id,
+            world_branch_id=branch.id,
+            pending_world_branch_id=branch.id,
+            number=6,
+            source_scene_ids=[],
+            content=None,
+            word_count=0,
+            quality_report={},
+            status="DRAFT",
+            active=True,
+            structure_status=ChapterStructureStatus.PROVISIONAL,
+            structure_fingerprint="fixture-chapter-shell",
+        )
+        db.add(chapter)
+        db.flush()
+        branch.chapter_id = chapter.id
+        parent.current_chapter_id = chapter.id
+
+        checkpoint = AutoDirectorStep(
+            run_id=parent.id,
+            stage=AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=1,
+            input_fingerprint="fixture-parent-checkpoint",
+            error_code="CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+            error_summary="synthetic checkpoint",
+        )
+        db.add(checkpoint)
+        db.flush()
+        parent.context = {
+            **parent.context,
+            "chapter_world_branch_id": branch.id,
+            "failed_step_id": checkpoint.id,
+            "autonomous_run_ids": [],
+        }
+
+        proposal = SceneProposal(
+            project_id=project_id,
+            context_fingerprint="fixture-proposal-context",
+            proposal_type=ProposalType.CHARACTER_DRIVEN,
+            participants=[character.id],
+            scene_goal="synthetic unresolved action",
+            director_reasoning_summary="synthetic proposal",
+            status=ProposalStatus.APPROVED,
+        )
+        db.add(proposal)
+        db.flush()
+        performance = ScenePerformance(
+            project_id=project_id,
+            scene_proposal_id=proposal.id,
+            take_number=1,
+            proposal_context_fingerprint=proposal.context_fingerprint,
+            mode=PerformanceMode.HEURISTIC,
+            status=PerformanceStatus.AWAITING_WORLD,
+            participant_order=[character.id],
+            active_participant_ids=[character.id],
+            max_turns=1,
+            turn_count=1,
+            stop_reason="WORLD_INFORMATION_MISSING",
+        )
+        db.add(performance)
+        db.flush()
+        decision = CharacterDecision(
+            project_id=project_id,
+            scene_proposal_id=proposal.id,
+            character_id=character.id,
+            context_fingerprint="fixture-decision-context",
+            decision_type=CharacterDecisionType.INVESTIGATE,
+            intent="inspect synthetic record",
+            chosen_action="inspect synthetic record",
+            motivation="synthetic test motivation",
+            decision_summary="synthetic decision",
+            status=CharacterDecisionStatus.VALID,
+        )
+        db.add(decision)
+        db.flush()
+        turn = ScenePerformanceTurn(
+            project_id=project_id,
+            performance_id=performance.id,
+            sequence=1,
+            actor_character_id=character.id,
+            actor_context_fingerprint="fixture-actor-context",
+            character_decision_id=decision.id,
+            action_visibility=ActionVisibility.PUBLIC,
+            observable_action="inspect synthetic record",
+            requires_world_resolution=True,
+            world_resolution_request={"kind": "INSPECT", "description": "synthetic"},
+        )
+        db.add(turn)
+        db.flush()
+
+        runtime = AutonomousWorldLoopService().create_run(
+            db,
+            project_id,
+            scene_budget=1,
+            max_turns_per_scene=1,
+            config={
+                "auto_director_run_id": parent.id,
+                "plan_id": plan.id,
+                "plan_chapter_id": task.id,
+                "chapter_number": 6,
+                "chapter_world_branch_id": branch.id,
+            },
+        )
+        runtime.status = AutonomousRunStatus.PAUSED
+        runtime.active = False
+        runtime.stop_reason = "WORLD_INFORMATION_MISSING"
+        runtime.last_error_code = "WORLD_INFORMATION_MISSING"
+
+        runtime_step = AutonomousWorldStep(
+            project_id=project_id,
+            run_id=runtime.id,
+            ordinal=1,
+            status=AutonomousStepStatus.PAUSED,
+            request_key="fixture-world-resolution",
+            request_offset=0,
+            stage="WORLD_RESOLUTION",
+            scene_sequence_before=0,
+            world_fingerprint_before=runtime.current_world_fingerprint,
+            proposal_id=proposal.id,
+            performance_id=performance.id,
+            turn_count=1,
+            stop_reason="WORLD_INFORMATION_MISSING",
+            error_code="WORLD_INFORMATION_MISSING",
+        )
+        db.add(runtime_step)
+        # The pending performance belongs to the autonomous step; branch
+        # membership is recorded only after a scene is successfully staged.
+        branch.performance_ids = []
+        branch.current_fingerprint = ChapterWorldBranchService().fingerprint(branch)
+        parent.context = {
+            **parent.context,
+            "autonomous_run_ids": [runtime.id],
+        }
+
+        resolution = None
+        if with_resolution:
+            resolution = WorldResolution(
+                project_id=project_id,
+                performance_id=performance.id,
+                performance_turn_id=turn.id,
+                resolver_mode=ResolverMode.HEURISTIC,
+                world_context_fingerprint="fixture-resolution-context",
+                status=ResolutionStatus.UNRESOLVED,
+                outcome=ResolutionOutcome.UNRESOLVED,
+                outcome_summary="synthetic unresolved result",
+                objective_facts=[],
+                state_effects=[],
+                missing_information=["synthetic missing information"],
+            )
+            db.add(resolution)
+        db.commit()
+
+        return SimpleNamespace(
+            parent_id=parent.id,
+            checkpoint_id=checkpoint.id,
+            plan_id=plan.id,
+            task_id=task.id,
+            branch_id=branch.id,
+            chapter_id=chapter.id,
+            runtime_id=runtime.id,
+            runtime_step_id=runtime_step.id,
+            proposal_id=proposal.id,
+            performance_id=performance.id,
+            turn_id=turn.id,
+            resolution_id=resolution.id if resolution else None,
+            project_id=project_id,
+            branch_fingerprint=branch.current_fingerprint,
+            checkpoint_attempt=checkpoint.attempt,
+        )
+
+
+def _world_information_payload(client, checkpoint, *, decision="PRESERVE_UNRESOLVED_NOOP"):
+    """Use the public checkpoint snapshot so tests do not duplicate CAS hashing."""
+    response = client.get(
+        f"/projects/{checkpoint.project_id}/author-guided-volume/runs/{checkpoint.parent_id}"
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()["world_resolution_checkpoint"]
+    assert snapshot["available"] is True, snapshot
+    return {
+        **{key: value for key, value in snapshot.items() if key != "available"},
+        "decision": decision,
+        "chapter_guidance": "在证据不足时保留未知，不推断未证实的历史原因。",
+    }
+
+
+def _world_information_snapshot(Session, checkpoint):
+    from app.models import AuthorGuidance, AutoDirectorRun, AutoDirectorStep, AutonomousWorldRun, Chapter, ChapterWorldBranch, ChapterWriterDraft, WorldResolution
+
+    with Session() as db:
+        parent = db.get(AutoDirectorRun, checkpoint.parent_id)
+        parent_step = db.get(AutoDirectorStep, checkpoint.checkpoint_id)
+        branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+        runtime = db.get(AutonomousWorldRun, checkpoint.runtime_id)
+        chapter = db.get(Chapter, checkpoint.chapter_id)
+        return {
+            "parent_status": parent.status.value,
+            "parent_stage": parent.current_stage.value,
+            "parent_pause_reason": parent.pause_reason,
+            "parent_context": dict(parent.context or {}),
+            "parent_claim": parent.worker_claim_token,
+            "parent_lease": parent.worker_lease_until,
+            "parent_step_status": parent_step.status.value,
+            "parent_step_attempt": parent_step.attempt,
+            "branch_status": branch.status.value,
+            "branch_fingerprint": branch.current_fingerprint,
+            "branch_overrides": dict(branch.state_overrides or {}),
+            "branch_state_changes": list(branch.state_changes or []),
+            "branch_scenes": list(branch.scene_ids or []),
+            "runtime_status": runtime.status.value,
+            "runtime_active": runtime.active,
+            "guidance_count": db.query(AuthorGuidance).filter(AuthorGuidance.project_id == checkpoint.project_id).count(),
+            "draft_count": db.query(ChapterWriterDraft).filter(ChapterWriterDraft.chapter_id == checkpoint.chapter_id).count(),
+            "resolution_count": db.query(WorldResolution).filter(WorldResolution.performance_turn_id == checkpoint.turn_id).count(),
+            "chapter_draft_id": chapter.current_writer_draft_id,
+        }
+
+
+def _inject_committed_row_before_cas(monkeypatch, Session, model, insert):
+    """Simulate an external writer after the route snapshot and before one CAS."""
+    import app.routes.author_guided_volume as author_route
+
+    original = author_route._cas_touch
+    injected = {"done": False}
+
+    def race_before_cas(db, cas_model, conditions, values=None):
+        if cas_model is model and not injected["done"]:
+            injected["done"] = True
+            # Release the route's SQLite transaction so a separate session can
+            # commit the concurrent row before the conditional statement runs.
+            db.rollback()
+            with Session() as concurrent_db:
+                insert(concurrent_db)
+                concurrent_db.commit()
+        return original(db, cas_model, conditions, values)
+
+    monkeypatch.setattr(author_route, "_cas_touch", race_before_cas)
+    return injected
+
+
+def test_author_can_preserve_unresolved_information_at_exact_checkpoint(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 200, response.text
+    with Session() as db:
+        from app.chapter_world_branch import ChapterWorldBranchService
+        from app.models import (
+            AuthorGuidance,
+            AutoDirectorRun,
+            AutoDirectorRunStatus,
+            AutoDirectorStage,
+            AutoDirectorStep,
+            AutoDirectorStepStatus,
+            ChapterWorldBranch,
+            AutonomousWorldRun,
+            AutonomousRunStatus,
+            WorldResolution,
+        )
+
+        parent = db.get(AutoDirectorRun, checkpoint.parent_id)
+        parent_step = db.get(AutoDirectorStep, checkpoint.checkpoint_id)
+        branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+        runtime = db.get(AutonomousWorldRun, checkpoint.runtime_id)
+        policy = parent.context["author_unresolved_world_resolution_policy"]
+        confirmation_service = ChapterWorldBranchService()
+
+        assert parent.status == AutoDirectorRunStatus.RUNNING
+        assert parent.current_stage == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION
+        assert parent.pause_reason is None
+        assert parent.context["chapter_continuation_guidance"] == payload["chapter_guidance"]
+        assert parent.context["chapter_continuation_guidance_chapter"] == 6
+        assert policy["decision"] == "PRESERVE_UNRESOLVED_NOOP"
+        assert policy["chapter_number"] == 6
+        assert policy["branch_id"] == branch.id
+        assert policy["autonomous_run_id"] == runtime.id
+        assert policy["mode"] == "NO_OP_WHEN_NO_FACTS_OR_EFFECTS"
+        assert policy["reason_code"] == "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS"
+        assert policy["performance_id"] == checkpoint.performance_id
+        assert policy["performance_turn_id"] == checkpoint.turn_id
+        assert confirmation_service.has_confirmed_world_resolution_context(
+            branch, checkpoint.performance_id, checkpoint.turn_id,
+        )
+        assert branch.status.value == "OPEN"
+        assert branch.scene_ids == [] and branch.state_changes == []
+        assert runtime.status == AutonomousRunStatus.PAUSED
+        assert parent_step.status == AutoDirectorStepStatus.FAILED
+        assert parent_step.attempt == 1
+        assert "one_shot_retry_overrides" not in (parent.context or {})
+        guidance = db.query(AuthorGuidance).filter(
+            AuthorGuidance.project_id == project_id,
+            AuthorGuidance.author_note == payload["chapter_guidance"],
+            AuthorGuidance.affected_scope == "CHAPTER",
+        ).one()
+        assert guidance.analysis["decision"] == "PRESERVE_UNRESOLVED_NOOP"
+        assert guidance.analysis["performance_id"] == checkpoint.performance_id
+        assert guidance.analysis["performance_turn_id"] == checkpoint.turn_id
+        assert db.query(WorldResolution).filter(
+            WorldResolution.performance_turn_id == checkpoint.turn_id,
+        ).count() == 0
+
+
+def test_author_can_preserve_existing_unresolved_no_facts_result(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id, with_resolution=True)
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=_world_information_payload(client, checkpoint),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["world_resolution_decision"] == "PRESERVE_UNRESOLVED_NOOP"
+    assert response.json()["world_resolution_performance_id"] == checkpoint.performance_id
+    assert response.json()["world_resolution_performance_turn_id"] == checkpoint.turn_id
+    with Session() as db:
+        from app.models import AutoDirectorRun, WorldResolution
+
+        policy = db.get(AutoDirectorRun, checkpoint.parent_id).context["author_unresolved_world_resolution_policy"]
+        resolution = db.get(WorldResolution, checkpoint.resolution_id)
+        assert policy["performance_id"] == resolution.performance_id
+        assert policy["performance_turn_id"] == resolution.performance_turn_id
+        assert resolution.status.value == "UNRESOLVED"
+        assert resolution.missing_information
+        assert resolution.objective_facts == [] and resolution.state_effects == []
+
+
+@pytest.mark.parametrize(
+    ("field", "expected_code"),
+    [
+        ("expected_checkpoint_id", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("expected_branch_fingerprint", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("expected_resolution_fingerprint", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("autonomous_run_id", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("performance_id", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("performance_turn_id", "WORLD_RESOLUTION_SNAPSHOT_STALE"),
+        ("branch_id", "WORLD_RESOLUTION_NOT_ELIGIBLE"),
+        ("chapter_number", "WORLD_RESOLUTION_NOT_ELIGIBLE"),
+    ],
+)
+def test_world_information_compare_and_set_rejects_stale_snapshot_without_writes(monkeypatch, field, expected_code):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    payload[field] = 7 if field == "chapter_number" else f"stale:{payload[field]}"
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == expected_code
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_information_confirmation_is_idempotency_guarded(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    url = f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information"
+    first = client.post(url, json=payload)
+    assert first.status_code == 200, first.text
+    before_duplicate = _world_information_snapshot(Session, checkpoint)
+
+    duplicate = client.post(url, json=payload)
+
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["detail"]["code"] == "WORLD_RESOLUTION_ALREADY_CONFIRMED"
+    assert _world_information_snapshot(Session, checkpoint) == before_duplicate
+
+
+def test_world_information_route_rejects_ambiguous_pending_runtime_steps(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    with Session() as db:
+        from app.models import AutonomousStepStatus, AutonomousWorldStep
+
+        original = db.get(AutonomousWorldStep, checkpoint.runtime_step_id)
+        db.add(AutonomousWorldStep(
+            project_id=project_id,
+            run_id=checkpoint.runtime_id,
+            ordinal=original.ordinal + 1,
+            status=AutonomousStepStatus.PAUSED,
+            request_key="fixture-world-resolution-duplicate",
+            request_offset=0,
+            stage="WORLD_RESOLUTION",
+            scene_sequence_before=0,
+            world_fingerprint_before=original.world_fingerprint_before,
+            proposal_id=original.proposal_id,
+            performance_id=original.performance_id,
+            turn_count=1,
+            stop_reason="WORLD_INFORMATION_MISSING",
+            error_code="WORLD_INFORMATION_MISSING",
+        ))
+        db.commit()
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_NOT_UNIQUE"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_information_route_rejects_multiple_matching_autonomous_runs(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    with Session() as db:
+        from app.models import AutonomousRunStatus, AutonomousWorldRun
+
+        original = db.get(AutonomousWorldRun, checkpoint.runtime_id)
+        db.add(AutonomousWorldRun(
+            project_id=project_id,
+            status=AutonomousRunStatus.PAUSED,
+            active=False,
+            scene_budget=original.scene_budget,
+            committed_scene_count=0,
+            max_turns_per_scene=original.max_turns_per_scene,
+            performance_mode=original.performance_mode,
+            resolver_mode=original.resolver_mode,
+            start_sequence=original.start_sequence,
+            start_world_fingerprint=original.start_world_fingerprint,
+            current_world_fingerprint=original.current_world_fingerprint,
+            start_history_fingerprint=original.start_history_fingerprint,
+            current_history_fingerprint=original.current_history_fingerprint,
+            autonomous_run_fingerprint=original.autonomous_run_fingerprint,
+            config=dict(original.config),
+            stop_reason="WORLD_INFORMATION_MISSING",
+            last_error_code="WORLD_INFORMATION_MISSING",
+        ))
+        db.commit()
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_NOT_UNIQUE"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+@pytest.mark.parametrize("invalid_state", ["no_pending_step", "active_lease", "nonempty_branch", "nonempty_chapter", "existing_draft"])
+def test_world_information_route_rejects_ineligible_checkpoint_without_writes(monkeypatch, invalid_state):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    with Session() as db:
+        from datetime import datetime, timedelta
+
+        from app.chapter_world_branch import ChapterWorldBranchService
+        from app.models import (
+            AutoDirectorRun,
+            AutoDirectorStep,
+            AutonomousStepStatus,
+            AutonomousWorldStep,
+            Chapter,
+            ChapterWorldBranch,
+            ChapterWriterDraft,
+            WriterDraftStatus,
+            WriterPOVMode,
+        )
+
+        if invalid_state == "no_pending_step":
+            db.get(AutonomousWorldStep, checkpoint.runtime_step_id).status = AutonomousStepStatus.COMMITTED
+        elif invalid_state == "active_lease":
+            parent = db.get(AutoDirectorRun, checkpoint.parent_id)
+            parent.worker_claim_token = "fixture-active-lease"
+            parent.worker_lease_until = datetime.utcnow() + timedelta(minutes=5)
+        elif invalid_state == "nonempty_branch":
+            branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+            branch.state_changes = [{"synthetic": True}]
+            branch.current_fingerprint = ChapterWorldBranchService().fingerprint(branch)
+        elif invalid_state == "existing_draft":
+            chapter = db.get(Chapter, checkpoint.chapter_id)
+            db.add(ChapterWriterDraft(
+                project_id=project_id,
+                chapter_id=chapter.id,
+                version=1,
+                status=WriterDraftStatus.VALIDATED,
+                request_fingerprint="fixture-writer-request",
+                chapter_structure_fingerprint=chapter.structure_fingerprint,
+                chapter_source_fingerprint="fixture-chapter-source",
+                writer_context_fingerprint="fixture-writer-context",
+                source_structure_status=chapter.structure_status.value,
+                writing_bible_fingerprint="fixture-writing-bible",
+                pov_mode=WriterPOVMode.THIRD_PERSON_LIMITED,
+            ))
+        else:
+            db.get(Chapter, checkpoint.chapter_id).content = "synthetic existing draft"
+        db.commit()
+
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_NOT_ELIGIBLE"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+@pytest.mark.parametrize("invalid_resolution", ["valid", "no_missing_information", "facts", "effects"])
+def test_world_information_route_rejects_resolution_that_is_not_unresolved_noop(monkeypatch, invalid_resolution):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id, with_resolution=True)
+    payload = _world_information_payload(client, checkpoint)
+    with Session() as db:
+        from app.models import ResolutionOutcome, ResolutionStatus, WorldResolution
+
+        resolution = db.get(WorldResolution, checkpoint.resolution_id)
+        if invalid_resolution == "valid":
+            resolution.status = ResolutionStatus.VALID
+            resolution.outcome = ResolutionOutcome.SUCCESS
+        elif invalid_resolution == "no_missing_information":
+            resolution.missing_information = []
+        elif invalid_resolution == "facts":
+            resolution.objective_facts = [{"subject_type": "ENTITY", "predicate": "verified", "value": True}]
+        else:
+            resolution.state_effects = [{"effect_kind": "STATE_CHANGE", "operation": "SET"}]
+        db.commit()
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_NOT_ELIGIBLE"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_information_route_does_not_overrun_ordinary_retry_limit(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    with Session() as db:
+        db.get(AutoDirectorStep, checkpoint.checkpoint_id).attempt = 3
+        db.commit()
+    checkpoint.checkpoint_attempt = 3
+    payload = _world_information_payload(client, checkpoint)
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "MAX_RETRIES_REACHED"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+@pytest.mark.parametrize("invalid_payload", ["unexpected_field", "wrong_decision", "empty_guidance"])
+def test_world_information_payload_is_strict_and_requires_explicit_decision(monkeypatch, invalid_payload):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    if invalid_payload == "unexpected_field":
+        submitted = {**payload, "unexpected": True}
+    elif invalid_payload == "wrong_decision":
+        submitted = {**payload, "decision": "RETRY_RESOLUTION"}
+    else:
+        submitted = {**payload, "chapter_guidance": ""}
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=submitted,
+    )
+
+    assert response.status_code == 422, response.text
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_information_confirmation_rolls_back_all_writes_on_late_failure(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    before = _world_information_snapshot(Session, checkpoint)
+    from app.chapter_world_branch import ChapterWorldBranchService
+
+    original = ChapterWorldBranchService.confirm_world_resolution_context
+
+    def fail_after_branch_confirmation(service, branch, performance_id):
+        original(service, branch, performance_id)
+        raise RuntimeError("injected rollback boundary")
+
+    monkeypatch.setattr(ChapterWorldBranchService, "confirm_world_resolution_context", fail_after_branch_confirmation)
+    response = TestClient(app, raise_server_exceptions=False).post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 500
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_information_chapter_draft_insert_race_fails_closed(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    from app.models import Chapter, ChapterWriterDraft, WriterDraftStatus, WriterPOVMode
+
+    def insert_draft(db):
+        chapter = db.get(Chapter, checkpoint.chapter_id)
+        db.add(ChapterWriterDraft(
+            project_id=project_id,
+            chapter_id=chapter.id,
+            version=1,
+            status=WriterDraftStatus.VALIDATED,
+            request_fingerprint="race-writer-request",
+            chapter_structure_fingerprint=chapter.structure_fingerprint,
+            chapter_source_fingerprint="race-chapter-source",
+            writer_context_fingerprint="race-writer-context",
+            source_structure_status=chapter.structure_status.value,
+            writing_bible_fingerprint="race-writing-bible",
+            pov_mode=WriterPOVMode.THIRD_PERSON_LIMITED,
+        ))
+
+    injected = _inject_committed_row_before_cas(
+        monkeypatch, Session, Chapter, insert_draft,
+    )
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert injected["done"] is True
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_SNAPSHOT_STALE"
+    after = _world_information_snapshot(Session, checkpoint)
+    assert after["draft_count"] == before["draft_count"] + 1
+    assert after["parent_status"] == before["parent_status"]
+    assert after["parent_context"] == before["parent_context"]
+    assert after["branch_overrides"] == before["branch_overrides"]
+    assert after["branch_fingerprint"] == before["branch_fingerprint"]
+    assert after["guidance_count"] == before["guidance_count"] == 0
+    assert after["runtime_status"] == before["runtime_status"]
+    assert after["parent_step_attempt"] == before["parent_step_attempt"]
+    assert after["resolution_count"] == before["resolution_count"] == 0
+
+
+def test_world_information_inserted_resolution_race_fails_closed(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    from app.models import (
+        ResolutionOutcome,
+        ResolutionStatus,
+        ResolverMode,
+        ScenePerformanceTurn,
+        WorldResolution,
+    )
+
+    def insert_resolution(db):
+        db.add(WorldResolution(
+            project_id=project_id,
+            performance_id=checkpoint.performance_id,
+            performance_turn_id=checkpoint.turn_id,
+            resolver_mode=ResolverMode.HEURISTIC,
+            world_context_fingerprint="race-resolution-context",
+            status=ResolutionStatus.UNRESOLVED,
+            outcome=ResolutionOutcome.UNRESOLVED,
+            outcome_summary="synthetic concurrent unresolved result",
+            objective_facts=[],
+            state_effects=[],
+            missing_information=["synthetic concurrent missing information"],
+        ))
+
+    injected = _inject_committed_row_before_cas(
+        monkeypatch, Session, ScenePerformanceTurn, insert_resolution,
+    )
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert injected["done"] is True
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_SNAPSHOT_STALE"
+    after = _world_information_snapshot(Session, checkpoint)
+    assert after["resolution_count"] == before["resolution_count"] + 1
+    assert after["parent_status"] == before["parent_status"]
+    assert after["parent_context"] == before["parent_context"]
+    assert after["branch_overrides"] == before["branch_overrides"]
+    assert after["branch_fingerprint"] == before["branch_fingerprint"]
+    assert after["guidance_count"] == before["guidance_count"] == 0
+    assert after["runtime_status"] == before["runtime_status"]
+    assert after["parent_step_attempt"] == before["parent_step_attempt"]
+    with Session() as db:
+        from app.models import WorldResolution
+
+        row = db.query(WorldResolution).filter(
+            WorldResolution.performance_turn_id == checkpoint.turn_id,
+        ).one()
+        assert row.world_context_fingerprint == "race-resolution-context"
+        assert row.missing_information == ["synthetic concurrent missing information"]
+
+
+def test_world_information_plan_chapter_context_race_fails_closed(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    from app.models import StoryPlanChapter
+
+    concurrent_scene_beats = [{"beat": "synthetic concurrent execution-context change"}]
+
+    def mutate_plan_chapter_context(db):
+        plan_chapter = db.get(StoryPlanChapter, checkpoint.task_id)
+        plan_chapter.scene_beats = concurrent_scene_beats
+
+    injected = _inject_committed_row_before_cas(
+        monkeypatch, Session, StoryPlanChapter, mutate_plan_chapter_context,
+    )
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert injected["done"] is True
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_SNAPSHOT_STALE"
+    assert _world_information_snapshot(Session, checkpoint) == before
+    with Session() as db:
+        plan_chapter = db.get(StoryPlanChapter, checkpoint.task_id)
+        assert plan_chapter.scene_beats == concurrent_scene_beats
+
+
+def test_world_information_parent_context_change_at_same_timestamp_fails_closed(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    from app.models import AutoDirectorRun
+
+    import app.routes.author_guided_volume as author_route
+
+    original = author_route._cas_touch
+    injected = {"done": False}
+
+    def mutate_context_before_parent_cas(db, model, conditions, values=None):
+        if model is AutoDirectorRun and not injected["done"]:
+            injected["done"] = True
+            db.rollback()
+            with Session() as concurrent_db:
+                parent = concurrent_db.get(AutoDirectorRun, checkpoint.parent_id)
+                parent.context = {**parent.context, "concurrent_author_guidance_marker": "synthetic update"}
+                concurrent_db.commit()
+        return original(db, model, conditions, values)
+
+    monkeypatch.setattr(author_route, "_cas_touch", mutate_context_before_parent_cas)
+    before = _world_information_snapshot(Session, checkpoint)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert injected["done"] is True
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_SNAPSHOT_STALE"
+    after = _world_information_snapshot(Session, checkpoint)
+    assert after["parent_status"] == before["parent_status"]
+    assert after["parent_pause_reason"] == before["parent_pause_reason"]
+    assert after["parent_context"]["concurrent_author_guidance_marker"] == "synthetic update"
+    assert "author_unresolved_world_resolution_policy" not in after["parent_context"]
+    assert after["branch_overrides"] == before["branch_overrides"]
+    assert after["guidance_count"] == before["guidance_count"] == 0
+    assert after["runtime_status"] == before["runtime_status"]
+    assert after["parent_step_attempt"] == before["parent_step_attempt"]
+
+
+def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    first_payload = _world_information_payload(client, checkpoint)
+    url = f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information"
+    first_response = client.post(url, json=first_payload)
+    assert first_response.status_code == 200, first_response.text
+
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.models import (
+        ActionVisibility,
+        AutoDirectorRun,
+        AutoDirectorRunStatus,
+        AutoDirectorStage,
+        AutoDirectorStep,
+        AutoDirectorStepStatus,
+        AutonomousRunStatus,
+        AutonomousStepStatus,
+        AutonomousWorldRun,
+        AutonomousWorldStep,
+        CharacterDecision,
+        CharacterDecisionStatus,
+        CharacterDecisionType,
+        ChapterWorldBranch,
+        PerformanceStatus,
+        ResolutionOutcome,
+        ResolutionStatus,
+        ResolverMode,
+        ScenePerformance,
+        ScenePerformanceTurn,
+        WorldResolution,
+    )
+    from app.autonomy import AutonomousWorldLoopService
+    from app.world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER
+
+    with Session() as db:
+        parent = db.get(AutoDirectorRun, checkpoint.parent_id)
+        parent_step = db.get(AutoDirectorStep, checkpoint.checkpoint_id)
+        branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+        runtime = db.get(AutonomousWorldRun, checkpoint.runtime_id)
+        runtime_step = db.get(AutonomousWorldStep, checkpoint.runtime_step_id)
+        performance = db.get(ScenePerformance, checkpoint.performance_id)
+        turn1 = db.get(ScenePerformanceTurn, checkpoint.turn_id)
+        decision2 = CharacterDecision(
+            project_id=project_id,
+            scene_proposal_id=turn1.character_decision_id and db.get(CharacterDecision, turn1.character_decision_id).scene_proposal_id,
+            character_id=turn1.actor_character_id,
+            context_fingerprint="fixture-turn-two-decision-context",
+            decision_type=CharacterDecisionType.INVESTIGATE,
+            intent="inspect a second synthetic record",
+            chosen_action="inspect a second synthetic record",
+            motivation="synthetic second-turn motivation",
+            decision_summary="synthetic second-turn decision",
+            status=CharacterDecisionStatus.VALID,
+        )
+        db.add(decision2)
+        db.flush()
+        turn2 = ScenePerformanceTurn(
+            project_id=project_id,
+            performance_id=performance.id,
+            sequence=2,
+            actor_character_id=turn1.actor_character_id,
+            actor_context_fingerprint="fixture-second-turn-actor-context",
+            character_decision_id=decision2.id,
+            action_visibility=ActionVisibility.PUBLIC,
+            observable_action="inspect a second synthetic record",
+            requires_world_resolution=True,
+            world_resolution_request={"kind": "INSPECT", "description": "second synthetic unresolved request"},
+        )
+        db.add(turn2)
+        db.flush()
+        resolution1 = WorldResolution(
+            project_id=project_id,
+            performance_id=performance.id,
+            performance_turn_id=turn1.id,
+            resolver_mode=ResolverMode.HEURISTIC,
+            world_context_fingerprint="fixture-turn-one-resolution-context",
+            status=ResolutionStatus.UNRESOLVED,
+            outcome=ResolutionOutcome.UNRESOLVED,
+            outcome_summary="synthetic first turn remains unresolved",
+            objective_facts=[],
+            state_effects=[],
+            missing_information=["synthetic first-turn missing information"],
+        )
+        resolution2 = WorldResolution(
+            project_id=project_id,
+            performance_id=performance.id,
+            performance_turn_id=turn2.id,
+            resolver_mode=ResolverMode.HEURISTIC,
+            world_context_fingerprint="fixture-turn-two-resolution-context",
+            status=ResolutionStatus.UNRESOLVED,
+            outcome=ResolutionOutcome.UNRESOLVED,
+            outcome_summary="synthetic second turn remains unresolved",
+            objective_facts=[],
+            state_effects=[],
+            missing_information=["synthetic second-turn missing information"],
+        )
+        db.add_all([resolution1, resolution2])
+        turn1.validation_result = {
+            **(turn1.validation_result or {}),
+            AUTHOR_ACCEPTED_UNRESOLVED_MARKER: {
+                "authorized": True,
+                "auto_director_run_id": parent.id,
+                "performance_id": performance.id,
+                "performance_turn_id": turn1.id,
+                "resolution_id": resolution1.id,
+            },
+        }
+        performance.turn_count = 2
+        performance.status = PerformanceStatus.AWAITING_WORLD
+        performance.stop_reason = "WORLD_INFORMATION_MISSING"
+        runtime_step.turn_count = 2
+        runtime_step.status = AutonomousStepStatus.PAUSED
+        runtime_step.stop_reason = "WORLD_INFORMATION_MISSING"
+        runtime_step.error_code = "WORLD_INFORMATION_MISSING"
+        runtime.status = AutonomousRunStatus.PAUSED
+        runtime.active = False
+        runtime.stop_reason = "WORLD_INFORMATION_MISSING"
+        runtime.last_error_code = "WORLD_INFORMATION_MISSING"
+
+        # Model the next ordinary world-information checkpoint after the
+        # first exact-turn authorization has been consumed by the worker.
+        parent.status = AutoDirectorRunStatus.FAILED
+        parent.current_stage = AutoDirectorStage.FAILED
+        parent.pause_reason = "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        parent_step.status = AutoDirectorStepStatus.FAILED
+        parent_step.attempt = 2
+        parent_step.error_code = "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        db.flush()
+
+        branch_ops = ChapterWorldBranchService()
+        branch_ops.activate(db, branch)
+        assert branch_ops.has_confirmed_world_resolution_context(
+            branch, performance.id, turn1.id,
+        )
+        assert not branch_ops.has_confirmed_world_resolution_context(
+            branch, performance.id, turn2.id,
+        )
+        runtime_run = runtime
+        assert not AutonomousWorldLoopService._author_accepts_unresolved_noop(
+            db, runtime_run, turn2, resolution2,
+        ), "turn-one confirmation and parent policy must not authorize turn two"
+        assert AUTHOR_ACCEPTED_UNRESOLVED_MARKER not in (turn2.validation_result or {})
+        db.commit()
+
+        checkpoint.turn_id = turn2.id
+        checkpoint.resolution_id = resolution2.id
+        checkpoint.checkpoint_attempt = parent_step.attempt
+
+    with Session() as db:
+        current_branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+        checkpoint.branch_fingerprint = current_branch.current_fingerprint
+
+    second_payload = _world_information_payload(client, checkpoint)
+    assert second_payload["performance_id"] == checkpoint.performance_id
+    assert second_payload["performance_turn_id"] == checkpoint.turn_id
+    assert second_payload["expected_branch_fingerprint"] == checkpoint.branch_fingerprint
+
+    second_response = client.post(url, json=second_payload)
+
+    assert second_response.status_code == 200, second_response.text
+    assert second_response.json()["world_resolution_performance_turn_id"] == checkpoint.turn_id
+    with Session() as db:
+        parent = db.get(AutoDirectorRun, checkpoint.parent_id)
+        branch = db.get(ChapterWorldBranch, checkpoint.branch_id)
+        policy = parent.context["author_unresolved_world_resolution_policy"]
+        confirmations = branch.state_overrides["author_confirmed_world_contexts"]
+        assert policy["performance_id"] == checkpoint.performance_id
+        assert policy["performance_turn_id"] == turn2.id
+        assert f"{checkpoint.performance_id}:{turn1.id}" in confirmations
+        assert f"{checkpoint.performance_id}:{turn2.id}" in confirmations
+        assert confirmations[f"{checkpoint.performance_id}:{turn1.id}"]["performance_turn_id"] == turn1.id
+        assert confirmations[f"{checkpoint.performance_id}:{turn2.id}"]["performance_turn_id"] == turn2.id
+
+
 def _advance_until_paused(worker, session_factory, run_id, *, max_polls=20, expected_status="PAUSED"):
     for _ in range(max_polls):
         assert worker.run_once() is True

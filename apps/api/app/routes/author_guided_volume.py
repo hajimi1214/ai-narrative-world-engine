@@ -4,19 +4,428 @@ import sqlite3
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import cast, literal, select, update
+from sqlalchemy import String, cast, exists, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
+from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
 from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeService, _auto_next_volume_missing_fields, _contract_payload, _enum, _volume_payload, _window_payload
-from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, Project, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot
+from ..execution_trace import stable_fingerprint
+from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ResolutionStatus, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldResolution
 from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim, utc_now
+from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON
 from .common import get_db, require_project, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
 
 router = APIRouter(tags=["author-guided-volume"])
+
+
+def _enum_value(value) -> str | None:
+    return getattr(value, "value", value)
+
+
+def _world_resolution_conflict(code: str) -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": code})
+
+
+def _updated_at_is_current(db: Session, column, observed: datetime):
+    """Compare SQLite's raw timestamp text without DateTime bind coercion loss."""
+    if db.get_bind().dialect.name == "sqlite":
+        return cast(column, String) == str(observed)
+    return column == observed
+
+
+def _json_is_current(db: Session, column, observed):
+    """Compare JSON snapshots portably, casting PostgreSQL JSON to JSONB."""
+    if db.get_bind().dialect.name == "postgresql":
+        return cast(column, JSONB) == observed
+    return column == observed
+
+
+def _world_resolution_target(db: Session, run: AutoDirectorRun) -> dict:
+    """Resolve the one live chapter-world turn this author decision may resume."""
+    context = run.context or {}
+    chapter_number = int(context.get("current_chapter_number") or 0)
+    branch_id = context.get("chapter_world_branch_id")
+    if (
+        run.run_mode != "AUTHOR_GUIDED_VOLUME"
+        or run.status not in {AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED}
+        or _enum_value(run.current_stage) not in {AutoDirectorStage.FAILED.value, AutoDirectorStage.BLOCKED.value}
+        or run.pause_reason != "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+        or bool(run.worker_claim_token)
+        or (run.worker_lease_until is not None and run.worker_lease_until > utc_now())
+        or chapter_number < 1
+        or not branch_id
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    checkpoint = _retry_checkpoint(db, run)
+    if (
+        not checkpoint
+        or context.get("failed_step_id") != checkpoint.id
+        or _enum_value(checkpoint.stage) != AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+        or checkpoint.status not in {AutoDirectorStepStatus.FAILED, AutoDirectorStepStatus.BLOCKED}
+        or checkpoint.error_code != "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED"
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    branch = db.get(ChapterWorldBranch, branch_id)
+    chapter = db.get(Chapter, branch.chapter_id) if branch and branch.chapter_id else None
+    if (
+        not branch
+        or branch.project_id != run.project_id
+        or branch.run_id != run.id
+        or branch.chapter_number != chapter_number
+        or not chapter
+        or chapter.project_id != run.project_id
+        or chapter.number != chapter_number
+        or chapter.pending_world_branch_id != branch.id
+        or chapter.world_branch_id != branch.id
+        or run.current_chapter_id != chapter.id
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    volume_id = context.get("volume_id")
+    volume = db.get(VolumeContract, volume_id) if volume_id else None
+    book_contract_id = context.get("book_contract_id")
+    book_contract = db.get(BookContract, book_contract_id) if book_contract_id else None
+    window_id = context.get("window_id")
+    window = db.get(ChapterPlanningWindow, window_id) if window_id else None
+    if (
+        not book_contract
+        or book_contract.project_id != run.project_id
+        or book_contract.status != "ACTIVE"
+        or not volume
+        or volume.project_id != run.project_id
+        or volume.book_contract_id != book_contract.id
+        or volume.status not in {VolumeContractStatus.ACTIVE, VolumeContractStatus.EXTENDING}
+        or not window
+        or window.project_id != run.project_id
+        or window.volume_id != volume.id
+        or not window.start_chapter_number <= chapter_number <= window.end_chapter_number
+        or window.status in {ChapterWindowStatus.PLANNING, ChapterWindowStatus.COMPLETED, ChapterWindowStatus.STALE}
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    has_draft = db.scalar(select(ChapterWriterDraft.id).where(
+        ChapterWriterDraft.project_id == run.project_id,
+        ChapterWriterDraft.chapter_id == chapter.id,
+    ).limit(1))
+    if (
+        chapter.status != "DRAFT"
+        or (chapter.content or "").strip()
+        or chapter.word_count != 0
+        or chapter.current_writer_draft_id
+        or chapter.source_scene_ids
+        or has_draft
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    if branch.status != ChapterWorldBranchStatus.OPEN:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    from ..chapter_world_branch import ChapterWorldBranchService
+    branch_ops = ChapterWorldBranchService()
+    computed_branch_fingerprint = branch_ops.fingerprint(branch)
+    if branch.current_fingerprint != computed_branch_fingerprint:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+
+    children = db.scalars(select(AutonomousWorldRun).where(
+        AutonomousWorldRun.project_id == run.project_id,
+        AutonomousWorldRun.status == AutonomousRunStatus.PAUSED,
+        AutonomousWorldRun.stop_reason == "WORLD_INFORMATION_MISSING",
+    )).all()
+    matching_children = [item for item in children if (
+        (item.config or {}).get("auto_director_run_id") == run.id
+        and int((item.config or {}).get("chapter_number") or 0) == chapter_number
+        and (item.config or {}).get("chapter_world_branch_id") == branch.id
+        and (item.config or {}).get("plan_id") == context.get("plan_id")
+    )]
+    if len(matching_children) > 1:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_UNIQUE")
+    if not matching_children:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    autonomous = matching_children[0]
+    plan_chapter_id = (autonomous.config or {}).get("plan_chapter_id") or context.get("plan_chapter_id")
+    plan_chapter = db.get(StoryPlanChapter, plan_chapter_id) if plan_chapter_id else None
+    if (
+        not context.get("plan_id")
+        or not plan_chapter
+        or plan_chapter.project_id != run.project_id
+        or plan_chapter.plan_id != context.get("plan_id")
+        or plan_chapter.number != chapter_number
+        or (context.get("plan_chapter_id") is not None and context.get("plan_chapter_id") != plan_chapter.id)
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    unresolved_steps = db.scalars(select(AutonomousWorldStep).where(
+        AutonomousWorldStep.run_id == autonomous.id,
+        AutonomousWorldStep.scene_id.is_(None),
+        AutonomousWorldStep.status.in_([
+            AutonomousStepStatus.PENDING,
+            AutonomousStepStatus.RUNNING,
+            AutonomousStepStatus.PAUSED,
+            AutonomousStepStatus.BLOCKED,
+            AutonomousStepStatus.FAILED,
+        ]),
+    )).all()
+    if len(unresolved_steps) > 1:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_UNIQUE")
+    if not unresolved_steps:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    autonomous_step = unresolved_steps[0]
+    if (
+        autonomous_step.status != AutonomousStepStatus.PAUSED
+        or autonomous_step.stop_reason != "WORLD_INFORMATION_MISSING"
+        or autonomous_step.performance_id is None
+        or autonomous_step.proposal_id is None
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    performance = db.get(ScenePerformance, autonomous_step.performance_id)
+    if (
+        not performance
+        or performance.project_id != run.project_id
+        or performance.scene_proposal_id != autonomous_step.proposal_id
+        or performance.status != PerformanceStatus.AWAITING_WORLD
+        or performance.stop_reason != "WORLD_INFORMATION_MISSING"
+        or performance.turn_count < 1
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    turns = db.scalars(select(ScenePerformanceTurn).where(
+        ScenePerformanceTurn.project_id == run.project_id,
+        ScenePerformanceTurn.performance_id == performance.id,
+        ScenePerformanceTurn.sequence == performance.turn_count,
+        ScenePerformanceTurn.requires_world_resolution.is_(True),
+    )).all()
+    if len(turns) > 1:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_UNIQUE")
+    if not turns:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    turn = turns[0]
+    if (turn.validation_result or {}).get(AUTHOR_ACCEPTED_UNRESOLVED_MARKER, {}).get("authorized") is True:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    resolution = db.scalar(select(WorldResolution).where(
+        WorldResolution.project_id == run.project_id,
+        WorldResolution.performance_id == performance.id,
+        WorldResolution.performance_turn_id == turn.id,
+    ).with_for_update())
+    if resolution and (
+        _enum_value(resolution.status) != ResolutionStatus.UNRESOLVED.value
+        or _enum_value(resolution.outcome) != "UNRESOLVED"
+        or not (resolution.missing_information or [])
+        or resolution.objective_facts
+        or resolution.state_effects
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    from ..chapter_world_branch import ChapterWorldBranchService
+    confirmation_key = ChapterWorldBranchService.world_resolution_confirmation_key(
+        performance.id,
+        turn.id,
+    )
+    state_overrides = branch.state_overrides or {}
+    if not isinstance(state_overrides, dict):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    confirmations = state_overrides.get("author_confirmed_world_contexts")
+    if confirmations is None:
+        confirmations = {}
+    if not isinstance(confirmations, dict):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+    if confirmation_key in confirmations:
+        # Never replace an exact-turn record. Validate its stored identity and
+        # fingerprint before returning the stable duplicate response.
+        confirmation = confirmations[confirmation_key]
+        branch_ops = ChapterWorldBranchService()
+        if (
+            not isinstance(confirmation, dict)
+            or confirmation.get("performance_id") != performance.id
+            or confirmation.get("performance_turn_id") != turn.id
+            or not branch_ops.has_confirmed_world_resolution_context(branch, performance.id, turn.id)
+        ):
+            raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+        raise _world_resolution_conflict("WORLD_RESOLUTION_ALREADY_CONFIRMED")
+    if (
+        (set(state_overrides) - {"author_confirmed_world_contexts"})
+        or branch.staged_cognition
+        or branch.state_changes
+        or branch.scene_ids
+        or branch.performance_ids
+        or branch.writer_source_manifest
+        or branch.source_fingerprint
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    fingerprint_input = {
+        "parent_run_id": run.id,
+        "parent_run_status": _enum_value(run.status),
+        "parent_pause_reason": run.pause_reason,
+        "chapter_number": chapter_number,
+        "chapter": {
+            "id": chapter.id,
+            "status": chapter.status,
+            "content_blank": not bool((chapter.content or "").strip()),
+            "word_count": chapter.word_count,
+            "current_writer_draft_id": chapter.current_writer_draft_id,
+            "pending_world_branch_id": chapter.pending_world_branch_id,
+        },
+        "book_contract": {
+            "id": book_contract.id,
+            "status": book_contract.status,
+            "version": book_contract.version,
+            "fingerprint": book_contract.fingerprint,
+        },
+        "volume": {
+            "id": volume.id,
+            "status": _enum_value(volume.status),
+            "version": volume.version,
+            "fingerprint": volume.fingerprint,
+        },
+        "window": {
+            "id": window.id,
+            "status": _enum_value(window.status),
+            "start_chapter_number": window.start_chapter_number,
+            "end_chapter_number": window.end_chapter_number,
+            "plan_fingerprint": window.plan_fingerprint,
+            "actual_generated_count": window.actual_generated_count,
+        },
+        "plan_chapter": {
+            "id": plan_chapter.id,
+            "plan_id": plan_chapter.plan_id,
+            "number": plan_chapter.number,
+            "volume_number": plan_chapter.volume_number,
+            "arc_number": plan_chapter.arc_number,
+            "title": plan_chapter.title,
+            "summary": plan_chapter.summary,
+            "pov_mode": plan_chapter.pov_mode,
+            "pov_character_ref": plan_chapter.pov_character_ref,
+            "cast_refs": plan_chapter.cast_refs or [],
+            "location": plan_chapter.location,
+            "time_anchor": plan_chapter.time_anchor,
+            "start_state": plan_chapter.start_state or {},
+            "end_state": plan_chapter.end_state or {},
+            "objective": plan_chapter.objective,
+            "conflict": plan_chapter.conflict,
+            "must_events": plan_chapter.must_events or [],
+            "forbidden_events": plan_chapter.forbidden_events or [],
+            "allowed_reveals": plan_chapter.allowed_reveals or [],
+            "forbidden_reveals": plan_chapter.forbidden_reveals or [],
+            "foreshadow_create": plan_chapter.foreshadow_create or [],
+            "foreshadow_payoff": plan_chapter.foreshadow_payoff or [],
+            "character_changes": plan_chapter.character_changes or [],
+            "consequences": plan_chapter.consequences or [],
+            "scene_beats": plan_chapter.scene_beats or [],
+            "target_words": plan_chapter.target_words,
+            "pace": plan_chapter.pace,
+            "status": plan_chapter.status,
+            "locked": plan_chapter.locked,
+            "updated_at": plan_chapter.updated_at.isoformat() if plan_chapter.updated_at else None,
+        },
+        "checkpoint": {
+            "id": checkpoint.id,
+            "stage": _enum_value(checkpoint.stage),
+            "status": _enum_value(checkpoint.status),
+            "attempt": checkpoint.attempt,
+            "error_code": checkpoint.error_code,
+        },
+        "parent_run_context": run.context or {},
+        "parent_run_settings": run.settings or {},
+        "parent_run_current_stage": _enum_value(run.current_stage),
+        "parent_run_current_chapter_id": run.current_chapter_id,
+        "branch": {
+            "id": branch.id,
+            "status": _enum_value(branch.status),
+            "current_fingerprint": branch.current_fingerprint,
+            "computed_fingerprint": computed_branch_fingerprint,
+        },
+        "autonomous_run": {
+            "id": autonomous.id,
+            "status": _enum_value(autonomous.status),
+            "stop_reason": autonomous.stop_reason,
+            "lock_version": autonomous.lock_version,
+            "active": autonomous.active,
+            "config": autonomous.config or {},
+            "scene_budget": autonomous.scene_budget,
+            "committed_scene_count": autonomous.committed_scene_count,
+        },
+        "autonomous_step": {
+            "id": autonomous_step.id,
+            "status": _enum_value(autonomous_step.status),
+            "stage": autonomous_step.stage,
+            "stop_reason": autonomous_step.stop_reason,
+            "performance_id": autonomous_step.performance_id,
+            "proposal_id": autonomous_step.proposal_id,
+            "step_input_fingerprint": autonomous_step.step_input_fingerprint,
+            "turn_count": autonomous_step.turn_count,
+        },
+        "performance": {
+            "id": performance.id,
+            "status": _enum_value(performance.status),
+            "stop_reason": performance.stop_reason,
+            "turn_count": performance.turn_count,
+            "proposal_context_fingerprint": performance.proposal_context_fingerprint,
+            "participant_order": performance.participant_order or [],
+        },
+        "turn": {
+            "id": turn.id,
+            "sequence": turn.sequence,
+            "requires_world_resolution": turn.requires_world_resolution,
+            "validation_result": turn.validation_result or {},
+        },
+        "resolution": None if resolution is None else {
+            "id": resolution.id,
+            "status": _enum_value(resolution.status),
+            "outcome": _enum_value(resolution.outcome),
+            "world_context_fingerprint": resolution.world_context_fingerprint,
+            "missing_information": resolution.missing_information or [],
+            "objective_facts": resolution.objective_facts or [],
+            "state_effects": resolution.state_effects or [],
+        },
+    }
+    return {
+        "chapter_number": chapter_number,
+        "branch": branch,
+        "chapter": chapter,
+        "volume": volume,
+        "book_contract": book_contract,
+        "window": window,
+        "plan_chapter": plan_chapter,
+        "checkpoint": checkpoint,
+        "autonomous": autonomous,
+        "autonomous_step": autonomous_step,
+        "performance": performance,
+        "turn": turn,
+        "resolution": resolution,
+        "branch_fingerprint": branch.current_fingerprint,
+        "resolution_fingerprint": stable_fingerprint(
+            fingerprint_input,
+            "author-world-resolution-snapshot-v1",
+        ),
+    }
+
+
+def _world_resolution_checkpoint_payload(db: Session, run: AutoDirectorRun) -> dict | None:
+    if run.pause_reason != "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED":
+        return None
+    try:
+        target = _world_resolution_target(db, run)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        return {"available": False, "code": detail.get("code", "WORLD_RESOLUTION_NOT_ELIGIBLE")}
+    return {
+        "available": True,
+        "decision": "PRESERVE_UNRESOLVED_NOOP",
+        "chapter_number": target["chapter_number"],
+        "branch_id": target["branch"].id,
+        "autonomous_run_id": target["autonomous"].id,
+        "performance_id": target["performance"].id,
+        "performance_turn_id": target["turn"].id,
+        "expected_checkpoint_id": target["checkpoint"].id,
+        "expected_branch_fingerprint": target["branch_fingerprint"],
+        "expected_resolution_fingerprint": target["resolution_fingerprint"],
+    }
 
 
 def _run_payload(db: Session, run: AutoDirectorRun) -> dict:
@@ -37,7 +446,315 @@ def _run_payload(db: Session, run: AutoDirectorRun) -> dict:
     auto_cross = (policy or {}).get("auto_cross_volume")
     if auto_cross is None:
         auto_cross = (policy or {}).get("continuous_volume_progression", False)
-    return {"id": run.id, "project_id": run.project_id, "status": _enum(run.status), "run_mode": run.run_mode, "current_stage": _enum(run.current_stage), "pause_reason": run.pause_reason, "next_action": run.next_action, "idempotency_key": run.idempotency_key, "context": run.context or {}, "settings": run.settings or {}, "book_policy": {"auto_cross_volume": bool(auto_cross)}, "token_usage": run.token_usage or {}, "usage_summary": usage_summary, "recovery": recovery_payload(run)}
+    return {"id": run.id, "project_id": run.project_id, "status": _enum(run.status), "run_mode": run.run_mode, "current_stage": _enum(run.current_stage), "pause_reason": run.pause_reason, "next_action": run.next_action, "idempotency_key": run.idempotency_key, "context": run.context or {}, "settings": run.settings or {}, "book_policy": {"auto_cross_volume": bool(auto_cross)}, "token_usage": run.token_usage or {}, "usage_summary": usage_summary, "recovery": recovery_payload(run), "world_resolution_checkpoint": _world_resolution_checkpoint_payload(db, run)}
+
+
+def _cas_touch(db: Session, model, conditions: list, values: dict | None = None) -> bool:
+    """Acquire a write lock and compare the persisted state before authorization."""
+    updates = dict(values or {})
+    if hasattr(model, "updated_at"):
+        updates[model.updated_at] = model.updated_at
+    elif not updates:
+        # Immutable turn and resolution records do not carry updated_at.
+        updates[model.id] = model.id
+    result = db.execute(
+        update(model)
+        .where(*conditions)
+        .values(updates)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+def _queue_world_information_retry(
+    db: Session,
+    run: AutoDirectorRun,
+    target: dict,
+    payload: AuthorGuidedWorldInformationResolutionPayload,
+) -> dict:
+    """Commit the exact author choice and queue the ordinary bounded retry."""
+    from ..chapter_world_branch import ChapterWorldBranchService
+
+    checkpoint = target["checkpoint"]
+    branch = target["branch"]
+    autonomous = target["autonomous"]
+    autonomous_step = target["autonomous_step"]
+    performance = target["performance"]
+    turn = target["turn"]
+    resolution = target["resolution"]
+
+    if _retry_limit_reached(run, checkpoint):
+        raise _world_resolution_conflict("MAX_RETRIES_REACHED")
+
+    # Each conditional write locks its row on PostgreSQL and serializes SQLite
+    # writers. A later mismatch rolls the whole transaction back.
+    if not _cas_touch(db, AutoDirectorRun, [
+        AutoDirectorRun.id == run.id,
+        AutoDirectorRun.project_id == run.project_id,
+        AutoDirectorRun.run_mode == "AUTHOR_GUIDED_VOLUME",
+        AutoDirectorRun.status.in_([AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED, AutoDirectorRunStatus.PAUSED]),
+        AutoDirectorRun.pause_reason == "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        AutoDirectorRun.current_stage == run.current_stage,
+        AutoDirectorRun.current_chapter_id == run.current_chapter_id,
+        _json_is_current(db, AutoDirectorRun.context, run.context or {}),
+        _json_is_current(db, AutoDirectorRun.settings, run.settings or {}),
+        _updated_at_is_current(db, AutoDirectorRun.updated_at, run.updated_at),
+        AutoDirectorRun.worker_claim_token == run.worker_claim_token,
+        AutoDirectorRun.worker_lease_until == run.worker_lease_until,
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, BookContract, [
+        BookContract.id == target["volume"].book_contract_id,
+        BookContract.project_id == run.project_id,
+        BookContract.status == "ACTIVE",
+        BookContract.version == target["book_contract"].version,
+        BookContract.fingerprint == target["book_contract"].fingerprint,
+        _updated_at_is_current(db, BookContract.updated_at, target["book_contract"].updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, VolumeContract, [
+        VolumeContract.id == target["volume"].id,
+        VolumeContract.project_id == run.project_id,
+        VolumeContract.status == target["volume"].status,
+        VolumeContract.version == target["volume"].version,
+        VolumeContract.fingerprint == target["volume"].fingerprint,
+        _updated_at_is_current(db, VolumeContract.updated_at, target["volume"].updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, ChapterPlanningWindow, [
+        ChapterPlanningWindow.id == target["window"].id,
+        ChapterPlanningWindow.project_id == run.project_id,
+        ChapterPlanningWindow.status == target["window"].status,
+        ChapterPlanningWindow.volume_id == target["window"].volume_id,
+        ChapterPlanningWindow.start_chapter_number == target["window"].start_chapter_number,
+        ChapterPlanningWindow.end_chapter_number == target["window"].end_chapter_number,
+        ChapterPlanningWindow.plan_fingerprint == target["window"].plan_fingerprint,
+        ChapterPlanningWindow.actual_generated_count == target["window"].actual_generated_count,
+        _updated_at_is_current(db, ChapterPlanningWindow.updated_at, target["window"].updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, StoryPlanChapter, [
+        StoryPlanChapter.id == target["plan_chapter"].id,
+        StoryPlanChapter.project_id == run.project_id,
+        StoryPlanChapter.plan_id == (autonomous.config or {}).get("plan_id"),
+        StoryPlanChapter.number == target["chapter_number"],
+        StoryPlanChapter.volume_number == target["plan_chapter"].volume_number,
+        StoryPlanChapter.arc_number == target["plan_chapter"].arc_number,
+        StoryPlanChapter.title == target["plan_chapter"].title,
+        StoryPlanChapter.summary == target["plan_chapter"].summary,
+        StoryPlanChapter.pov_mode == target["plan_chapter"].pov_mode,
+        StoryPlanChapter.pov_character_ref == target["plan_chapter"].pov_character_ref,
+        _json_is_current(db, StoryPlanChapter.cast_refs, target["plan_chapter"].cast_refs or []),
+        StoryPlanChapter.location == target["plan_chapter"].location,
+        StoryPlanChapter.time_anchor == target["plan_chapter"].time_anchor,
+        _json_is_current(db, StoryPlanChapter.start_state, target["plan_chapter"].start_state or {}),
+        _json_is_current(db, StoryPlanChapter.end_state, target["plan_chapter"].end_state or {}),
+        StoryPlanChapter.objective == target["plan_chapter"].objective,
+        StoryPlanChapter.conflict == target["plan_chapter"].conflict,
+        _json_is_current(db, StoryPlanChapter.must_events, target["plan_chapter"].must_events or []),
+        _json_is_current(db, StoryPlanChapter.forbidden_events, target["plan_chapter"].forbidden_events or []),
+        _json_is_current(db, StoryPlanChapter.allowed_reveals, target["plan_chapter"].allowed_reveals or []),
+        _json_is_current(db, StoryPlanChapter.forbidden_reveals, target["plan_chapter"].forbidden_reveals or []),
+        _json_is_current(db, StoryPlanChapter.foreshadow_create, target["plan_chapter"].foreshadow_create or []),
+        _json_is_current(db, StoryPlanChapter.foreshadow_payoff, target["plan_chapter"].foreshadow_payoff or []),
+        _json_is_current(db, StoryPlanChapter.character_changes, target["plan_chapter"].character_changes or []),
+        _json_is_current(db, StoryPlanChapter.consequences, target["plan_chapter"].consequences or []),
+        _json_is_current(db, StoryPlanChapter.scene_beats, target["plan_chapter"].scene_beats or []),
+        StoryPlanChapter.target_words == target["plan_chapter"].target_words,
+        StoryPlanChapter.pace == target["plan_chapter"].pace,
+        StoryPlanChapter.status == target["plan_chapter"].status,
+        StoryPlanChapter.locked == target["plan_chapter"].locked,
+        _updated_at_is_current(db, StoryPlanChapter.updated_at, target["plan_chapter"].updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, Chapter, [
+        Chapter.id == target["chapter"].id,
+        Chapter.project_id == run.project_id,
+        Chapter.number == target["chapter_number"],
+        Chapter.pending_world_branch_id == target["branch"].id,
+        Chapter.world_branch_id == target["branch"].id,
+        Chapter.status == target["chapter"].status,
+        Chapter.content == target["chapter"].content,
+        Chapter.word_count == target["chapter"].word_count,
+        Chapter.current_writer_draft_id == target["chapter"].current_writer_draft_id,
+        _json_is_current(db, Chapter.source_scene_ids, target["chapter"].source_scene_ids or []),
+        ~exists().where(
+            ChapterWriterDraft.project_id == run.project_id,
+            ChapterWriterDraft.chapter_id == target["chapter"].id,
+        ),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, AutoDirectorStep, [
+        AutoDirectorStep.id == checkpoint.id,
+        AutoDirectorStep.run_id == run.id,
+        AutoDirectorStep.stage == checkpoint.stage,
+        AutoDirectorStep.status == checkpoint.status,
+        AutoDirectorStep.attempt == checkpoint.attempt,
+        AutoDirectorStep.error_code == "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        _updated_at_is_current(db, AutoDirectorStep.updated_at, checkpoint.updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, ChapterWorldBranch, [
+        ChapterWorldBranch.id == branch.id,
+        ChapterWorldBranch.project_id == run.project_id,
+        ChapterWorldBranch.run_id == run.id,
+        ChapterWorldBranch.status == ChapterWorldBranchStatus.OPEN,
+        ChapterWorldBranch.current_fingerprint == payload.expected_branch_fingerprint,
+        _json_is_current(db, ChapterWorldBranch.state_overrides, branch.state_overrides or {}),
+        _json_is_current(db, ChapterWorldBranch.staged_cognition, branch.staged_cognition or {}),
+        _json_is_current(db, ChapterWorldBranch.state_changes, branch.state_changes or []),
+        _json_is_current(db, ChapterWorldBranch.scene_ids, branch.scene_ids or []),
+        _json_is_current(db, ChapterWorldBranch.performance_ids, branch.performance_ids or []),
+        _json_is_current(db, ChapterWorldBranch.writer_source_manifest, branch.writer_source_manifest or {}),
+        ChapterWorldBranch.source_fingerprint == branch.source_fingerprint,
+        _updated_at_is_current(db, ChapterWorldBranch.updated_at, branch.updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, AutonomousWorldRun, [
+        AutonomousWorldRun.id == autonomous.id,
+        AutonomousWorldRun.project_id == run.project_id,
+        AutonomousWorldRun.status == AutonomousRunStatus.PAUSED,
+        AutonomousWorldRun.stop_reason == "WORLD_INFORMATION_MISSING",
+        AutonomousWorldRun.lock_version == autonomous.lock_version,
+        _json_is_current(db, AutonomousWorldRun.config, autonomous.config or {}),
+    ], {AutonomousWorldRun.lock_version: AutonomousWorldRun.lock_version + 1}):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, AutonomousWorldStep, [
+        AutonomousWorldStep.id == autonomous_step.id,
+        AutonomousWorldStep.run_id == autonomous.id,
+        AutonomousWorldStep.status == AutonomousStepStatus.PAUSED,
+        AutonomousWorldStep.stop_reason == "WORLD_INFORMATION_MISSING",
+        AutonomousWorldStep.performance_id == performance.id,
+        AutonomousWorldStep.proposal_id == autonomous_step.proposal_id,
+        AutonomousWorldStep.step_input_fingerprint == autonomous_step.step_input_fingerprint,
+        AutonomousWorldStep.scene_id.is_(None),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if not _cas_touch(db, ScenePerformance, [
+        ScenePerformance.id == performance.id,
+        ScenePerformance.project_id == run.project_id,
+        ScenePerformance.status == PerformanceStatus.AWAITING_WORLD,
+        ScenePerformance.stop_reason == "WORLD_INFORMATION_MISSING",
+        ScenePerformance.turn_count == performance.turn_count,
+        _updated_at_is_current(db, ScenePerformance.updated_at, performance.updated_at),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    locked_turn = db.scalar(select(ScenePerformanceTurn).where(
+        ScenePerformanceTurn.id == turn.id,
+        ScenePerformanceTurn.project_id == run.project_id,
+        ScenePerformanceTurn.performance_id == performance.id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if not locked_turn:
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    turn_conditions = [
+        ScenePerformanceTurn.id == turn.id,
+        ScenePerformanceTurn.project_id == run.project_id,
+        ScenePerformanceTurn.performance_id == performance.id,
+        ScenePerformanceTurn.sequence == performance.turn_count,
+        ScenePerformanceTurn.requires_world_resolution.is_(True),
+        _json_is_current(db, ScenePerformanceTurn.validation_result, turn.validation_result or {}),
+    ]
+    if resolution is None:
+        # The turn row lock blocks a concurrent FK-backed resolution insert on
+        # PostgreSQL; SQLite's parent CAS already holds its write transaction.
+        # Keep the NOT EXISTS in the CAS itself to reject any row visible at
+        # statement time as well.
+        turn_conditions.append(~exists().where(
+            WorldResolution.project_id == run.project_id,
+            WorldResolution.performance_id == performance.id,
+            WorldResolution.performance_turn_id == turn.id,
+        ))
+    if not _cas_touch(db, ScenePerformanceTurn, turn_conditions):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+    if resolution and not _cas_touch(db, WorldResolution, [
+        WorldResolution.id == resolution.id,
+        WorldResolution.project_id == run.project_id,
+        WorldResolution.performance_id == performance.id,
+        WorldResolution.performance_turn_id == turn.id,
+        WorldResolution.status == ResolutionStatus.UNRESOLVED,
+        WorldResolution.outcome == resolution.outcome,
+        WorldResolution.world_context_fingerprint == resolution.world_context_fingerprint,
+        _json_is_current(db, WorldResolution.missing_information, resolution.missing_information or []),
+        _json_is_current(db, WorldResolution.objective_facts, resolution.objective_facts or []),
+        _json_is_current(db, WorldResolution.state_effects, resolution.state_effects or []),
+    ]):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+
+    branch_ops = ChapterWorldBranchService()
+    branch_ops.confirm_world_resolution_context(branch, performance.id, turn.id)
+    confirmation = (branch.state_overrides or {}).get(
+        "author_confirmed_world_contexts", {}
+    ).get(branch_ops.world_resolution_confirmation_key(performance.id, turn.id)) or {}
+    if (
+        confirmation.get("performance_id") != performance.id
+        or confirmation.get("performance_turn_id") != turn.id
+        or not confirmation.get("context_fingerprint")
+        or not branch_ops.has_confirmed_world_resolution_context(branch, performance.id, turn.id)
+    ):
+        raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+
+    guidance_text = payload.chapter_guidance.strip()
+    if not guidance_text:
+        raise HTTPException(status_code=422, detail={"code": "CHAPTER_GUIDANCE_REQUIRED"})
+    guidance = AuthorGuidance(
+        project_id=run.project_id,
+        volume_id=target["volume"].id,
+        window_id=target["window"].id,
+        author_note=guidance_text,
+        author_locked_constraints=[],
+        author_override_reason=None,
+        affected_scope="CHAPTER",
+        requires_replan=False,
+        analysis={
+            "source": "AUTHOR_CONFIRMED_UNRESOLVED_WORLD_CONTEXT",
+            "decision": payload.decision,
+            "chapter_number": target["chapter_number"],
+            "chapter_id": target["chapter"].id,
+            "branch_id": branch.id,
+            "branch_fingerprint": payload.expected_branch_fingerprint,
+            "autonomous_run_id": autonomous.id,
+            "autonomous_step_id": autonomous_step.id,
+            "performance_id": performance.id,
+            "performance_turn_id": turn.id,
+            "resolution_id": resolution.id if resolution else None,
+            "resolution_fingerprint": payload.expected_resolution_fingerprint,
+            "checkpoint_id": checkpoint.id,
+        },
+        status="APPLIED",
+    )
+    db.add(guidance)
+
+    context = dict(run.context or {})
+    chapter_number = target["chapter_number"]
+    context["chapter_continuation_guidance"] = guidance_text
+    context["chapter_continuation_guidance_chapter"] = chapter_number
+    context["author_unresolved_world_resolution_policy"] = {
+        "decision": payload.decision,
+        "chapter_number": chapter_number,
+        "plan_id": (autonomous.config or {}).get("plan_id"),
+        "branch_id": branch.id,
+        "autonomous_run_id": autonomous.id,
+        "performance_id": performance.id,
+        "performance_turn_id": turn.id,
+        "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,
+        "reason_code": AUTHOR_ACCEPTED_UNRESOLVED_REASON,
+        "authorized_at": datetime.utcnow().isoformat(),
+    }
+    revoke_claim(run)
+    run.context = {**context, "execute_window": True, "stop_requested": False}
+    run.status = AutoDirectorRunStatus.RUNNING
+    run.current_stage = checkpoint.stage
+    run.pause_reason = None
+    run.next_action = "作者已确认保留该回合未决；将按普通重试上限从已保存检查点继续。"
+    db.commit()
+    db.refresh(run)
+    return {
+        **_run_payload(db, run),
+        "author_guidance_id": guidance.id,
+        "world_resolution_decision": payload.decision,
+        "world_resolution_performance_id": performance.id,
+        "world_resolution_performance_turn_id": turn.id,
+    }
 
 
 def _source_volume_snapshot_payload(db: Session, volume: VolumeContract) -> dict | None:
@@ -271,6 +988,89 @@ def get_author_guided_run(project_id: str, run_id: str, db: Session = Depends(ge
     require_project(db, project_id); run = db.get(AutoDirectorRun, run_id)
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME": raise HTTPException(status_code=404, detail="Author-guided run not found")
     return _run_payload(db, run)
+
+
+@router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information")
+def resolve_author_guided_world_information(
+    project_id: str,
+    run_id: str,
+    payload: AuthorGuidedWorldInformationResolutionPayload,
+    db: Session = Depends(get_db),
+):
+    """Authorize one unresolved world turn, then queue the normal bounded retry."""
+    require_project(db, project_id)
+    run = db.scalar(select(AutoDirectorRun).where(
+        AutoDirectorRun.id == run_id,
+        AutoDirectorRun.project_id == project_id,
+    ).with_for_update())
+    if not run or run.run_mode != "AUTHOR_GUIDED_VOLUME":
+        raise HTTPException(status_code=404, detail="Author-guided run not found")
+
+    requested_branch = db.get(ChapterWorldBranch, payload.branch_id)
+    if (
+        requested_branch
+        and requested_branch.project_id == project_id
+        and requested_branch.run_id == run.id
+    ):
+        from ..chapter_world_branch import ChapterWorldBranchService
+        requested_state_overrides = requested_branch.state_overrides or {}
+        confirmations = (
+            requested_state_overrides.get("author_confirmed_world_contexts") or {}
+            if isinstance(requested_state_overrides, dict)
+            else {}
+        )
+        confirmation_key = ChapterWorldBranchService.world_resolution_confirmation_key(
+            payload.performance_id,
+            payload.performance_turn_id,
+        )
+        policy = (run.context or {}).get("author_unresolved_world_resolution_policy") or {}
+        has_exact_confirmation = isinstance(confirmations, dict) and confirmation_key in confirmations
+        if has_exact_confirmation:
+            confirmation = confirmations[confirmation_key]
+            if (
+                not isinstance(confirmation, dict)
+                or confirmation.get("performance_id") != payload.performance_id
+                or confirmation.get("performance_turn_id") != payload.performance_turn_id
+                or not ChapterWorldBranchService().has_confirmed_world_resolution_context(
+                    requested_branch,
+                    payload.performance_id,
+                    payload.performance_turn_id,
+                )
+            ):
+                db.rollback()
+                raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+        if has_exact_confirmation or (
+            policy.get("performance_id") == payload.performance_id
+            and policy.get("performance_turn_id") == payload.performance_turn_id
+        ):
+            db.rollback()
+            raise _world_resolution_conflict("WORLD_RESOLUTION_ALREADY_CONFIRMED")
+
+    try:
+        target = _world_resolution_target(db, run)
+        if payload.branch_id != target["branch"].id or payload.chapter_number != target["chapter_number"]:
+            raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
+        if (
+            payload.expected_checkpoint_id != target["checkpoint"].id
+            or payload.autonomous_run_id != target["autonomous"].id
+            or payload.performance_id != target["performance"].id
+            or payload.performance_turn_id != target["turn"].id
+            or payload.expected_branch_fingerprint != target["branch_fingerprint"]
+            or payload.expected_resolution_fingerprint != target["resolution_fingerprint"]
+        ):
+            raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+        return _queue_world_information_retry(db, run, target, payload)
+    except HTTPException:
+        db.rollback()
+        raise
+    except OperationalError as exc:
+        db.rollback()
+        if _sqlite_lock_conflict(exc):
+            raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE") from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.get("/projects/{project_id}/author-guided-volume/runs")

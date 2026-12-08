@@ -129,3 +129,19 @@ class VolumeContinuePayload(BaseModel):
     author_note: str | None = Field(default=None, max_length=4000)
     window_size: int | None = Field(default=None, ge=1, le=10)
     operational_token_budget: int | None = Field(default=None, ge=1, le=10000000)
+
+
+class AuthorGuidedWorldInformationResolutionPayload(BaseModel):
+    """One-shot author decision for the exact unresolved chapter-world turn."""
+
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["PRESERVE_UNRESOLVED_NOOP"]
+    chapter_number: int = Field(ge=1, le=100000)
+    branch_id: str = Field(min_length=1, max_length=120)
+    autonomous_run_id: str = Field(min_length=1, max_length=120)
+    performance_id: str = Field(min_length=1, max_length=120)
+    performance_turn_id: str = Field(min_length=1, max_length=120)
+    expected_checkpoint_id: str = Field(min_length=1, max_length=120)
+    expected_branch_fingerprint: str = Field(min_length=1, max_length=200)
+    expected_resolution_fingerprint: str = Field(min_length=1, max_length=200)
+    chapter_guidance: str = Field(min_length=1, max_length=4000)

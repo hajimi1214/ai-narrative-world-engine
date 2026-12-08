@@ -297,6 +297,15 @@ class AutonomousWorldLoopService:
         policy = (parent_run.context or {}).get("author_unresolved_world_resolution_policy") if parent_run else None
         branch = db.get(ChapterWorldBranch, branch_id)
         active_branch = ChapterWorldBranchService.active(db)
+        exact_author_guided_confirmation = (
+            parent_run is not None
+            and parent_run.run_mode == "AUTHOR_GUIDED_VOLUME"
+            and ChapterWorldBranchService().has_confirmed_world_resolution_context(
+                branch,
+                resolution.performance_id,
+                turn.id,
+            )
+        )
         if (
             not parent_run
             or parent_run.status != AutoDirectorRunStatus.RUNNING
@@ -308,6 +317,16 @@ class AutonomousWorldLoopService:
             or policy.get("chapter_number") != chapter_number
             or policy.get("plan_id") != plan_id
             or policy.get("branch_id") != branch_id
+            or (
+                parent_run.run_mode == "AUTHOR_GUIDED_VOLUME"
+                and (
+                    policy.get("autonomous_run_id") != runtime_run.id
+                    or policy.get("performance_id") != resolution.performance_id
+                    or policy.get("performance_turn_id") != turn.id
+                    or turn.performance_id != resolution.performance_id
+                    or not exact_author_guided_confirmation
+                )
+            )
             or not branch
             or branch.run_id != parent_run.id
             or branch.project_id != runtime_run.project_id
@@ -331,6 +350,7 @@ class AutonomousWorldLoopService:
                 "plan_id": plan_id,
                 "chapter_number": chapter_number,
                 "branch_id": branch.id,
+                "performance_id": resolution.performance_id,
                 "performance_turn_id": turn.id,
                 "resolution_id": resolution.id,
                 "mode": AUTHOR_ACCEPTED_UNRESOLVED_MODE,

@@ -1307,7 +1307,7 @@ def test_world_resolution_nonvalid_outcomes_are_durable(session, world, monkeypa
     session.refresh(world.location); assert world.location.profile == before
 
 
-def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world, monkeypatch):
+def test_author_unresolved_noop_requires_exact_turn_bound_branch_policy(session, world, monkeypatch):
     from app.chapter_world_branch import ChapterWorldBranchService
     from app.director import DirectorContextBuilder
     from app.formal_state import FormalStateIdentityService
@@ -1359,7 +1359,9 @@ def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world
         "plan_id": "approved-plan-v8",
         "branch_id": branch.id,
         "mode": "NO_OP_WHEN_NO_FACTS_OR_EFFECTS",
-        "reason_code": "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS",
+        # The unresolved decision is deliberately not yet bound to the
+        # performance/turn produced below; this must not authorize the run.
+        "reason_code": "UNSCOPED_OVERRIDE",
     }
     author_run.context = {
         **author_run.context,
@@ -1397,7 +1399,7 @@ def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world
     step = session.get(AutonomousWorldStep, result["steps"][0]["id"])
     resolution = session.scalar(select(WorldResolution).where(WorldResolution.performance_id == step.performance_id))
     turn = session.get(ScenePerformanceTurn, resolution.performance_turn_id)
-    marker = turn.validation_result["author_accepted_unresolved_world_resolution"]
+    accepted_marker_key = "author_accepted_unresolved_world_resolution"
     batches = session.scalars(select(StateDeltaBatch).where(StateDeltaBatch.source_resolution_id == resolution.id)).all()
     formal_scenes = session.scalars(select(Scene).where(Scene.project_id == world.project.id, Scene.history_status == "ACTIVE")).all()
     staged_scenes = session.scalars(select(Scene).where(Scene.project_id == world.project.id, Scene.world_branch_id == branch.id)).all()
@@ -1405,22 +1407,50 @@ def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world
 
     assert resolution.status == ResolutionStatus.UNRESOLVED
     assert resolution.objective_facts == [] and resolution.state_effects == []
+    assert accepted_marker_key not in (turn.validation_result or {})
+    assert not batches
+    assert getattr(candidate.status, "value", candidate.status) != "ABORTED"
+    assert len(formal_scenes) == 0 and len(staged_scenes) == 0
+    assert branch.status == ChapterWorldBranchStatus.OPEN and branch.performance_ids == []
+    assert step.status == AutonomousStepStatus.PAUSED
+    assert step.stop_reason == "WORLD_INFORMATION_MISSING"
+
+    branch_service.confirm_world_resolution_context(branch, step.performance_id, turn.id)
+    accepted_policy = dict(author_run.context["author_unresolved_world_resolution_policy"])
+    accepted_policy.update({
+        "decision": "PRESERVE_UNRESOLVED_NOOP",
+        "reason_code": "AUTHOR_CONFIRMED_PRESERVE_UNRESOLVED_FACTS",
+        "autonomous_run_id": runtime_run.id,
+        "performance_id": step.performance_id,
+        "performance_turn_id": turn.id,
+    })
+    author_run.context = {
+        **author_run.context,
+        "author_unresolved_world_resolution_policy": accepted_policy,
+    }
+    runtime_run.config = {
+        **runtime_run.config,
+        "performance_id": step.performance_id,
+        "performance_turn_id": turn.id,
+    }
+    assert AutonomousWorldLoopService._author_accepts_unresolved_noop(
+        session, runtime_run, turn, resolution,
+    )
+    marker = turn.validation_result[accepted_marker_key]
     assert marker["authorized"] is True
     assert marker["plan_id"] == "approved-plan-v8" and marker["chapter_number"] == 6
     assert marker["branch_id"] == branch.id and marker["resolution_id"] == resolution.id
+    assert marker["performance_id"] == step.performance_id
+    assert marker["performance_turn_id"] == turn.id
     assert marker["auto_director_run_id"] == author_run.id
-    assert not batches
-    assert getattr(candidate.status, "value", candidate.status) == "ABORTED"
-    assert len(formal_scenes) == 0 and len(staged_scenes) == 1
-    assert branch.status == ChapterWorldBranchStatus.OPEN and branch.performance_ids == [step.performance_id]
-    assert step.status == AutonomousStepStatus.COMMITTED
-    accepted_marker_key = "author_accepted_unresolved_world_resolution"
     turn.validation_result.pop(accepted_marker_key)
-    accepted_policy = dict(author_run.context["author_unresolved_world_resolution_policy"])
     for field, invalid_value in (
         ("plan_id", "different-plan"),
         ("chapter_number", 7),
         ("branch_id", "different-branch"),
+        ("autonomous_run_id", "different-runtime-run"),
+        ("performance_id", "different-performance"),
+        ("performance_turn_id", "different-turn"),
         ("mode", "ALLOW_UNKNOWN_FACTS"),
         ("reason_code", "UNSCOPED_OVERRIDE"),
     ):
@@ -1438,6 +1468,32 @@ def test_author_opt_in_stages_unresolved_world_resolution_as_noop(session, world
             resolution,
         ), field
         turn.validation_result.pop(accepted_marker_key, None)
+
+    # A sibling turn in the same performance cannot inherit the confirmation.
+    sibling_turn = ScenePerformanceTurn(
+        project_id=turn.project_id,
+        performance_id=turn.performance_id,
+        sequence=turn.sequence + 1,
+        actor_character_id=turn.actor_character_id,
+        actor_context_fingerprint=turn.actor_context_fingerprint,
+        character_decision_id=turn.character_decision_id,
+        action_visibility=turn.action_visibility,
+        requires_world_resolution=True,
+        world_resolution_request=turn.world_resolution_request,
+    )
+    session.add(sibling_turn)
+    session.flush()
+    assert not AutonomousWorldLoopService._author_accepts_unresolved_noop(
+        session, runtime_run, sibling_turn, resolution,
+    ), "sibling turn in same performance"
+
+    branch_id = runtime_run.config["chapter_world_branch_id"]
+    runtime_run.config = {**runtime_run.config, "chapter_world_branch_id": "different-branch"}
+    assert not AutonomousWorldLoopService._author_accepts_unresolved_noop(
+        session, runtime_run, turn, resolution,
+    ), "branch binding"
+    runtime_run.config = {**runtime_run.config, "chapter_world_branch_id": branch_id}
+
     author_run.context = {
         **author_run.context,
         "author_unresolved_world_resolution_policy": accepted_policy,

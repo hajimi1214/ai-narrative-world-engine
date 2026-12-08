@@ -307,6 +307,19 @@ class AutoDirectorOrchestrator:
         )) is not None
 
     @staticmethod
+    def _pending_world_resolution_turn_id(db: Session, step: AutonomousWorldStep | None) -> str | None:
+        if not step or not step.performance_id:
+            return None
+        performance = db.get(ScenePerformance, step.performance_id)
+        if not performance or performance.turn_count < 1:
+            return None
+        return db.scalar(select(ScenePerformanceTurn.id).where(
+            ScenePerformanceTurn.performance_id == performance.id,
+            ScenePerformanceTurn.sequence == performance.turn_count,
+            ScenePerformanceTurn.requires_world_resolution.is_(True),
+        ).limit(1))
+
+    @staticmethod
     def _pending_character_decision_resolved(db: Session, step: AutonomousWorldStep | None) -> bool:
         if not step or not step.performance_id:
             return False
@@ -1790,6 +1803,7 @@ class AutoDirectorOrchestrator:
             confirmed_pending_context = ChapterWorldBranchService().has_confirmed_world_resolution_context(
                 branch,
                 prior_step.performance_id if prior_step else None,
+                self._pending_world_resolution_turn_id(db, prior_step),
             )
             resolved_character_decision = self._pending_character_decision_resolved(db, prior_step)
             can_restart_candidate = self._should_restart_chapter_candidate(
@@ -1845,6 +1859,7 @@ class AutoDirectorOrchestrator:
                 ChapterWorldBranchService().has_confirmed_world_resolution_context(
                     branch,
                     paused_runtime_step.performance_id if paused_runtime_step else None,
+                    self._pending_world_resolution_turn_id(db, paused_runtime_step),
                 )
                 if branch
                 else False

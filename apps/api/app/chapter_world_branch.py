@@ -24,6 +24,17 @@ BRANCH_MODE_INFO_KEY = "chapter_world_branch"
 
 
 class ChapterWorldBranchService:
+    @staticmethod
+    def world_resolution_confirmation_key(
+        performance_id: str,
+        performance_turn_id: str | None = None,
+    ) -> str:
+        return (
+            f"{performance_id}:{performance_turn_id}"
+            if performance_turn_id
+            else performance_id
+        )
+
     EDITORIAL_CHAPTER_FIELDS = frozenset({
         "current_quality_assessment_id",
         "current_writer_draft_id",
@@ -176,29 +187,41 @@ class ChapterWorldBranchService:
     def _author_world_context_fingerprint(
         branch: ChapterWorldBranch,
         performance_id: str,
+        performance_turn_id: str | None = None,
     ) -> str:
         overrides = copy.deepcopy(branch.state_overrides or {})
         overrides.pop("author_confirmed_world_contexts", None)
-        return stable_fingerprint({
+        payload = {
             "performance_id": performance_id,
             "base_world_fingerprint": branch.base_world_fingerprint,
             "state_overrides": overrides,
             "state_changes": branch.state_changes or [],
             "scene_ids": branch.scene_ids or [],
-        }, "author-confirmed-branch-world-context-v1")
+        }
+        if performance_turn_id:
+            payload["performance_turn_id"] = performance_turn_id
+        return stable_fingerprint(payload, "author-confirmed-branch-world-context-v1")
 
     def confirm_world_resolution_context(
         self,
         branch: ChapterWorldBranch,
         performance_id: str,
+        performance_turn_id: str | None = None,
     ) -> None:
-        """Authorize a resolver retry against the current candidate-branch context."""
+        """Authorize one resolver retry against the current candidate-branch turn."""
         overrides = copy.deepcopy(branch.state_overrides or {})
         confirmations = overrides.setdefault("author_confirmed_world_contexts", {})
-        confirmations[performance_id] = {
+        confirmation_key = self.world_resolution_confirmation_key(
+            performance_id,
+            performance_turn_id,
+        )
+        confirmations[confirmation_key] = {
+            "performance_id": performance_id,
+            "performance_turn_id": performance_turn_id,
             "context_fingerprint": self._author_world_context_fingerprint(
                 branch,
                 performance_id,
+                performance_turn_id,
             ),
         }
         branch.state_overrides = overrides
@@ -209,17 +232,28 @@ class ChapterWorldBranchService:
         self,
         branch: ChapterWorldBranch | None,
         performance_id: str | None,
+        performance_turn_id: str | None = None,
     ) -> bool:
         if not branch or not performance_id:
             return False
+        confirmation_key = self.world_resolution_confirmation_key(
+            performance_id,
+            performance_turn_id,
+        )
         confirmation = ((branch.state_overrides or {}).get(
             "author_confirmed_world_contexts", {}
-        ) or {}).get(performance_id)
+        ) or {}).get(confirmation_key)
         if not isinstance(confirmation, dict):
+            return False
+        if (
+            confirmation.get("performance_id", performance_id) != performance_id
+            or confirmation.get("performance_turn_id") != performance_turn_id
+        ):
             return False
         return confirmation.get("context_fingerprint") == self._author_world_context_fingerprint(
             branch,
             performance_id,
+            performance_turn_id,
         )
 
     def rebase_empty_branch(
