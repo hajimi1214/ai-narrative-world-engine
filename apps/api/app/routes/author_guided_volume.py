@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import String, cast, exists, literal, select, update
@@ -12,9 +16,13 @@ from sqlalchemy.orm import Session
 from ..api_types import AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
 from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeService, _auto_next_volume_missing_fields, _contract_payload, _enum, _volume_payload, _window_payload
 from ..execution_trace import stable_fingerprint
-from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ResolutionStatus, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldResolution
+from ..character_mind import ContextBudgetController
+from ..model_router import ModelRouter
+from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ProjectModelConfig, ResolutionStatus, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldEntity, WorldResolution
 from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim, utc_now
-from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON
+from ..settings import get_settings
+from ..tidal_echo_connection import DEFAULT_OUTPUT_TOKEN_CAP, preview_capability_reservation
+from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON, LLMWorldResolver, WorldResolutionContextBuilder
 from .common import get_db, require_project, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
 
@@ -43,7 +51,7 @@ def _json_is_current(db: Session, column, observed):
     return column == observed
 
 
-def _world_resolution_target(db: Session, run: AutoDirectorRun) -> dict:
+def _world_resolution_target(db: Session, run: AutoDirectorRun, *, lock_resolution: bool = True) -> dict:
     """Resolve the one live chapter-world turn this author decision may resume."""
     context = run.context or {}
     chapter_number = int(context.get("current_chapter_number") or 0)
@@ -219,11 +227,14 @@ def _world_resolution_target(db: Session, run: AutoDirectorRun) -> dict:
     if (turn.validation_result or {}).get(AUTHOR_ACCEPTED_UNRESOLVED_MARKER, {}).get("authorized") is True:
         raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
 
-    resolution = db.scalar(select(WorldResolution).where(
+    resolution_query = select(WorldResolution).where(
         WorldResolution.project_id == run.project_id,
         WorldResolution.performance_id == performance.id,
         WorldResolution.performance_turn_id == turn.id,
-    ).with_for_update())
+    )
+    if lock_resolution:
+        resolution_query = resolution_query.with_for_update()
+    resolution = db.scalar(resolution_query)
     if resolution and (
         _enum_value(resolution.status) != ResolutionStatus.UNRESOLVED.value
         or _enum_value(resolution.outcome) != "UNRESOLVED"
@@ -438,6 +449,67 @@ def _world_resolution_checkpoint_payload(db: Session, run: AutoDirectorRun) -> d
         "expected_checkpoint_id": target["checkpoint"].id,
         "expected_branch_fingerprint": target["branch_fingerprint"],
         "expected_resolution_fingerprint": target["resolution_fingerprint"],
+    }
+
+
+def _world_resolution_preflight_ledger(project_id: str, **request: object) -> dict:
+    unavailable = {"eligible": False, "reason_code": "SPEND_CONTROL_UNAVAILABLE", "in_flight_call": False}
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if not workspace_value:
+        return unavailable
+    workspace = Path(workspace_value).resolve()
+    try:
+        summary = json.loads((workspace / "workspace-summary.json").read_text(encoding="utf-8"))
+        if not isinstance(summary, dict) or summary.get("project_id") != project_id:
+            return unavailable
+        preview = preview_capability_reservation(workspace, project_id=project_id, **request)
+        return {
+            "eligible": bool(preview.get("eligible")),
+            "reason_code": preview.get("reason_code") or "SPEND_CONTROL_UNAVAILABLE",
+            "in_flight_call": bool(preview.get("in_flight_call")),
+        }
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return unavailable
+
+
+def _world_resolution_cost_preflight_payload(
+    reason_code: str,
+    *,
+    has_claim: bool,
+    lease_active: bool,
+    in_flight_call: bool = False,
+    parameters: dict | None = None,
+    eligible: bool = False,
+) -> dict:
+    base_url = (parameters or {}).get("base_url")
+    try:
+        parsed_base_url = urlsplit(base_url) if isinstance(base_url, str) else None
+        hostname = parsed_base_url.hostname if parsed_base_url else None
+        port = parsed_base_url.port if parsed_base_url else None
+    except ValueError:
+        hostname = None
+        port = None
+        parsed_base_url = None
+    safe_base_url = None
+    if parsed_base_url and parsed_base_url.scheme and hostname:
+        authority = f"[{hostname}]" if ":" in hostname else hostname
+        if port is not None:
+            authority += f":{port}"
+        safe_base_url = f"{parsed_base_url.scheme}://{authority}"
+    return {
+        "version": "world-resolver-cost-preflight-v1",
+        "applies_to": "当前暂停运行的第一个待恢复 WORLD resolver 请求；仅为请求前的点时预检。",
+        "eligible": eligible,
+        "reason_code": reason_code,
+        "estimated_input_tokens": (parameters or {}).get("estimated_input_tokens"),
+        "provider": (parameters or {}).get("provider"),
+        "base_url": safe_base_url,
+        "model": (parameters or {}).get("model"),
+        "provider_retry_limit": (parameters or {}).get("provider_retry_limit"),
+        "max_output_tokens": (parameters or {}).get("max_output_tokens"),
+        "has_claim": has_claim,
+        "lease_active": lease_active,
+        "in_flight_call": in_flight_call,
     }
 
 
@@ -1076,6 +1148,113 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
         "lease_active": bool(run.worker_lease_until and run.worker_lease_until > utc_now()),
         "world_resolution_checkpoint": world_resolution_checkpoint,
     }
+
+
+@router.get("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information/preflight")
+def preflight_author_guided_world_information_cost(
+    project_id: str,
+    run_id: str,
+    db: Session = Depends(get_db),
+):
+    """Preview one exact pending resolver request without queuing or reserving it."""
+    require_project(db, project_id)
+    run = db.get(AutoDirectorRun, run_id)
+    if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
+        raise HTTPException(status_code=404, detail="Author-guided run not found")
+
+    has_claim = bool(run.worker_claim_token)
+    lease_active = bool(run.worker_lease_until and run.worker_lease_until > utc_now())
+    try:
+        target = _world_resolution_target(db, run, lock_resolution=False)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        spend = _world_resolution_preflight_ledger(project_id)
+        return _world_resolution_cost_preflight_payload(
+            detail.get("code", "WORLD_RESOLUTION_NOT_ELIGIBLE"),
+            has_claim=has_claim,
+            lease_active=lease_active,
+            in_flight_call=spend["in_flight_call"],
+        )
+
+    if _enum_value(target["autonomous"].resolver_mode) != "LLM":
+        spend = _world_resolution_preflight_ledger(project_id)
+        return _world_resolution_cost_preflight_payload(
+            "WORLD_RESOLVER_PROVIDER_NOT_REQUIRED",
+            has_claim=has_claim,
+            lease_active=lease_active,
+            in_flight_call=spend["in_flight_call"],
+        )
+
+    try:
+        proposal = db.get(SceneProposal, target["autonomous_step"].proposal_id)
+        turn = target["turn"]
+        request = turn.world_resolution_request
+        if not proposal or proposal.project_id != project_id or not isinstance(request, dict):
+            raise ValueError("WORLD_RESOLUTION_PREFLIGHT_CONTEXT_UNAVAILABLE")
+        if request.get("target_character_id"):
+            character = db.get(Character, request["target_character_id"])
+            if (
+                not character
+                or character.project_id != project_id
+                or character.id not in (target["performance"].active_participant_ids or [])
+            ):
+                raise ValueError("WORLD_RESOLUTION_PREFLIGHT_CONTEXT_UNAVAILABLE")
+        if request.get("target_entity_id"):
+            entity = db.get(WorldEntity, request["target_entity_id"])
+            if not entity or entity.project_id != project_id:
+                raise ValueError("WORLD_RESOLUTION_PREFLIGHT_CONTEXT_UNAVAILABLE")
+
+        from ..chapter_world_branch import ChapterWorldBranchService
+
+        ChapterWorldBranchService().activate(db, target["branch"])
+        context = WorldResolutionContextBuilder().build(
+            db,
+            target["performance"],
+            turn,
+            proposal,
+            request,
+        )
+        messages = LLMWorldResolver.messages_for_context(context)
+        estimated_input_tokens = max(1, int(ContextBudgetController.estimate_tokens(messages)))
+        settings = get_settings()
+        route = ModelRouter().resolve(db, project_id, settings, "WORLD")
+        model_config = db.scalar(select(ProjectModelConfig).where(
+            ProjectModelConfig.project_id == project_id,
+        ))
+        provider_retry_limit = max(0, min(int(model_config.max_retries if model_config else 0), 3))
+        max_output_tokens = min(
+            int(settings.ai_max_output_tokens or DEFAULT_OUTPUT_TOKEN_CAP),
+            DEFAULT_OUTPUT_TOKEN_CAP,
+        )
+        if provider_retry_limit < 0 or max_output_tokens <= 0:
+            raise ValueError("WORLD_RESOLUTION_PREFLIGHT_PARAMETERS_INVALID")
+    except (AttributeError, KeyError, LookupError, TypeError, ValueError):
+        spend = _world_resolution_preflight_ledger(project_id)
+        return _world_resolution_cost_preflight_payload(
+            "WORLD_RESOLUTION_PREFLIGHT_CONTEXT_UNAVAILABLE",
+            has_claim=has_claim,
+            lease_active=lease_active,
+            in_flight_call=spend["in_flight_call"],
+        )
+
+    parameters = {
+        "provider": route.provider,
+        "base_url": route.base_url,
+        "model": route.model,
+        "provider_retry_limit": provider_retry_limit,
+        "estimated_input_tokens": estimated_input_tokens,
+        "max_output_tokens": max_output_tokens,
+    }
+    spend = _world_resolution_preflight_ledger(project_id, **parameters)
+    reason_code = spend["reason_code"]
+    return _world_resolution_cost_preflight_payload(
+        reason_code,
+        has_claim=has_claim,
+        lease_active=lease_active,
+        in_flight_call=spend["in_flight_call"],
+        parameters=parameters,
+        eligible=spend["eligible"] and not has_claim and not lease_active and not spend["in_flight_call"],
+    )
 
 
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information")

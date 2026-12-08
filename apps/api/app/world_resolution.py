@@ -370,8 +370,19 @@ class LLMWorldResolver:
         self.messages: list[dict[str, str]] = []
         self.last_raw_content = ""
 
+    @classmethod
+    def messages_for_context(cls, context: dict[str, Any]) -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": cls.system_prompt},
+            {"role": "user", "content": json.dumps({
+                "world_context": WorldContextSanitizer().sanitize(context),
+                "output_contract": world_resolution_contract(),
+                "instruction": "Return exactly one JSON object.",
+            }, ensure_ascii=True, sort_keys=True)},
+        ]
+
     def resolve(self, context: dict[str, Any]) -> tuple[dict[str, Any], ModelResult]:
-        messages = [{"role":"system", "content":self.system_prompt}, {"role":"user", "content":json.dumps({"world_context":WorldContextSanitizer().sanitize(context), "output_contract":world_resolution_contract(), "instruction":"Return exactly one JSON object."}, ensure_ascii=True, sort_keys=True)}]
+        messages = self.messages_for_context(context)
         self.messages = messages
         first = self.provider.generate(messages, self.model)
         self.results.append(first)

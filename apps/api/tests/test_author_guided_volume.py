@@ -390,6 +390,159 @@ def _world_information_snapshot(Session, checkpoint):
         }
 
 
+def test_world_resolution_cost_preflight_reuses_exact_resolver_messages(monkeypatch, tmp_path):
+    import app.routes.author_guided_volume as author_route
+    from app.character_mind import ContextBudgetController
+    from app.chapter_world_branch import ChapterWorldBranchService
+    from app.models import AutoDirectorRun, AutonomousWorldRun, ProjectModelConfig, SceneProposal
+    from app.world_resolution import LLMWorldResolver, WorldResolutionContextBuilder
+
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "workspace-summary.json").write_text(
+        json.dumps({"project_id": project_id}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    private_base_url = "https://user:secret@preflight.invalid/v1?api_key=SYNTHETIC_SECRET#frag"
+    monkeypatch.setattr(author_route, "get_settings", lambda: SimpleNamespace(
+        ai_provider="openai_compatible",
+        ai_base_url=private_base_url,
+        ai_world_model="synthetic-world-model",
+        ai_max_output_tokens=2048,
+    ))
+
+    with Session() as db:
+        runtime = db.get(AutonomousWorldRun, checkpoint.runtime_id)
+        runtime.resolver_mode = "LLM"
+        proposal = db.get(SceneProposal, checkpoint.proposal_id)
+        proposal.scene_goal = "SYNTHETIC_PRIVATE_SCENE_GOAL"
+        proposal.director_reasoning_summary = "SYNTHETIC_PRIVATE_DIRECTOR_NOTE"
+        db.add(ProjectModelConfig(
+            project_id=project_id,
+            provider="openai_compatible",
+            single_model_mode=False,
+            world_model="synthetic-world-model",
+            max_retries=2,
+        ))
+        db.commit()
+        run = db.get(AutoDirectorRun, checkpoint.parent_id)
+        target = author_route._world_resolution_target(db, run, lock_resolution=False)
+        ChapterWorldBranchService().activate(db, target["branch"])
+        context = WorldResolutionContextBuilder().build(
+            db,
+            target["performance"],
+            target["turn"],
+            proposal,
+            target["turn"].world_resolution_request,
+        )
+        expected_messages = LLMWorldResolver.messages_for_context(context)
+        expected_tokens = max(1, ContextBudgetController.estimate_tokens(expected_messages))
+
+    before = _world_information_snapshot(Session, checkpoint)
+    ledger_preview = {
+        "eligible": True,
+        "reason_code": "READY_FOR_SINGLE_REQUEST",
+        "in_flight_call": False,
+        "limit_cny": 999,
+        "request_reserve_cny": 999,
+        "private_ledger_marker": "SYNTHETIC_PRIVATE_LEDGER_DETAIL",
+    }
+    preview_arguments = {}
+
+    def fake_preview(workspace_path, *, project_id, **request):
+        preview_arguments.update(request)
+        assert workspace_path == workspace.resolve()
+        assert project_id == checkpoint.project_id
+        return ledger_preview
+
+    monkeypatch.setattr(author_route, "preview_capability_reservation", fake_preview)
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information/preflight"
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result == {
+        "version": "world-resolver-cost-preflight-v1",
+        "applies_to": "当前暂停运行的第一个待恢复 WORLD resolver 请求；仅为请求前的点时预检。",
+        "eligible": True,
+        "reason_code": "READY_FOR_SINGLE_REQUEST",
+        "estimated_input_tokens": expected_tokens,
+        "provider": "openai_compatible",
+        "base_url": "https://preflight.invalid",
+        "model": "synthetic-world-model",
+        "provider_retry_limit": 2,
+        "max_output_tokens": 2048,
+        "has_claim": False,
+        "lease_active": False,
+        "in_flight_call": False,
+    }
+    assert preview_arguments == {
+        "provider": "openai_compatible",
+        "base_url": private_base_url,
+        "model": "synthetic-world-model",
+        "provider_retry_limit": 2,
+        "estimated_input_tokens": expected_tokens,
+        "max_output_tokens": 2048,
+    }
+    assert all(
+        marker not in response.text
+        for marker in (
+            "SYNTHETIC_PRIVATE_SCENE_GOAL",
+            "SYNTHETIC_PRIVATE_DIRECTOR_NOTE",
+            "SYNTHETIC_PRIVATE_LEDGER_DETAIL",
+            "limit_cny",
+            "request_reserve_cny",
+            "user:",
+            "SYNTHETIC_SECRET",
+            "api_key",
+            "#frag",
+        )
+    )
+
+    ledger_preview.update({
+        "eligible": False,
+        "reason_code": "CALL_ALREADY_IN_FLIGHT",
+        "in_flight_call": True,
+    })
+    in_flight_response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information/preflight"
+    )
+    assert in_flight_response.status_code == 200, in_flight_response.text
+    assert in_flight_response.json()["eligible"] is False
+    assert in_flight_response.json()["reason_code"] == "CALL_ALREADY_IN_FLIGHT"
+    assert in_flight_response.json()["in_flight_call"] is True
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
+def test_world_resolution_cost_preflight_rejects_ineligible_run_without_estimate(monkeypatch):
+    import app.routes.author_guided_volume as author_route
+    from app.models import AutoDirectorRun
+
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    monkeypatch.delenv("TIDAL_ECHO_WORKSPACE_ROOT", raising=False)
+    with Session() as db:
+        run = db.get(AutoDirectorRun, checkpoint.parent_id)
+        run.pause_reason = "USER_PAUSED"
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information/preflight"
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["eligible"] is False
+    assert result["reason_code"] == "WORLD_RESOLUTION_NOT_ELIGIBLE"
+    assert result["estimated_input_tokens"] is None
+    assert result["provider"] is None and result["model"] is None
+    assert result["in_flight_call"] is False
+
+
 def _inject_committed_row_before_cas(monkeypatch, Session, model, insert):
     """Simulate an external writer after the route snapshot and before one CAS."""
     import app.routes.author_guided_volume as author_route
