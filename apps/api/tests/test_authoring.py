@@ -213,6 +213,20 @@ def test_complete_manuscript_rejects_unapproved_chapter(writer_project, session,
     assert "12" in json.dumps(response.json()["detail"])
 
 
+
+def test_complete_manuscript_rejects_stale_quality_assessment(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project)
+    writer_project[0].autonomy_settings = {"quality_gate": {"min_overall_score": 99}}
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    failures = response.json()["detail"]["chapters"]
+    assert len(failures) == 12
+    assert all("CURRENT_PASS_ASSESSMENT_STALE" in item["reasons"] for item in failures)
+    assert "The hall remains quiet." not in response.text
+
 def test_complete_manuscript_rejects_active_chapter_out_of_range(writer_project, session, monkeypatch):
     project, _, _, chapter = writer_project
     chapter.number = 13
