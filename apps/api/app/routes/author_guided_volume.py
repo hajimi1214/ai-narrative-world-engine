@@ -990,6 +990,76 @@ def get_author_guided_run(project_id: str, run_id: str, db: Session = Depends(ge
     return _run_payload(db, run)
 
 
+@router.get("/projects/{project_id}/author-guided-volume/runs/{run_id}/status")
+def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Depends(get_db)):
+    require_project(db, project_id)
+    run = db.execute(select(
+        AutoDirectorRun.id,
+        AutoDirectorRun.project_id,
+        AutoDirectorRun.status,
+        AutoDirectorRun.current_stage,
+        AutoDirectorRun.pause_reason,
+        AutoDirectorRun.worker_claim_token,
+        AutoDirectorRun.worker_lease_until,
+        Chapter.number,
+        AutoDirectorRun.context["current_chapter_number"].as_integer().label("context_chapter_number"),
+    ).outerjoin(
+        Chapter,
+        (Chapter.id == AutoDirectorRun.current_chapter_id)
+        & (Chapter.project_id == project_id),
+    ).where(
+        AutoDirectorRun.id == run_id,
+        AutoDirectorRun.project_id == project_id,
+        AutoDirectorRun.run_mode == "AUTHOR_GUIDED_VOLUME",
+    )).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Author-guided run not found")
+
+    checkpoint_attempt = None
+    run_status = _enum(run.status)
+    if run_status in {AutoDirectorRunStatus.FAILED.value, AutoDirectorRunStatus.BLOCKED.value}:
+        checkpoint_attempt = db.scalar(select(AutoDirectorStep.attempt).where(
+            AutoDirectorStep.run_id == run_id,
+            AutoDirectorStep.stage == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            AutoDirectorStep.status.in_([
+                AutoDirectorStepStatus.FAILED,
+                AutoDirectorStepStatus.BLOCKED,
+            ]),
+        ).order_by(
+            AutoDirectorStep.updated_at.desc(),
+            AutoDirectorStep.created_at.desc(),
+            AutoDirectorStep.id.desc(),
+        ).limit(1))
+    elif (
+        run_status == AutoDirectorRunStatus.RUNNING.value
+        and _enum(run.current_stage) == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION.value
+    ):
+        checkpoint_attempt = db.scalar(select(AutoDirectorStep.attempt).where(
+            AutoDirectorStep.run_id == run_id,
+            AutoDirectorStep.stage == AutoDirectorStage.CHAPTER_WINDOW_EXECUTION,
+            AutoDirectorStep.status.in_([
+                AutoDirectorStepStatus.PENDING,
+                AutoDirectorStepStatus.RUNNING,
+            ]),
+        ).order_by(
+            AutoDirectorStep.updated_at.desc(),
+            AutoDirectorStep.created_at.desc(),
+            AutoDirectorStep.id.desc(),
+        ).limit(1))
+
+    return {
+        "id": run.id,
+        "project_id": run.project_id,
+        "status": run_status,
+        "current_stage": _enum(run.current_stage),
+        "pause_reason": run.pause_reason,
+        "current_chapter_number": run.number or run.context_chapter_number,
+        "checkpoint_attempt": checkpoint_attempt,
+        "has_claim": bool(run.worker_claim_token),
+        "lease_active": bool(run.worker_lease_until and run.worker_lease_until > utc_now()),
+    }
+
+
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information")
 def resolve_author_guided_world_information(
     project_id: str,

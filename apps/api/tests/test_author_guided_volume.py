@@ -1608,6 +1608,72 @@ def test_book_auto_cross_volume_setting_is_explicit_and_exposed(monkeypatch):
         assert contract.length_policy["continuous_volume_progression"] is False
 
 
+def test_author_guided_run_status_endpoint_returns_only_safe_status_fields(monkeypatch):
+    from datetime import datetime, timedelta
+
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    with Session() as db:
+        run = db.get(AutoDirectorRun, checkpoint.parent_id)
+        chapter = db.get(Chapter, checkpoint.chapter_id)
+        run.context = {**(run.context or {}), "private_status_context": "STATUS_CONTEXT_SECRET"}
+        run.settings = {"private_status_setting": "STATUS_SETTINGS_SECRET"}
+        run.token_usage = {"private_status_usage": "STATUS_USAGE_SECRET"}
+        run.worker_claim_token = "STATUS_CLAIM_SECRET"
+        run.worker_lease_until = datetime.utcnow() + timedelta(hours=1)
+        chapter.content = "STATUS_CHAPTER_CONTENT_SECRET"
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/status"
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert set(payload) == {
+        "id",
+        "project_id",
+        "status",
+        "current_stage",
+        "pause_reason",
+        "current_chapter_number",
+        "checkpoint_attempt",
+        "has_claim",
+        "lease_active",
+    }
+    assert payload == {
+        "id": checkpoint.parent_id,
+        "project_id": project_id,
+        "status": "FAILED",
+        "current_stage": "FAILED",
+        "pause_reason": "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED",
+        "current_chapter_number": 6,
+        "checkpoint_attempt": 1,
+        "has_claim": True,
+        "lease_active": True,
+    }
+    assert not any(
+        secret in response.text
+        for secret in (
+            "STATUS_CONTEXT_SECRET",
+            "STATUS_SETTINGS_SECRET",
+            "STATUS_USAGE_SECRET",
+            "STATUS_CLAIM_SECRET",
+            "STATUS_CHAPTER_CONTENT_SECRET",
+        )
+    )
+
+
+def test_author_guided_run_status_endpoint_hides_unknown_runs(monkeypatch):
+    client, _, project_id = _setup(monkeypatch)
+
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/missing-run/status"
+    )
+
+    assert response.status_code == 404
+
+
 def test_idempotent_author_guided_run_does_not_duplicate_contract(monkeypatch):
     client, Session, project_id = _setup(monkeypatch)
     first = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"estimated_chapters": None, "idempotency_key": "same"}).json()
