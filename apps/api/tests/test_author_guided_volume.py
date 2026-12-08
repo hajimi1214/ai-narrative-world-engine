@@ -970,6 +970,7 @@ def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     first_payload = _world_information_payload(client, checkpoint)
+    assert first_payload["turn_sequence"] == 1
     url = f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information"
     first_response = client.post(url, json=first_payload)
     assert first_response.status_code == 200, first_response.text
@@ -1122,7 +1123,18 @@ def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn
     second_payload = _world_information_payload(client, checkpoint)
     assert second_payload["performance_id"] == checkpoint.performance_id
     assert second_payload["performance_turn_id"] == checkpoint.turn_id
+    assert second_payload["turn_sequence"] == 2
+    assert first_payload["performance_turn_id"] != second_payload["performance_turn_id"]
     assert second_payload["expected_branch_fingerprint"] == checkpoint.branch_fingerprint
+
+    wrong_sequence_payload = {**second_payload, "turn_sequence": first_payload["turn_sequence"]}
+    sequence_response = client.post(url, json=wrong_sequence_payload)
+    assert sequence_response.status_code == 409
+    assert sequence_response.json()["detail"]["code"] == "WORLD_RESOLUTION_SNAPSHOT_STALE"
+
+    duplicate_response = client.post(url, json=first_payload)
+    assert duplicate_response.status_code == 409
+    assert duplicate_response.json()["detail"]["code"] == "WORLD_RESOLUTION_ALREADY_CONFIRMED"
 
     second_response = client.post(url, json=second_payload)
 

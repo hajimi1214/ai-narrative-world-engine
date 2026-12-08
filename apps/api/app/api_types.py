@@ -141,6 +141,7 @@ class AuthorGuidedWorldInformationResolutionPayload(BaseModel):
     autonomous_run_id: str = Field(min_length=1, max_length=120)
     performance_id: str = Field(min_length=1, max_length=120)
     performance_turn_id: str = Field(min_length=1, max_length=120)
+    turn_sequence: int | None = Field(default=None, ge=1, le=1000000)
     expected_checkpoint_id: str = Field(min_length=1, max_length=120)
     expected_branch_fingerprint: str = Field(min_length=1, max_length=200)
     expected_resolution_fingerprint: str = Field(min_length=1, max_length=200)

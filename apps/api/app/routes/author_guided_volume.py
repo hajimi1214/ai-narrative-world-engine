@@ -434,6 +434,7 @@ def _world_resolution_checkpoint_payload(db: Session, run: AutoDirectorRun) -> d
         "autonomous_run_id": target["autonomous"].id,
         "performance_id": target["performance"].id,
         "performance_turn_id": target["turn"].id,
+        "turn_sequence": target["turn"].sequence,
         "expected_checkpoint_id": target["checkpoint"].id,
         "expected_branch_fingerprint": target["branch_fingerprint"],
         "expected_resolution_fingerprint": target["resolution_fingerprint"],
@@ -1135,6 +1136,7 @@ def resolve_author_guided_world_information(
             or payload.autonomous_run_id != target["autonomous"].id
             or payload.performance_id != target["performance"].id
             or payload.performance_turn_id != target["turn"].id
+            or (payload.turn_sequence is not None and payload.turn_sequence != target["turn"].sequence)
             or payload.expected_branch_fingerprint != target["branch_fingerprint"]
             or payload.expected_resolution_fingerprint != target["resolution_fingerprint"]
         ):
