@@ -1707,7 +1707,9 @@ def completion_proposal(project_id: str, volume_id: str, db: Session = Depends(g
     volume = _volume_or_404(db, project_id, volume_id); contract = db.get(BookContract, volume.book_contract_id)
     if not contract: raise HTTPException(status_code=409, detail={"code": "BOOK_CONTRACT_MISSING"})
     proposal = AuthorGuidedVolumeService().completion_proposal(db, contract, volume); db.commit()
-    return {"id": proposal.id, "status": _enum(proposal.status), "reason": proposal.reason, "unresolved_threads": proposal.unresolved_threads, "unresolved_foreshadowings": proposal.unresolved_foreshadowings, "protagonist_arc_status": proposal.protagonist_arc_status, "main_conflict_status": proposal.main_conflict_status, "ending_requirements": proposal.ending_requirements, "evidence_chapter_ids": proposal.evidence_chapter_ids}
+    main_conflict_status = dict(proposal.main_conflict_status or {})
+    main_conflict_status.pop("_validation", None)
+    return {"id": proposal.id, "status": _enum(proposal.status), "reason": proposal.reason, "unresolved_threads": proposal.unresolved_threads, "unresolved_foreshadowings": proposal.unresolved_foreshadowings, "protagonist_arc_status": proposal.protagonist_arc_status, "main_conflict_status": main_conflict_status, "ending_requirements": proposal.ending_requirements, "evidence_chapter_ids": proposal.evidence_chapter_ids}
 
 
 @router.post("/projects/{project_id}/completion-proposals/{proposal_id}/confirm")
@@ -1718,6 +1720,8 @@ def confirm_completion(project_id: str, proposal_id: str, payload: VolumeActionP
     contract = db.get(BookContract, proposal.book_contract_id) if proposal.book_contract_id else None
     if not contract:
         raise HTTPException(status_code=409, detail={"code": "BOOK_CONTRACT_MISSING"})
+    if not AuthorGuidedVolumeService().completion_proposal_is_current(db, contract, proposal):
+        raise HTTPException(status_code=409, detail={"code": "COMPLETION_PROPOSAL_STALE"})
     allow_auto_complete = bool((contract.length_policy or {}).get("allow_auto_complete", False))
     if not allow_auto_complete:
         proposal.status = BookCompletionProposalStatus.AUTHOR_CONFIRMED

@@ -2797,25 +2797,70 @@ def test_completion_proposal_waits_for_global_contract_events(monkeypatch):
     assert proposal.json()["status"] == "NOT_READY"
 
 
-def test_completion_confirmation_only_auto_completes_when_enabled(monkeypatch):
+def _completion_proposal_fixture(monkeypatch):
     client, Session, project_id = _setup(monkeypatch)
     _trust_seeded_chapters_for_volume_lifecycle(monkeypatch)
-    created = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"length_policy": {"allow_completion_proposal": True, "allow_auto_complete": True}, "idempotency_key": "auto-complete"}).json()
+    created = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"length_policy": {"allow_completion_proposal": True, "allow_auto_complete": True}, "idempotency_key": "completion-freshness"}).json()
     AutoDirectorWorker(Session, poll_seconds=0).run_once()
     with Session() as db:
         volume = db.scalar(select(VolumeContract).where(VolumeContract.project_id == project_id))
         volume.actual_chapter_start = 1; volume.actual_chapter_end = 1; volume.target_closing_state = {"done": True}
-        db.add(Chapter(project_id=project_id, number=1, content="终局证据", status="QUALITY_APPROVED", active=True))
+        chapter = Chapter(project_id=project_id, number=1, content="终局证据", status="QUALITY_APPROVED", active=True)
+        db.add(chapter)
         task = db.scalar(select(StoryPlanChapter).where(StoryPlanChapter.project_id == project_id, StoryPlanChapter.number == 1))
         task.end_state = {"done": True}
-        db.commit(); volume_id = volume.id
-    proposal = client.get(f"/projects/{project_id}/volumes/{volume_id}/completion-proposal").json()
-    confirmed = client.post(f"/projects/{project_id}/completion-proposals/{proposal['id']}/confirm", json={"author_confirmed": True})
+        db.commit(); volume_id = volume.id; chapter_id = chapter.id
+
+    def current_approved_evidence(self, db, chapter):
+        if chapter.status != "QUALITY_APPROVED" or not chapter.active or chapter.content != "终局证据":
+            return None
+        return {"assessment_id": "fixture-assessment", "draft_id": "fixture-draft", "content_fingerprint": "fixture-content", "planning_task": {}, "evidence": []}
+
+    from app.author_guided_volume import AuthorGuidedVolumeService
+    monkeypatch.setattr(AuthorGuidedVolumeService, "_chapter_evidence", current_approved_evidence)
+    proposal_response = client.get(f"/projects/{project_id}/volumes/{volume_id}/completion-proposal")
+    assert proposal_response.status_code == 200, proposal_response.text
+    assert proposal_response.json()["status"] == "PROPOSED"
+    assert proposal_response.json()["evidence_chapter_ids"] == [chapter_id]
+    assert "_validation" not in proposal_response.json()["main_conflict_status"]
+    return client, Session, project_id, created["id"], volume_id, chapter_id, proposal_response.json()["id"]
+
+
+def test_completion_confirmation_only_auto_completes_when_enabled(monkeypatch):
+    client, Session, project_id, run_id, volume_id, _chapter_id, proposal_id = _completion_proposal_fixture(monkeypatch)
+    confirmed = client.post(f"/projects/{project_id}/completion-proposals/{proposal_id}/confirm", json={"author_confirmed": True})
     assert confirmed.status_code == 200 and confirmed.json()["book_completed"] is True
     with Session() as db:
-        run = db.get(AutoDirectorRun, created["id"])
+        run = db.get(AutoDirectorRun, run_id)
         assert db.get(BookContract, run.context["book_contract_id"]).status == "COMPLETED"
         assert run.current_stage.value == "BOOK_COMPLETED"
+
+
+@pytest.mark.parametrize("stale_change", ["chapter_edit", "approval_revoked", "evidence_chapter_changed"])
+def test_completion_confirmation_rejects_stale_evidence(monkeypatch, stale_change):
+    client, Session, project_id, run_id, volume_id, chapter_id, proposal_id = _completion_proposal_fixture(monkeypatch)
+    with Session() as db:
+        chapter = db.get(Chapter, chapter_id)
+        if stale_change == "chapter_edit":
+            chapter.content = "修订后改写了终局证据"
+        elif stale_change == "approval_revoked":
+            chapter.status = "DRAFT"
+        else:
+            chapter.active = False
+            db.add(Chapter(project_id=project_id, number=chapter.number, content="终局证据", status="QUALITY_APPROVED", active=True))
+        db.commit()
+
+    confirmed = client.post(f"/projects/{project_id}/completion-proposals/{proposal_id}/confirm", json={"author_confirmed": True})
+    assert confirmed.status_code == 409, confirmed.text
+    assert confirmed.json()["detail"]["code"] == "COMPLETION_PROPOSAL_STALE"
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        contract = db.get(BookContract, run.context["book_contract_id"])
+        from app.models import BookCompletionProposal
+        proposal = db.get(BookCompletionProposal, proposal_id)
+        assert contract.status != "COMPLETED"
+        assert run.current_stage.value != "BOOK_COMPLETED"
+        assert proposal.status.value == "PROPOSED"
 
 
 def test_volume_progress_requires_structured_closing_state(monkeypatch):

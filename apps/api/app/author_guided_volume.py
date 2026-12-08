@@ -1601,8 +1601,34 @@ class AuthorGuidedVolumeService:
         ready = allowed and report["should_prepare_seal"] and not report["unresolved_threads"] and not missing_global and not forbidden_global
         status = BookCompletionProposalStatus.PROPOSED if ready else BookCompletionProposalStatus.NOT_READY
         reason = report["reason"] if ready else ("书籍合同的全书结局条件尚未满足。" if allowed else "当前书籍合同未允许 AI 提出完结建议。")
-        proposal = BookCompletionProposal(project_id=contract.project_id, book_contract_id=contract.id, status=status, reason=reason, unresolved_threads=report["unresolved_threads"], unresolved_foreshadowings=report["pending_foreshadowings"], protagonist_arc_status={"progress": report["protagonist_arc_progress"]}, main_conflict_status={"progress": report["conflict_progress"], "missing_global_required_events": missing_global, "forbidden_global_events": forbidden_global}, ending_requirements=contract.global_required_events or [], evidence_chapter_ids=evidence_ids)
+        proposal = BookCompletionProposal(project_id=contract.project_id, book_contract_id=contract.id, status=status, reason=reason, unresolved_threads=report["unresolved_threads"], unresolved_foreshadowings=report["pending_foreshadowings"], protagonist_arc_status={"progress": report["protagonist_arc_progress"]}, main_conflict_status={"progress": report["conflict_progress"], "missing_global_required_events": missing_global, "forbidden_global_events": forbidden_global, "_validation": {"volume_id": volume.id, "chapter_evidence": {chapter_id: {"assessment_id": evidence["assessment_id"], "draft_id": evidence["draft_id"], "content_fingerprint": evidence["content_fingerprint"]} for chapter_id, evidence in evidence_by_chapter.items()}}}, ending_requirements=contract.global_required_events or [], evidence_chapter_ids=evidence_ids)
         db.add(proposal); db.flush(); return proposal
+
+    def completion_proposal_is_current(self, db: Session, contract: BookContract, proposal: BookCompletionProposal) -> bool:
+        validation = (proposal.main_conflict_status or {}).get("_validation") or {}
+        volume = db.get(VolumeContract, validation.get("volume_id"))
+        if not volume or volume.project_id != proposal.project_id or volume.book_contract_id != contract.id or contract.project_id != proposal.project_id:
+            return False
+
+        report = self.progress(db, volume)
+        _chapters, adopted, evidence_by_chapter = self._volume_chapters_and_evidence(db, volume)
+        evidence_ids = [item.id for item in adopted]
+        current_evidence = {chapter_id: {"assessment_id": evidence["assessment_id"], "draft_id": evidence["draft_id"], "content_fingerprint": evidence["content_fingerprint"]} for chapter_id, evidence in evidence_by_chapter.items()}
+        content = "\n".join(item.content or "" for item in adopted)
+        missing_global = [event for event in contract.global_required_events or [] if not self._has_event_evidence(event, evidence_by_chapter)]
+        forbidden_global = [str(item) for item in contract.global_forbidden_events or [] if str(item) in content]
+        return bool(
+            (contract.length_policy or {}).get("allow_completion_proposal", True)
+            and report["should_prepare_seal"]
+            and not report["unresolved_threads"]
+            and not missing_global
+            and not forbidden_global
+            and proposal.evidence_chapter_ids == evidence_ids
+            and validation.get("chapter_evidence") == current_evidence
+            and proposal.ending_requirements == (contract.global_required_events or [])
+            and proposal.unresolved_threads == report["unresolved_threads"]
+            and proposal.unresolved_foreshadowings == report["pending_foreshadowings"]
+        )
 
     def advance_run(self, db: Session, run: AutoDirectorRun) -> AutoDirectorRun:
         project = db.get(Project, run.project_id)
