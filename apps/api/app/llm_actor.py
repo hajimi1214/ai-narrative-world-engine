@@ -1,7 +1,7 @@
 """LLM adapter for proposing a character decision, without database authority."""
 import json
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from .ai.errors import ModelProviderError, MODEL_OUTPUT_INVALID
 from .ai.provider import ModelProvider, ModelResult
 from .models import CharacterDecisionType
@@ -24,6 +24,37 @@ class KnowledgeReference(BaseModel):
     knowledge_id: str
     proposition: str
     accepted_statuses: list[Literal["KNOWN", "SUSPECTED", "FALSE_BELIEF"]]
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_accepted_status_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+
+        normalized = dict(value)
+        has_single = "accepted_status" in normalized
+        has_plural = "accepted_statuses" in normalized
+        if has_single:
+            single = normalized["accepted_status"]
+            if not isinstance(single, str):
+                raise ValueError("accepted_status must be one epistemic status string.")
+            if has_plural:
+                plural = normalized["accepted_statuses"]
+                if isinstance(plural, str):
+                    plural = [plural]
+                elif not isinstance(plural, list):
+                    raise ValueError("accepted_statuses must be a status string or list of status strings.")
+                if plural != [single]:
+                    raise ValueError("accepted_status and accepted_statuses conflict.")
+                normalized["accepted_statuses"] = plural
+            else:
+                normalized["accepted_statuses"] = [single]
+            del normalized["accepted_status"]
+        elif has_plural and isinstance(normalized["accepted_statuses"], str):
+            normalized["accepted_statuses"] = [normalized["accepted_statuses"]]
+        elif has_plural and not isinstance(normalized["accepted_statuses"], list):
+            raise ValueError("accepted_statuses must be a status string or list of status strings.")
+        return normalized
 
 
 class CharacterDecisionPayload(BaseModel):

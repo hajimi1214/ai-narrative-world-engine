@@ -71,6 +71,58 @@ def test_llm_actor_extracts_a_single_object_from_plain_text_prefix():
     assert payload["decision_type"] == "INVESTIGATE"
 
 
+@pytest.mark.parametrize(
+    "reference,expected_statuses",
+    [
+        ({"accepted_status": "SUSPECTED"}, ["SUSPECTED"]),
+        ({"accepted_statuses": "FALSE_BELIEF"}, ["FALSE_BELIEF"]),
+        ({"accepted_status": "KNOWN", "accepted_statuses": ["KNOWN"]}, ["KNOWN"]),
+        ({"accepted_statuses": ["KNOWN", "SUSPECTED"]}, ["KNOWN", "SUSPECTED"]),
+    ],
+    ids=["singular-key", "plural-string", "matching-keys", "plural-list-preserved"],
+)
+def test_knowledge_status_aliases_normalize_without_losing_valid_values(reference, expected_statuses):
+    payload = json.loads(valid_payload())
+    payload["knowledge_used"] = [{
+        "knowledge_id": "synthetic-knowledge",
+        "proposition": "synthetic fact",
+        **reference,
+    }]
+    generated, _ = LLMCharacterActor(FakeModelProvider(json.dumps(payload)), "test").decide({})
+    assert generated["knowledge_used"][0]["accepted_statuses"] == expected_statuses
+    assert "accepted_status" not in generated["knowledge_used"][0]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"accepted_status": "UNKNOWN"},
+        {"accepted_status": 1},
+        {"accepted_statuses": "UNKNOWN"},
+        {"accepted_statuses": None},
+        {"accepted_statuses": ["KNOWN", "UNKNOWN"]},
+        {"accepted_status": "KNOWN", "accepted_statuses": ["SUSPECTED"]},
+        {"accepted_status": "KNOWN", "accepted_statuses": ["KNOWN", "SUSPECTED"]},
+        {"accepted_status": "KNOWN", "accepted_statuses": 1},
+    ],
+    ids=[
+        "invalid-singular-enum", "singular-wrong-type", "invalid-plural-enum", "plural-null",
+        "plural-invalid-item", "alias-conflict", "alias-partial-overlap", "plural-wrong-type",
+    ],
+)
+def test_knowledge_status_aliases_reject_invalid_types_and_conflicts(reference):
+    payload = json.loads(valid_payload())
+    payload["knowledge_used"] = [{
+        "knowledge_id": "synthetic-knowledge",
+        "proposition": "synthetic fact",
+        **reference,
+    }]
+    invalid = json.dumps(payload)
+    with pytest.raises(ModelProviderError) as error:
+        LLMCharacterActor(FakeModelProvider([invalid, invalid]), "test").decide({})
+    assert error.value.code == MODEL_OUTPUT_INVALID
+
+
 def test_repair_messages_include_actor_view_invalid_output_and_instruction():
     actor_view = {"character": {"name": "Ning Mo"}, "inventory": [{"id": "father-notes"}]}
     provider = FakeModelProvider(["invalid model output", valid_payload()])

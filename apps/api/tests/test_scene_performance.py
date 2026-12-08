@@ -9,7 +9,7 @@ from app.main import app
 import app.api as api
 from app.character_mind import ActorPerceptionSanitizer, CharacterContextBuilder
 from app.models import Character, CharacterDecision, CharacterKnowledge, CharacterMemory, CanonFact, PerformanceStatus, ProposalStatus, Scene, ScenePerformance, ScenePerformanceTurn, StoryThread, WorldEntity
-from app.performance import PerformanceActionConstraintChecker, PerformanceActionPayload, PerformanceObservationRouter, visible_nested_entity_aliases
+from app.performance import PerformanceActionConstraintChecker, PerformanceActionPayload, PerformanceObservationRouter, _parse_performance, visible_nested_entity_aliases
 from app.runtime import normalize_visible_nested_entity_targets, visible_world_observation_references
 from test_character_mind import seed
 
@@ -205,6 +205,26 @@ def test_withdraw_removes_active_participant_but_refuse_does_not(session):
 
 def performance_payload(decision_type="WAIT", target=None, action_target=None, spoken=None, observable=None, world=False):
     return {"decision": {"decision_type": decision_type, "intent": "wait", "chosen_action": "wait", "motivation": "The character is cautious.", "target_character_id": target, "target_entity_id": None, "goal_refs": [], "knowledge_used": [], "memory_refs": [], "ability_refs": [], "inventory_refs": [], "relationship_factors": {}, "perceived_risk": None, "accepted_cost": None, "expected_personal_result": None, "uncertainties": [], "refused_options": [], "boundary_override_reason": None, "decision_summary": "Wait."}, "action": {"visibility": "PUBLIC", "observable_action": observable, "spoken_content": spoken, "requires_world_resolution": world, "world_resolution_request": None, "disclosure_knowledge_ids": [], "target_character_id": action_target}}
+
+
+@pytest.mark.parametrize(
+    "reference,expected_statuses",
+    [
+        ({"accepted_status": "SUSPECTED"}, ["SUSPECTED"]),
+        ({"accepted_statuses": "FALSE_BELIEF"}, ["FALSE_BELIEF"]),
+    ],
+)
+def test_performance_parser_normalizes_valid_knowledge_status_aliases(reference, expected_statuses):
+    payload = performance_payload()
+    payload["decision"]["knowledge_used"] = [{
+        "knowledge_id": "synthetic-knowledge",
+        "proposition": "synthetic fact",
+        **reference,
+    }]
+
+    parsed = _parse_performance(json.dumps(payload))
+
+    assert parsed.decision.knowledge_used[0].accepted_statuses == expected_statuses
 
 
 def test_target_mismatch_and_self_target_scheduler_are_blocked(session, monkeypatch):
