@@ -22,6 +22,7 @@ from app.models import Character, CharacterMemory, MemoryRetrievalMode, Project,
 from app.tidal_echo_connection import (
     authorize_usage_unknown_continuation,
     configure_additional_spend_limit,
+    increase_additional_spend_limit,
     update_additional_spend_price_schedule,
     connection_attempt_status,
     finish_capability_call,
@@ -619,6 +620,499 @@ def test_usage_unknown_continuation_authorization_cannot_exceed_existing_limit(t
             project_id="tidal-project",
             authorization_reference="owner instruction, 2026-12-02",
         )
+
+
+def test_authorized_limit_increase_preserves_unknown_usage_and_records_amendment(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    control = record["additional_spend_control"]
+    control.update({
+        "status": "USAGE_UNKNOWN",
+        "estimated_spend_micros": 19_423_672,
+        "reserved_spend_micros": 571_594,
+        "usage_unknown_continuation_authorization": {
+            "authorized_at": "2026-12-02T00:00:00+00:00",
+            "authorization_reference": "synthetic continuation authorization at CNY 20",
+            "additional_limit_micros": 20_000_000,
+            "scope": "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT",
+        },
+    })
+    record["capability_calls"] = [{
+        "call_id": "synthetic-unknown-call",
+        "status": "FAILED",
+        "spend_authorization_id": control["authorization_id"],
+        "usage": {"unknown_usage_calls": 1},
+        "cost_reservation_micros": 571_594,
+    }]
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+    before = json.loads(ledger_path.read_text(encoding="utf-8"))
+    before_control = before["additional_spend_control"]
+    before_calls = before["capability_calls"]
+    updated = increase_additional_spend_limit(
+        workspace,
+        project_id="tidal-project",
+        expected_current_limit_cny=20,
+        additional_limit_cny=30,
+        authorization_reference="synthetic owner authorization: raise local cap from CNY 20 to CNY 30",
+    )
+    after = json.loads(ledger_path.read_text(encoding="utf-8"))
+    after_control = after["additional_spend_control"]
+
+    assert updated["additional_limit_micros"] == 30_000_000
+    assert updated["additional_limit_cny"] == 30.0
+    assert after_control["status"] == "USAGE_UNKNOWN"
+    assert after_control["estimated_spend_micros"] == before_control["estimated_spend_micros"] == 19_423_672
+    assert after_control["reserved_spend_micros"] == before_control["reserved_spend_micros"] == 571_594
+    assert after_control["estimated_spend_micros"] + after_control["reserved_spend_micros"] == 19_995_266
+    assert after_control["additional_limit_micros"] - after_control["estimated_spend_micros"] - after_control["reserved_spend_micros"] == 10_004_734
+    assert after_control["authorization_id"] == before_control["authorization_id"]
+    assert after_control["authorized_at"] == before_control["authorized_at"]
+    assert after_control["usage_unknown_continuation_authorization"]["authorized_at"] == before_control["usage_unknown_continuation_authorization"]["authorized_at"]
+    assert after_control["usage_unknown_continuation_authorization"]["authorization_reference"] == before_control["usage_unknown_continuation_authorization"]["authorization_reference"]
+    assert after_control["usage_unknown_continuation_authorization"]["additional_limit_micros"] == 30_000_000
+    assert after_control["usage_unknown_continuation_authorization"]["last_limit_amendment_id"] == after_control["limit_amendments"][0]["amendment_id"]
+    assert after_control["provider_account_limit_changed"] is False
+    assert after_control["limit_amendments"] == [{
+        "amendment_id": after_control["limit_amendments"][0]["amendment_id"],
+        "authorized_at": after_control["limit_amendments"][0]["authorized_at"],
+        "authorization_reference": "synthetic owner authorization: raise local cap from CNY 20 to CNY 30",
+        "previous_limit_micros": 20_000_000,
+        "new_limit_micros": 30_000_000,
+        "increment_micros": 10_000_000,
+        "scope": "LOCAL_GATE_ONLY_NO_PROVIDER_ACCOUNT_CHANGE",
+    }]
+    assert after["capability_calls"] == before_calls
+    assert before["additional_spend_control"]["additional_limit_micros"] == 20_000_000
+
+    resumed_reservation = start_capability_call(
+        workspace,
+        project_id="tidal-project",
+        capability_id="synthetic-authorized-resume",
+        provider="openai_compatible",
+        base_url=BASE_URL,
+        model=MODEL_ID,
+        provider_retry_limit=0,
+        prompt_fingerprint="synthetic-resume-fingerprint",
+        estimated_input_tokens=1,
+        max_output_tokens=32,
+    )
+    assert resumed_reservation["status"] == "IN_FLIGHT"
+
+
+def test_authorized_limit_increase_from_active_state_is_audited(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record["additional_spend_control"]["estimated_spend_micros"] = 125_000
+    record["additional_spend_control"]["reserved_spend_micros"] = 12_500
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+    result = increase_additional_spend_limit(
+        workspace,
+        project_id="tidal-project",
+        expected_current_limit_cny=20,
+        additional_limit_cny=30,
+        authorization_reference="synthetic explicit local cap amendment",
+    )
+
+    saved = json.loads(ledger_path.read_text(encoding="utf-8"))
+    control = saved["additional_spend_control"]
+    assert result["status"] == control["status"] == "ACTIVE"
+    assert control["additional_limit_micros"] == 30_000_000
+    assert control["estimated_spend_micros"] == 125_000
+    assert control["reserved_spend_micros"] == 12_500
+    assert control["limit_amendments"][0]["previous_limit_micros"] == 20_000_000
+    assert control["limit_amendments"][0]["new_limit_micros"] == 30_000_000
+
+
+def test_concurrent_limit_increases_use_compare_and_swap(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo-concurrent-increase"
+    ledger(workspace, additional_limit_cny=20.0)
+    api_root = Path(__file__).resolve().parents[1]
+    start_gate = tmp_path / "release-limit-increase-workers"
+    worker_script = """
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from app.tidal_echo_connection import increase_additional_spend_limit
+
+workspace = Path(sys.argv[2])
+start_gate = Path(sys.argv[3])
+ready_file = Path(sys.argv[4])
+ready_file.touch()
+deadline = time.monotonic() + 10
+while not start_gate.exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
+if not start_gate.exists():
+    print(json.dumps({"status": "START_GATE_TIMEOUT"}))
+    raise SystemExit(2)
+
+while True:
+    try:
+        result = increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic concurrent owner authorization",
+        )
+        print(json.dumps({"status": "SUCCEEDED", "limit": result["additional_limit_micros"]}))
+        break
+    except ValueError as exc:
+        reason = str(exc)
+        if reason == "EXPERIMENT_LEDGER_LOCKED" and time.monotonic() < deadline:
+            time.sleep(0.005)
+            continue
+        print(json.dumps({"status": "REJECTED", "reason": reason}))
+        break
+"""
+    worker_names = ["increase-a", "increase-b"]
+    workers = []
+    results = []
+    try:
+        workers = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    worker_script,
+                    str(api_root),
+                    str(workspace),
+                    str(start_gate),
+                    str(tmp_path / f"ready-{worker_name}"),
+                ],
+                cwd=api_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for worker_name in worker_names
+        ]
+        ready_files = [tmp_path / f"ready-{worker_name}" for worker_name in worker_names]
+        ready_deadline = time.monotonic() + 15
+        while not all(path.exists() for path in ready_files) and time.monotonic() < ready_deadline:
+            time.sleep(0.005)
+        assert all(path.exists() for path in ready_files), "Limit-increase workers did not reach the barrier."
+        start_gate.touch()
+
+        for worker in workers:
+            stdout, stderr = worker.communicate(timeout=20)
+            assert worker.returncode == 0, stderr
+            results.append(json.loads(stdout.strip().splitlines()[-1]))
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
+    assert sorted(item["status"] for item in results) == ["REJECTED", "SUCCEEDED"]
+    rejected = next(item for item in results if item["status"] == "REJECTED")
+    assert rejected["reason"] == "TIDAL_ECHO_SPEND_LIMIT_CAS_MISMATCH"
+
+    saved = json.loads((workspace / "provider-call-ledger.json").read_text(encoding="utf-8"))
+    control = saved["additional_spend_control"]
+    assert control["additional_limit_micros"] == 30_000_000
+    assert len(control["limit_amendments"]) == 1
+    assert control["limit_amendments"][0]["previous_limit_micros"] == 20_000_000
+    assert control["limit_amendments"][0]["new_limit_micros"] == 30_000_000
+
+
+def test_initial_additional_spend_configuration_remains_capped_at_original_limit(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID"):
+        configure_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            additional_limit_cny=30,
+            model_id=MODEL_ID,
+            base_url=BASE_URL,
+            previously_reported_spend_cny=23.0,
+            price_schedule={
+                "source_url": "https://tokenrhythm.studio/api/v3/model-price-schedules",
+                "as_of": datetime.now(timezone.utc).isoformat(),
+                "version": 3,
+                "model_id": MODEL_ID,
+                "currency": "CNY",
+                "billing_unit": 1_000_000,
+                "peak_input_price_cny_per_million": 2,
+                "peak_output_price_cny_per_million": 8,
+                "peak_cache_read_price_cny_per_million": 0.04,
+            },
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("expected_current_limit_cny", "additional_limit_cny", "error"),
+    [
+        (19, 30, "TIDAL_ECHO_SPEND_LIMIT_CAS_MISMATCH"),
+        (20, 20, "TIDAL_ECHO_SPEND_LIMIT_INCREASE_REQUIRED"),
+        (20, 19, "TIDAL_ECHO_SPEND_LIMIT_INCREASE_REQUIRED"),
+        (20, 30.01, "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID"),
+        (20, float("nan"), "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID"),
+        (20, float("inf"), "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID"),
+        (20, -1, "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID"),
+    ],
+)
+def test_additional_spend_limit_increase_rejects_stale_or_unauthorized_bounds_without_writes(
+    tmp_path: Path,
+    expected_current_limit_cny: float,
+    additional_limit_cny: float,
+    error: str,
+):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match=error):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=expected_current_limit_cny,
+            additional_limit_cny=additional_limit_cny,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_additional_spend_limit_increase_rejects_unaligned_unknown_authorization(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record["additional_spend_control"].update({
+        "status": "USAGE_UNKNOWN",
+        "usage_unknown_continuation_authorization": {
+            "authorized_at": "2026-12-02T00:00:00+00:00",
+            "authorization_reference": "synthetic continuation authorization",
+            "additional_limit_micros": 19_000_000,
+            "scope": "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT",
+        },
+    })
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_LIMIT_MISMATCH"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_additional_spend_limit_increase_rejects_incomplete_unknown_authorization(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record["additional_spend_control"].update({
+        "status": "USAGE_UNKNOWN",
+        "usage_unknown_continuation_authorization": {
+            "additional_limit_micros": 20_000_000,
+        },
+    })
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_INCOMPLETE"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("unknown_authorization_wrong_scope", "TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_SCOPE_INVALID"),
+        ("provider_account_limit_changed", "TIDAL_ECHO_SPEND_LIMIT_PROVIDER_ACCOUNT_CHANGE_UNSUPPORTED"),
+        ("provider_account_limit_flag_missing", "TIDAL_ECHO_SPEND_LIMIT_PROVIDER_ACCOUNT_CHANGE_UNSUPPORTED"),
+    ],
+)
+def test_additional_spend_limit_increase_rejects_inconsistent_authorization_without_writes(
+    tmp_path: Path,
+    case: str,
+    error: str,
+):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    control = record["additional_spend_control"]
+    if case == "unknown_authorization_wrong_scope":
+        control.update({
+            "status": "USAGE_UNKNOWN",
+            "usage_unknown_continuation_authorization": {
+                "authorized_at": "2026-12-02T00:00:00+00:00",
+                "authorization_reference": "synthetic continuation authorization",
+                "additional_limit_micros": 20_000_000,
+                "scope": "ALLOW_UNKNOWN_USAGE_TO_BE_RELEASED",
+            },
+        })
+    elif case == "provider_account_limit_changed":
+        control["provider_account_limit_changed"] = True
+    else:
+        control.pop("provider_account_limit_changed")
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match=error):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["authorization_id", "authorized_at"])
+def test_additional_spend_limit_increase_rejects_missing_budget_authorization_identity(tmp_path: Path, field: str):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record["additional_spend_control"].pop(field)
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    error = {
+        "authorization_id": "TIDAL_ECHO_SPEND_CONTROL_AUTHORIZATION_ID_REQUIRED",
+        "authorized_at": "TIDAL_ECHO_SPEND_CONTROL_AUTHORIZED_AT_REQUIRED",
+    }[field]
+    with pytest.raises(ValueError, match=error):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_additional_spend_limit_increase_rejects_cny_micros_state_mismatch(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    record["additional_spend_control"]["additional_limit_cny"] = 19.0
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_SPEND_LIMIT_STATE_MISMATCH"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("authorization_reference", ["", "   "])
+def test_additional_spend_limit_increase_requires_authorization_reference(tmp_path: Path, authorization_reference: str):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_SPEND_LIMIT_AUTHORIZATION_REFERENCE_REQUIRED"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference=authorization_reference,
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_additional_spend_limit_increase_rejects_inflight_calls_without_writes(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    start_capability_call(
+        workspace,
+        project_id="tidal-project",
+        capability_id="synthetic-inflight",
+        provider="openai_compatible",
+        base_url=BASE_URL,
+        model=MODEL_ID,
+        provider_retry_limit=0,
+        prompt_fingerprint="synthetic-fingerprint",
+        estimated_input_tokens=1,
+        max_output_tokens=32,
+    )
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_SPEND_CONTROL_HAS_IN_FLIGHT_CALL"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
+
+
+def test_additional_spend_limit_increase_rejects_inflight_connection_attempts_without_writes(tmp_path: Path):
+    workspace = tmp_path / "tidal-echo"
+    ledger(workspace, additional_limit_cny=20.0)
+    reserve_connection_attempt(
+        workspace,
+        project_id="tidal-project",
+        provider="openai_compatible",
+        base_url=BASE_URL,
+        model=MODEL_ID,
+        credential_fingerprint="synthetic-credential-fingerprint",
+        estimated_input_tokens=1,
+        max_output_tokens=32,
+    )
+    ledger_path = workspace / "provider-call-ledger.json"
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ValueError, match="TIDAL_ECHO_SPEND_CONTROL_HAS_IN_FLIGHT_CALL"):
+        increase_additional_spend_limit(
+            workspace,
+            project_id="tidal-project",
+            expected_current_limit_cny=20,
+            additional_limit_cny=30,
+            authorization_reference="synthetic authorization reference",
+        )
+
+    assert ledger_path.read_bytes() == before
 
 
 def test_multiple_unknown_calls_remain_unresolved_until_each_is_reconciled(tmp_path: Path):

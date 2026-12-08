@@ -19,6 +19,8 @@ from .literary_experiment_runner import _exclusive_file_lock
 
 
 MAX_ADDITIONAL_SPEND_CNY = Decimal("20.00")
+MAX_AMENDED_ADDITIONAL_SPEND_CNY = Decimal("30.00")
+USAGE_UNKNOWN_CONTINUATION_SCOPE = "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT"
 DEFAULT_OUTPUT_TOKEN_CAP = 32768
 INPUT_TOKEN_ESTIMATE_MARGIN_BASIS_POINTS = 15000
 
@@ -566,10 +568,126 @@ def authorize_usage_unknown_continuation(
             "authorized_at": _now(),
             "authorization_reference": authorization_reference.strip()[:160],
             "additional_limit_micros": limit_micros,
-            "scope": "KEEP_UNKNOWN_USAGE_RESERVED_AND_ALLOW_REQUESTS_ONLY_WITHIN_EXISTING_LIMIT",
+            "scope": USAGE_UNKNOWN_CONTINUATION_SCOPE,
         }
         control["usage_unknown_continuation_authorization"] = authorization
         record["updated_at"] = _now()
+        _write_atomic(path, record)
+        return deepcopy(control)
+
+
+def increase_additional_spend_limit(
+    workspace: Path,
+    *,
+    project_id: str,
+    expected_current_limit_cny: float,
+    additional_limit_cny: float,
+    authorization_reference: str,
+) -> dict[str, Any]:
+    """Record an explicitly authorized increase to the local spend gate.
+
+    This operation never edits provider-account limits, releases reservations,
+    reconciles unknown usage, or changes the immutable budget identifier.
+    """
+    if not isinstance(authorization_reference, str) or not authorization_reference.strip():
+        raise ValueError("TIDAL_ECHO_SPEND_LIMIT_AUTHORIZATION_REFERENCE_REQUIRED")
+
+    try:
+        expected_limit_micros = _to_cny_micros(expected_current_limit_cny)
+    except ValueError as exc:
+        raise ValueError("TIDAL_ECHO_SPEND_LIMIT_EXPECTED_CURRENT_INVALID") from exc
+    try:
+        new_limit_micros = _to_cny_micros(additional_limit_cny)
+    except ValueError as exc:
+        raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID") from exc
+    maximum_micros = _to_cny_micros(MAX_AMENDED_ADDITIONAL_SPEND_CNY)
+    if new_limit_micros <= 0 or new_limit_micros > maximum_micros:
+        raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_INVALID")
+    if new_limit_micros <= expected_limit_micros:
+        raise ValueError("TIDAL_ECHO_SPEND_LIMIT_INCREASE_REQUIRED")
+
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+        record = _read(path, project_id)
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict):
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_NOT_CONFIGURED")
+        if not isinstance(control.get("authorization_id"), str) or not control["authorization_id"].strip():
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_AUTHORIZATION_ID_REQUIRED")
+        if not isinstance(control.get("authorized_at"), str) or not control["authorized_at"].strip():
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_AUTHORIZED_AT_REQUIRED")
+        if control.get("provider_account_limit_changed") is not False:
+            raise ValueError("TIDAL_ECHO_SPEND_LIMIT_PROVIDER_ACCOUNT_CHANGE_UNSUPPORTED")
+
+        current_limit_micros = int(control.get("additional_limit_micros") or 0)
+        if _to_cny_micros(control.get("additional_limit_cny", 0)) != current_limit_micros:
+            raise ValueError("TIDAL_ECHO_SPEND_LIMIT_STATE_MISMATCH")
+        if current_limit_micros != expected_limit_micros:
+            raise ValueError("TIDAL_ECHO_SPEND_LIMIT_CAS_MISMATCH")
+        if new_limit_micros <= current_limit_micros:
+            raise ValueError("TIDAL_ECHO_SPEND_LIMIT_INCREASE_REQUIRED")
+
+        status = control.get("status")
+        if status not in {"ACTIVE", "USAGE_UNKNOWN"}:
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_STATUS_UNSUPPORTED")
+
+        calls = [*record.get("attempts", []), *record.get("capability_calls", [])]
+        if any(call.get("status") == "IN_FLIGHT" for call in calls if isinstance(call, dict)):
+            raise ValueError("TIDAL_ECHO_SPEND_CONTROL_HAS_IN_FLIGHT_CALL")
+
+        projected_spend_micros = (
+            int(control.get("estimated_spend_micros") or 0)
+            + int(control.get("reserved_spend_micros") or 0)
+        )
+        if projected_spend_micros >= new_limit_micros:
+            raise ValueError("TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED")
+
+        continuation_authorization = control.get("usage_unknown_continuation_authorization")
+        if status == "USAGE_UNKNOWN":
+            if not isinstance(continuation_authorization, dict):
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_REQUIRED")
+            for field in ("authorized_at", "authorization_reference", "scope"):
+                if not isinstance(continuation_authorization.get(field), str) or not continuation_authorization[field].strip():
+                    raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_INCOMPLETE")
+            if continuation_authorization["scope"] != USAGE_UNKNOWN_CONTINUATION_SCOPE:
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_SCOPE_INVALID")
+            if int(continuation_authorization.get("additional_limit_micros") or 0) != current_limit_micros:
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_LIMIT_MISMATCH")
+        elif continuation_authorization is not None:
+            if not isinstance(continuation_authorization, dict):
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_INVALID")
+            for field in ("authorized_at", "authorization_reference", "scope"):
+                if not isinstance(continuation_authorization.get(field), str) or not continuation_authorization[field].strip():
+                    raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_INCOMPLETE")
+            if continuation_authorization["scope"] != USAGE_UNKNOWN_CONTINUATION_SCOPE:
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_SCOPE_INVALID")
+            if int(continuation_authorization.get("additional_limit_micros") or 0) != current_limit_micros:
+                raise ValueError("TIDAL_ECHO_USAGE_UNKNOWN_AUTHORIZATION_LIMIT_MISMATCH")
+
+        amendments = control.get("limit_amendments", [])
+        if not isinstance(amendments, list):
+            raise ValueError("TIDAL_ECHO_SPEND_LIMIT_AMENDMENT_HISTORY_INVALID")
+        amended_at = _now()
+        amendment_id = f"limit-amendment-{uuid4().hex}"
+        reference = authorization_reference.strip()[:160]
+        amendment = {
+            "amendment_id": amendment_id,
+            "authorized_at": amended_at,
+            "authorization_reference": reference,
+            "previous_limit_micros": current_limit_micros,
+            "new_limit_micros": new_limit_micros,
+            "increment_micros": new_limit_micros - current_limit_micros,
+            "scope": "LOCAL_GATE_ONLY_NO_PROVIDER_ACCOUNT_CHANGE",
+        }
+
+        control["additional_limit_micros"] = new_limit_micros
+        control["additional_limit_cny"] = new_limit_micros / 1_000_000
+        control["limit_amendments"] = [*amendments, amendment]
+        if isinstance(continuation_authorization, dict):
+            continuation_authorization["additional_limit_micros"] = new_limit_micros
+            continuation_authorization["last_limit_amendment_id"] = amendment_id
+        record["updated_at"] = amended_at
         _write_atomic(path, record)
         return deepcopy(control)
 
