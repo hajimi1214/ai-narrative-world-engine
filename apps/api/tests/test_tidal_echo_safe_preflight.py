@@ -205,3 +205,14 @@ def test_safe_preflight_fails_closed_on_non_object_ledger(tmp_path: Path):
 
     assert result["eligible"] is False
     assert result["reason_code"] == "SPEND_CONTROL_UNAVAILABLE"
+
+
+def test_safe_preflight_does_not_create_missing_lock(tmp_path: Path):
+    workspace = _workspace(tmp_path)
+    lock = workspace / ".provider-call-ledger.lock"
+    lock.unlink()
+
+    result = _request(workspace)
+
+    assert result["eligible"] is False
+    assert not lock.exists()

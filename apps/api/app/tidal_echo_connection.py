@@ -554,7 +554,7 @@ def preview_capability_reservation(
     lock_path = root / ".provider-call-ledger.lock"
     try:
         # On Windows the helper initializes an empty lock file; POSIX flock does not.
-        if os.name == "nt" and (not lock_path.is_file() or lock_path.stat().st_size == 0):
+        if not lock_path.is_file() or (os.name == "nt" and lock_path.stat().st_size == 0):
             return result
         with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
             record = _read(path, project_id)
