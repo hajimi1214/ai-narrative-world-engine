@@ -1058,6 +1058,12 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
             AutoDirectorStep.id.desc(),
         ).limit(1))
 
+    world_resolution_checkpoint = None
+    if run.pause_reason == "CHAPTER_WORLD_BRANCH_CONTEXT_REQUIRED":
+        checkpoint_run = db.get(AutoDirectorRun, run_id)
+        if checkpoint_run:
+            world_resolution_checkpoint = _world_resolution_checkpoint_payload(db, checkpoint_run)
+
     return {
         "id": run.id,
         "project_id": run.project_id,
@@ -1068,6 +1074,7 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
         "checkpoint_attempt": checkpoint_attempt,
         "has_claim": bool(run.worker_claim_token),
         "lease_active": bool(run.worker_lease_until and run.worker_lease_until > utc_now()),
+        "world_resolution_checkpoint": world_resolution_checkpoint,
     }
 
 

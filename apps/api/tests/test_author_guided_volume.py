@@ -1652,6 +1652,7 @@ def test_author_guided_run_status_endpoint_returns_only_safe_status_fields(monke
         "checkpoint_attempt",
         "has_claim",
         "lease_active",
+        "world_resolution_checkpoint",
     }
     assert payload == {
         "id": checkpoint.parent_id,
@@ -1663,6 +1664,7 @@ def test_author_guided_run_status_endpoint_returns_only_safe_status_fields(monke
         "checkpoint_attempt": 1,
         "has_claim": True,
         "lease_active": True,
+        "world_resolution_checkpoint": {"available": False, "code": "WORLD_RESOLUTION_NOT_ELIGIBLE"},
     }
     assert not any(
         secret in response.text
@@ -1737,7 +1739,78 @@ def test_author_guided_run_status_endpoint_uses_current_checkpoint_over_recently
         "checkpoint_attempt": 2,
         "has_claim": False,
         "lease_active": False,
+        "world_resolution_checkpoint": {"available": False, "code": "WORLD_RESOLUTION_NOT_ELIGIBLE"},
     }
+
+
+def test_author_guided_run_status_endpoint_returns_safe_world_resolution_projection(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    with Session() as db:
+        run = db.get(AutoDirectorRun, checkpoint.parent_id)
+        run.context = {**(run.context or {}), "private_status_context": "STATUS_CONTEXT_SECRET"}
+        run.settings = {"private_status_setting": "STATUS_SETTINGS_SECRET"}
+        run.token_usage = {"private_status_usage": "STATUS_USAGE_SECRET"}
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/status"
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    projection = payload["world_resolution_checkpoint"]
+    assert set(projection) == {
+        "available",
+        "decision",
+        "chapter_number",
+        "branch_id",
+        "autonomous_run_id",
+        "performance_id",
+        "performance_turn_id",
+        "turn_sequence",
+        "expected_checkpoint_id",
+        "expected_branch_fingerprint",
+        "expected_resolution_fingerprint",
+    }
+    assert {key: value for key, value in projection.items() if key != "expected_resolution_fingerprint"} == {
+        "available": True,
+        "decision": "PRESERVE_UNRESOLVED_NOOP",
+        "chapter_number": 6,
+        "branch_id": checkpoint.branch_id,
+        "autonomous_run_id": checkpoint.runtime_id,
+        "performance_id": checkpoint.performance_id,
+        "performance_turn_id": checkpoint.turn_id,
+        "turn_sequence": 1,
+        "expected_checkpoint_id": checkpoint.checkpoint_id,
+        "expected_branch_fingerprint": checkpoint.branch_fingerprint,
+    }
+    assert isinstance(projection["expected_resolution_fingerprint"], str)
+    assert projection["expected_resolution_fingerprint"]
+    assert not any(
+        secret in response.text
+        for secret in (
+            "STATUS_CONTEXT_SECRET",
+            "STATUS_SETTINGS_SECRET",
+            "STATUS_USAGE_SECRET",
+        )
+    )
+
+    with Session() as db:
+        chapter = db.get(Chapter, checkpoint.chapter_id)
+        chapter.content = "STATUS_CHAPTER_CONTENT_SECRET"
+        db.commit()
+
+    unavailable = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/status"
+    )
+
+    assert unavailable.status_code == 200, unavailable.text
+    assert unavailable.json()["world_resolution_checkpoint"] == {
+        "available": False,
+        "code": "WORLD_RESOLUTION_NOT_ELIGIBLE",
+    }
+    assert "STATUS_CHAPTER_CONTENT_SECRET" not in unavailable.text
 
 
 def test_author_guided_run_status_endpoint_hides_unknown_runs(monkeypatch):
