@@ -247,35 +247,37 @@ def test_complete_manuscript_rejects_volume_scope(writer_project, session, monke
     assert response.json()["detail"]["code"] == "MANUSCRIPT_COMPLETE_SCOPE_UNSUPPORTED"
 
 
-def test_complete_manuscript_bundles_approved_chapters_and_hash_manifest(writer_project, session, monkeypatch):
+def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifest(writer_project, session, monkeypatch):
     chapters = complete_book(session, writer_project)
     client = client_for(session, monkeypatch)
 
-    response = client.get(
-        f"/projects/{chapters[0].project_id}/manuscript",
-        params={"complete": True, "format": "md"},
-    )
+    for export_format in ("txt", "md"):
+        response = client.get(
+            f"/projects/{chapters[0].project_id}/manuscript",
+            params={"complete": True, "format": export_format},
+        )
 
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("application/zip")
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert set(archive.namelist()) == {"manuscript.md", "manifest.json"}
-        manuscript_bytes = archive.read("manuscript.md")
-        manifest = json.loads(archive.read("manifest.json"))
-    assert manifest["manifest_version"] == 1
-    assert manifest["chapter_count"] == 12
-    assert manifest["format"] == "md"
-    assert manifest["manuscript_sha256"] == hashlib.sha256(manuscript_bytes).hexdigest()
-    assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, 13))
-    assert len({item["chapter_id"] for item in manifest["chapters"]}) == 12
-    assert len({item["draft_id"] for item in manifest["chapters"]}) == 12
-    assert len({item["assessment_id"] for item in manifest["chapters"]}) == 12
-    assert [item["draft_id"] for item in manifest["chapters"]] == [chapter.current_writer_draft_id for chapter in chapters]
-    assert [item["assessment_id"] for item in manifest["chapters"]] == [chapter.current_quality_assessment_id for chapter in chapters]
-    for chapter, item in zip(chapters, manifest["chapters"], strict=True):
-        expected = hashlib.sha256(chapter.content.strip().encode("utf-8")).hexdigest()
-        assert item["sha256"] == expected
-        assert chapter.content.strip().encode("utf-8") in manuscript_bytes
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/zip")
+        assert response.headers["x-manuscript-chapters"] == "12"
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            assert set(archive.namelist()) == {f"manuscript.{export_format}", "manifest.json"}
+            manuscript_bytes = archive.read(f"manuscript.{export_format}")
+            manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["manifest_version"] == 1
+        assert manifest["chapter_count"] == 12
+        assert manifest["format"] == export_format
+        assert manifest["manuscript_sha256"] == hashlib.sha256(manuscript_bytes).hexdigest()
+        assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, 13))
+        assert len({item["chapter_id"] for item in manifest["chapters"]}) == 12
+        assert len({item["draft_id"] for item in manifest["chapters"]}) == 12
+        assert len({item["assessment_id"] for item in manifest["chapters"]}) == 12
+        assert [item["draft_id"] for item in manifest["chapters"]] == [chapter.current_writer_draft_id for chapter in chapters]
+        assert [item["assessment_id"] for item in manifest["chapters"]] == [chapter.current_quality_assessment_id for chapter in chapters]
+        for chapter, item in zip(chapters, manifest["chapters"], strict=True):
+            expected = hashlib.sha256(chapter.content.strip().encode("utf-8")).hexdigest()
+            assert item["sha256"] == expected
+            assert chapter.content.strip().encode("utf-8") in manuscript_bytes
 
 
 def test_old_approved_version_can_be_restored_as_new_draft_and_reaudited(writer_project, session):
