@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -10,6 +13,7 @@ from ..api_types import AutoDirectorResumePayload, AutoDirectorRunCreatePayload,
 from ..models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, Project
 from ..author_recovery import recovery_payload, revoke_claim
 from ..author_recovery import budget_usage, configured_token_budget
+from ..tidal_echo_connection import preview_capability_reservation
 from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON
 from .common import get_db, require_project, validate_pov_character
 
@@ -148,6 +152,76 @@ def get_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
 def list_runs(project_id: str, limit: int = Query(default=20, ge=1, le=50), step_limit: int | None = Query(default=None, ge=1, le=100), db: Session = Depends(get_db)):
     require_project(db, project_id)
     return [_payload(db, run, step_limit=step_limit) for run in db.scalars(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id).order_by(AutoDirectorRun.created_at.desc(), AutoDirectorRun.id.desc()).limit(limit)).all()]
+
+
+@router.get("/projects/{project_id}/auto-director/runs/{run_id}/resume-preflight")
+def resume_preflight(
+    project_id: str,
+    run_id: str,
+    provider: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    provider_retry_limit: int | None = Query(default=None, ge=0),
+    estimated_input_tokens: int | None = Query(default=None, ge=0),
+    max_output_tokens: int | None = Query(default=None, ge=1),
+    db: Session = Depends(get_db),
+):
+    run = _run_or_404(db, project_id, run_id)
+    run_status = enum_value(run.status)
+    lease_until = run.worker_lease_until
+    if lease_until and lease_until.tzinfo is None:
+        lease_until = lease_until.replace(tzinfo=timezone.utc)
+    worker_lease_active = bool(
+        run.worker_claim_token
+        and lease_until
+        and lease_until > datetime.now(timezone.utc)
+    )
+
+    spend_preflight = {
+        "eligible": False,
+        "reason_code": "SPEND_CONTROL_UNAVAILABLE",
+        "exact_reservation_available": False,
+        "spend_control_status": "UNAVAILABLE",
+        "price_schedule_fresh": False,
+        "unknown_usage_reservation_held": False,
+        "in_flight_call": False,
+        "limit_cny": None,
+        "estimated_cny": None,
+        "reserved_cny": None,
+        "remaining_cny": None,
+        "request_reserve_cny": None,
+    }
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if workspace_value:
+        workspace = Path(workspace_value).resolve()
+        try:
+            summary = json.loads((workspace / "workspace-summary.json").read_text(encoding="utf-8"))
+            if isinstance(summary, dict) and summary.get("project_id") == project_id:
+                spend_preflight = preview_capability_reservation(
+                    workspace,
+                    project_id=project_id,
+                    provider=provider,
+                    base_url=base_url,
+                    model=model,
+                    provider_retry_limit=provider_retry_limit,
+                    estimated_input_tokens=estimated_input_tokens,
+                    max_output_tokens=max_output_tokens,
+                )
+        except (OSError, KeyError, TypeError, ValueError, OverflowError, AttributeError, json.JSONDecodeError):
+            pass
+
+    return {
+        "run_status": run_status,
+        "run_stage": enum_value(run.current_stage),
+        "status_allows_resume_attempt": run_status not in {
+            AutoDirectorRunStatus.RUNNING.value,
+            AutoDirectorRunStatus.COMPLETED.value,
+        },
+        "worker_lease_active": worker_lease_active,
+        "spend_preflight": spend_preflight,
+        "side_effects": "NONE; this endpoint does not resume a run or create a spend reservation.",
+        "limitation": "A passing single-request preview is a point-in-time estimate only; the Recorder must reserve each real request atomically, and it does not guarantee budget for later run steps.",
+    }
 
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/pause")

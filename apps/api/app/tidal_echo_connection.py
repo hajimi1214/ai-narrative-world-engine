@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -329,6 +330,8 @@ def assert_tidal_echo_spend_active(project_id: str) -> tuple[Path, str] | None:
         path = workspace / "provider-call-ledger.json"
         with _exclusive_file_lock(workspace / ".provider-call-ledger.lock"):
             record = _read(path, project_id)
+            if not isinstance(record, dict):
+                return result
             control = record.get("additional_spend_control")
             if not isinstance(control, dict) or not _spend_control_allows_requests(control):
                 raise ModelProviderError(
@@ -518,6 +521,149 @@ def _spend_control_allows_requests(control: dict[str, Any]) -> bool:
         control.get("reserved_spend_micros") or 0
     )
     return limit_micros > 0 and projected_spend < limit_micros
+
+
+def preview_capability_reservation(
+    workspace: Path,
+    *,
+    project_id: str,
+    provider: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    provider_retry_limit: int | None = None,
+    estimated_input_tokens: int | None = None,
+    max_output_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Return a redacted, read-only preview of one request's spend reservation."""
+    result: dict[str, Any] = {
+        "eligible": False,
+        "reason_code": "SPEND_CONTROL_UNAVAILABLE",
+        "exact_reservation_available": False,
+        "spend_control_status": "UNAVAILABLE",
+        "price_schedule_fresh": False,
+        "unknown_usage_reservation_held": False,
+        "in_flight_call": False,
+        "limit_cny": None,
+        "estimated_cny": None,
+        "reserved_cny": None,
+        "remaining_cny": None,
+        "request_reserve_cny": None,
+    }
+    root = workspace.resolve()
+    path = root / "provider-call-ledger.json"
+    lock_path = root / ".provider-call-ledger.lock"
+    try:
+        # On Windows the helper initializes an empty lock file; POSIX flock does not.
+        if os.name == "nt" and (not lock_path.is_file() or lock_path.stat().st_size == 0):
+            return result
+        with _exclusive_file_lock(root / ".provider-call-ledger.lock"):
+            record = _read(path, project_id)
+            control = record.get("additional_spend_control")
+            if not isinstance(control, dict):
+                return result
+
+            status = control.get("status")
+            result["spend_control_status"] = status if status in {"ACTIVE", "USAGE_UNKNOWN"} else "UNSUPPORTED"
+            limit_micros = int(control["additional_limit_micros"])
+            estimated_micros = int(control["estimated_spend_micros"])
+            reserved_micros = int(control["reserved_spend_micros"])
+            if min(limit_micros, estimated_micros, reserved_micros) < 0:
+                return result
+            result.update({
+                "limit_cny": limit_micros / 1_000_000,
+                "estimated_cny": estimated_micros / 1_000_000,
+                "reserved_cny": reserved_micros / 1_000_000,
+                "remaining_cny": max(0, limit_micros - estimated_micros - reserved_micros) / 1_000_000,
+                "unknown_usage_reservation_held": status == "USAGE_UNKNOWN" and reserved_micros > 0,
+            })
+
+            calls = record.get("attempts", [])
+            capability_calls = record.get("capability_calls", [])
+            if not isinstance(calls, list) or not isinstance(capability_calls, list):
+                return result
+            in_flight = any(
+                isinstance(call, dict) and call.get("status") == "IN_FLIGHT"
+                for call in [*calls, *capability_calls]
+            )
+            result["in_flight_call"] = in_flight
+
+            schedule = control.get("price_schedule")
+            if not isinstance(schedule, dict):
+                return result
+            try:
+                schedule_time = datetime.fromisoformat(str(schedule["as_of"]).replace("Z", "+00:00"))
+                age_seconds = (datetime.now(timezone.utc) - schedule_time).total_seconds()
+                schedule_fresh = (
+                    schedule_time.tzinfo is not None
+                    and 0 <= age_seconds <= 7 * 24 * 60 * 60
+                    and schedule.get("model_id", control.get("model_id")) == control.get("model_id")
+                    and schedule.get("currency") == "CNY"
+                    and type(schedule.get("billing_unit")) is int
+                    and schedule["billing_unit"] == 1_000_000
+                    and all(
+                        type(schedule.get(field)) in {int, float}
+                        and math.isfinite(schedule[field])
+                        and schedule[field] > 0
+                        for field in ("peak_input_price_cny_per_million", "peak_output_price_cny_per_million")
+                    )
+                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                schedule_fresh = False
+            result["price_schedule_fresh"] = schedule_fresh
+
+            if in_flight:
+                result["reason_code"] = "CALL_ALREADY_IN_FLIGHT"
+                return result
+            if not _spend_control_allows_requests(control):
+                result["reason_code"] = "SPEND_RECONCILIATION_REQUIRED"
+                return result
+            if not schedule_fresh:
+                result["reason_code"] = "PRICE_SCHEDULE_STALE"
+                return result
+
+            request_values = (
+                provider, base_url, model, provider_retry_limit,
+                estimated_input_tokens, max_output_tokens,
+            )
+            if any(value is None for value in request_values):
+                result["reason_code"] = "SINGLE_REQUEST_PARAMETERS_REQUIRED"
+                return result
+            if (
+                provider != "openai_compatible"
+                or not isinstance(base_url, str)
+                or not base_url.strip()
+                or not isinstance(model, str)
+                or not model.strip()
+                or type(provider_retry_limit) is not int
+                or provider_retry_limit < 0
+                or type(estimated_input_tokens) is not int
+                or estimated_input_tokens < 0
+                or type(max_output_tokens) is not int
+                or max_output_tokens <= 0
+            ):
+                result["reason_code"] = "SINGLE_REQUEST_PARAMETERS_INVALID"
+                return result
+            if model != control.get("model_id") or base_url.rstrip("/") != control.get("base_url"):
+                result["reason_code"] = "MODEL_ROUTE_MISMATCH"
+                return result
+            if max_output_tokens > int(control["max_output_tokens_per_call"]):
+                result["reason_code"] = "OUTPUT_CAP_EXCEEDED"
+                return result
+
+            request_reserve_micros = _request_cost_reserve_micros(
+                estimated_input_tokens,
+                max_output_tokens,
+                provider_retry_limit + 1,
+                control,
+            )
+            result["request_reserve_cny"] = request_reserve_micros / 1_000_000
+            if estimated_micros + reserved_micros + request_reserve_micros > limit_micros:
+                result["reason_code"] = "ADDITIONAL_LIMIT_REACHED"
+                return result
+            result.update({"eligible": True, "reason_code": "READY_FOR_SINGLE_REQUEST", "exact_reservation_available": True})
+            return result
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, AttributeError, json.JSONDecodeError):
+        return result
 
 
 def authorize_usage_unknown_continuation(
