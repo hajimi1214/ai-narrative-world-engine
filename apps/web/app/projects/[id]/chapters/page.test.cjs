@@ -79,6 +79,11 @@ test("chapter navigation reuses guarded chapter selection and the full chapter l
   assert.match(source, /router\.replace\(`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{number\}`/);
 });
 
+test("page-level retry reloads the current chapter workspace instead of only dismissing the error", () => {
+  assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ setError\(""\); void load\(true\); \}\} \/>\}/);
+  assert.match(source, /const load = async \(keepSelection = false\)/);
+});
+
 test("chapter findings distinguish a failed detail read from a successful empty assessment", () => {
   assert.match(source, /setQualityFindingsStatus\(assessmentId \? "loading" : qualityValue\?\.current_assessment \? "failed" : "idle"\)/);
   assert.match(source, /if \(Array\.isArray\(findings\)\) \{[\s\S]*setQualityFindingsStatus\(findings\.length \? "ready" : "empty"\)/);
