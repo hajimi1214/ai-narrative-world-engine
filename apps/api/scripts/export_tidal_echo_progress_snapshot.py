@@ -28,6 +28,7 @@ from app.models import (
     StoryPlanChapter,
     StoryPlanStatus,
     TimelineEvent,
+    TimelineEventType,
 )
 from app.quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityDomainError
 from app.writer import WriterDomainError, _fp as _writer_fingerprint
@@ -258,10 +259,22 @@ def build_progress_snapshot(workspace: Path) -> dict[str, Any]:
                 TimelineEvent.active.is_(True),
             )
         ) or 0
+        scene_timeline_event_types = (
+            TimelineEventType.SCENE_OCCURRED,
+            TimelineEventType.STATE_CHANGE,
+        )
+        scene_timeline_event_count = db.scalar(
+            select(func.count()).select_from(TimelineEvent).where(
+                TimelineEvent.project_id == project_id,
+                TimelineEvent.active.is_(True),
+                TimelineEvent.event_type.in_(scene_timeline_event_types),
+            )
+        ) or 0
         timeline_times_missing = db.scalar(
             select(func.count()).select_from(TimelineEvent).where(
                 TimelineEvent.project_id == project_id,
                 TimelineEvent.active.is_(True),
+                TimelineEvent.event_type.in_(scene_timeline_event_types),
                 TimelineEvent.world_time.is_(None),
             )
         ) or 0
@@ -328,7 +341,9 @@ def build_progress_snapshot(workspace: Path) -> dict[str, Any]:
             "active_scene_count": scene_count,
             "active_scenes_without_world_time": scene_times_missing,
             "active_timeline_event_count": timeline_count,
-            "active_timeline_events_without_world_time": timeline_times_missing,
+            "active_scene_timeline_event_count": scene_timeline_event_count,
+            "active_non_scene_event_count": timeline_count - scene_timeline_event_count,
+            "active_scene_timeline_events_without_world_time": timeline_times_missing,
             "character_knowledge_record_count": knowledge_count,
             "character_memory_record_count": memory_count,
             "foreshadowing_ledger_record_count": foreshadow_count,

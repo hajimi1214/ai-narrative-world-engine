@@ -17,6 +17,9 @@ from app.models import (
     Project,
     StoryPlan,
     StoryPlanChapter,
+    TimelineEvent,
+    TimelineEventType,
+    TimelineOrigin,
     WriterDraftOrigin,
     WriterDraftStatus,
     WriterPOVMode,
@@ -291,3 +294,54 @@ def test_full_prose_export_eligibility_accepts_complete_current_twelve_chapter_s
     assert len(snapshot["chapters"]) == 12
     _assert_private_payload_omitted(snapshot)
     assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+def test_progress_snapshot_only_counts_scene_events_for_world_time_coverage(tmp_path, monkeypatch):
+    workspace = _synthetic_workspace(tmp_path)
+    database_path = workspace / "tidal-echo.sqlite"
+    engine = create_engine(f"sqlite:///{database_path}")
+    with Session(engine) as db:
+        db.add_all([
+            TimelineEvent(
+                project_id="synthetic-project", event_type=TimelineEventType.SCENE_OCCURRED,
+                source_type="SCENE", source_id="scene-missing", source_key="scene-missing",
+                sequence=1, ordinal=0, world_time=None, origin=TimelineOrigin.LEGACY_BACKFILL,
+                active=True, before_value=None, after_value=None, structured_payload={},
+                event_fingerprint="scene-missing-fp",
+            ),
+            TimelineEvent(
+                project_id="synthetic-project", event_type=TimelineEventType.STATE_CHANGE,
+                source_type="SCENE", source_id="scene-timed", source_key="scene-timed",
+                sequence=2, ordinal=1, world_time=datetime(2062, 9, 18, 10),
+                origin=TimelineOrigin.LEGACY_BACKFILL, active=True,
+                before_value=None, after_value=None, structured_payload={},
+                event_fingerprint="scene-timed-fp",
+            ),
+            TimelineEvent(
+                project_id="synthetic-project", event_type=TimelineEventType.RETCON_APPLIED,
+                source_type="RETCON_APPLICATION", source_id="retcon-no-time", source_key="retcon-no-time",
+                world_time=None, origin=TimelineOrigin.RETCON, active=True,
+                before_value=None, after_value=None, structured_payload={},
+                event_fingerprint="retcon-no-time-fp",
+            ),
+            TimelineEvent(
+                project_id="synthetic-project", event_type=TimelineEventType.REPLAY_COMMITTED,
+                source_type="REPLAY_SESSION", source_id="replay-no-time", source_key="replay-no-time",
+                world_time=None, origin=TimelineOrigin.REPLAY_COMMIT, active=True,
+                before_value=None, after_value=None, structured_payload={},
+                event_fingerprint="replay-no-time-fp",
+            ),
+        ])
+        db.commit()
+    engine.dispose()
+
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+    _patch_review_validation(monkeypatch)
+    snapshot = snapshot_module.build_progress_snapshot(workspace)
+
+    assert snapshot["continuity_metadata"]["active_timeline_event_count"] == 4
+    assert snapshot["continuity_metadata"]["active_scene_timeline_event_count"] == 2
+    assert snapshot["continuity_metadata"]["active_non_scene_event_count"] == 2
+    assert snapshot["continuity_metadata"]["active_scene_timeline_events_without_world_time"] == 1
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+    _assert_private_payload_omitted(snapshot)
