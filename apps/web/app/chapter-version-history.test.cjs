@@ -1,0 +1,103 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+const source = fs.readFileSync(path.join(__dirname, "chapter-version-history.ts"), "utf8");
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const helper = {};
+vm.runInNewContext(compiled, { exports: helper });
+
+test("planned chapters are ordered and the formal current draft is marked", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [
+    { number: 2, title: "第二章", chapter: { id: "chapter-2", current_writer_draft_id: "draft-current" } },
+    { number: 1, title: "第一章", chapter: { id: "chapter-1", current_writer_draft_id: null } },
+  ], new Map([[2, [
+    { id: "draft-old", version: 1 },
+    { id: "draft-current", version: 2 },
+  ]]]));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map(({ chapter_number, current_draft_id, versions }) => ({
+    chapter_number,
+    current_draft_id,
+    current_versions: versions.filter((version) => version.is_current).map((version) => version.id),
+  })))), [
+    { chapter_number: 1, current_draft_id: null, current_versions: [] },
+    { chapter_number: 2, current_draft_id: "draft-current", current_versions: ["draft-current"] },
+  ]);
+});
+
+test("planned chapters without formal records or version history remain present and empty", () => {
+  const result = helper.buildChapterVersionHistory("project-empty", [
+    { number: 1, title: "开篇", chapter: null },
+  ], new Map());
+
+  assert.deepEqual(JSON.parse(JSON.stringify({
+    coverage: result.chapter_coverage,
+    chapter: result.chapters[0],
+  })), {
+    coverage: {
+      planned_chapters: 1,
+      chapters_with_formal_records: 0,
+      chapters_without_formal_records: 1,
+      chapters_with_versions: 0,
+      total_versions: 0,
+      metadata_complete: true,
+    },
+    chapter: { chapter_number: 1, title: "开篇", current_draft_id: null, versions: [] },
+  });
+});
+
+test("version and word-count metadata accept safe integers, including zero", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [
+    { id: "safe", version: Number.MAX_SAFE_INTEGER, word_count: 0 },
+    { id: "invalid", version: Number.MAX_SAFE_INTEGER + 1, word_count: "12" },
+    { id: "infinite", version: Infinity, word_count: NaN },
+  ]]]));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters[0].versions.map(({ id, version, word_count }) => ({ id, version, word_count })))), [
+    { id: "safe", version: Number.MAX_SAFE_INTEGER, word_count: 0 },
+    { id: "invalid", version: null, word_count: null },
+    { id: "infinite", version: null, word_count: null },
+  ]);
+});
+
+test("version export uses a metadata allowlist and excludes prose and request diagnostics", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [{
+    id: "draft-1",
+    version: 1,
+    status: "ADOPTED",
+    origin: "WRITER",
+    provider: "test-provider",
+    model: "test-model",
+    word_count: 0,
+    content_fingerprint: "fingerprint",
+    parent_draft_id: null,
+    created_at: "2026-12-09T00:00:00Z",
+    completed_at: null,
+    adopted_at: null,
+    stale_at: null,
+    content: "PRIVATE_PROSE",
+    prose: "PRIVATE_PROSE_ALIAS",
+    prompt: "PRIVATE_PROMPT",
+    prompt_fingerprint: "PRIVATE_PROMPT_FINGERPRINT",
+    request_id: "PRIVATE_REQUEST_ID",
+    client_request_id: "PRIVATE_CLIENT_REQUEST_ID",
+    model_request_id: "PRIVATE_MODEL_REQUEST_ID",
+    base_url: "PRIVATE_BASE_URL",
+    validation_report: { secret: "PRIVATE_VALIDATION_REPORT" },
+    source_refs: [{ secret: "PRIVATE_SOURCE_REFERENCE" }],
+    source_scene_ids: ["PRIVATE_SOURCE_SCENE"],
+  }]]]));
+
+  assert.deepEqual(Object.keys(result.chapters[0].versions[0]), [
+    "id", "version", "status", "origin", "provider", "model", "word_count",
+    "content_fingerprint", "parent_draft_id", "created_at", "completed_at",
+    "adopted_at", "stale_at", "is_current",
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+});
