@@ -34,6 +34,7 @@ function traceValue(value: unknown) {
     status: textOrNull(trace.status),
     provider: textOrNull(trace.provider),
     model: textOrNull(trace.model),
+    reported_model: textOrNull(trace.reported_model),
     latency_ms: nonNegativeIntegerOrNull(trace.latency_ms),
     error_code: textOrNull(trace.error_code),
     upstream_status: nonNegativeIntegerOrNull(trace.upstream_status),
