@@ -14,15 +14,25 @@ type Volume = { id: string; volume_number: number; title?: string; status: strin
 const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
 const mapEntries = (value: unknown): Array<[string, any]> => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, any>) : [];
 const recordLabel = (item: any) => item.label || item.title || item.foreshadow_ref || item.event_ref || item.id || "未命名记录";
+function filterUnresolvedForeshadowings(items: any[], query: string) {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) return items;
+  return items.filter((item) => {
+    const chapterNumber = item.chapter_number ?? item.evidence?.chapter_number;
+    return [item.title, item.foreshadow_ref, item.missing_ref, item.status, item.evidence_status, chapterNumber]
+      .filter((value) => value !== null && value !== undefined)
+      .some((value) => String(value).toLocaleLowerCase().includes(normalizedQuery));
+  });
+}
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
 export default function ContinuityPage({ params }: { params: { id: string } }) {
-  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>();
+  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>(); const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState("");
   const snapshotRequestSequence = useRef(0);
   useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
   useEffect(() => { void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
   async function read(volume: Volume) {
     const requestId = ++snapshotRequestSequence.current;
-    setError(""); setSnapshot(undefined);
+    setError(""); setSnapshot(undefined); setUnresolvedForeshadowingQuery("");
     try {
       const nextSnapshot = await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>;
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setSnapshot(nextSnapshot);
@@ -92,6 +102,8 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   const publishedScenes = list(snapshot?.snapshot?.timeline_end?.published_scenes);
+  const unresolvedForeshadowings = list(snapshot?.snapshot?.unresolved_foreshadowings);
+  const visibleUnresolvedForeshadowings = filterUnresolvedForeshadowings(unresolvedForeshadowings, unresolvedForeshadowingQuery);
   const worldTimeCompleteness = snapshot?.snapshot?.timeline_end
     ? summarizePublishedSceneWorldTime(publishedScenes, snapshot.snapshot.timeline_end.scene_count)
     : null;
@@ -126,7 +138,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
           <details><summary>物品状态（{mapEntries(snapshot.snapshot?.item_states).length}）</summary><div className="resource-list">{mapEntries(snapshot.snapshot?.item_states).map(([id, item]) => <article className="resource-row" key={id}><strong className="resource-title">{item.name || id}</strong><span>{JSON.stringify(item.profile || {})}</span><small>正式世界物品 ID {id}</small></article>)}</div></details>
           <details><summary>故事线程（{list(snapshot.snapshot?.active_threads).length}）</summary><div className="resource-list">{list(snapshot.snapshot?.active_threads).map((item) => <article className="resource-row" key={item.thread_id}><strong className="resource-title">{item.title || item.thread_id}</strong><StatusBadge value={item.status} /><span>进度 {item.progress}</span><small>{item.goal || item.type}</small><small>线程状态 {JSON.stringify(item.state || {})}</small></article>)}</div></details>
           <details><summary>伏笔回收证据（{list(snapshot.snapshot?.paid_off_foreshadowings).length}）</summary><div className="resource-list">{list(snapshot.snapshot?.paid_off_foreshadowings).map((item) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <article className="resource-row" key={item.foreshadowing_id || item.foreshadow_ref}><strong className="resource-title">{item.title || item.foreshadow_ref}</strong><span>{item.evidence?.excerpt || "无正文引用"}</span><small>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number ?? "-"} 章`} · 审核 {item.assessment_id || "-"}</small><small>{item.content_fingerprint || ""}</small></article>; })}</div></details>
-          <details><summary>未解决伏笔（{list(snapshot.snapshot?.unresolved_foreshadowings).length}）</summary><div className="resource-list">{list(snapshot.snapshot?.unresolved_foreshadowings).map((item) => { const chapterNumber = item.chapter_number ?? item.evidence?.chapter_number; const chapterHref = continuityEvidenceChapterHref(params.id, chapterNumber); return <article className="resource-row" key={item.foreshadowing_id || item.foreshadow_ref || item.missing_ref}><strong className="resource-title">{item.title || item.foreshadow_ref || item.missing_ref}</strong><StatusBadge value={item.status} /><span>{item.evidence_status}</span><small>{item.foreshadow_ref || item.missing_ref}{chapterHref ? <> · <Link href={chapterHref}>第 {chapterNumber} 章</Link></> : null}</small></article>; })}</div></details>
+          <details><summary>未解决伏笔（{unresolvedForeshadowings.length}）</summary><div className="stack"><div className="row"><label className="field" style={{ flex: "1 1 240px", maxWidth: 420 }}><span>筛选未解决伏笔</span><input type="search" value={unresolvedForeshadowingQuery} onChange={(event) => setUnresolvedForeshadowingQuery(event.target.value)} aria-label="筛选未解决伏笔" /></label><small className="muted" role="status" aria-live="polite">匹配 {visibleUnresolvedForeshadowings.length} / {unresolvedForeshadowings.length} 条</small></div>{visibleUnresolvedForeshadowings.length ? <div className="resource-list">{visibleUnresolvedForeshadowings.map((item) => { const chapterNumber = item.chapter_number ?? item.evidence?.chapter_number; const chapterHref = continuityEvidenceChapterHref(params.id, chapterNumber); return <article className="resource-row" key={item.foreshadowing_id || item.foreshadow_ref || item.missing_ref}><strong className="resource-title">{item.title || item.foreshadow_ref || item.missing_ref}</strong><StatusBadge value={item.status} /><span>{item.evidence_status}</span><small>{item.foreshadow_ref || item.missing_ref}{chapterHref ? <> · <Link href={chapterHref}>第 {chapterNumber} 章</Link></> : null}</small></article>; })}</div> : <p className="muted" role="status">{unresolvedForeshadowingQuery.trim() ? "没有匹配的未解决伏笔。" : "暂无未解决伏笔。"}</p>}</div></details>
         </div>
         <p className="muted" style={{ marginTop: 16 }}><Lock size={13} /> 未来禁止揭示：{list(snapshot.snapshot?.forbidden_future_reveals).map(recordLabel).join("、") || "无"}</p>
         <p className="muted">快照来源指纹：{snapshot.snapshot?.source_fingerprint || "缺少"}</p>
