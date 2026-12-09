@@ -1588,6 +1588,56 @@ class AuthorGuidedVolumeService:
         db.add(AuthorGuidance(project_id=volume.project_id, volume_id=volume.id, author_note=reason, author_override_reason=reason, affected_scope="VOLUME", requires_replan=True, analysis={"audit": "UNSEAL"}, status="AUDITED"))
         return volume
 
+    def book_completion_boundary_error(
+        self, db: Session, contract: BookContract, final_volume: VolumeContract,
+    ) -> str | None:
+        """Require a current, contiguous book boundary before proposing completion."""
+        if (
+            final_volume.project_id != contract.project_id
+            or final_volume.book_contract_id != contract.id
+        ):
+            return "BOOK_COMPLETION_VOLUME_SCOPE_MISMATCH"
+        volumes = db.scalars(select(VolumeContract).where(
+            VolumeContract.project_id == contract.project_id,
+            VolumeContract.book_contract_id == contract.id,
+        ).order_by(VolumeContract.volume_number)).all()
+        if (
+            not volumes
+            or volumes[-1].id != final_volume.id
+            or [item.volume_number for item in volumes] != list(range(1, len(volumes) + 1))
+        ):
+            return "BOOK_COMPLETION_VOLUME_SEQUENCE_INVALID"
+
+        next_chapter = 1
+        for index, volume in enumerate(volumes):
+            start, end = volume.actual_chapter_start, volume.actual_chapter_end
+            if type(start) is not int or type(end) is not int or start != next_chapter or end < start:
+                return "BOOK_COMPLETION_CHAPTER_RANGE_INVALID"
+            if index > 0 and (volume.opening_state or {}).get("source_volume_snapshot_id") != volumes[index - 1].sealed_snapshot_id:
+                return "BOOK_COMPLETION_VOLUME_CONTINUITY_INVALID"
+            if index < len(volumes) - 1:
+                if volume.status != VolumeContractStatus.SEALED or not volume.sealed_snapshot_id:
+                    return "BOOK_COMPLETION_PRIOR_VOLUME_NOT_SEALED"
+            if volume.status == VolumeContractStatus.SEALED:
+                snapshot = db.get(VolumeContinuitySnapshot, volume.sealed_snapshot_id) if volume.sealed_snapshot_id else None
+                if (
+                    not volume.sealed_snapshot_id
+                    or not snapshot
+                    or snapshot.project_id != contract.project_id
+                    or snapshot.book_contract_id != contract.id
+                    or snapshot.volume_id != volume.id
+                    or snapshot.source_fingerprint != self.snapshot_source_fingerprint(volume, snapshot)
+                ):
+                    return "BOOK_COMPLETION_PRIOR_VOLUME_SNAPSHOT_INVALID"
+            next_chapter = end + 1
+        if _enum(final_volume.status) not in {
+            VolumeContractStatus.ACTIVE.value,
+            VolumeContractStatus.READY_TO_SEAL.value,
+            VolumeContractStatus.SEALED.value,
+        }:
+            return "BOOK_COMPLETION_FINAL_VOLUME_STATE_INVALID"
+        return None
+
     def completion_proposal(self, db: Session, contract: BookContract, volume: VolumeContract) -> BookCompletionProposal:
         report = self.progress(db, volume)
         _chapters, adopted, evidence_by_chapter = self._volume_chapters_and_evidence(db, volume)
@@ -1598,16 +1648,21 @@ class AuthorGuidedVolumeService:
         forbidden_global = [str(item) for item in contract.global_forbidden_events or [] if str(item) in content]
         policy = contract.length_policy or {}
         allowed = policy.get("allow_completion_proposal", True)
-        ready = allowed and report["should_prepare_seal"] and not report["unresolved_threads"] and not missing_global and not forbidden_global
+        boundary_error = self.book_completion_boundary_error(db, contract, volume)
+        ready = allowed and boundary_error is None and report["should_prepare_seal"] and not report["unresolved_threads"] and not missing_global and not forbidden_global
         status = BookCompletionProposalStatus.PROPOSED if ready else BookCompletionProposalStatus.NOT_READY
-        reason = report["reason"] if ready else ("书籍合同的全书结局条件尚未满足。" if allowed else "当前书籍合同未允许 AI 提出完结建议。")
+        reason = report["reason"] if ready else (boundary_error or ("书籍合同的全书结局条件尚未满足。" if allowed else "当前书籍合同未允许 AI 提出完结建议。"))
         proposal = BookCompletionProposal(project_id=contract.project_id, book_contract_id=contract.id, status=status, reason=reason, unresolved_threads=report["unresolved_threads"], unresolved_foreshadowings=report["pending_foreshadowings"], protagonist_arc_status={"progress": report["protagonist_arc_progress"]}, main_conflict_status={"progress": report["conflict_progress"], "missing_global_required_events": missing_global, "forbidden_global_events": forbidden_global, "_validation": {"volume_id": volume.id, "chapter_evidence": {chapter_id: {"assessment_id": evidence["assessment_id"], "draft_id": evidence["draft_id"], "content_fingerprint": evidence["content_fingerprint"]} for chapter_id, evidence in evidence_by_chapter.items()}}}, ending_requirements=contract.global_required_events or [], evidence_chapter_ids=evidence_ids)
         db.add(proposal); db.flush(); return proposal
 
     def completion_proposal_is_current(self, db: Session, contract: BookContract, proposal: BookCompletionProposal) -> bool:
+        if proposal.project_id != contract.project_id or proposal.book_contract_id != contract.id:
+            return False
         validation = (proposal.main_conflict_status or {}).get("_validation") or {}
         volume = db.get(VolumeContract, validation.get("volume_id"))
         if not volume or volume.project_id != proposal.project_id or volume.book_contract_id != contract.id or contract.project_id != proposal.project_id:
+            return False
+        if self.book_completion_boundary_error(db, contract, volume):
             return False
 
         report = self.progress(db, volume)

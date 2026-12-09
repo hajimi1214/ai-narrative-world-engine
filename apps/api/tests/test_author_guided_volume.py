@@ -3154,6 +3154,50 @@ def test_completion_confirmation_only_auto_completes_when_enabled(monkeypatch):
         assert run.current_stage.value == "BOOK_COMPLETED"
 
 
+def test_intermediate_volume_cannot_propose_or_confirm_book_completion(monkeypatch):
+    client, Session, project_id, run_id, first_volume_id, _chapter_id, _proposal_id = _completion_proposal_fixture(monkeypatch)
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        contract = db.get(BookContract, run.context["book_contract_id"])
+        db.add(VolumeContract(
+            project_id=project_id, book_contract_id=contract.id, volume_number=2,
+            status=VolumeContractStatus.ACTIVE, actual_chapter_start=2,
+            actual_chapter_end=2,
+        ))
+        db.commit()
+
+    stale_confirmation = client.post(
+        f"/projects/{project_id}/completion-proposals/{_proposal_id}/confirm",
+        json={"author_confirmed": True},
+    )
+    assert stale_confirmation.status_code == 409
+    assert stale_confirmation.json()["detail"]["code"] == "COMPLETION_PROPOSAL_STALE"
+    with Session() as db:
+        from app.models import BookCompletionProposal
+        run = db.get(AutoDirectorRun, run_id)
+        contract = db.get(BookContract, run.context["book_contract_id"])
+        old_proposal = db.get(BookCompletionProposal, _proposal_id)
+        assert contract.status != "COMPLETED"
+        assert run.current_stage.value != "BOOK_COMPLETED"
+        assert old_proposal.status.value == "PROPOSED"
+
+    proposal = client.get(f"/projects/{project_id}/volumes/{first_volume_id}/completion-proposal")
+    assert proposal.status_code == 200
+    assert proposal.json()["status"] == "NOT_READY"
+
+    confirmation = client.post(
+        f"/projects/{project_id}/completion-proposals/{proposal.json()['id']}/confirm",
+        json={"author_confirmed": True},
+    )
+    assert confirmation.status_code == 409
+    assert confirmation.json()["detail"]["code"] == "AUTHOR_CONFIRMATION_REQUIRED"
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        contract = db.get(BookContract, run.context["book_contract_id"])
+        assert contract.status != "COMPLETED"
+        assert run.current_stage.value != "BOOK_COMPLETED"
+
+
 @pytest.mark.parametrize("stale_change", ["chapter_edit", "approval_revoked", "evidence_chapter_changed"])
 def test_completion_confirmation_rejects_stale_evidence(monkeypatch, stale_change):
     client, Session, project_id, run_id, volume_id, chapter_id, proposal_id = _completion_proposal_fixture(monkeypatch)

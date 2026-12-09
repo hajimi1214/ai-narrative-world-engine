@@ -2,7 +2,7 @@ import hashlib
 import io
 import json
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,8 +13,11 @@ import app.api as api_module
 from app.authoring import AuthorDraftService
 from app.main import app
 from app.models import (
-    AutoDirectorRun, Chapter, ChapterWriterDraft, Project, Scene,
-    StoryPlanChapter, StoryPlanStatus, VolumeContract, VolumeContractStatus,
+    AutoDirectorRun, BookContract, Chapter, ChapterPlanningWindow,
+    ChapterQualityAssessment, ChapterWindowStatus, ChapterWriterDraft, Project,
+    Scene, StoryPlan, StoryPlanChapter,
+    StoryPlanStatus, VolumeContract, VolumeContractStatus,
+    VolumeContinuitySnapshot,
 )
 from app.narrative_structure import NarrativeStructureService
 from app.planning import persist_plan
@@ -287,6 +290,144 @@ def test_complete_manuscript_rejects_volume_scope(writer_project, session, monke
 
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "MANUSCRIPT_COMPLETE_SCOPE_UNSUPPORTED"
+
+
+def _author_guided_volume(session, project, contract, number, start, end, *, status, source_snapshot_id=None):
+    volume = VolumeContract(
+        project_id=project.id, book_contract_id=contract.id, volume_number=number,
+        status=status, actual_chapter_start=start, actual_chapter_end=end,
+        opening_state={"source_volume_snapshot_id": source_snapshot_id} if source_snapshot_id else {},
+        sealed_at=datetime.utcnow() if status == VolumeContractStatus.SEALED else None,
+    )
+    session.add(volume)
+    session.flush()
+    if status == VolumeContractStatus.SEALED:
+        snapshot = VolumeContinuitySnapshot(
+            project_id=project.id, book_contract_id=contract.id, volume_id=volume.id,
+            snapshot_version=1, summary=f"Synthetic volume {number} continuity",
+            confirmed_facts=[], character_states={}, relationship_changes=[],
+            timeline_end={"chapter_start": start, "chapter_end": end},
+            location_states={}, item_states={}, active_threads=[],
+            unresolved_foreshadowings=[], paid_off_foreshadowings=[],
+            forbidden_future_reveals=[], next_volume_hooks=[],
+            source_fingerprint=f"synthetic-volume-{number}",
+        )
+        session.add(snapshot)
+        session.flush()
+        volume.sealed_snapshot_id = snapshot.id
+        from app.author_guided_volume import AuthorGuidedVolumeService
+        snapshot.source_fingerprint = AuthorGuidedVolumeService.snapshot_source_fingerprint(volume, snapshot)
+    window = ChapterPlanningWindow(
+        project_id=project.id, volume_id=volume.id, start_chapter_number=start,
+        end_chapter_number=end, actual_generated_count=end - start + 1,
+        status=ChapterWindowStatus.COMPLETED,
+    )
+    session.add(window)
+    session.flush()
+    return volume, window
+
+
+def test_complete_manuscript_rejects_open_author_guided_single_window(writer_project, session, monkeypatch):
+    complete_book(session, writer_project, chapter_count=3)
+    project = writer_project[0]
+    plan = session.scalar(select(StoryPlan).where(StoryPlan.project_id == project.id))
+    plan.generation_report = {"author_guided": True, "author_window_id": "synthetic-window-1"}
+    contract = BookContract(project_id=project.id, status="ACTIVE", length_policy={"allow_auto_complete": True})
+    session.add(contract)
+    session.flush()
+    volume, _window = _author_guided_volume(
+        session, project, contract, 1, 1, 3, status=VolumeContractStatus.ACTIVE,
+    )
+    assert volume.actual_chapter_end == 3
+    client = client_for(session, monkeypatch)
+
+    response = client.get(f"/projects/{project.id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_INCOMPLETE"
+
+
+def test_complete_manuscript_exports_completed_author_guided_windows_across_volumes(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project, chapter_count=6)
+    project = writer_project[0]
+    first_plan = session.scalar(select(StoryPlan).where(StoryPlan.project_id == project.id))
+    first_plan.framing = {**first_plan.framing, "target_chapters": 3}
+    first_plan.generation_report = {"author_guided": True, "author_window_id": "synthetic-window-1"}
+    for task in session.scalars(select(StoryPlanChapter).where(
+        StoryPlanChapter.plan_id == first_plan.id, StoryPlanChapter.number > 3,
+    )).all():
+        session.delete(task)
+    contract = BookContract(project_id=project.id, status="COMPLETED", length_policy={"allow_auto_complete": True})
+    session.add(contract)
+    session.flush()
+    first_volume, first_window = _author_guided_volume(
+        session, project, contract, 1, 1, 3, status=VolumeContractStatus.SEALED,
+    )
+    second_volume, second_window = _author_guided_volume(
+        session, project, contract, 2, 4, 6, status=VolumeContractStatus.ACTIVE,
+        source_snapshot_id=first_volume.sealed_snapshot_id,
+    )
+    first_plan.generation_report = {"author_guided": True, "author_window_id": first_window.id}
+    second_plan = persist_plan(session, project, {
+        "framing": {"target_chapters": 3, "author_window_id": second_window.id},
+        "chapters": [{"number": number, "volume_number": 2} for number in range(4, 7)],
+    }, report={"author_guided": True, "author_window_id": second_window.id}, archive_latest=False)
+    second_plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+    second_tasks = {
+        task.number: task for task in session.scalars(select(StoryPlanChapter).where(
+            StoryPlanChapter.plan_id == second_plan.id,
+        )).all()
+    }
+    for chapter in chapters[3:]:
+        draft = session.get(ChapterWriterDraft, chapter.current_writer_draft_id)
+        task = second_tasks[chapter.number]
+        draft.source_manifest = {
+            **draft.source_manifest,
+            "planning_task": {
+                "plan_id": second_plan.id,
+                "chapter_plan_id": task.id,
+            },
+        }
+    second_volume.target_closing_state = {"done": True}
+    # This case isolates author-guided scope aggregation from the existing
+    # independent freshness-audit coverage for changed project context.
+    monkeypatch.setattr(QualityAssessmentFreshnessChecker, "check", lambda self, *args, **kwargs: {"fresh": True})
+    monkeypatch.setattr(QualityAssessmentAudit, "audit", lambda self, *args, **kwargs: None)
+    from app.author_guided_volume import AuthorGuidedVolumeService
+
+    def current_approved_evidence(self, db, chapter):
+        draft = db.get(ChapterWriterDraft, chapter.current_writer_draft_id)
+        assessment = db.get(ChapterQualityAssessment, chapter.current_quality_assessment_id)
+        if not draft or not assessment:
+            return None
+        return {
+            "assessment_id": assessment.id, "draft_id": draft.id,
+            "content_fingerprint": draft.content_fingerprint,
+            "planning_task": {}, "evidence": [],
+        }
+
+    monkeypatch.setattr(AuthorGuidedVolumeService, "_chapter_evidence", current_approved_evidence)
+    monkeypatch.setattr(AuthorGuidedVolumeService, "_chapter_scenes_published", staticmethod(lambda db, chapter: True))
+    monkeypatch.setattr(AuthorGuidedVolumeService, "_formal_world_matches_target", lambda self, db, volume: True)
+    client = client_for(session, monkeypatch)
+
+    proposal = client.get(f"/projects/{project.id}/volumes/{second_volume.id}/completion-proposal")
+    assert proposal.status_code == 200 and proposal.json()["status"] == "PROPOSED", proposal.text
+    confirmed = client.post(
+        f"/projects/{project.id}/completion-proposals/{proposal.json()['id']}/confirm",
+        json={"author_confirmed": True},
+    )
+    assert confirmed.status_code == 200 and confirmed.json()["book_completed"] is True, confirmed.text
+
+    response = client.get(f"/projects/{project.id}/manuscript", params={"complete": True})
+
+    assert response.status_code == 200, response.text
+    assert response.headers["x-manuscript-chapters"] == "6"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["chapter_count"] == 6
+    assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, 7))
 
 
 def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifest(writer_project, session, monkeypatch):
