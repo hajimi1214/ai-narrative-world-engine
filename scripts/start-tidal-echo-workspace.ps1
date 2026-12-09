@@ -27,6 +27,7 @@ $env:AI_EMBEDDING_API_KEY = ""
 $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:8002"
 $env:NARRATIVE_ALLOWED_ORIGINS = "http://127.0.0.1:3002"
 $env:TIDAL_ECHO_WORKSPACE_ROOT = $workspace
+$env:TIDAL_ECHO_SAFE_PREVIEW_MODE = "1"
 $env:AI_MAX_OUTPUT_TOKENS = "32768"
 Remove-Item Env:AI_CREDENTIAL_MASTER_KEY -ErrorAction SilentlyContinue
 Remove-Item Env:LITERARY_EXPERIMENT_ROOT -ErrorAction SilentlyContinue

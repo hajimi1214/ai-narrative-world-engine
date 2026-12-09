@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from sqlalchemy import Float, cast, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .ai.errors import MODEL_AUTH_FAILED, MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_UPSTREAM_ERROR, ModelProviderError
+from .ai.errors import MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_UPSTREAM_ERROR, ModelProviderError
 from .models import Character, CharacterMemory, CharacterMemoryEmbedding, EmbeddingStatus, MemoryRetrievalMode, ProjectModelConfig, ProjectProviderCredential, ProviderCredentialPurpose, ResearchChunk, ResearchChunkEmbedding, ResearchDocument, ResearchDocumentRevision
 
 
@@ -37,7 +38,7 @@ def credential_fingerprint(secret: str) -> str:
 
 
 _EMBEDDING_ERROR_CODES = {
-    MODEL_TIMEOUT, MODEL_AUTH_FAILED, MODEL_RATE_LIMITED, MODEL_UPSTREAM_ERROR,
+    MODEL_TIMEOUT, MODEL_AUTH_FAILED, MODEL_PROVIDER_NOT_CONFIGURED, MODEL_RATE_LIMITED, MODEL_UPSTREAM_ERROR,
     "COST_BUDGET_EXCEEDED",
     "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_DIMENSION_MISMATCH",
     "EMBEDDING_CONFIG_INCOMPLETE", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED",
@@ -78,6 +79,8 @@ class OpenAICompatibleEmbeddingProvider:
         self.base_url, self.api_key, self.timeout_seconds, self.client = base_url.rstrip("/"), api_key, timeout_seconds, client
 
     def embed(self, inputs: list[str], model: str) -> EmbeddingResult:
+        if os.getenv("TIDAL_ECHO_SAFE_PREVIEW_MODE") == "1":
+            raise ModelProviderError(MODEL_PROVIDER_NOT_CONFIGURED, accounted_calls=0)
         started = time.perf_counter()
         try:
             if self.client:

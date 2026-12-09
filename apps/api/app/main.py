@@ -52,6 +52,8 @@ auto_director_worker = AutoDirectorWorker()
 
 @app.on_event("startup")
 def start_local_workers() -> None:
+    if os.getenv("TIDAL_ECHO_SAFE_PREVIEW_MODE") == "1":
+        return
     auto_director_worker.start()
 
 

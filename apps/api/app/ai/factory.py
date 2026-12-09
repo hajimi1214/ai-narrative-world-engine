@@ -20,6 +20,8 @@ def get_model_provider(
     thinking: dict[str, str] | None = None,
     record_tidal_echo: bool = True,
 ):
+    if os.getenv("TIDAL_ECHO_SAFE_PREVIEW_MODE") == "1":
+        raise ModelProviderError(MODEL_PROVIDER_NOT_CONFIGURED, accounted_calls=0)
     selected_provider = provider or settings.ai_provider
     selected_base_url = base_url or settings.ai_base_url
     if selected_provider == "openai_compatible":
