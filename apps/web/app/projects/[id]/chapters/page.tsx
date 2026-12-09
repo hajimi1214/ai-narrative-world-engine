@@ -356,6 +356,20 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  const downloadDraftComparison = () => {
+    if (!row || !draft || !compareCurrent) return;
+    const markers = { same: "  ", removed: "- ", added: "+ " };
+    const diff = compareDraftLines(draft.content || "", compareCurrent.content || "")
+      .flatMap((change) => change.text.split("\n").map((line) => `${markers[change.kind]}${line}`))
+      .join("\n");
+    const content = `第 ${row.number} 章版本对比\n历史版本：v${draft.version}\n当前工作稿：v${compareCurrent.version}\n\n${diff}`;
+    const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `第${row.number}章-版本对比.txt`;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const importEdit = async (event: ChangeEvent<HTMLInputElement>) => {
     const input = event.currentTarget;
     const file = input.files?.[0];
@@ -579,7 +593,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           {writerPreview && <div className="preview-warning"><FileCheck2 size={17} /><span>Writer 已读取 {writerPreview.source_counts?.scenes || 0} 个场景，目标 {writerPreview.target_words || 0} 字；上下文指纹 <code>{writerPreview.writer_context_fingerprint?.slice(0, 12)}</code></span></div>}
           {drafts.length > 0 && <SectionCard title="草稿版本" description="历史版本可以比较，并恢复为新的工作稿；原稿和审核记录不会被覆盖。"><div className="draft-history">{drafts.map((item) => <button type="button" key={item.id} disabled={busy} className={`draft-history-row ${draft?.id === item.id ? "active" : ""}`} onClick={() => void selectDraft(item.id)}><span>v{item.version}</span><div><strong>{item.title_candidate || row.title}</strong><small>{item.origin === "AUTHOR_EDIT" ? "作者改稿" : item.origin === "QUALITY_REPAIR" ? "质量修复" : "Writer 生成"} · {item.word_count || 0} 字</small></div><StatusBadge value={item.status} /></button>)}</div></SectionCard>}
           {draft && !editing && !isCurrentDraft && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && row?.chapter?.current_writer_draft_id && <div className={styles.historyActions}><button className="secondary" onClick={() => setShowDiff((value) => !value)} disabled={busy}>{showDiff ? "关闭版本对比" : "比较当前工作稿"}</button><button onClick={restoreVersion} disabled={busy}><RotateCcw size={15} />恢复此版本为新稿</button></div>}
-          {showDiff && draft && compareCurrent && <SectionCard title={`v${draft.version} 与当前工作稿对比`} description="红色为选中历史版本内容，绿色为当前工作稿新增内容。"><div className={styles.diffLegend}><span>历史版本 v{draft.version}</span><ArrowRight size={14}/><span>当前工作稿 v{compareCurrent.version}</span></div><div className={styles.diffLines}>{compareDraftLines(draft.content || "", compareCurrent.content || "").map((line, index) => <pre key={`${line.kind}-${index}`} className={`${styles.diffLine} ${styles[`diff_${line.kind}`]}`}>{line.text || " "}</pre>)}</div></SectionCard>}
+          {showDiff && draft && compareCurrent && <SectionCard title={`v${draft.version} 与当前工作稿对比`} description="红色为选中历史版本内容，绿色为当前工作稿新增内容。"><div className={styles.diffLegend} style={{ flexWrap: "wrap", overflowWrap: "anywhere" }}><span>历史版本 v{draft.version}</span><ArrowRight size={14}/><span>当前工作稿 v{compareCurrent.version}</span></div><div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 10 }}><button type="button" className="secondary" onClick={downloadDraftComparison} style={{ minHeight: 44 }}><Download size={15} />下载差异 TXT</button></div><div className={styles.diffLines}>{compareDraftLines(draft.content || "", compareCurrent.content || "").map((line, index) => <pre key={`${line.kind}-${index}`} className={`${styles.diffLine} ${styles[`diff_${line.kind}`]}`}>{line.text || " "}</pre>)}</div></SectionCard>}
           {editing ? <div className={styles.editor}><label htmlFor="chapter-prose">{restoringVersion ? `恢复第 ${row.number} 章旧版本` : `编辑第 ${row.number} 章正文`}</label><p className={styles.hint}>{selectedFinding ? "已跳到这条意见所引用的原文位置；选中片段可以直接修改。" : restoringVersion ? "恢复操作会把历史内容另存为新的工作稿。保存后需重新审核，原稿与全部历史保留。" : "保存为新的工作稿版本，原文保留在版本记录中。修改后需要重新审核；自动创作运行时，请先到导演台暂停。"}</p><textarea id="chapter-prose" value={editContent} onChange={(event) => setEditContent(event.target.value)} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") { event.preventDefault(); if (!busy && !importingEdit && editContent.trim() && (hasUnsavedChanges || restoringVersion)) void saveEdit(); } }} disabled={busy || importingEdit} spellCheck={false} aria-describedby="chapter-editor-length" />
             <div id="chapter-editor-length" className={styles.lengthProgress}>
               <div className={styles.lengthProgressHeader}><strong>当前编辑 {editingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{hasUnsavedChanges ? "未保存" : restoringVersion ? "恢复预览，尚未另存" : "与已保存版本一致"}</span></div>

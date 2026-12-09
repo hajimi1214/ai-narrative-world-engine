@@ -63,6 +63,26 @@ const downloadCompiled = ts.transpileModule(`exports.downloadEdit = ${downloadEd
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
+let downloadDraftComparisonInitializer;
+const findDownloadDraftComparison = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "downloadDraftComparison") {
+    downloadDraftComparisonInitializer = node.initializer;
+    return;
+  }
+  ts.forEachChild(node, findDownloadDraftComparison);
+};
+findDownloadDraftComparison(sourceFile);
+assert.ok(downloadDraftComparisonInitializer, "the chapter editor should expose its local draft comparison download handler");
+const downloadDraftComparisonCompiled = ts.transpileModule(`exports.downloadDraftComparison = ${downloadDraftComparisonInitializer.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const draftDiffSource = fs.readFileSync(path.join(__dirname, "../../../draft-diff.ts"), "utf8");
+const draftDiffCompiled = ts.transpileModule(draftDiffSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const draftDiffHelper = {};
+vm.runInNewContext(draftDiffCompiled, { exports: draftDiffHelper, Uint32Array });
+
 test("editing counts match Writer CJK characters and contiguous alphanumeric runs", () => {
   const result = helper.editorLengthProgress("潮汐，回声！ A12 test_42\n㐀豈 🌊", 20);
   assert.equal(result.wordCount, 9);
@@ -137,6 +157,58 @@ test("editor download is wired to the local handler without an API request", () 
   const handler = source.slice(source.indexOf("const downloadEdit = () => {"), source.indexOf("const downloadManuscript = async () => {"));
   assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
   assert.match(source, /<button className="secondary" onClick=\{downloadEdit\} disabled=\{importingEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
+});
+
+test("historical draft comparison downloads a marked UTF-8 diff locally and preserves blank lines", () => {
+  const calls = { blobs: [], urls: [], appended: [], clicked: 0, removed: 0, timers: [] };
+  class BlobStub {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; calls.blobs.push(this); }
+  }
+  const anchor = {
+    href: "", download: "",
+    click() { calls.clicked += 1; },
+    remove() { calls.removed += 1; },
+  };
+  const downloadHelper = {};
+  vm.runInNewContext(downloadDraftComparisonCompiled, {
+    exports: downloadHelper,
+    row: { number: 7 },
+    draft: { version: 2, content: "开头\n旧句\n\n结尾" },
+    compareCurrent: { version: 3, content: "开头\n新句\n\n结尾" },
+    compareDraftLines: draftDiffHelper.compareDraftLines,
+    Blob: BlobStub,
+    URL: {
+      createObjectURL(blob) { calls.urls.push(blob); return "blob:chapter-diff"; },
+      revokeObjectURL(url) { calls.revoked = url; },
+    },
+    document: {
+      createElement(tag) { assert.equal(tag, "a"); return anchor; },
+      body: { appendChild(value) { calls.appended.push(value); } },
+    },
+    window: { setTimeout(callback, delay) { calls.timers.push({ callback, delay }); } },
+  });
+
+  downloadHelper.downloadDraftComparison();
+
+  assert.equal(calls.blobs.length, 1);
+  assert.equal(calls.blobs[0].type, "text/plain;charset=utf-8");
+  assert.equal(Array.from(calls.blobs[0].parts).join(""), "第 7 章版本对比\n历史版本：v2\n当前工作稿：v3\n\n  开头\n- 旧句\n+ 新句\n  \n  结尾");
+  assert.equal(calls.urls[0], calls.blobs[0]);
+  assert.equal(anchor.href, "blob:chapter-diff");
+  assert.equal(anchor.download, "第7章-版本对比.txt");
+  assert.deepEqual(calls.appended, [anchor]);
+  assert.equal(calls.clicked, 1);
+  assert.equal(calls.removed, 1);
+  assert.equal(calls.timers[0].delay, 1000);
+  calls.timers[0].callback();
+  assert.equal(calls.revoked, "blob:chapter-diff");
+});
+
+test("draft comparison download stays local and is only rendered with comparable drafts", () => {
+  assert.match(source, /const downloadDraftComparison = \(\) => \{/);
+  const handler = source.slice(source.indexOf("const downloadDraftComparison = () => {"), source.indexOf("const importEdit = async"));
+  assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
+  assert.match(source, /showDiff && draft && compareCurrent && <SectionCard[\s\S]*onClick=\{downloadDraftComparison\}[^\n]*>下载差异 TXT<\/button>/);
 });
 
 test("chapter editor Ctrl/Cmd+S saves only an eligible edit and preserves the button action", () => {
