@@ -236,6 +236,18 @@ test("chapter navigation reuses guarded chapter selection and the full chapter l
   assert.match(source, /router\.replace\(`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{number\}`/);
 });
 
+test("the next-workflow chapter can be opened directly without changing completion messaging", () => {
+  const start = source.indexOf('<div className="chapter-next">');
+  const end = source.indexOf('<div className={styles.bookLengthProgress}>', start);
+  assert.ok(start >= 0 && end > start, "the next-chapter progress card should remain a bounded section");
+  const nextCard = source.slice(start, end);
+  assert.match(nextCard, /next\?\.task\?\.number\s*(?:&&|\?)\s*<button/, "the open action should only exist when a next task number is available");
+  assert.match(nextCard, /onClick=\{\(\) => selectChapter\(next\.task\.number\)\}/, "opening the next task should reuse guarded chapter selection");
+  assert.match(nextCard, /disabled=\{busy\}/, "the shortcut should be disabled while the workspace is busy");
+  assert.match(nextCard, /打开第 \{next\.task\.number\} 章/, "the action should identify its destination chapter");
+  assert.match(nextCard, /next\?\.status === "PLAN_COMPLETE" \? "规划已完成"/, "completed plans should keep their existing status message");
+});
+
 test("page-level retry reloads the current chapter workspace instead of only dismissing the error", () => {
   assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ setError\(""\); void load\(true\); \}\} \/>\}/);
   assert.match(source, /const load = async \(keepSelection = false\)/);
