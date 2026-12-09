@@ -391,6 +391,17 @@ def _world_information_snapshot(Session, checkpoint):
         }
 
 
+def _inject_eligible_world_resolution_preflight(monkeypatch):
+    import app.routes.author_guided_volume as author_route
+
+    monkeypatch.setattr(author_route, "_world_resolution_cost_preflight", lambda *_args, **_kwargs: {
+        "version": author_route.WORLD_RESOLUTION_COST_PREFLIGHT_VERSION,
+        "eligible": True,
+        "reason_code": "READY_FOR_SINGLE_REQUEST",
+        "in_flight_call": False,
+    })
+
+
 def test_world_resolution_cost_preflight_reuses_exact_resolver_messages(monkeypatch, tmp_path):
     import app.routes.author_guided_volume as author_route
     from app.character_mind import ContextBudgetController
@@ -567,6 +578,7 @@ def _inject_committed_row_before_cas(monkeypatch, Session, model, insert):
 
 
 def test_author_can_preserve_unresolved_information_at_exact_checkpoint(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -635,8 +647,16 @@ def test_author_can_preserve_unresolved_information_at_exact_checkpoint(monkeypa
 
 
 def test_author_can_preserve_existing_unresolved_no_facts_result(monkeypatch):
+    monkeypatch.delenv("TIDAL_ECHO_WORKSPACE_ROOT", raising=False)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id, with_resolution=True)
+    preflight = client.get(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information/preflight"
+    )
+    assert preflight.status_code == 200, preflight.text
+    assert preflight.json()["reason_code"] == "WORLD_RESOLVER_PROVIDER_NOT_REQUIRED"
+    assert preflight.json()["eligible"] is True
+
     response = client.post(
         f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
         json=_world_information_payload(client, checkpoint),
@@ -679,6 +699,36 @@ def test_world_information_rejects_unsupported_contract_without_writes(monkeypat
     assert _world_information_snapshot(Session, checkpoint) == before
 
 
+@pytest.mark.parametrize("preflight_state", ["ineligible", "unknown", "bad_version"])
+def test_world_information_spend_preflight_fails_closed_without_writes(monkeypatch, preflight_state):
+    import app.routes.author_guided_volume as author_route
+
+    client, Session, project_id = _setup(monkeypatch)
+    checkpoint = _world_information_checkpoint(Session, project_id)
+    payload = _world_information_payload(client, checkpoint)
+    before = _world_information_snapshot(Session, checkpoint)
+
+    preflight = {
+        "version": author_route.WORLD_RESOLUTION_COST_PREFLIGHT_VERSION,
+        "eligible": False,
+        "reason_code": "SPEND_CONTROL_UNAVAILABLE" if preflight_state == "unknown" else "BUDGET_EXCEEDED",
+        "in_flight_call": False,
+    }
+    if preflight_state == "bad_version":
+        preflight["version"] = "world-resolver-cost-preflight-v0"
+        preflight["eligible"] = True
+    monkeypatch.setattr(author_route, "_world_resolution_cost_preflight", lambda *_args, **_kwargs: preflight)
+
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{checkpoint.parent_id}/resolve-world-information",
+        json=payload,
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORLD_RESOLUTION_SPEND_PREFLIGHT_BLOCKED"
+    assert _world_information_snapshot(Session, checkpoint) == before
+
+
 @pytest.mark.parametrize(
     ("field", "expected_code"),
     [
@@ -710,6 +760,7 @@ def test_world_information_compare_and_set_rejects_stale_snapshot_without_writes
 
 
 def test_world_information_confirmation_is_idempotency_guarded(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -896,6 +947,7 @@ def test_world_information_route_rejects_resolution_that_is_not_unresolved_noop(
 
 
 def test_world_information_route_does_not_overrun_ordinary_retry_limit(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -939,6 +991,7 @@ def test_world_information_payload_is_strict_and_requires_explicit_decision(monk
 
 
 def test_world_information_confirmation_rolls_back_all_writes_on_late_failure(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -962,6 +1015,7 @@ def test_world_information_confirmation_rolls_back_all_writes_on_late_failure(mo
 
 
 def test_world_information_chapter_draft_insert_race_fails_closed(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -1009,6 +1063,7 @@ def test_world_information_chapter_draft_insert_race_fails_closed(monkeypatch):
 
 
 def test_world_information_inserted_resolution_race_fails_closed(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -1068,6 +1123,7 @@ def test_world_information_inserted_resolution_race_fails_closed(monkeypatch):
 
 
 def test_world_information_plan_chapter_context_race_fails_closed(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -1099,6 +1155,7 @@ def test_world_information_plan_chapter_context_race_fails_closed(monkeypatch):
 
 
 def test_world_information_parent_context_change_at_same_timestamp_fails_closed(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     payload = _world_information_payload(client, checkpoint)
@@ -1142,6 +1199,7 @@ def test_world_information_parent_context_change_at_same_timestamp_fails_closed(
 
 
 def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn(monkeypatch):
+    _inject_eligible_world_resolution_preflight(monkeypatch)
     client, Session, project_id = _setup(monkeypatch)
     checkpoint = _world_information_checkpoint(Session, project_id)
     first_payload = _world_information_payload(client, checkpoint)

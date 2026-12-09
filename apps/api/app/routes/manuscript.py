@@ -36,18 +36,25 @@ def export_manuscript(
         raise HTTPException(status_code=404, detail="Volume not found")
     if complete:
         plan = approved_plan(db, project_id)
-        required_numbers = sorted(
-            row.number
-            for row in db.scalars(
-                select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id),
-            ).all()
-        ) if plan else []
-        if not required_numbers:
+        if not plan:
             raise HTTPException(status_code=409, detail={
                 "code": "MANUSCRIPT_INCOMPLETE",
-                "message": "完整导出要求存在当前已审批且包含章节的规划。",
+                "message": "完整导出要求存在当前已审批的章节规划。",
                 "chapters": [],
             })
+        framing = plan.framing if isinstance(plan.framing, dict) else {}
+        target_chapters = framing.get("target_chapters")
+        if type(target_chapters) is not int or not 3 <= target_chapters <= 500:
+            raise HTTPException(status_code=409, detail={
+                "code": "MANUSCRIPT_INCOMPLETE",
+                "message": "完整导出要求已审批计划中的 target_chapters 为 3 至 500 的整数。",
+                "chapters": [],
+                "plan_reason": "PLAN_TARGET_CHAPTERS_INVALID",
+            })
+        required_numbers = list(range(1, target_chapters + 1))
+        plan_numbers = set(db.scalars(
+            select(StoryPlanChapter.number).where(StoryPlanChapter.plan_id == plan.id),
+        ).all())
         chapters = db.scalars(select(Chapter).where(
             Chapter.project_id == project_id, Chapter.active.is_(True),
         ).order_by(Chapter.number, Chapter.id)).all()
@@ -58,12 +65,14 @@ def export_manuscript(
         required_set = set(required_numbers)
         for number in required_numbers:
             matches = by_number.get(number, [])
-            reasons: list[str] = []
+            reasons = [] if number in plan_numbers else ["PLAN_CHAPTER_MISSING"]
             if not matches:
-                failures.append({"chapter_number": number, "reasons": ["CHAPTER_MISSING"]})
+                reasons.append("CHAPTER_MISSING")
+                failures.append({"chapter_number": number, "reasons": reasons})
                 continue
             if len(matches) != 1:
-                failures.append({"chapter_number": number, "reasons": ["CHAPTER_DUPLICATE"]})
+                reasons.append("CHAPTER_DUPLICATE")
+                failures.append({"chapter_number": number, "reasons": reasons})
                 continue
             chapter = matches[0]
             if not chapter.content or not chapter.content.strip():

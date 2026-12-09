@@ -14,7 +14,7 @@ from app.authoring import AuthorDraftService
 from app.main import app
 from app.models import (
     AutoDirectorRun, Chapter, ChapterWriterDraft, Project, Scene,
-    StoryPlanStatus, VolumeContract, VolumeContractStatus,
+    StoryPlanChapter, StoryPlanStatus, VolumeContract, VolumeContractStatus,
 )
 from app.narrative_structure import NarrativeStructureService
 from app.planning import persist_plan
@@ -168,7 +168,7 @@ def approved_chapter_plan(session, project, chapter_count):
     return plan
 
 
-def complete_book(session, writer_project, *, approve_all=True, chapter_count=12, plan_chapter_count=None):
+def complete_book(session, writer_project, *, approve_all=True, chapter_count=12):
     project, actor, first_scene, _ = writer_project
     for sequence in range(2, chapter_count + 1):
         session.add(Scene(
@@ -187,7 +187,7 @@ def complete_book(session, writer_project, *, approve_all=True, chapter_count=12
         select(Chapter).where(Chapter.project_id == project.id, Chapter.active.is_(True)).order_by(Chapter.number),
     ).all()
     assert len(chapters) == chapter_count
-    approved_chapter_plan(session, project, plan_chapter_count or chapter_count)
+    approved_chapter_plan(session, project, chapter_count)
 
     for index, chapter in enumerate(chapters):
         draft = render(session, chapter)
@@ -338,7 +338,17 @@ def test_complete_manuscript_exports_non_twelve_chapter_approved_plan(writer_pro
 
 
 def test_complete_manuscript_blocks_missing_approved_plan_chapter(writer_project, session, monkeypatch):
-    chapters = complete_book(session, writer_project, chapter_count=2, plan_chapter_count=3)
+    chapters = complete_book(session, writer_project, chapter_count=13)
+    missing_tasks = session.scalars(select(StoryPlanChapter).where(
+        StoryPlanChapter.project_id == chapters[0].project_id,
+        StoryPlanChapter.number > 10,
+    )).all()
+    for task in missing_tasks:
+        session.delete(task)
+    session.flush()
+    # Keep this regression focused on the missing plan tasks after otherwise valid chapter approvals.
+    monkeypatch.setattr(QualityAssessmentFreshnessChecker, "check", lambda self, *args, **kwargs: {"fresh": True})
+    monkeypatch.setattr(QualityAssessmentAudit, "audit", lambda self, *args, **kwargs: None)
     client = client_for(session, monkeypatch)
 
     response = client.get(f"/projects/{chapters[0].project_id}/manuscript", params={"complete": True})
@@ -346,7 +356,10 @@ def test_complete_manuscript_blocks_missing_approved_plan_chapter(writer_project
     assert response.status_code == 409
     detail = response.json()["detail"]
     assert detail["code"] == "MANUSCRIPT_INCOMPLETE"
-    assert detail["chapters"] == [{"chapter_number": 3, "reasons": ["CHAPTER_MISSING"]}]
+    assert detail["chapters"] == [
+        {"chapter_number": number, "reasons": ["PLAN_CHAPTER_MISSING"]}
+        for number in (11, 12, 13)
+    ]
 
 
 def test_old_approved_version_can_be_restored_as_new_draft_and_reaudited(writer_project, session):

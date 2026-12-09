@@ -27,6 +27,7 @@ from .common import get_db, require_project, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
 
 router = APIRouter(tags=["author-guided-volume"])
+WORLD_RESOLUTION_COST_PREFLIGHT_VERSION = "world-resolver-cost-preflight-v1"
 
 
 def _enum_value(value) -> str | None:
@@ -498,7 +499,7 @@ def _world_resolution_cost_preflight_payload(
             authority += f":{port}"
         safe_base_url = f"{parsed_base_url.scheme}://{authority}"
     return {
-        "version": "world-resolver-cost-preflight-v1",
+        "version": WORLD_RESOLUTION_COST_PREFLIGHT_VERSION,
         "applies_to": "当前暂停运行的第一个待恢复 WORLD resolver 请求；仅为请求前的点时预检。",
         "eligible": eligible,
         "reason_code": reason_code,
@@ -1151,18 +1152,8 @@ def get_author_guided_run_status(project_id: str, run_id: str, db: Session = Dep
     }
 
 
-@router.get("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information/preflight")
-def preflight_author_guided_world_information_cost(
-    project_id: str,
-    run_id: str,
-    db: Session = Depends(get_db),
-):
-    """Preview one exact pending resolver request without queuing or reserving it."""
-    require_project(db, project_id)
-    run = db.get(AutoDirectorRun, run_id)
-    if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
-        raise HTTPException(status_code=404, detail="Author-guided run not found")
-
+def _world_resolution_cost_preflight(db: Session, project_id: str, run: AutoDirectorRun) -> dict:
+    """Evaluate the exact pending resolver request against the current spend gate."""
     has_claim = bool(run.worker_claim_token)
     lease_active = bool(run.worker_lease_until and run.worker_lease_until > utc_now())
     try:
@@ -1184,6 +1175,7 @@ def preflight_author_guided_world_information_cost(
             has_claim=has_claim,
             lease_active=lease_active,
             in_flight_call=spend["in_flight_call"],
+            eligible=not has_claim and not lease_active and not spend["in_flight_call"],
         )
 
     try:
@@ -1256,6 +1248,20 @@ def preflight_author_guided_world_information_cost(
         parameters=parameters,
         eligible=spend["eligible"] and not has_claim and not lease_active and not spend["in_flight_call"],
     )
+
+
+@router.get("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information/preflight")
+def preflight_author_guided_world_information_cost(
+    project_id: str,
+    run_id: str,
+    db: Session = Depends(get_db),
+):
+    """Preview one exact pending resolver request without queuing or reserving it."""
+    require_project(db, project_id)
+    run = db.get(AutoDirectorRun, run_id)
+    if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
+        raise HTTPException(status_code=404, detail="Author-guided run not found")
+    return _world_resolution_cost_preflight(db, project_id, run)
 
 
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/resolve-world-information")
@@ -1331,6 +1337,13 @@ def resolve_author_guided_world_information(
             or payload.expected_resolution_fingerprint != target["resolution_fingerprint"]
         ):
             raise _world_resolution_conflict("WORLD_RESOLUTION_SNAPSHOT_STALE")
+        spend_preflight = _world_resolution_cost_preflight(db, project_id, run)
+        if (
+            spend_preflight.get("version") != WORLD_RESOLUTION_COST_PREFLIGHT_VERSION
+            or spend_preflight.get("eligible") is not True
+        ):
+            db.rollback()
+            raise _world_resolution_conflict("WORLD_RESOLUTION_SPEND_PREFLIGHT_BLOCKED")
         return _queue_world_information_retry(db, run, target, payload)
     except HTTPException:
         db.rollback()
