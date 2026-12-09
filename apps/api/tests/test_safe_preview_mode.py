@@ -2,9 +2,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from fastapi import HTTPException
 
 from app.ai.errors import MODEL_PROVIDER_NOT_CONFIGURED, ModelProviderError
 from app.ai import factory as provider_factory
+from app import api as api_module
 from app.db import Base
 from app.embeddings import OpenAICompatibleEmbeddingProvider
 from app.model_router import ModelRouter
@@ -97,5 +99,42 @@ def test_default_mode_keeps_project_model_route_override(monkeypatch):
         assert (route.provider, route.base_url, route.model) == (
             "openai_compatible", "https://provider.example/v1", "synthetic-writer-model",
         )
+    finally:
+        engine.dispose()
+
+
+def test_safe_preview_embedding_test_endpoint_preserves_provider_error(monkeypatch):
+    monkeypatch.setenv("TIDAL_ECHO_SAFE_PREVIEW_MODE", "1")
+    monkeypatch.setattr(
+        "app.tidal_echo_connection.assert_tidal_echo_spend_active",
+        lambda _project_id: None,
+    )
+    monkeypatch.setattr(
+        "app.tidal_echo_connection.wrap_tidal_echo_embedding_provider",
+        lambda provider, _project_id: provider,
+    )
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    try:
+        with sessionmaker(bind=engine, expire_on_commit=False)() as db:
+            project = Project(name="Synthetic safe preview endpoint")
+            db.add(project)
+            db.flush()
+
+            with pytest.raises(HTTPException) as error:
+                api_module.test_embedding_config(
+                    project.id,
+                    api_module.Payload(
+                        provider="openai_compatible",
+                        base_url="https://provider.example/v1",
+                        model="synthetic-embedding-model",
+                        dimension=2,
+                        api_key="x",
+                    ),
+                    db,
+                )
+
+        assert error.value.status_code == 409
+        assert error.value.detail["code"] == MODEL_PROVIDER_NOT_CONFIGURED
     finally:
         engine.dispose()

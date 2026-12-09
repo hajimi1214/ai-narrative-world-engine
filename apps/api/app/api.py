@@ -1636,7 +1636,7 @@ def test_embedding_config(project_id: str, payload: Payload, db: Session = Depen
         return {"ok": True, "provider": result.provider, "model": result.model, "dimension": result.dimension, "latency_ms": result.latency_ms, "request_id": result.request_id}
     except Exception as exc:
         code = embedding_error_code(exc, "EMBEDDING_TEST_FAILED")
-        safe_codes = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_UPSTREAM_ERROR", "COST_BUDGET_EXCEEDED", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_TEST_FAILED"}
+        safe_codes = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_AUTH_FAILED", "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_UPSTREAM_ERROR", "COST_BUDGET_EXCEEDED", "EMBEDDING_OUTPUT_INVALID", "EMBEDDING_CONFIG_INCOMPLETE", "EMBEDDING_DIMENSION_MISMATCH", "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID", "EMBEDDING_TEST_FAILED"}
         if code not in safe_codes: code = "EMBEDDING_TEST_FAILED"
         raise HTTPException(status_code=409, detail={"code": code}) from exc
 
