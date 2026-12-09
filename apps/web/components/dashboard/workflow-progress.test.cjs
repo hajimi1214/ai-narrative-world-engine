@@ -68,7 +68,7 @@ test("next workflow action routes completed plans to chapter review", () => {
 test("next chapter and missing-plan actions keep their intended destinations", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", { status: "READY", task: { number: 4, title: "风暴来临" } }))), {
     label: "继续第 4 章：风暴来临",
-    href: "/projects/book/chapters",
+    href: "/projects/book/chapters?chapter_number=4",
   });
   assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", { status: "PLAN_REQUIRED" }))), {
     label: "启动自动导演：自动生成整书规划与正文",

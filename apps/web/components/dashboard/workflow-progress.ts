@@ -41,7 +41,7 @@ export function nextWorkflowAction(projectId: string, next: { status?: unknown; 
   if (next?.status === "READY" && hasChapterNumber) {
     return {
       label: `继续第 ${chapterNumber} 章：${next.task?.title || "打开任务单"}`,
-      href: `/projects/${projectId}/chapters`,
+      href: `/projects/${projectId}/chapters?chapter_number=${chapterNumber}`,
     };
   }
   if (next?.status === "PLAN_COMPLETE") {
