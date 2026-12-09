@@ -140,6 +140,17 @@ test("relationship-change evidence links valid chapter numbers and keeps a plain
   assert.match(section, /chapterHref \? <Link href=\{chapterHref\}>第 \{item\.chapter_number\} 章<\/Link> : `第 \$\{item\.chapter_number\} 章`/);
 });
 
+test("character known-fact evidence links to its source chapter and retains proposition text without a link", () => {
+  const start = source.indexOf("已知事实 {knownFacts.length ? knownFacts.map");
+  const end = source.indexOf("</article>", start);
+  assert.ok(start >= 0 && end > start, "sealed character knowledge should remain in the character-state evidence row");
+  const factRows = source.slice(start, end);
+  assert.match(factRows, /timelineEventChapterNumber\(fact, chapterBySceneId\)/, "fact chapter should resolve directly or through its scene");
+  assert.match(factRows, /continuityEvidenceChapterHref\(params\.id, chapterNumber\)/, "only a valid source chapter should produce a deep link");
+  assert.match(factRows, /chapterHref \? <> · <Link href=\{chapterHref\}>第 \{chapterNumber\} 章<\/Link><\/>/, "a resolvable fact should link to its chapter");
+  assert.match(factRows, /\{fact\.proposition\}/, "the known-fact proposition should remain visible when no chapter link is available");
+});
+
 test("an empty timeline-event query keeps every event", () => {
   const events = [
     { event_type: "SCENE_COMMITTED", scene_id: "scene-1" },
