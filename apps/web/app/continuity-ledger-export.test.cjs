@@ -136,6 +136,51 @@ test("timeline export includes active and inactive events and counts both", () =
   assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.events)), events);
 });
 
+test("timeline world-time coverage counts active ledger events and flags invalid times", () => {
+  const events = [
+    eventFixture({ id: "event-active-valid", active: true }),
+    eventFixture({ id: "event-active-missing", active: true, world_time: null }),
+    eventFixture({ id: "event-active-invalid", active: true, world_time: "not-a-date" }),
+    eventFixture({ id: "event-inactive-missing", active: false, world_time: null }),
+    eventFixture({ id: "event-truthy-not-active", active: 1, world_time: null }),
+  ];
+  const result = build("project-tidal-echo", events, []);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.world_time_coverage)), {
+    scope: "active_timeline_events_only",
+    count_unit: "ledger_events",
+    status: "INCOMPLETE",
+    event_count: 3,
+    events_with_world_time: 1,
+    events_missing_world_time: 2,
+    coverage_percent: 33,
+    semantics: "Counts active ledger events, not scenes. Field coverage does not establish temporal ordering or whole-book continuity.",
+  });
+  assert.equal(result.timeline.event_count, events.length);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.events)), events);
+});
+
+test("timeline world-time coverage reports full active-event coverage", () => {
+  const result = build("project-tidal-echo", [
+    eventFixture({ active: true }),
+    eventFixture({ id: "event-active-2", active: true, world_time: " 2062-09-18T11:00:00Z " }),
+  ], []);
+
+  assert.equal(result.timeline.world_time_coverage.status, "COMPLETE");
+  assert.equal(result.timeline.world_time_coverage.coverage_percent, 100);
+  assert.equal(result.timeline.world_time_coverage.events_missing_world_time, 0);
+});
+
+test("timeline world-time coverage is unverifiable without active events", () => {
+  const result = build("project-tidal-echo", [
+    eventFixture({ active: false, world_time: null }),
+  ], []);
+
+  assert.equal(result.timeline.world_time_coverage.status, "UNVERIFIABLE");
+  assert.equal(result.timeline.world_time_coverage.event_count, 0);
+  assert.equal(result.timeline.world_time_coverage.coverage_percent, null);
+});
+
 test("foreshadowing export counts entries and preserves their API fields", () => {
   const entries = [
     foreshadowingFixture(),

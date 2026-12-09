@@ -42,6 +42,30 @@ export function summarizePublishedSceneWorldTime(scenes: unknown, declaredCount:
   };
 }
 
+function summarizeActiveTimelineWorldTime(events: unknown[]) {
+  const activeEvents = events.filter((value) => (
+    value !== null && typeof value === "object" && (value as Record<string, unknown>).active === true
+  )) as Array<Record<string, unknown>>;
+  const eventCount = activeEvents.length;
+  const eventsWithWorldTime = activeEvents.filter((event) => (
+    typeof event.world_time === "string"
+    && event.world_time.trim().length > 0
+    && Number.isFinite(Date.parse(event.world_time.trim()))
+  )).length;
+  const eventsMissingWorldTime = eventCount - eventsWithWorldTime;
+
+  return {
+    scope: "active_timeline_events_only",
+    count_unit: "ledger_events",
+    status: eventCount === 0 ? "UNVERIFIABLE" as const : eventsMissingWorldTime === 0 ? "COMPLETE" as const : "INCOMPLETE" as const,
+    event_count: eventCount,
+    events_with_world_time: eventsWithWorldTime,
+    events_missing_world_time: eventsMissingWorldTime,
+    coverage_percent: eventCount === 0 ? null : Math.round(eventsWithWorldTime / eventCount * 100),
+    semantics: "Counts active ledger events, not scenes. Field coverage does not establish temporal ordering or whole-book continuity.",
+  };
+}
+
 export function buildContinuityLedgerExport(projectId: string, events: unknown[], entries: unknown[]) {
   return {
     schema_version: "narrative-ledger-export.v1",
@@ -51,6 +75,7 @@ export function buildContinuityLedgerExport(projectId: string, events: unknown[]
     timeline: {
       active_only: false,
       event_count: events.length,
+      world_time_coverage: summarizeActiveTimelineWorldTime(events),
       events,
     },
     foreshadowings: {
