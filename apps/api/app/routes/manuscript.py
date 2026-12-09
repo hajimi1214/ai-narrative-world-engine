@@ -31,6 +31,17 @@ def _delivery_json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, default=str).encode("utf-8")
 
 
+def _render_manuscript_bytes(title: str, chapters: list[tuple[int, str | None, str]], format: str) -> bytes:
+    heading = "# " if format == "md" else ""
+    parts = [f"{heading}{title}"]
+    for number, chapter_title, content in chapters:
+        label = chapter_title or f"第 {number} 章"
+        if chapter_title and not chapter_title.startswith(f"第{number}章") and not chapter_title.startswith(f"第 {number} 章"):
+            label = f"第 {number} 章 {chapter_title}"
+        parts.append(f"{'## ' if format == 'md' else ''}{label}\n\n{content.strip()}")
+    return ("\n\n".join(parts) + "\n").encode("utf-8-sig")
+
+
 def _enum_value(value: object) -> object:
     return getattr(value, "value", value)
 
@@ -337,14 +348,61 @@ def export_phase07_delivery_package(
         manuscript_bytes = manuscript_archive.read(f"manuscript.{format}")
         source_manifest = json.loads(manuscript_archive.read("manifest.json"))
 
-    chapter_ids = [
-        row.get("chapter_id") for row in source_manifest.get("chapters", [])
-        if isinstance(row, dict) and isinstance(row.get("chapter_id"), str)
-    ]
-    chapters = db.scalars(select(Chapter).where(
+    source_chapters = source_manifest.get("chapters")
+    chapter_ids = [row.get("chapter_id") for row in source_chapters if isinstance(row, dict)] if isinstance(source_chapters, list) else []
+    if (
+        not isinstance(source_chapters, list)
+        or len(chapter_ids) != len(source_chapters)
+        or len(chapter_ids) != source_manifest.get("chapter_count")
+        or any(
+            not isinstance(row.get("chapter_id"), str)
+            or type(row.get("chapter_number")) is not int
+            or not isinstance(row.get("draft_id"), str)
+            or not isinstance(row.get("assessment_id"), str)
+            or not isinstance(row.get("sha256"), str)
+            for row in source_chapters if isinstance(row, dict)
+        )
+        or len(set(chapter_ids)) != len(chapter_ids)
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "MANUSCRIPT_EXPORT_SNAPSHOT_INVALID",
+            "message": "完整导出缺少有效的章节快照元数据。",
+        })
+    selected_chapters = db.scalars(select(Chapter).where(
         Chapter.project_id == project_id,
         Chapter.id.in_(chapter_ids),
-    ).order_by(Chapter.number)).all() if chapter_ids else []
+    )).all()
+    chapters_by_id = {chapter.id: chapter for chapter in selected_chapters}
+    if len(chapters_by_id) != len(chapter_ids):
+        raise HTTPException(status_code=409, detail={
+            "code": "MANUSCRIPT_EXPORT_SNAPSHOT_CHANGED",
+            "message": "完整导出期间章节集合发生变化，请重新导出。",
+        })
+    chapters = [chapters_by_id[chapter_id] for chapter_id in chapter_ids]
+    source_specs: list[tuple[int, str | None, str]] = []
+    for source_row, chapter in zip(source_chapters, chapters, strict=True):
+        content = chapter.content.strip() if isinstance(chapter.content, str) else ""
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if (
+            not chapter.active
+            or chapter.number != source_row.get("chapter_number")
+            or chapter.current_writer_draft_id != source_row.get("draft_id")
+            or chapter.current_quality_assessment_id != source_row.get("assessment_id")
+            or chapter.quality_status != "PASS"
+            or content_hash != source_row.get("sha256")
+        ):
+            raise HTTPException(status_code=409, detail={
+                "code": "MANUSCRIPT_EXPORT_SNAPSHOT_CHANGED",
+                "message": "完整导出期间章节正文、审核版本或批准状态发生变化，请重新导出。",
+            })
+        source_specs.append((chapter.number, chapter.title, content))
+    if _render_manuscript_bytes(project.name, source_specs, format) != manuscript_bytes:
+        raise HTTPException(status_code=409, detail={
+            "code": "MANUSCRIPT_EXPORT_SNAPSHOT_CHANGED",
+            "message": "完整导出期间正文标题或内容发生变化，请重新导出。",
+        })
+    alternate_format = "txt" if format == "md" else "md"
+    alternate_manuscript_bytes = _render_manuscript_bytes(project.name, source_specs, alternate_format)
 
     plan = _approved_plan_export(db, project_id)
     versions = _chapter_versions(db, project_id, chapters)
@@ -354,6 +412,14 @@ def export_phase07_delivery_package(
     model_summary, engineering_failures = _safe_execution_summary(db, project_id)
 
     generated_at = datetime.now(timezone.utc).isoformat()
+    chapter_source_fingerprint = hashlib.sha256(_delivery_json_bytes([
+        {
+            "chapter_number": row["chapter_number"], "chapter_id": row["chapter_id"],
+            "draft_id": row["draft_id"], "assessment_id": row["assessment_id"],
+            "sha256": row["sha256"],
+        }
+        for row in source_chapters
+    ])).hexdigest()
     artifacts: dict[str, tuple[object, str, str | None]] = {
         "planning/approved-plan.json": (
             plan if plan is not None else {"status": "UNAVAILABLE", "reason": "NO_APPROVED_PLAN"},
@@ -403,15 +469,18 @@ def export_phase07_delivery_package(
     manifest_files: dict[str, dict[str, object]] = {}
     missing_files: list[str] = []
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as output:
-        manuscript_path = f"manuscript/manuscript.{format}"
-        output.writestr(manuscript_path, manuscript_bytes)
-        manifest_files[manuscript_path] = {
-            "status": "AVAILABLE",
-            "generated_at": generated_at,
-            "source_freshness": "READ_AT_EXPORT",
-            "sha256": hashlib.sha256(manuscript_bytes).hexdigest(),
-            "source_fingerprint": source_manifest.get("manuscript_sha256"),
-        }
+        for manuscript_format, payload in (
+            (format, manuscript_bytes), (alternate_format, alternate_manuscript_bytes),
+        ):
+            manuscript_path = f"manuscript/manuscript.{manuscript_format}"
+            output.writestr(manuscript_path, payload)
+            manifest_files[manuscript_path] = {
+                "status": "AVAILABLE",
+                "generated_at": generated_at,
+                "source_freshness": "READ_AT_EXPORT",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "source_fingerprint": chapter_source_fingerprint,
+            }
         for path, (data, status, fingerprint) in artifacts.items():
             payload = _delivery_json_bytes(_safe_delivery_value(data))
             output.writestr(path, payload)
@@ -430,9 +499,12 @@ def export_phase07_delivery_package(
             "project_id": project_id,
             "project_name": project.name,
             "manuscript_format": format,
+            "requested_format": format,
+            "included_manuscript_formats": ["md", "txt"],
             "chapter_count": len(chapters),
             "manuscript_quality_gate": "PASSED_CURRENT_ASSESSMENT_FOR_ALL_SELECTED_CHAPTERS",
             "consistency": "independent_api_reads",
+            "manuscript_format_consistency": "single_gate_checked_chapter_snapshot",
             "freshness_semantics": "每项是在打包时独立读取；不保证跨来源原子快照。",
             "source_manuscript_manifest": source_manifest,
             "files": manifest_files,
@@ -654,15 +726,11 @@ def export_manuscript(
     if not selected:
         raise HTTPException(status_code=409, detail={"code": "MANUSCRIPT_EMPTY", "message": "当前范围没有可导出的正文，请先保存正文或调整批准稿筛选。"})
     title = project.name + (f" · {volume.title or f'第 {volume.volume_number} 卷'}" if volume else "")
-    heading = "# " if format == "md" else ""
-    parts = [f"{heading}{title}"]
-    for chapter in selected:
-        label = chapter.title or f"第 {chapter.number} 章"
-        if chapter.title and not chapter.title.startswith(f"第{chapter.number}章") and not chapter.title.startswith(f"第 {chapter.number} 章"):
-            label = f"第 {chapter.number} 章 {chapter.title}"
-        parts.append(f"{'## ' if format == 'md' else ''}{label}\n\n{chapter.content.strip()}")
-    body = "\n\n".join(parts) + "\n"
-    manuscript_bytes = body.encode("utf-8-sig")
+    manuscript_bytes = _render_manuscript_bytes(
+        title,
+        [(chapter.number, chapter.title, chapter.content) for chapter in selected],
+        format,
+    )
     if complete:
         manifest = {
             "manifest_version": 1,

@@ -647,6 +647,46 @@ def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifes
             assert chapter.content.strip().encode("utf-8") in manuscript_bytes
 
 
+@pytest.mark.parametrize("requested_format", ["md", "txt"])
+def test_phase07_delivery_package_contains_both_manuscript_formats_from_same_approved_chapters(
+    writer_project, session, monkeypatch, requested_format,
+):
+    chapters = complete_book(session, writer_project)
+    project_id = chapters[0].project_id
+    client = client_for(session, monkeypatch)
+
+    response = client.get(
+        f"/projects/{project_id}/manuscript/delivery-package",
+        params={"format": requested_format},
+    )
+
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as package:
+        markdown_path = "manuscript/manuscript.md"
+        text_path = "manuscript/manuscript.txt"
+        names = set(package.namelist())
+        assert {markdown_path, text_path, "manifest.json"} <= names
+        markdown_bytes = package.read(markdown_path)
+        text_bytes = package.read(text_path)
+        manifest = json.loads(package.read("manifest.json"))
+
+    assert manifest["manuscript_format"] == requested_format
+    assert manifest["chapter_count"] == 12
+    source_chapters = manifest["source_manuscript_manifest"]["chapters"]
+    assert [item["chapter_number"] for item in source_chapters] == list(range(1, 13))
+    assert [item["chapter_id"] for item in source_chapters] == [chapter.id for chapter in chapters]
+    assert [item["draft_id"] for item in source_chapters] == [chapter.current_writer_draft_id for chapter in chapters]
+    assert [item["assessment_id"] for item in source_chapters] == [chapter.current_quality_assessment_id for chapter in chapters]
+
+    files = manifest["files"]
+    for path, content in ((markdown_path, markdown_bytes), (text_path, text_bytes)):
+        assert files[path]["status"] == "AVAILABLE"
+        assert files[path]["sha256"] == hashlib.sha256(content).hexdigest()
+        assert files[path]["source_fingerprint"]
+        for chapter in chapters:
+            assert chapter.content.strip().encode("utf-8") in content
+
+
 @pytest.mark.parametrize("chapter_count", [3, 13])
 def test_complete_manuscript_exports_non_twelve_chapter_approved_plan(writer_project, session, monkeypatch, chapter_count):
     chapters = complete_book(session, writer_project, chapter_count=chapter_count)
