@@ -68,6 +68,16 @@ LATEST_RUN_SQL = text("""
     LIMIT 1
 """)
 
+SCENE_TIME_COUNTS_SQL = text("""
+    SELECT
+        COUNT(*) AS active_scene_count,
+        COUNT(*) - COUNT(world_time) AS active_scenes_without_world_time
+    FROM scenes
+    WHERE project_id = :project_id
+      AND history_status = 'ACTIVE'
+      AND status = 'OCCURRED'
+""")
+
 
 def build_safe_progress_snapshot(workspace: Path) -> dict[str, Any]:
     workspace = workspace.resolve()
@@ -90,6 +100,7 @@ def build_safe_progress_snapshot(workspace: Path) -> dict[str, Any]:
             chapters = [dict(row) for row in connection.execute(CHAPTERS_SQL, parameters).mappings()]
             plan_row = connection.execute(APPROVED_PLAN_SQL, parameters).mappings().first()
             run_row = connection.execute(LATEST_RUN_SQL, parameters).mappings().first()
+            scene_counts = connection.execute(SCENE_TIME_COUNTS_SQL, parameters).mappings().one()
     finally:
         engine.dispose()
 
@@ -115,6 +126,10 @@ def build_safe_progress_snapshot(workspace: Path) -> dict[str, Any]:
         "chapters": chapters,
         "chapter_count": len(chapters),
         "current_draft_count": draft_count,
+        "continuity_metadata": {
+            "active_scene_count": scene_counts["active_scene_count"],
+            "active_scenes_without_world_time": scene_counts["active_scenes_without_world_time"],
+        },
         "cost_gate": {
             "status": "UNKNOWN_NOT_READ",
             "ledger_access": "NOT_READ",

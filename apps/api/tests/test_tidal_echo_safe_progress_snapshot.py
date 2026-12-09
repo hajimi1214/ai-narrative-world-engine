@@ -38,6 +38,10 @@ def _synthetic_workspace(tmp_path):
                 current_chapter_id TEXT, total_calls INTEGER, total_tokens INTEGER,
                 created_at TEXT, settings TEXT
             );
+            CREATE TABLE scenes (
+                id TEXT PRIMARY KEY, project_id TEXT, history_status TEXT, status TEXT,
+                world_time TEXT, content TEXT
+            );
             INSERT INTO chapters VALUES
                 ('chapter-1','synthetic-project',1,1,'QUALITY_APPROVED','draft-1','assessment-1','PASS',
                  'SYNTHETIC_PRIVATE_PROSE_SENTINEL','PRIVATE TITLE'),
@@ -96,15 +100,50 @@ def test_safe_snapshot_selects_only_whitelisted_fields_and_omits_sensitive_value
     }
     assert result["cost_gate"] == {"status": "UNKNOWN_NOT_READ", "ledger_access": "NOT_READ"}
     assert result["content_included"] is False
+    assert result["continuity_metadata"] == {
+        "active_scene_count": 0,
+        "active_scenes_without_world_time": 0,
+    }
 
     selects = [statement.upper() for statement in statements if statement.lstrip().upper().startswith("SELECT")]
-    assert len(selects) == 3
+    assert len(selects) == 4
     assert all("CONTENT" not in statement for statement in selects)
     assert all("PROMPT" not in statement for statement in selects)
     assert all("PREMISE" not in statement for statement in selects)
     assert all("SUMMARY" not in statement for statement in selects)
     assert all("SETTINGS" not in statement for statement in selects)
+    scene_count_query = next(statement for statement in selects if "FROM SCENES" in statement)
+    assert "COUNT(WORLD_TIME)" in scene_count_query
+    assert "SCENE_ID" not in scene_count_query
     assert not any("PROVIDER-CALL-LEDGER" in statement for statement in statements)
+
+
+def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path):
+    workspace, database_path = _synthetic_workspace(tmp_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.executemany(
+            "INSERT INTO scenes VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("PRIVATE_SCENE_ID_MISSING", "synthetic-project", "ACTIVE", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_TIMED", "synthetic-project", "ACTIVE", "OCCURRED", "2062-09-18T10:00:00Z", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_STAGED", "synthetic-project", "STAGED", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_PLANNED", "synthetic-project", "ACTIVE", "PLANNED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_OTHER_PROJECT", "other-project", "ACTIVE", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
+            ],
+        )
+
+    result = snapshot_module.build_safe_progress_snapshot(workspace)
+
+    assert result["continuity_metadata"] == {
+        "active_scene_count": 2,
+        "active_scenes_without_world_time": 1,
+    }
+    assert result["content_included"] is False
+    serialized = json.dumps(result)
+    for private_value in (
+        "PRIVATE_SCENE_ID_", "PRIVATE_SCENE_CONTENT_SENTINEL", "2062-09-18T10:00:00Z",
+    ):
+        assert private_value not in serialized
 
 
 def test_snapshot_engine_is_read_only(tmp_path):
