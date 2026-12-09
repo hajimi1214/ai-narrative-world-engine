@@ -107,6 +107,53 @@ test("editor download is wired to the local handler without an API request", () 
   assert.match(source, /<button className="secondary" onClick=\{downloadEdit\} disabled=\{importingEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
 });
 
+test("chapter editor Ctrl/Cmd+S saves only an eligible edit and preserves the button action", () => {
+  let keyHandler;
+  const visit = (node) => {
+    if (ts.isJsxAttribute(node) && node.name.getText(sourceFile) === "onKeyDown" && ts.isJsxExpression(node.initializer) && node.initializer.expression) {
+      keyHandler = node.initializer.expression;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(keyHandler, "the chapter editor should expose a keyboard save handler");
+  const keyHandlerCompiled = ts.transpileModule(`exports.handle = ${keyHandler.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const calls = [];
+  const runtime = { exports: {}, busy: false, importingEdit: false, editContent: "正文", hasUnsavedChanges: true, restoringVersion: false, saveEdit: () => calls.push("save") };
+  vm.runInNewContext(keyHandlerCompiled, runtime);
+  const press = (overrides = {}) => runtime.exports.handle({ key: "s", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault: () => calls.push("prevent"), ...overrides });
+
+  press({ ctrlKey: true });
+  assert.deepEqual(calls, ["prevent", "save"], "Ctrl+S should prevent the browser save and persist a changed edit");
+  calls.length = 0;
+  press({ metaKey: true });
+  assert.deepEqual(calls, ["prevent", "save"], "Cmd+S should persist a changed edit");
+  for (const blocked of [
+    { ctrlKey: true, shiftKey: true },
+    { ctrlKey: true, altKey: true },
+    { ctrlKey: true, key: "x" },
+    { ctrlKey: true, editContent: "" },
+    { ctrlKey: true, busy: true },
+    { ctrlKey: true, importingEdit: true },
+    { ctrlKey: true, hasUnsavedChanges: false, restoringVersion: false },
+  ]) {
+    calls.length = 0;
+    Object.assign(runtime, blocked);
+    press(blocked);
+    const isShortcut = !blocked.shiftKey && !blocked.altKey && blocked.key !== "x";
+    const canSave = !runtime.busy && !runtime.importingEdit && runtime.editContent.trim() && (runtime.hasUnsavedChanges || runtime.restoringVersion);
+    assert.deepEqual(calls, isShortcut ? canSave ? ["prevent", "save"] : ["prevent"] : []);
+    Object.assign(runtime, { busy: false, importingEdit: false, editContent: "正文", hasUnsavedChanges: true, restoringVersion: false });
+  }
+  calls.length = 0;
+  Object.assign(runtime, { hasUnsavedChanges: false, restoringVersion: true });
+  press({ ctrlKey: true });
+  assert.deepEqual(calls, ["prevent", "save"], "a historical restore can be saved even without a normal dirty flag");
+  assert.match(source, /<button onClick=\{\(\) => void saveEdit\(\)\} disabled=\{busy \|\| importingEdit \|\| !editContent\.trim\(\) \|\| \(!hasUnsavedChanges && !restoringVersion\)\}/, "the existing Save button should retain its eligibility guard");
+});
+
 test("chapter TXT import decodes valid UTF-8 while preserving line endings and removing a BOM", () => {
   const bytes = new TextEncoder().encode("\uFEFF第一行\r\n第二行\n");
   const content = helper.decodeChapterTextFile("chapter.txt", bytes.byteLength, bytes.buffer);
