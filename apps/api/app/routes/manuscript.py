@@ -324,12 +324,12 @@ def _safe_execution_summary(db: Session, project_id: str) -> tuple[dict[str, obj
         "stage_counts": stage_counts,
         "recent_traces": [{
             "stage": _enum_value(item.stage), "status": _enum_value(item.status),
-            "provider": item.provider, "model": item.model,
+            "provider": item.provider, "model": item.model, "reported_model": item.reported_model,
             "latency_ms": item.latency_ms, "error_type": safe_code(item.error_type),
             "error_code": safe_code(item.error_code), "upstream_status": item.upstream_status,
             "attempt_number": item.attempt_number, "created_at": item.created_at,
         } for item in traces[:200]],
-        "semantics": "仅包含项目级调用元数据，不包含原始账本、凭据、提示词、响应正文、请求标识或供应商账单金额。",
+        "semantics": "仅包含项目级调用元数据；model 是请求模型，reported_model 是供应商自报值，不能单独证明真实执行身份或正文来源。不包含原始账本、凭据、提示词、响应正文、请求标识或供应商账单金额。",
     }
     return summary, failures
 

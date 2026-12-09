@@ -469,6 +469,7 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
     trace = ExecutionTrace(
         project_id=project.id, stage="WRITER", status="SUCCEEDED",
         provider="synthetic", model="safe-model", latency_ms=2,
+        reported_model="provider-model-v2",
         request_id="BUNDLE-PRIVATE-REQUEST-ID",
     )
     failed_trace = ExecutionTrace(
@@ -549,8 +550,16 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         assert len(literary["assessments"]) == len(chapters)
         assert {item["freshness"] for item in literary["assessments"]} == {"VERIFIED_CURRENT_PASS"}
         continuity = json.loads(package.read("continuity/timeline-and-foreshadowings.json"))
+        model_execution = json.loads(package.read("reports/real-model-execution.json"))
+        final_acceptance = json.loads(package.read("reports/final-acceptance.json"))
         engineering_issues = json.loads(package.read("engineering/issues.json"))
         engineering_roadmap = json.loads(package.read("engineering/roadmap.json"))
+        writer_trace = next(item for item in model_execution["recent_traces"] if item["provider"] == "synthetic")
+        assert writer_trace["model"] == "safe-model"
+        assert writer_trace["reported_model"] == "provider-model-v2"
+        assert "request_id" not in writer_trace
+        assert final_acceptance["REAL_MODEL_STATUS"]["status"] == "UNVERIFIED"
+        assert final_acceptance["REAL_MODEL_STATUS"]["evidence"]["execution_trace_summary_proves_real_model_identity_or_content_provenance"] is False
         assert engineering_issues["failure_code_counts"] == {"SYNTHETIC_TEST_FAILURE": 1}
         assert engineering_issues["trace_count"] >= 2
         assert engineering_roadmap["status"] == "UNAVAILABLE"
