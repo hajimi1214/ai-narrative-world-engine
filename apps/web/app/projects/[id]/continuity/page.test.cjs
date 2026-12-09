@@ -10,10 +10,12 @@ const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Lates
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentSnapshotRequest");
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
 const timelineChapterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "timelineEventChapterNumber");
+const timelineFilterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterTimelineEvents");
 assert.ok(declaration, "snapshot request currentness should stay testable");
 assert.ok(filterDeclaration, "unresolved foreshadowing filtering should stay testable");
 assert.ok(timelineChapterDeclaration, "timeline event source chapters should stay testable");
-const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;`, {
+assert.ok(timelineFilterDeclaration, "timeline event filtering should stay testable");
+const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\n${timelineFilterDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;\nexports.filterTimelineEvents = filterTimelineEvents;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -48,7 +50,7 @@ test("starting another snapshot request keeps its loading state when an older re
     params: { id: "test-project" },
     snapshotRequestSequence: { current: 0 },
     setLoadingVolumeId(value) { loadingVolumeId = value; },
-    setError() {}, setSnapshot() {}, setUnresolvedForeshadowingQuery() {},
+    setError() {}, setSnapshot() {}, setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
     api(path) {
       let resolve;
       const promise = new Promise((complete) => { resolve = complete; });
@@ -127,4 +129,56 @@ test("timeline events link to their direct chapter or fall back through the publ
   assert.equal(helper.timelineEventChapterNumber({ scene_id: "missing" }, chaptersByScene), null);
   assert.match(source, /const chapterNumber = timelineEventChapterNumber\(item, [A-Za-z]+\)/);
   assert.match(source, /continuityEvidenceChapterHref\(params\.id, chapterNumber\)/);
+});
+
+test("an empty timeline-event query keeps every event", () => {
+  const events = [
+    { event_type: "SCENE_COMMITTED", scene_id: "scene-1" },
+    { event_type: "RETCON_APPLIED", scene_id: "scene-2" },
+  ];
+  const sceneChapters = new Map([["scene-1", 3], ["scene-2", 8]]);
+  assert.deepEqual(helper.filterTimelineEvents(events, "", sceneChapters), events);
+  assert.deepEqual(helper.filterTimelineEvents(events, "  \t", sceneChapters), events);
+});
+
+test("timeline-event filtering searches event type, time, target, path, and Chinese state values", () => {
+  const events = [
+    {
+      event_type: "SCENE_COMMITTED", source_type: "PERFORMANCE", source_id: "performance-1",
+      scene_id: "scene-1", world_time: "2042-08-17T09:30:00Z", target_type: "CHARACTER", target_id: "lin-yi",
+      path: "physical_state.status", before_value: { status: "在岗" }, after_value: { status: "已撤离" },
+    },
+    {
+      event_type: "RETCON_APPLIED", source_type: "RETCON", source_id: "retcon-2",
+      chapter_number: 8, scene_id: "scene-2", world_time: "2042-08-19T12:00:00Z", target_type: "LOCATION", target_id: "floodgate",
+      path: "profile.integrity", before_value: { integrity: "完整" }, after_value: { integrity: "破损" },
+    },
+  ];
+  const sceneChapters = new Map([["scene-1", 3], ["scene-2", 8]]);
+  for (const query of ["scene_committed", "2042-08-17", "CHARACTER", "lin-yi", "physical_state.status", "已撤离"]) {
+    assert.deepEqual(helper.filterTimelineEvents(events, query, sceneChapters), [events[0]], `query ${query} should find the first event`);
+  }
+});
+
+test("timeline-event filtering finds a chapter supplied by the published scene map", () => {
+  const events = [{ event_type: "STATE_CHANGED", scene_id: "scene-1" }, { event_type: "STATE_CHANGED", scene_id: "scene-2" }];
+  const sceneChapters = new Map([["scene-1", 3], ["scene-2", 8]]);
+  assert.deepEqual(helper.filterTimelineEvents(events, "3", sceneChapters), [events[0]]);
+});
+
+test("a non-matching timeline-event query displays an empty-result message", () => {
+  assert.match(source, /没有匹配的时间线事件。/);
+});
+
+test("selecting another volume clears the timeline-event filter", () => {
+  const readStart = source.indexOf("async function read(volume: Volume) {");
+  const readEnd = source.indexOf("\n  async function downloadNarrativeLedger", readStart);
+  assert.ok(readStart >= 0 && readEnd > readStart, "volume snapshot selection should stay a bounded operation");
+  assert.match(source.slice(readStart, readEnd), /setTimelineEventQuery\(""\)/);
+});
+
+test("timeline-event results expose the filtered-to-total match count", () => {
+  assert.match(source, /时间线事件（\{timelineEvents\.length\}）/);
+  assert.match(source, /匹配 \{visibleTimelineEvents\.length\} \/ \{timelineEvents\.length\} 条/);
+  assert.match(source, /filterTimelineEvents\(timelineEvents, timelineEventQuery, chapterBySceneId\)/);
 });
