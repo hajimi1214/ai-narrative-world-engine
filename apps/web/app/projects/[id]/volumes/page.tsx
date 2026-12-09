@@ -12,6 +12,11 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../../../lib";
 import {
+  parseVolumePlanDraft,
+  volumePlanDraftStorageKey,
+  type VolumePlanDraft,
+} from "../../../volume-plan-draft";
+import {
   ErrorState,
   LoadingState,
   PageHeader,
@@ -71,12 +76,6 @@ type Volume = {
   }>;
 };
 
-type SuccessorPlanDraft = {
-  goal: string;
-  conflict: string;
-  closingState: string;
-};
-
 const missingFieldLabels: Record<string, string> = {
   volume_goal: "下一卷目标",
   core_conflict: "核心冲突",
@@ -89,12 +88,13 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [editingVolumeId, setEditingVolumeId] = useState<string | null>(null);
-  const [planDraft, setPlanDraft] = useState<SuccessorPlanDraft>({
+  const [planDraft, setPlanDraft] = useState<VolumePlanDraft>({
     goal: "",
     conflict: "",
     closingState: "{}",
   });
   const [planError, setPlanError] = useState("");
+  const restoredDraftRef = useRef(false);
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
   const [sync, setSync] = useState<LiveSyncState>({
     status: "paused",
@@ -129,6 +129,43 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       if (pollerRef.current === poller) pollerRef.current = null;
     };
   }, [params.id]);
+  useEffect(() => {
+    if (editingVolumeId || restoredDraftRef.current || !volumes.length) return;
+    restoredDraftRef.current = true;
+    for (const volume of volumes) {
+      const key = volumePlanDraftStorageKey(
+        params.id,
+        volume.id,
+        volume.auto_cross_volume_checkpoint,
+      );
+      if (!key) continue;
+      try {
+        const raw = window.sessionStorage.getItem(key);
+        const saved = parseVolumePlanDraft(raw);
+        if (saved) {
+          setPlanDraft(saved);
+          setEditingVolumeId(volume.id);
+          return;
+        }
+        if (raw !== null) window.sessionStorage.removeItem(key);
+      } catch {
+        return;
+      }
+    }
+  }, [editingVolumeId, params.id, volumes]);
+  useEffect(() => {
+    if (!editingVolumeId) return;
+    const volume = volumes.find((item) => item.id === editingVolumeId);
+    const key = volume
+      ? volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint)
+      : null;
+    if (!key) return;
+    try {
+      window.sessionStorage.setItem(key, JSON.stringify(planDraft));
+    } catch {
+      // Session storage can be disabled or full; the form remains usable.
+    }
+  }, [editingVolumeId, params.id, planDraft, volumes]);
   function showActionError(reason: unknown, fallback: string) {
     setError(reason instanceof ApiError ? reason.message : fallback);
   }
@@ -176,11 +213,21 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   function editSuccessorPlan(volume: Volume) {
     setEditingVolumeId(volume.id);
     setPlanError("");
-    setPlanDraft({
+    const initialDraft = {
       goal: volume.volume_goal || "",
       conflict: volume.core_conflict || "",
       closingState: JSON.stringify(volume.target_closing_state || {}, null, 2),
-    });
+    };
+    let savedDraft: VolumePlanDraft | null = null;
+    const key = volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint);
+    try {
+      const raw = key ? window.sessionStorage.getItem(key) : null;
+      savedDraft = parseVolumePlanDraft(raw);
+      if (raw !== null && !savedDraft && key) window.sessionStorage.removeItem(key);
+    } catch {
+      // Fall back to the current server values when session storage is unavailable.
+    }
+    setPlanDraft(savedDraft || initialDraft);
   }
   async function resumeSuccessorRun(volume: Volume, savePlan: boolean) {
     const checkpoint = volume.auto_cross_volume_checkpoint;
@@ -229,6 +276,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       setMessage(
         `第 ${volume.volume_number} 卷规划已${savePlan ? "保存并" : ""}从原运行检查点继续，剩余预算沿用。`,
       );
+      const key = volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint);
+      if (key) {
+        try { window.sessionStorage.removeItem(key); } catch { /* Best effort cleanup. */ }
+      }
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
       showActionError(reason, "无法恢复原自动运行");
@@ -503,7 +554,13 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                 </button>
                                 <button
                                   className="secondary"
-                                  onClick={() => setEditingVolumeId(null)}
+                                  onClick={() => {
+                                    const key = volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint);
+                                    if (key) {
+                                      try { window.sessionStorage.removeItem(key); } catch { /* Best effort cleanup. */ }
+                                    }
+                                    setEditingVolumeId(null);
+                                  }}
                                   disabled={busy}
                                 >
                                   取消
