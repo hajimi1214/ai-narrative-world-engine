@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Archive, Download, Lock } from "lucide-react";
 import { api, ApiError } from "../../../lib";
+import { buildContinuityLedgerExport } from "../../../continuity-ledger-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
 
@@ -11,9 +12,29 @@ const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
 const mapEntries = (value: unknown): Array<[string, any]> => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, any>) : [];
 const recordLabel = (item: any) => item.label || item.title || item.foreshadow_ref || item.event_ref || item.id || "未命名记录";
 export default function ContinuityPage({ params }: { params: { id: string } }) {
-  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [snapshot, setSnapshot] = useState<Record<string, any>>();
+  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>();
   useEffect(() => { void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
   async function read(volume: Volume) { try { setSnapshot(await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>); } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "无法读取封存快照"); } }
+  async function downloadNarrativeLedger() {
+    setExporting(true); setError(""); setMessage("");
+    try {
+      const [events, entries] = await Promise.all([
+        api(`/projects/${params.id}/timeline?active_only=false`),
+        api(`/projects/${params.id}/foreshadowings`),
+      ]);
+      if (!Array.isArray(events) || !Array.isArray(entries)) throw new Error("Invalid narrative ledger response");
+      const data = buildContinuityLedgerExport(params.id, events, entries);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = `narrative-ledger-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("整书时间线与伏笔账本已下载。两组记录来自独立读取，导出文件不代表同一数据库快照。");
+    } catch (reason: unknown) {
+      setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
+    } finally { setExporting(false); }
+  }
   function downloadSnapshot() {
     if (!snapshot?.snapshot) return;
     const volumeNumber = snapshot.volume?.volume_number;
@@ -31,8 +52,9 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   return <main className="stack">
-    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" />
+    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button>} />
     {error && <ErrorState message={error} />}
+    {message && <div className="success-state" role="status">{message}</div>}
     <AutoCrossVolumeSetting projectId={params.id} />
     {!volumes.length && !error ? <LoadingState /> : <>
       <div className="library-grid">{volumes.map((volume) => <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)}>
