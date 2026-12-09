@@ -43,3 +43,56 @@ test("run reloads discard stale project responses and clear the previous run bef
   assert.match(source, /setRun\(undefined\); setLoadFailed\(true\); setError\(/);
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
 });
+
+test("project changes and refreshes invalidate the visible run before awaiting the lookup", () => {
+  const loadStart = source.indexOf("const load = async () => {");
+  const loadEnd = source.indexOf("\n  useEffect(() => { void load();", loadStart);
+  assert.ok(loadStart >= 0 && loadEnd > loadStart, "the run lookup should remain a bounded operation");
+  const load = source.slice(loadStart, loadEnd);
+  assert.ok(load.indexOf("setRun(undefined)") < load.indexOf("await api(") , "refresh must clear the old run synchronously before the GET settles");
+  assert.match(source, /const run = runProjectId === params\.id \? storedRun : undefined/, "a run owned by a prior project must not render after the route changes");
+  assert.match(source, /useEffect\(\(\) => \{ void load\(\); return \(\) => \{ loadRequest\.current \+= 1; \}; \}, \[params\.id\]\)/, "project changes and unmount invalidate the prior request generation");
+});
+
+test("late lookup success, failure, and finally handlers cannot overwrite the current project", () => {
+  const loadStart = source.indexOf("const load = async () => {");
+  const loadEnd = source.indexOf("\n  useEffect(() => { void load();", loadStart);
+  const load = source.slice(loadStart, loadEnd);
+  const successGuard = load.indexOf("if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;");
+  const resultWrite = load.indexOf("setRun((items as AutonomyRun[]).find(");
+  const catchStart = load.indexOf("} catch (reason: unknown) {");
+  const catchGuard = load.indexOf("if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;", catchStart);
+  const catchWrite = load.indexOf("setRun(undefined); setLoadFailed(true)", catchStart);
+  const finallyGuard = load.indexOf("if (requestId === loadRequest.current && projectId === currentProjectId.current)", load.indexOf("} finally {"));
+  assert.ok(successGuard >= 0 && successGuard < resultWrite, "stale successful responses must be dropped before setting a run");
+  assert.ok(catchStart >= 0 && catchGuard > catchStart && catchGuard < catchWrite, "stale failures must not clear or mark the current project state");
+  assert.ok(finallyGuard >= 0, "stale requests must not clear the current project's loading state");
+});
+
+test("every run mutation button is disabled while a request is busy", () => {
+  const controls = [];
+  const visit = (node) => {
+    if (ts.isJsxOpeningElement(node) && node.tagName.getText(sourceFile) === "button") {
+      const onClick = node.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onClick");
+      const handler = onClick?.initializer && ts.isJsxExpression(onClick.initializer) ? onClick.initializer.expression?.getText(sourceFile) || "" : "";
+      if (/void (?:create\(\)|action\("(?:advance|pause|resume)"\))/.test(handler)) {
+        const disabled = node.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "disabled");
+        controls.push({ handler, disabled: disabled?.initializer?.getText(sourceFile) || "" });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.deepEqual(controls.map(({ handler }) => handler.match(/(?:create|advance|pause|resume)/)?.[0]).sort(), ["advance", "create", "pause", "resume"]);
+  for (const control of controls) assert.match(control.disabled, /\bbusy\b/, `${control.handler} must be disabled during an in-flight request`);
+});
+
+test("a failed refresh removes the old run, shows an error, and exposes retry", () => {
+  const loadStart = source.indexOf("const load = async () => {");
+  const loadEnd = source.indexOf("\n  useEffect(() => { void load();", loadStart);
+  const load = source.slice(loadStart, loadEnd);
+  assert.match(load, /setRun\(undefined\); setLoadFailed\(true\); setError\(/);
+  assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ void load\(\); \}\} \/>\}/);
+  assert.match(source, /\{!run && !loadFailed \?/);
+  assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
+});
