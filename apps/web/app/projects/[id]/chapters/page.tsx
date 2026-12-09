@@ -107,6 +107,16 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const eventReviews = list(quality?.current_assessment?.critic_report?.mandatory_event_reviews);
   const eventEvidence = requiredEventEvidenceRows(task, eventReviews);
   const requiredEventCount = eventEvidence.rows.length;
+  const targetWords = Number.isSafeInteger(task?.target_words) && task.target_words > 0 ? task.target_words : null;
+  const savedDraftAvailable = Boolean(draft);
+  const savedWordCount = !draft ? (busy ? null : 0) : Number.isSafeInteger(draft.word_count) && draft.word_count >= 0 ? draft.word_count : null;
+  const lengthProgress = targetWords && savedWordCount !== null ? Math.min(100, Math.round(savedWordCount / targetWords * 100)) : null;
+  const lengthProgressStatus = savedWordCount === null
+    ? !draft && busy ? "正在读取已保存版本" : !draft ? "尚无已保存正文" : "已保存字数不可用"
+    : targetWords === null ? "目标字数不可用"
+      : savedWordCount > targetWords ? `超出目标 ${savedWordCount - targetWords} 字`
+        : savedWordCount === targetWords ? "达到目标"
+          : savedDraftAvailable ? `还差 ${targetWords - savedWordCount} 字` : "尚无已保存正文";
 
   const loadChapterData = async (selectedRow = row) => {
     const selectedChapterId = selectedRow?.chapter?.id;
@@ -360,6 +370,13 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div></section>
     <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{evaluation.chapters.length} 章</span></div>{evaluation.chapters.map((item) => <button type="button" key={item.number} className={`chapter-row ${item.number === selectedNumber ? "active" : ""}`} onClick={() => selectChapter(item.number)}><span>{String(item.number).padStart(2, "0")}</span><div><strong>{item.title || `第 ${item.number} 章`}</strong><small>{item.task_locked ? "任务已锁定" : "任务待锁定"} · {item.quality_status || "未开始"}</small></div><StatusBadge value={item.quality_status || (item.chapter ? item.chapter.status : "未开始")} /></button>)}</section>
           <section className="chapter-editor-panel">{!row ? <div className="chapter-placeholder"><PenLine size={30} /><strong>选择一个章节</strong><p>从左侧选择任务单，查看本章目标和正文状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(row.number).padStart(2, "0")}</p><h2>{row.title || `第 ${row.number} 章`}</h2><p>{row.chapter ? `工作流记录：${display(row.chapter.status)} · ${row.chapter.word_count || 0} 字` : "尚未形成正式章节正文"}</p></div><StatusBadge value={row.quality_status || (row.task_locked ? "已锁定任务" : "待锁定任务")} /></div>
+        <SectionCard title="篇幅进度" description="按当前查看的已保存版本计算；编辑中的未保存修改不计入。">
+          {targetWords ? <div className={styles.lengthProgress}>
+            <div className={styles.lengthProgressHeader}><strong>{savedWordCount === null ? "—" : `${savedWordCount.toLocaleString("zh-CN")} / ${targetWords.toLocaleString("zh-CN")} 字`}</strong><span>{lengthProgressStatus}</span></div>
+            {lengthProgress !== null && <div className={styles.lengthProgressTrack} role="progressbar" aria-label="已保存章节字数进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={lengthProgress}><span className={`${styles.lengthProgressFill} ${savedWordCount !== null && savedWordCount > targetWords ? styles.lengthProgressOver : ""}`} style={{ width: `${lengthProgress}%` }} /></div>}
+            <small className={styles.lengthProgressMeta}>{savedDraftAvailable ? `${isCurrentDraft ? "当前工作稿" : "当前查看的历史稿"}${draft.version ? ` v${draft.version}` : ""}` : busy ? "正在读取草稿信息" : "尚无已保存正文"}{editing && hasUnsavedChanges ? "；未保存修改不会计入" : ""}</small>
+          </div> : <p className={styles.lengthProgressUnavailable} role="note">本章任务未提供有效的目标字数，无法计算篇幅进度。</p>}
+        </SectionCard>
         {!chapterId ? <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p><Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
           <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。"><div className="task-summary"><div><small>章节目标</small><p>{display(task?.objective)}</p></div><div><small>核心冲突</small><p>{display(task?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{JSON.stringify(task?.start_state || {})} → {JSON.stringify(task?.end_state || {})}</p></div><div><small>必须事件</small><p>{list(task?.must_events).join("；") || "无"}</p></div><div><small>禁止事件 / 揭示</small><p>{list(task?.forbidden_events).join("；") || "无"} · {list(task?.forbidden_reveals).join("；") || "无"}</p></div></div></SectionCard>
           {qualityFindings.length > 0 && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。"><div className={styles.findingsList}>{qualityFindings.map((finding) => {
