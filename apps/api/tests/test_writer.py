@@ -12,10 +12,11 @@ from sqlalchemy.pool import StaticPool
 import app.api as api
 from app.ai.errors import MODEL_TIMEOUT, ModelProviderError
 from app.ai.fake import FakeModelProvider
+from app.ai.provider import ModelResult
 from app.db import Base
 from app.main import app
 from app.models import (
-    Chapter, ChapterWriterDraft, Character, CharacterDecision, NarrativeStructureRevision, Project,
+    Chapter, ChapterWriterDraft, Character, CharacterDecision, ExecutionTrace, NarrativeStructureRevision, Project,
     RetconApplication, RetconApplicationStatus, Scene, WritingBible,
     SceneExecutionBinding, ScenePerformance, ScenePerformanceTurn, SceneProposal,
     SceneStateCheckpoint, StateDeltaBatch, StateDeltaItem, TimelineEvent,
@@ -464,6 +465,38 @@ def test_render_records_fake_provider_metadata(writer_project, session):
     assert draft.provider == "fake" and draft.model == "fake-writer" and draft.model_request_id == "fake-request"
 
 
+@pytest.mark.parametrize("reported_model", ["provider-model-v2", None])
+def test_render_persists_reported_model_separately_from_requested_model(writer_project, session, reported_model):
+    chapter = writer_project[3]
+
+    class Provider:
+        name = "openai_compatible"
+
+        def generate(self, _messages, model):
+            return ModelResult(
+                content=response(scene_ids=chapter.source_scene_ids),
+                latency_ms=12,
+                request_id="synthetic-request",
+                provider=self.name,
+                model=model,
+                reported_model=reported_model,
+            )
+
+    draft = WriterProjectionService().render(
+        session, chapter.id, {"pov_mode": "OBJECTIVE"}, provider=Provider(), model="requested-model-v1",
+    )
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == chapter.project_id,
+        ExecutionTrace.stage == "WRITER",
+        ExecutionTrace.source_type == "CHAPTER_WRITER_DRAFT",
+        ExecutionTrace.source_id == draft.id,
+    ))
+
+    assert trace is not None and trace.status == "SUCCEEDED"
+    assert trace.model == "requested-model-v1" and trace.reported_model == reported_model
+    assert trace.provider == "openai_compatible" and trace.request_id == "synthetic-request"
+
+
 def test_render_client_request_is_idempotent(writer_project, session):
     chapter = writer_project[3]
     first = render(session, chapter, client_request_id="same")
@@ -677,12 +710,49 @@ def test_render_provider_failure_marks_failed(writer_project, session):
     provider = FakeModelProvider(error=ModelProviderError(MODEL_TIMEOUT))
     draft = WriterProjectionService().render(session, writer_project[3].id, {"pov_mode": "OBJECTIVE"}, provider=provider, model="fake")
     assert draft.status == WriterDraftStatus.FAILED and draft.validation_report["issues"][0]["code"] == MODEL_TIMEOUT
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.source_type == "CHAPTER_WRITER_DRAFT",
+        ExecutionTrace.source_id == draft.id,
+    ))
+    assert trace is not None and trace.status == "FAILED" and trace.model == "fake"
+    assert trace.reported_model is None
 
 
 def test_render_rejects_grounding_issue(writer_project, session):
     output = response(scene_ids=writer_project[3].source_scene_ids, source_refs=[{"source_type": "SCENE", "source_id": "fabricated"}])
     draft = WriterProjectionService().render(session, writer_project[3].id, {"pov_mode": "OBJECTIVE"}, provider=FakeModelProvider(output), model="fake")
     assert draft.status == WriterDraftStatus.REJECTED
+
+
+def test_render_preserves_reported_model_when_response_is_blocked(writer_project, session):
+    chapter = writer_project[3]
+    output = response(scene_ids=chapter.source_scene_ids, source_refs=[{"source_type": "SCENE", "source_id": "fabricated"}])
+
+    class Provider:
+        name = "openai_compatible"
+
+        def generate(self, _messages, model):
+            return ModelResult(
+                content=output,
+                latency_ms=12,
+                request_id="synthetic-request",
+                provider=self.name,
+                model=model,
+                reported_model="provider-model-v2",
+            )
+
+    draft = WriterProjectionService().render(
+        session, chapter.id, {"pov_mode": "OBJECTIVE"}, provider=Provider(), model="requested-model-v1",
+    )
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == chapter.project_id,
+        ExecutionTrace.source_type == "CHAPTER_WRITER_DRAFT",
+        ExecutionTrace.source_id == draft.id,
+    ))
+
+    assert draft.status == WriterDraftStatus.REJECTED
+    assert trace is not None and trace.status == "BLOCKED"
+    assert trace.model == "requested-model-v1" and trace.reported_model == "provider-model-v2"
 
 
 def test_writer_grounding_uses_locked_pov_id_from_safe_rendering_contract():

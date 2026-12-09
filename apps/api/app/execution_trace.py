@@ -71,7 +71,7 @@ class ExecutionTraceRecorder:
         db.add(trace)
         return trace
 
-    def _finish(self, trace, status, *, error_code=None, upstream_status=None, validation_report=None, latency_ms=None, request_id=None, output_fingerprint=None):
+    def _finish(self, trace, status, *, error_code=None, upstream_status=None, validation_report=None, latency_ms=None, request_id=None, output_fingerprint=None, reported_model=None):
         trace.status = status
         trace.error_code = error_code
         trace.upstream_status = upstream_status
@@ -79,10 +79,11 @@ class ExecutionTraceRecorder:
         trace.latency_ms = latency_ms
         trace.request_id = request_id
         trace.output_fingerprint = output_fingerprint
+        trace.reported_model = reported_model
         trace.retryable, trace.repairable, _ = RecoveryPolicy.resolve(error_code)
         return trace
 
-    def succeed(self, trace, *, latency_ms=None, request_id=None, output_fingerprint=None, validation_report=None):
+    def succeed(self, trace, *, latency_ms=None, request_id=None, output_fingerprint=None, validation_report=None, reported_model=None):
         return self._finish(
             trace,
             ExecutionStatus.SUCCEEDED,
@@ -90,13 +91,14 @@ class ExecutionTraceRecorder:
             request_id=request_id,
             output_fingerprint=output_fingerprint,
             validation_report=validation_report,
+            reported_model=reported_model,
         )
 
-    def fail(self, trace, error_code, *, upstream_status=None, validation_report=None, latency_ms=None, request_id=None):
-        return self._finish(trace, ExecutionStatus.FAILED, error_code=error_code, upstream_status=upstream_status, validation_report=validation_report, latency_ms=latency_ms, request_id=request_id)
+    def fail(self, trace, error_code, *, upstream_status=None, validation_report=None, latency_ms=None, request_id=None, reported_model=None):
+        return self._finish(trace, ExecutionStatus.FAILED, error_code=error_code, upstream_status=upstream_status, validation_report=validation_report, latency_ms=latency_ms, request_id=request_id, reported_model=reported_model)
 
-    def block(self, trace, error_code, *, validation_report=None, upstream_status=None, latency_ms=None, request_id=None):
-        return self._finish(trace, ExecutionStatus.BLOCKED, error_code=error_code, upstream_status=upstream_status, validation_report=validation_report, latency_ms=latency_ms, request_id=request_id)
+    def block(self, trace, error_code, *, validation_report=None, upstream_status=None, latency_ms=None, request_id=None, reported_model=None):
+        return self._finish(trace, ExecutionStatus.BLOCKED, error_code=error_code, upstream_status=upstream_status, validation_report=validation_report, latency_ms=latency_ms, request_id=request_id, reported_model=reported_model)
 
     # Kept for final Revision API traces, which have no long-lived model attempt.
     def create(self, db, *, status=ExecutionStatus.STARTED, **kwargs):

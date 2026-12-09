@@ -790,6 +790,7 @@ class WriterProjectionService:
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=draft.validation_report); db.flush(); return draft
         trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="WRITER", source_type="CHAPTER_WRITER_DRAFT", source_id=draft.id, provider=getattr(route_provider, "name", None), model=route_model, input_fingerprint=context["writer_context_fingerprint"])
         length_repair: dict[str, Any] | None = None
+        result = None
         try:
             writer_messages = WriterPromptBuilder().build(context)
             result = route_provider.generate(writer_messages, route_model)
@@ -942,7 +943,7 @@ class WriterProjectionService:
             }
             if not report["valid"]:
                 draft.status = WriterDraftStatus.REJECTED
-                ExecutionTraceRecorder().block(trace, report["issues"][0]["code"], validation_report=report, request_id=result.request_id)
+                ExecutionTraceRecorder().block(trace, report["issues"][0]["code"], validation_report=report, request_id=result.request_id, reported_model=result.reported_model)
             else:
                 project = db.get(__import__("app.models", fromlist=["Project"]).Project, chapter.project_id)
                 config = context["source_manifest"]["rendering_config"]
@@ -958,15 +959,15 @@ class WriterProjectionService:
                         "maximum_words": max_words,
                     })
                     draft.validation_report = report; draft.status = WriterDraftStatus.REJECTED
-                    ExecutionTraceRecorder().block(trace, "WRITER_WORD_COUNT_OUT_OF_RANGE", validation_report=draft.validation_report, request_id=result.request_id)
+                    ExecutionTraceRecorder().block(trace, "WRITER_WORD_COUNT_OUT_OF_RANGE", validation_report=draft.validation_report, request_id=result.request_id, reported_model=result.reported_model)
                 else:
                     draft.status = WriterDraftStatus.VALIDATED
-                    ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint)
+                    ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint, reported_model=result.reported_model)
         except ModelProviderError as exc:
-            draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=draft.validation_report); db.flush()
+            draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=draft.validation_report, reported_model=getattr(result, "reported_model", None)); db.flush()
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             code = str(exc) if str(exc) in {MODEL_OUTPUT_INVALID, "WRITER_OUTPUT_INVALID"} else MODEL_OUTPUT_INVALID
-            draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, code, validation_report=draft.validation_report)
+            draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": code, "blocking": True}]}; draft.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, code, validation_report=draft.validation_report, reported_model=getattr(result, "reported_model", None))
         db.flush()
         return draft
 
