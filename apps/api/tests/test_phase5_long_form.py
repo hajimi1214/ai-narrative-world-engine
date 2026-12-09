@@ -208,6 +208,47 @@ def test_phase5_evaluation_detects_formal_history_timeline_regression():
         assert result["continuity"]["timeline_errors"]
 
 
+def test_phase5_evaluation_reports_missing_world_time_as_non_blocking_warning(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with sessionmaker(bind=engine, expire_on_commit=False)() as db:
+        project = Project(name="missing world time warning")
+        db.add(project); db.flush()
+        plan = StoryPlan(project_id=project.id, version=1, status=StoryPlanStatus.APPROVED, framing={}, premise="seed", macro_plan={}, style_guide={}, anti_ai_rules={}, source_fingerprint="plan")
+        db.add(plan); db.flush()
+        task = _planned_chapter(project.id, plan.id, 1)
+        missing_time = Scene(project_id=project.id, sequence=1, world_time=None, status=SceneStatus.OCCURRED, history_status="ACTIVE")
+        valid_time = Scene(project_id=project.id, sequence=2, world_time=datetime(2041, 1, 2), status=SceneStatus.OCCURRED, history_status="ACTIVE")
+        staged_missing_time = Scene(project_id=project.id, sequence=3, world_time=None, status=SceneStatus.OCCURRED, history_status="STAGED")
+        planned_missing_time = Scene(project_id=project.id, sequence=4, world_time=None, status=SceneStatus.PLANNED, history_status="ACTIVE")
+        chapter = Chapter(
+            project_id=project.id,
+            number=1,
+            title="合成章节 1",
+            source_scene_ids=[],
+            active=True,
+            status="QUALITY_APPROVED",
+            quality_status="PASS",
+            structure_status="PROVISIONAL",
+            structure_fingerprint="structure-1",
+        )
+        db.add_all([task, missing_time, valid_time, staged_missing_time, planned_missing_time, chapter]); db.flush()
+        chapter.source_scene_ids = [missing_time.id]
+        db.commit()
+
+        service = LongFormEvaluationService()
+        monkeypatch.setattr(service, "_current_quality", lambda *_args, **_kwargs: (None, "PASS", []))
+        result = service.evaluate(db, project.id)
+
+        assert result["continuity"]["timeline_warnings"] == [{
+            "scene_id": missing_time.id,
+            "sequence": 1,
+            "chapter_number": 1,
+        }]
+        assert result["continuity"]["timeline_errors"] == []
+        assert result["status"] == "HEALTHY"
+
+
 def test_phase5_evaluation_uses_effective_status_for_stale_approval(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)

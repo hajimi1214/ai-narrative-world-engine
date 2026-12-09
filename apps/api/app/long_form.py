@@ -126,7 +126,7 @@ class LongFormEvaluationService:
         plan = self._plan(db, project_id)
         actual = self._chapters(db, project_id)
         if not plan:
-            return {"enabled": False, "status": "PLAN_REQUIRED", "chapters": [], "summary": {"planned": 0, "started": len(actual), "approved": 0, "quality_pass_rate": 0.0}, "continuity": {"timeline_errors": [], "quality_errors": ["APPROVED_PLAN_REQUIRED"]}}
+            return {"enabled": False, "status": "PLAN_REQUIRED", "chapters": [], "summary": {"planned": 0, "started": len(actual), "approved": 0, "quality_pass_rate": 0.0}, "continuity": {"timeline_errors": [], "timeline_warnings": self._timeline_warnings(db, project_id, actual), "quality_errors": ["APPROVED_PLAN_REQUIRED"]}}
         planned = db.scalars(select(StoryPlanChapter).where(StoryPlanChapter.plan_id == plan.id).order_by(StoryPlanChapter.number)).all()
         statuses: list[dict[str, Any]] = []
         approved = started = blocked = 0
@@ -157,9 +157,32 @@ class LongFormEvaluationService:
                 }
             )
         timeline_errors = self._timeline_errors(db, project_id, actual)
+        timeline_warnings = self._timeline_warnings(db, project_id, actual)
         quality_rate = round(approved / max(1, started), 4)
         task_completion = round(started / max(1, len(planned)), 4)
-        return {"enabled": True, "status": "HEALTHY" if not timeline_errors and not blocked else "ATTENTION_REQUIRED", "plan_id": plan.id, "plan_version": plan.version, "chapters": statuses, "summary": {"planned": len(planned), "started": started, "approved": approved, "blocked": blocked, "quality_pass_rate": quality_rate, "task_progress": task_completion, "finding_reason_counts": dict(sorted(finding_counts.items()))}, "continuity": {"timeline_errors": timeline_errors, "quality_errors": sorted(finding_counts)}}
+        return {"enabled": True, "status": "HEALTHY" if not timeline_errors and not blocked else "ATTENTION_REQUIRED", "plan_id": plan.id, "plan_version": plan.version, "chapters": statuses, "summary": {"planned": len(planned), "started": started, "approved": approved, "blocked": blocked, "quality_pass_rate": quality_rate, "task_progress": task_completion, "finding_reason_counts": dict(sorted(finding_counts.items()))}, "continuity": {"timeline_errors": timeline_errors, "timeline_warnings": timeline_warnings, "quality_errors": sorted(finding_counts)}}
+
+    def _timeline_warnings(self, db: Session, project_id: str, actual: dict[int, Chapter]) -> list[dict[str, Any]]:
+        chapter_numbers_by_scene: dict[str, set[int]] = {}
+        for chapter_number, chapter in actual.items():
+            for scene_id in chapter.source_scene_ids or []:
+                chapter_numbers_by_scene.setdefault(str(scene_id), set()).add(chapter_number)
+
+        rows = db.execute(select(Scene.id, Scene.sequence).where(
+            Scene.project_id == project_id,
+            Scene.history_status == "ACTIVE",
+            Scene.status == "OCCURRED",
+            Scene.world_time.is_(None),
+        ).order_by(Scene.sequence, Scene.id)).all()
+        warnings = []
+        for scene_id, sequence in rows:
+            chapter_numbers = chapter_numbers_by_scene.get(scene_id, set())
+            warnings.append({
+                "scene_id": scene_id,
+                "sequence": sequence,
+                "chapter_number": next(iter(chapter_numbers)) if len(chapter_numbers) == 1 else None,
+            })
+        return warnings
 
     def _timeline_errors(self, db: Session, project_id: str, actual: dict[int, Chapter]) -> list[dict[str, Any]]:
         rows = db.scalars(select(Scene).where(Scene.project_id == project_id, Scene.history_status == "ACTIVE", Scene.status == "OCCURRED").order_by(Scene.sequence, Scene.id)).all()
