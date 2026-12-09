@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Archive, Download, Lock } from "lucide-react";
 import { api, ApiError } from "../../../lib";
 import { buildContinuityLedgerExport } from "../../../continuity-ledger-export";
+import { buildStoryBibleExport } from "../../../story-bible-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
 
@@ -35,6 +36,31 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
       setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
     } finally { setExporting(false); }
   }
+  async function downloadStoryBible() {
+    setExporting(true); setError(""); setMessage("");
+    try {
+      const [characters, worldEntities, canonFacts, storyThreads] = await Promise.all([
+        api(`/projects/${params.id}/characters`),
+        api(`/projects/${params.id}/world-entities`),
+        api(`/projects/${params.id}/canon`),
+        api(`/projects/${params.id}/story-threads`),
+      ]);
+      if (
+        !Array.isArray(characters) || !Array.isArray(worldEntities)
+        || !Array.isArray(canonFacts) || !Array.isArray(storyThreads)
+      ) throw new Error("Invalid story bible response");
+      const data = buildStoryBibleExport(params.id, characters, worldEntities, canonFacts, storyThreads);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = `story-bible-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("人物与世界设定集已下载，请保存在本地受控位置；其中可能含人物秘密等作者设定。");
+    } catch (reason: unknown) {
+      setError(reason instanceof ApiError ? reason.message : "无法导出人物与世界设定集；未生成下载文件。");
+    } finally { setExporting(false); }
+  }
   function downloadSnapshot() {
     if (!snapshot?.snapshot) return;
     const volumeNumber = snapshot.volume?.volume_number;
@@ -52,7 +78,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   return <main className="stack">
-    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button>} />
+    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
     {error && <ErrorState message={error} />}
     {message && <div className="success-state" role="status">{message}</div>}
     <AutoCrossVolumeSetting projectId={params.id} />
