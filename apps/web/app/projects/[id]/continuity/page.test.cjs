@@ -131,6 +131,15 @@ test("timeline events link to their direct chapter or fall back through the publ
   assert.match(source, /continuityEvidenceChapterHref\(params\.id, chapterNumber\)/);
 });
 
+test("relationship-change evidence links valid chapter numbers and keeps a plain-text fallback", () => {
+  const start = source.indexOf("<details><summary>关系变化（");
+  const end = source.indexOf("</details>", start);
+  assert.ok(start >= 0 && end > start, "relationship-change evidence should remain a bounded snapshot section");
+  const section = source.slice(start, end);
+  assert.match(section, /const chapterHref = continuityEvidenceChapterHref\(params\.id, item\.chapter_number\)/);
+  assert.match(section, /chapterHref \? <Link href=\{chapterHref\}>第 \{item\.chapter_number\} 章<\/Link> : `第 \$\{item\.chapter_number\} 章`/);
+});
+
 test("an empty timeline-event query keeps every event", () => {
   const events = [
     { event_type: "SCENE_COMMITTED", scene_id: "scene-1" },
