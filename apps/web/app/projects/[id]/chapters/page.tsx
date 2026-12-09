@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
@@ -34,6 +34,21 @@ function editorLengthProgress(content: string, targetWords: number | null) {
   return { wordCount, percent: lengthProgressPercent(wordCount, targetWords) };
 }
 
+const MAX_CHAPTER_IMPORT_BYTES = 5 * 1024 * 1024;
+
+function decodeChapterTextFile(fileName: string, size: number, buffer: ArrayBuffer) {
+  if (!fileName.toLowerCase().endsWith(".txt")) throw new Error("只能导入 .txt 文件。");
+  if (!Number.isSafeInteger(size) || size > MAX_CHAPTER_IMPORT_BYTES) throw new Error("TXT 文件不能超过 5 MiB。");
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    throw new Error("文件不是有效的 UTF-8 文本，请另存为 UTF-8 TXT 后重试。");
+  }
+  if (!content.trim()) throw new Error("文件内容为空，未导入。");
+  return content;
+}
+
 function adjacentChapterNumbers(chapters: Array<{ number: number }>, selectedNumber: number | null) {
   const ordered = chapters.map((chapter) => chapter.number).filter(Number.isSafeInteger).sort((a, b) => a - b);
   const index = selectedNumber === null ? -1 : ordered.indexOf(selectedNumber);
@@ -65,6 +80,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [message, setMessage] = useState("");
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
+  const [importingEdit, setImportingEdit] = useState(false);
   const [editBase, setEditBase] = useState<{ draftId: string; currentId: string | null; key: string } | null>(null);
   const [restoringVersion, setRestoringVersion] = useState(false);
   const [selectedFinding, setSelectedFinding] = useState<any>(null);
@@ -77,6 +93,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [exportBlockers, setExportBlockers] = useState<ManuscriptExportBlocker[] | null>(null);
   const [exportBlockerListLong, setExportBlockerListLong] = useState(false);
   const [deliveryExportError, setDeliveryExportError] = useState("");
+  const editImportInput = useRef<HTMLInputElement>(null);
   const chapterLoad = useRef(0);
   const draftLoad = useRef(0);
   const workspaceLoad = useRef(0);
@@ -84,7 +101,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const chapterRequest = useRef<AbortController | null>(null);
   const currentChapterId = useRef<string | undefined>(undefined);
   const hasUnsavedChanges = editing && editContent !== (draft?.content || draft?.prose || "");
-  const leaveEditor = () => !hasUnsavedChanges || window.confirm("当前修改尚未保存，确定放弃吗？");
+  const leaveEditor = () => !importingEdit && (!hasUnsavedChanges || window.confirm("当前修改尚未保存，确定放弃吗？"));
   useEffect(() => {
     const protect = (event: BeforeUnloadEvent) => { if (hasUnsavedChanges) { event.preventDefault(); event.returnValue = ""; } };
     window.addEventListener("beforeunload", protect);
@@ -122,6 +139,10 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const chapterId = row?.chapter?.id;
   currentChapterId.current = chapterId;
   const isCurrentDraft = Boolean(draft?.id && draft.id === row?.chapter?.current_writer_draft_id);
+  const canImportEdit = Boolean(
+    editing && !restoringVersion && isCurrentDraft && editBase?.draftId === draft?.id
+    && editBase?.currentId === row?.chapter?.current_writer_draft_id,
+  );
   // Findings are only actionable when the assessment and the loaded draft share
   // both identity and content fingerprint. This closes the small cross-tab race
   // between loading quality and loading the current draft.
@@ -330,6 +351,35 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  const importEdit = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || !canImportEdit || !editBase || !chapterId) return;
+    if (!file.name.toLowerCase().endsWith(".txt")) { setError("只能导入 .txt 文件。"); return; }
+    if (file.size > MAX_CHAPTER_IMPORT_BYTES) { setError("TXT 文件不能超过 5 MiB。"); return; }
+    if (hasUnsavedChanges && !window.confirm("当前编辑已有未保存修改，导入文件会替换编辑框内容。是否继续？")) return;
+
+    const importChapterId = chapterId;
+    const importDraftId = editBase.draftId;
+    const importLoadId = chapterLoad.current;
+    setError(""); setMessage(""); setImportingEdit(true);
+    try {
+      const content = decodeChapterTextFile(file.name, file.size, await file.arrayBuffer());
+      if (
+        currentChapterId.current !== importChapterId
+        || chapterLoad.current !== importLoadId
+        || !editing || restoringVersion || editBase.draftId !== importDraftId
+      ) return;
+      setEditContent(content);
+      setSelectedFinding(null);
+      setMessage("本地 TXT 已载入编辑框；内容尚未保存，确认后点击“保存工作稿”才会创建新版本。");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "无法读取 TXT 文件，原有编辑内容保持不变。");
+    } finally {
+      setImportingEdit(false);
+    }
+  };
   const downloadManuscript = async () => {
     setBusy(true); setError(""); setMessage(""); setExportBlockers(null); setExportBlockerListLong(false);
     try {
@@ -525,12 +575,12 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           {drafts.length > 0 && <SectionCard title="草稿版本" description="历史版本可以比较，并恢复为新的工作稿；原稿和审核记录不会被覆盖。"><div className="draft-history">{drafts.map((item) => <button type="button" key={item.id} disabled={busy} className={`draft-history-row ${draft?.id === item.id ? "active" : ""}`} onClick={() => void selectDraft(item.id)}><span>v{item.version}</span><div><strong>{item.title_candidate || row.title}</strong><small>{item.origin === "AUTHOR_EDIT" ? "作者改稿" : item.origin === "QUALITY_REPAIR" ? "质量修复" : "Writer 生成"} · {item.word_count || 0} 字</small></div><StatusBadge value={item.status} /></button>)}</div></SectionCard>}
           {draft && !editing && !isCurrentDraft && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && row?.chapter?.current_writer_draft_id && <div className={styles.historyActions}><button className="secondary" onClick={() => setShowDiff((value) => !value)} disabled={busy}>{showDiff ? "关闭版本对比" : "比较当前工作稿"}</button><button onClick={restoreVersion} disabled={busy}><RotateCcw size={15} />恢复此版本为新稿</button></div>}
           {showDiff && draft && compareCurrent && <SectionCard title={`v${draft.version} 与当前工作稿对比`} description="红色为选中历史版本内容，绿色为当前工作稿新增内容。"><div className={styles.diffLegend}><span>历史版本 v{draft.version}</span><ArrowRight size={14}/><span>当前工作稿 v{compareCurrent.version}</span></div><div className={styles.diffLines}>{compareDraftLines(draft.content || "", compareCurrent.content || "").map((line, index) => <pre key={`${line.kind}-${index}`} className={`${styles.diffLine} ${styles[`diff_${line.kind}`]}`}>{line.text || " "}</pre>)}</div></SectionCard>}
-          {editing ? <div className={styles.editor}><label htmlFor="chapter-prose">{restoringVersion ? `恢复第 ${row.number} 章旧版本` : `编辑第 ${row.number} 章正文`}</label><p className={styles.hint}>{selectedFinding ? "已跳到这条意见所引用的原文位置；选中片段可以直接修改。" : restoringVersion ? "恢复操作会把历史内容另存为新的工作稿。保存后需重新审核，原稿与全部历史保留。" : "保存为新的工作稿版本，原文保留在版本记录中。修改后需要重新审核；自动创作运行时，请先到导演台暂停。"}</p><textarea id="chapter-prose" value={editContent} onChange={(event) => setEditContent(event.target.value)} disabled={busy} spellCheck={false} aria-describedby="chapter-editor-length" />
+          {editing ? <div className={styles.editor}><label htmlFor="chapter-prose">{restoringVersion ? `恢复第 ${row.number} 章旧版本` : `编辑第 ${row.number} 章正文`}</label><p className={styles.hint}>{selectedFinding ? "已跳到这条意见所引用的原文位置；选中片段可以直接修改。" : restoringVersion ? "恢复操作会把历史内容另存为新的工作稿。保存后需重新审核，原稿与全部历史保留。" : "保存为新的工作稿版本，原文保留在版本记录中。修改后需要重新审核；自动创作运行时，请先到导演台暂停。"}</p><textarea id="chapter-prose" value={editContent} onChange={(event) => setEditContent(event.target.value)} disabled={busy || importingEdit} spellCheck={false} aria-describedby="chapter-editor-length" />
             <div id="chapter-editor-length" className={styles.lengthProgress}>
               <div className={styles.lengthProgressHeader}><strong>当前编辑 {editingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{hasUnsavedChanges ? "未保存" : restoringVersion ? "恢复预览，尚未另存" : "与已保存版本一致"}</span></div>
               {editingLength.percent !== null && <div className={styles.lengthProgressTrack} role="progressbar" aria-label="当前编辑稿字数进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={editingLength.percent} aria-valuetext={`当前编辑 ${editingLength.wordCount} 字，目标 ${targetWords} 字`}><span className={`${styles.lengthProgressFill} ${targetWords && editingLength.wordCount > targetWords ? styles.lengthProgressOver : ""}`} style={{ width: `${editingLength.percent}%` }} /></div>}
               <small className={styles.lengthProgressMeta}>已保存版本：{savedWordCount === null ? "字数不可用" : `${savedWordCount.toLocaleString("zh-CN")} 字`}{targetWords ? editingLength.wordCount > targetWords ? `；编辑稿超出目标 ${(editingLength.wordCount - targetWords).toLocaleString("zh-CN")} 字` : `；目标进度 ${editingLength.percent}%` : "；目标字数未设置，暂不计算进度"}</small>
-            </div><div className={styles.editorActions} onFocusCapture={(event) => event.currentTarget.scrollIntoView({ block: "center", inline: "nearest" })}><button className="secondary" onClick={downloadEdit}><Download size={15} />下载编辑稿 TXT</button><button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); setRestoringVersion(false); setSelectedFinding(null); } }} disabled={busy}><X size={15} />取消修改</button><button onClick={() => void saveEdit()} disabled={busy || !editContent.trim() || (!hasUnsavedChanges && !restoringVersion)}><Save size={15} />{restoringVersion ? "另存恢复版本" : "保存工作稿"}</button></div></div> : draft ? <article className="prose-preview"><div className="chapter-source-strip"><span><Sparkles size={15} />v{draft.version || "-"} · {draft.status || "草稿"} · {draft.word_count || 0} 字</span><span>{draft.origin === "AUTHOR_EDIT" ? "作者改稿" : draft.model || "Writer"}</span></div><h3>{draft.chapter_title || row.title}</h3><p>{draft.content || draft.prose || "草稿未包含正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine size={24} /><strong>尚无正文草稿</strong><p>先预览 Writer 上下文，确认任务边界后再生成。</p></div>}
+            </div><div className={styles.editorActions} onFocusCapture={(event) => event.currentTarget.scrollIntoView({ block: "center", inline: "nearest" })}>{canImportEdit && <><input ref={editImportInput} type="file" accept=".txt,text/plain" onChange={importEdit} hidden /><button type="button" className="secondary" onClick={() => editImportInput.current?.click()} disabled={busy || importingEdit}><FileCheck2 size={15} />{importingEdit ? "正在载入 TXT…" : "导入本地 TXT"}</button></>}<button className="secondary" onClick={downloadEdit} disabled={importingEdit}><Download size={15} />下载编辑稿 TXT</button><button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); setRestoringVersion(false); setSelectedFinding(null); } }} disabled={busy || importingEdit}><X size={15} />取消修改</button><button onClick={() => void saveEdit()} disabled={busy || importingEdit || !editContent.trim() || (!hasUnsavedChanges && !restoringVersion)}><Save size={15} />{restoringVersion ? "另存恢复版本" : "保存工作稿"}</button></div></div> : draft ? <article className="prose-preview"><div className="chapter-source-strip"><span><Sparkles size={15} />v{draft.version || "-"} · {draft.status || "草稿"} · {draft.word_count || 0} 字</span><span>{draft.origin === "AUTHOR_EDIT" ? "作者改稿" : draft.model || "Writer"}</span></div><h3>{draft.chapter_title || row.title}</h3><p>{draft.content || draft.prose || "草稿未包含正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine size={24} /><strong>尚无正文草稿</strong><p>先预览 Writer 上下文，确认任务边界后再生成。</p></div>}
           {quality?.current_assessment && <SectionCard title="质量门禁" aside={<StatusBadge value={quality.effective_status || quality.current_assessment.status} />}>
             {qualityAssessmentIsStale ? <div className={styles.qualityStaleNotice} role="status"><p>这份评估已过期，评分和意见不适用于当前稿。</p><ul>{qualityFreshness.map((detail) => <li key={detail}>{detail}</li>)}</ul><p>请对当前工作稿重新审核。</p></div> : <>
               <div className="quality-summary"><div><small>评分</small><strong>{quality.current_assessment.overall_score ?? "-"}</strong></div><div><small>连续性问题</small><strong>{quality.current_assessment.continuity_report?.issues?.length || quality.current_assessment.decision_reason_codes?.length || 0}</strong></div><div><small>反 AI 检查</small><strong>{quality.current_assessment.deterministic_report?.valid === false ? "需修复" : "已运行"}</strong></div></div>

@@ -7,13 +7,15 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers"].includes(statement.name?.text));
-assert.equal(declarations.length, 3, "shared chapter calculations and navigation should stay available");
-const compiled = ts.transpileModule(`${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "decodeChapterTextFile"].includes(statement.name?.text));
+assert.equal(declarations.length, 4, "shared chapter calculations, navigation, and TXT validation should stay available");
+const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
+assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
+const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
-vm.runInNewContext(compiled, { exports: helper });
+vm.runInNewContext(compiled, { exports: helper, TextDecoder });
 
 let downloadEditInitializer;
 const findDownloadEdit = (node) => {
@@ -102,7 +104,40 @@ test("editor download is wired to the local handler without an API request", () 
   assert.match(source, /const downloadEdit = \(\) => \{/);
   const handler = source.slice(source.indexOf("const downloadEdit = () => {"), source.indexOf("const downloadManuscript = async () => {"));
   assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
-  assert.match(source, /<button className="secondary" onClick=\{downloadEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
+  assert.match(source, /<button className="secondary" onClick=\{downloadEdit\} disabled=\{importingEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
+});
+
+test("chapter TXT import decodes valid UTF-8 while preserving line endings and removing a BOM", () => {
+  const bytes = new TextEncoder().encode("\uFEFF第一行\r\n第二行\n");
+  const content = helper.decodeChapterTextFile("chapter.txt", bytes.byteLength, bytes.buffer);
+  assert.equal(content, "第一行\r\n第二行\n");
+});
+
+test("chapter TXT import rejects non-TXT, empty, oversized, and invalid UTF-8 files", () => {
+  const valid = new TextEncoder().encode("正文");
+  assert.throws(() => helper.decodeChapterTextFile("chapter.md", valid.byteLength, valid.buffer), /只能导入/);
+  assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 0, new ArrayBuffer(0)), /内容为空/);
+  assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 5 * 1024 * 1024 + 1, new ArrayBuffer(0)), /不能超过 5 MiB/);
+  assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 1, new Uint8Array([0xff]).buffer), /有效的 UTF-8/);
+});
+
+test("chapter TXT selection stages editor text locally and requires explicit save", () => {
+  const start = source.indexOf("const importEdit = async (event: ChangeEvent<HTMLInputElement>) => {");
+  const end = source.indexOf("const downloadManuscript = async () => {", start);
+  assert.ok(start >= 0 && end > start, "the file selection handler should remain a bounded operation");
+  const handler = source.slice(start, end);
+  assert.match(handler, /if \(!file \|\| !canImportEdit \|\| !editBase \|\| !chapterId\) return;/);
+  assert.match(handler, /hasUnsavedChanges && !window\.confirm\(/);
+  assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
+  assert.ok(handler.indexOf("decodeChapterTextFile(") < handler.indexOf("setEditContent(content)"), "validate the local file before staging it in the editor");
+  assert.match(handler, /setMessage\("本地 TXT 已载入编辑框；内容尚未保存/);
+  assert.match(source, /const saveEdit = async \(\) => \{[\s\S]*await run\(`\/projects\/\$\{params\.id\}\/chapters\/\$\{chapterId\}\/writer\/edit`/);
+});
+
+test("chapter TXT import is hidden for historical restore drafts", () => {
+  assert.match(source, /const canImportEdit = Boolean\([\s\S]*editing && !restoringVersion && isCurrentDraft/);
+  assert.match(source, /\{canImportEdit && <>[\s\S]*type="file" accept="\.txt,text\/plain" onChange=\{importEdit\}/);
+  assert.match(source, /!canImportEdit \|\| !editBase/);
 });
 
 test("editing progress updates from content, handles empty text and caps over-target length", () => {
