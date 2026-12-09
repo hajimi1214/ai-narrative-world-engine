@@ -32,6 +32,19 @@ test("only the latest volume snapshot request may update result or error state",
   assert.match(source, /useEffect\(\(\) => \(\) => \{ snapshotRequestSequence\.current \+= 1; \}, \[params\.id\]\)/);
 });
 
+test("adopted chapter entries link valid chapters and preserve fingerprints with a text fallback", () => {
+  const start = source.indexOf("采用章节</small>");
+  const end = source.indexOf("正式世界指纹</small>", start);
+  assert.ok(start >= 0 && end > start, "the adopted-chapters summary should remain a bounded snapshot field");
+  const section = source.slice(start, end);
+  assert.match(source, /const adoptedChapters = list\(snapshot\?\.snapshot\?\.timeline_end\?\.adopted_chapters\)/, "read adopted chapters from the continuity snapshot");
+  assert.match(section, /adoptedChapters\.map\(\(item, index\)/, "render each adopted chapter entry");
+  assert.match(section, /continuityEvidenceChapterHref\(params\.id, item\.chapter_number\)/, "validate the chapter number through the shared link helper");
+  assert.match(section, /chapterHref \? <Link href=\{chapterHref\}>第 \{item\.chapter_number\} 章<\/Link>/, "valid chapter numbers should link to the chapter workbench");
+  assert.match(section, /: `第 \$\{item\.chapter_number\} 章`/, "invalid chapter numbers should retain the text label");
+  assert.match(section, /item\.content_fingerprint/, "each adopted chapter fingerprint should remain visible");
+});
+
 test("starting another snapshot request keeps its loading state when an older request finishes", async () => {
   let readDeclaration;
   const visit = (node) => {

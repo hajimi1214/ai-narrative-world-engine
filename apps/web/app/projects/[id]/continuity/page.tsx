@@ -133,6 +133,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
       chapterBySceneId.set(scene.scene_id, scene.chapter_number);
     }
   }
+  const adoptedChapters = list(snapshot?.snapshot?.timeline_end?.adopted_chapters);
   const unresolvedForeshadowings = list(snapshot?.snapshot?.unresolved_foreshadowings);
   const visibleUnresolvedForeshadowings = filterUnresolvedForeshadowings(unresolvedForeshadowings, unresolvedForeshadowingQuery);
   const timelineEvents = list(snapshot?.snapshot?.timeline_end?.timeline_events);
@@ -154,7 +155,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
       {snapshot && <SectionCard title={snapshot.volume?.title || "连续性快照"} action={snapshot.snapshot ? <button type="button" className="secondary" onClick={downloadSnapshot} aria-label="下载当前连续性快照 JSON"><Download size={15} />下载快照 JSON</button> : undefined}>
         <div className="task-summary">
           <div><small>摘要</small><p>{snapshot.snapshot?.summary || "暂无"}</p></div>
-          <div><small>采用章节</small><p>{list(snapshot.snapshot?.timeline_end?.adopted_chapters).map((item) => `第 ${item.chapter_number} 章 · ${item.content_fingerprint}`).join("、") || "无"}</p></div>
+          <div><small>采用章节</small><p>{adoptedChapters.length ? adoptedChapters.map((item, index) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <span key={`${item.chapter_number ?? "chapter"}-${item.content_fingerprint || index}`}>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number} 章`} · {item.content_fingerprint}{index < adoptedChapters.length - 1 ? "、" : ""}</span>; }) : "无"}</p></div>
           <div><small>正式世界指纹</small><p>{snapshot.snapshot?.timeline_end?.formal_world_fingerprint || "缺少"}</p></div>
           <div><small>时间线末端</small><p>{snapshot.snapshot?.timeline_end?.world_time || "无世界时间"} · 序号 {snapshot.snapshot?.timeline_end?.end_sequence ?? "-"}</p></div>
         </div>
