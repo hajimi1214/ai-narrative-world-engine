@@ -482,7 +482,7 @@ def _unavailable_spend_summary(reason_code: str, *, control_status: str = "UNAVA
 
 
 def _token_usage_summary(
-    calls: list[dict[str, Any]],
+    calls: list[Any],
     unknown_usage_calls: int,
     in_flight_count: int,
     *,
@@ -491,9 +491,30 @@ def _token_usage_summary(
     """Aggregate only token counters already persisted by the Recorder."""
     totals = {field: 0 for field in ("prompt_tokens", "completion_tokens", "total_tokens")}
     usage_records = 0
+    incomplete_usage = False
     for call in calls:
+        if not isinstance(call, dict):
+            incomplete_usage = True
+            continue
+        call_status = call.get("status")
         usage = call.get("usage")
+        provider_calls = call.get("provider_calls")
+        usage_status = usage.get("usage_status") if isinstance(usage, dict) else None
+
+        # A Recorder row with no provider call and an explicit NOT_SENT result
+        # is a real zero-call outcome. It contributes no usage and does not
+        # make the whole report unknown. Every other missing or ambiguous row
+        # represents a request whose usage cannot be proven complete.
+        not_sent = usage_status == "NOT_SENT" and type(provider_calls) is int and provider_calls == 0
+        if call_status == "IN_FLIGHT":
+            incomplete_usage = True
+        if not_sent:
+            if call_status not in {"SUCCEEDED", "FAILED"}:
+                incomplete_usage = True
+            continue
+
         if not isinstance(usage, dict):
+            incomplete_usage = True
             continue
         usage_records += 1
         for field in totals:
@@ -501,8 +522,33 @@ def _token_usage_summary(
             if type(value) is int and value >= 0:
                 totals[field] += value
 
+        unknown_value = usage.get("unknown_usage_calls")
+        has_valid_unknown_count = type(unknown_value) is int and unknown_value >= 0
+        counters_complete = all(
+            type(usage.get(field)) is int and usage[field] >= 0
+            for field in totals
+        )
+        if (
+            call_status not in {"SUCCEEDED", "FAILED"}
+            or type(provider_calls) is not int
+            or provider_calls < 0
+            or not has_valid_unknown_count
+            or usage_status not in {"CONFIRMED", "UNKNOWN", "NOT_SENT"}
+        ):
+            incomplete_usage = True
+        elif usage_status == "CONFIRMED":
+            # classify_usage emits CONFIRMED only for one provider call with
+            # all counters present. Keep malformed hand-written/legacy rows
+            # from being presented as a complete total.
+            if provider_calls != 1 or unknown_value != 0 or not counters_complete:
+                incomplete_usage = True
+        elif usage_status == "UNKNOWN":
+            incomplete_usage = True
+        elif provider_calls != 0:
+            incomplete_usage = True
+
     completeness = (
-        "UNKNOWN" if not source_available or unknown_usage_calls > 0 or in_flight_count > 0
+        "UNKNOWN" if not source_available or incomplete_usage or unknown_usage_calls > 0 or in_flight_count > 0
         else "CONFIRMED" if usage_records > 0
         else "NOT_RECORDED"
     )
@@ -564,14 +610,19 @@ def read_additional_spend_summary(workspace: Path | None, project_id: str) -> di
             control = ledger.get("additional_spend_control")
             calls = []
             for key in ("attempts", "capability_calls"):
-                rows = ledger.get(key)
-                if isinstance(rows, list):
-                    calls.extend(row for row in rows if isinstance(row, dict) and isinstance(row.get("status"), str))
-            in_flight_count = sum(call.get("status") == "IN_FLIGHT" for call in calls)
+                if key not in ledger:
+                    continue
+                rows = ledger[key]
+                calls.extend(rows if isinstance(rows, list) else [None])
+            in_flight_count = sum(
+                isinstance(call, dict) and call.get("status") == "IN_FLIGHT"
+                for call in calls
+            )
             unknown_usage_calls = sum(
                 count
                 for call in calls
-                if isinstance(call.get("usage"), dict)
+                if isinstance(call, dict)
+                and isinstance(call.get("usage"), dict)
                 and type(count := call["usage"].get("unknown_usage_calls")) is int
                 and count >= 0
             )

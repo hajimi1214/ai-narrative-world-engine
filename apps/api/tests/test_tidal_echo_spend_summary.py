@@ -166,6 +166,7 @@ def test_token_usage_summary_aggregates_confirmed_reported_counters_without_writ
         attempts=[
             {
                 "status": "SUCCEEDED",
+                "provider_calls": 1,
                 "usage": {
                     "usage_status": "CONFIRMED",
                     "unknown_usage_calls": 0,
@@ -179,6 +180,7 @@ def test_token_usage_summary_aggregates_confirmed_reported_counters_without_writ
             },
             {
                 "status": "FAILED",
+                "provider_calls": 1,
                 "usage": {
                     "usage_status": "CONFIRMED",
                     "unknown_usage_calls": 0,
@@ -192,6 +194,7 @@ def test_token_usage_summary_aggregates_confirmed_reported_counters_without_writ
         capability_calls=[
             {
                 "status": "SUCCEEDED",
+                "provider_calls": 1,
                 "usage": {
                     "usage_status": "CONFIRMED",
                     "unknown_usage_calls": 0,
@@ -324,6 +327,136 @@ def test_token_usage_summary_without_records_is_not_recorded(tmp_path: Path):
     assert token_usage["completeness"] == "NOT_RECORDED"
     assert ledger_path.read_bytes() == ledger_before
     assert lock_path.read_bytes() == lock_before
+
+
+@pytest.mark.parametrize(
+    ("call", "expected_completeness"),
+    [
+        ({"status": "SUCCEEDED", "provider_calls": 1, "usage": None}, "UNKNOWN"),
+        ({"status": "FAILED", "provider_calls": 1, "usage": {}}, "UNKNOWN"),
+        ({
+            "status": "FAILED",
+            "provider_calls": 1,
+            "usage": {"usage_status": "UNKNOWN", "prompt_tokens": 4},
+        }, "UNKNOWN"),
+        ({
+            "status": "SUCCEEDED",
+            "provider_calls": 1,
+            "usage": {"usage_status": "CONFIRMED", "unknown_usage_calls": 0},
+        }, "UNKNOWN"),
+    ],
+)
+def test_missing_or_ambiguous_terminal_usage_never_claims_confirmed(
+    tmp_path: Path, call: dict, expected_completeness: str,
+):
+    workspace, _, _ = _workspace(tmp_path)
+    _replace_calls(workspace, attempts=[call], capability_calls=[])
+
+    token_usage = read_additional_spend_summary(workspace, PROJECT_ID)["token_usage_summary"]
+
+    assert token_usage["completeness"] == expected_completeness
+
+
+def test_explicit_not_sent_zero_call_does_not_create_unknown_usage(tmp_path: Path):
+    workspace, _, _ = _workspace(tmp_path)
+    _replace_calls(
+        workspace,
+        attempts=[{
+            "status": "FAILED",
+            "provider_calls": 0,
+            "usage": {"usage_status": "NOT_SENT"},
+        }],
+        capability_calls=[],
+    )
+
+    token_usage = read_additional_spend_summary(workspace, PROJECT_ID)["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 0
+    assert token_usage["completion_tokens"] == 0
+    assert token_usage["total_tokens"] == 0
+    assert token_usage["usage_records"] == 0
+    assert token_usage["unknown_usage_calls"] == 0
+    assert token_usage["completeness"] == "NOT_RECORDED"
+
+
+@pytest.mark.parametrize(
+    ("call", "expected_total"),
+    [
+        ({
+            "status": "SUCCEEDED",
+            "provider_calls": 1,
+            "usage": {
+                "usage_status": "CONFIRMED",
+                "unknown_usage_calls": 0,
+                "prompt_tokens": 5,
+                "completion_tokens": -1,
+                "total_tokens": "5",
+            },
+        }, 0),
+        ({
+            "provider_calls": 1,
+            "usage": {
+                "usage_status": "CONFIRMED",
+                "unknown_usage_calls": 0,
+                "prompt_tokens": 5,
+                "completion_tokens": 0,
+                "total_tokens": 5,
+            },
+        }, 5),
+    ],
+)
+def test_invalid_token_fields_or_missing_call_status_make_completeness_unknown(
+    tmp_path: Path, call: dict, expected_total: int,
+):
+    workspace, _, _ = _workspace(tmp_path)
+    _replace_calls(workspace, attempts=[call], capability_calls=[])
+
+    token_usage = read_additional_spend_summary(workspace, PROJECT_ID)["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 5
+    assert token_usage["completion_tokens"] == 0
+    assert token_usage["total_tokens"] == expected_total
+    assert token_usage["completeness"] == "UNKNOWN"
+
+
+def test_malformed_recorder_rows_are_not_filtered_out_of_completeness(tmp_path: Path):
+    workspace, ledger_path, _ = _workspace(tmp_path)
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["attempts"] = [{
+        "status": "SUCCEEDED",
+        "provider_calls": 1,
+        "usage": {
+            "usage_status": "CONFIRMED",
+            "unknown_usage_calls": 0,
+            "prompt_tokens": 5,
+            "completion_tokens": 2,
+            "total_tokens": 7,
+        },
+    }, None]
+    ledger["capability_calls"] = []
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    token_usage = read_additional_spend_summary(workspace, PROJECT_ID)["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 5
+    assert token_usage["completeness"] == "UNKNOWN"
+
+
+def test_not_sent_with_non_integer_provider_count_is_unknown(tmp_path: Path):
+    workspace, _, _ = _workspace(tmp_path)
+    _replace_calls(
+        workspace,
+        attempts=[{
+            "status": "FAILED",
+            "provider_calls": False,
+            "usage": {"usage_status": "NOT_SENT"},
+        }],
+        capability_calls=[],
+    )
+
+    token_usage = read_additional_spend_summary(workspace, PROJECT_ID)["token_usage_summary"]
+
+    assert token_usage["completeness"] == "UNKNOWN"
 
 
 def test_missing_spend_control_reports_unconfigured_without_claiming_costs(tmp_path: Path):
