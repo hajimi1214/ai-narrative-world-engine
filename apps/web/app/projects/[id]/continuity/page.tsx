@@ -31,7 +31,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
       anchor.href = url; anchor.download = `narrative-ledger-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage("整书时间线与伏笔账本已下载。时间字段摘要只统计活动账本事件，不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
+      setMessage("整书时间线与伏笔账本已下载。时间字段摘要只统计活动的场景发生/状态变化事件；RETCON 与 REPLAY 事件单列为不适用。字段覆盖不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
     } catch (reason: unknown) {
       setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
     } finally { setExporting(false); }

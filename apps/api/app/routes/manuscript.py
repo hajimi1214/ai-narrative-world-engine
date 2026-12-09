@@ -18,7 +18,7 @@ from ..models import (
     CanonFact, Character, ChapterQualityAssessment, ChapterWriterDraft,
     ExecutionTrace, ForeshadowingLedger, StoryPlan, StoryPlanArc,
     StoryPlanChapter, StoryPlanStatus, StoryPlanVolume, StoryThread,
-    TimelineEvent, VolumeContract, WorldEntity,
+    TimelineEvent, TimelineEventType, VolumeContract, WorldEntity,
 )
 from ..planning import approved_plan
 from ..quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityDomainError
@@ -245,11 +245,29 @@ def _continuity_export(db: Session, project_id: str) -> dict[str, object]:
     events = db.scalars(select(TimelineEvent).where(
         TimelineEvent.project_id == project_id,
     ).order_by(TimelineEvent.sequence, TimelineEvent.ordinal, TimelineEvent.id)).all()
+    active_events = [item for item in events if item.active is True]
+    scene_timeline_events = [item for item in active_events if _enum_value(item.event_type) in {
+        TimelineEventType.SCENE_OCCURRED.value, TimelineEventType.STATE_CHANGE.value,
+    }]
+    active_event_count = len(scene_timeline_events)
+    events_with_world_time = sum(item.world_time is not None for item in scene_timeline_events)
+    events_missing_world_time = active_event_count - events_with_world_time
     foreshadowings = db.scalars(select(ForeshadowingLedger).where(
         ForeshadowingLedger.project_id == project_id,
     ).order_by(ForeshadowingLedger.id)).all()
     return {
         "schema_version": "narrative-ledger-export.v1",
+        "timeline_world_time_coverage": {
+            "status": "UNVERIFIABLE" if active_event_count == 0 else "INCOMPLETE" if events_missing_world_time else "COMPLETE",
+            "scope": "active_scene_timeline_events",
+            "count_unit": "scene_timeline_ledger_events",
+            "active_scene_timeline_event_count": active_event_count,
+            "active_non_scene_event_count": len(active_events) - active_event_count,
+            "events_with_world_time": events_with_world_time,
+            "events_missing_world_time": events_missing_world_time,
+            "coverage_percent": round(events_with_world_time / active_event_count * 100) if active_event_count else None,
+            "semantics": "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
+        },
         "timeline": [{
             "event_type": _enum_value(item.event_type), "source_type": item.source_type,
             "sequence": item.sequence, "ordinal": item.ordinal,

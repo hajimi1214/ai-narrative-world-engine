@@ -17,7 +17,8 @@ from app.models import (
     Character, ChapterQualityAssessment, ChapterWindowStatus, ChapterWriterDraft,
     ExecutionTrace, Project,
     Scene, StoryPlan, StoryPlanChapter,
-    StoryPlanStatus, VolumeContract, VolumeContractStatus,
+    StoryPlanStatus, TimelineEvent, TimelineEventType, TimelineOrigin,
+    VolumeContract, VolumeContractStatus,
     VolumeContinuitySnapshot,
 )
 from app.narrative_structure import NarrativeStructureService
@@ -470,7 +471,44 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         provider="synthetic", model="safe-model", latency_ms=2,
         request_id="BUNDLE-PRIVATE-REQUEST-ID",
     )
-    session.add_all([character, trace])
+    timeline_events = [
+        TimelineEvent(
+            project_id=project.id, event_type=TimelineEventType.SCENE_OCCURRED,
+            source_type="SCENE", source_id="scene-time-valid", source_key="scene-time-valid",
+            sequence=1, ordinal=1, world_time=datetime(2062, 9, 18, 10),
+            origin=TimelineOrigin.LEGACY_BACKFILL, active=True,
+            before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-time-valid",
+        ),
+        TimelineEvent(
+            project_id=project.id, event_type=TimelineEventType.STATE_CHANGE,
+            source_type="SCENE", source_id="scene-time-missing", source_key="scene-time-missing",
+            sequence=2, ordinal=1, world_time=None,
+            origin=TimelineOrigin.LEGACY_BACKFILL, active=True,
+            before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-time-missing",
+        ),
+        TimelineEvent(
+            project_id=project.id, event_type=TimelineEventType.STATE_CHANGE,
+            source_type="SCENE", source_id="scene-time-inactive", source_key="scene-time-inactive",
+            sequence=3, ordinal=1, world_time=None,
+            origin=TimelineOrigin.LEGACY_BACKFILL, active=False,
+            before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-time-inactive",
+        ),
+        TimelineEvent(
+            project_id=project.id, event_type=TimelineEventType.RETCON_APPLIED,
+            source_type="RETCON_APPLICATION", source_id="retcon-time-not-applicable", source_key="retcon-time-not-applicable",
+            sequence=None, ordinal=None, world_time=None, scene_id=None,
+            origin=TimelineOrigin.RETCON, active=True,
+            before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-retcon-no-time",
+        ),
+        TimelineEvent(
+            project_id=project.id, event_type=TimelineEventType.REPLAY_COMMITTED,
+            source_type="REPLAY_SESSION", source_id="replay-time-not-applicable", source_key="replay-time-not-applicable",
+            sequence=None, ordinal=None, world_time=None, scene_id=None,
+            origin=TimelineOrigin.REPLAY_COMMIT, active=True,
+            before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-replay-no-time",
+        ),
+    ]
+    session.add_all([character, trace, *timeline_events])
     session.flush()
     client = client_for(session, monkeypatch)
 
@@ -502,6 +540,21 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         literary = json.loads(package.read("review/literary-quality-evidence.json"))
         assert len(literary["assessments"]) == len(chapters)
         assert {item["freshness"] for item in literary["assessments"]} == {"VERIFIED_CURRENT_PASS"}
+        continuity = json.loads(package.read("continuity/timeline-and-foreshadowings.json"))
+        assert continuity["timeline_world_time_coverage"] == {
+            "status": "INCOMPLETE",
+            "scope": "active_scene_timeline_events",
+            "count_unit": "scene_timeline_ledger_events",
+            "active_scene_timeline_event_count": 2,
+            "active_non_scene_event_count": 2,
+            "events_with_world_time": 1,
+            "events_missing_world_time": 1,
+            "coverage_percent": 50,
+            "semantics": "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
+        }
+        assert len(continuity["timeline"]) == 5
+        assert sum(item["active"] is True for item in continuity["timeline"]) == 4
+        assert sum(item["active"] is False for item in continuity["timeline"]) == 1
         combined = b"\n".join(package.read(name) for name in names)
         assert b"BUNDLE-PRIVATE-KEY" not in combined
         assert b"BUNDLE-PRIVATE-PROMPT" not in combined
@@ -509,6 +562,42 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         assert b"BUNDLE-PRIVATE-AUTHORIZATION" not in combined
         assert b"BUNDLE-PRIVATE-PASSWORD" not in combined
         assert b"BUNDLE-PRIVATE-REQUEST-ID" not in combined
+
+
+def test_delivery_package_time_coverage_is_unverifiable_without_active_events(writer_project, session):
+    from app.routes.manuscript import _continuity_export
+
+    project = writer_project[0]
+    session.add(TimelineEvent(
+        project_id=project.id, event_type=TimelineEventType.STATE_CHANGE,
+        source_type="SCENE", source_id="inactive-only", source_key="inactive-only",
+        sequence=1, ordinal=1, world_time=None,
+        origin=TimelineOrigin.LEGACY_BACKFILL, active=False,
+        before_value=None, after_value=None, structured_payload={}, event_fingerprint="inactive-only-fingerprint",
+    ))
+    session.add(TimelineEvent(
+        project_id=project.id, event_type=TimelineEventType.RETCON_APPLIED,
+        source_type="RETCON_APPLICATION", source_id="active-unlinked", source_key="active-unlinked",
+        sequence=None, ordinal=None, world_time=None, scene_id=None,
+        origin=TimelineOrigin.RETCON, active=True,
+        before_value=None, after_value=None, structured_payload={}, event_fingerprint="active-unlinked-fingerprint",
+    ))
+    session.flush()
+
+    continuity = _continuity_export(session, project.id)
+
+    assert continuity["timeline_world_time_coverage"] == {
+        "status": "UNVERIFIABLE",
+        "scope": "active_scene_timeline_events",
+        "count_unit": "scene_timeline_ledger_events",
+        "active_scene_timeline_event_count": 0,
+        "active_non_scene_event_count": 1,
+        "events_with_world_time": 0,
+        "events_missing_world_time": 0,
+        "coverage_percent": None,
+        "semantics": "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
+    }
+    assert len(continuity["timeline"]) == 2
 
 
 def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifest(writer_project, session, monkeypatch):

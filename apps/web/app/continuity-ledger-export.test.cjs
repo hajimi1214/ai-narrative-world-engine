@@ -138,23 +138,26 @@ test("timeline export includes active and inactive events and counts both", () =
 
 test("timeline world-time coverage counts active ledger events and flags invalid times", () => {
   const events = [
-    eventFixture({ id: "event-active-valid", active: true }),
-    eventFixture({ id: "event-active-missing", active: true, world_time: null }),
-    eventFixture({ id: "event-active-invalid", active: true, world_time: "not-a-date" }),
+    eventFixture({ id: "event-active-valid", active: true, event_type: "SCENE_OCCURRED" }),
+    eventFixture({ id: "event-active-missing", active: true, event_type: "STATE_CHANGE", world_time: null }),
+    eventFixture({ id: "event-active-invalid", active: true, event_type: "STATE_CHANGE", world_time: "not-a-date" }),
     eventFixture({ id: "event-inactive-missing", active: false, world_time: null }),
     eventFixture({ id: "event-truthy-not-active", active: 1, world_time: null }),
+    eventFixture({ id: "event-retcon-no-time", active: true, scene_id: null, event_type: "RETCON_APPLIED", world_time: null }),
+    eventFixture({ id: "event-replay-no-time", active: true, scene_id: null, event_type: "REPLAY_COMMITTED", world_time: null }),
   ];
   const result = build("project-tidal-echo", events, []);
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.world_time_coverage)), {
-    scope: "active_timeline_events_only",
-    count_unit: "ledger_events",
+    scope: "active_scene_timeline_events",
+    count_unit: "scene_timeline_ledger_events",
     status: "INCOMPLETE",
-    event_count: 3,
+    active_scene_timeline_event_count: 3,
+    active_non_scene_event_count: 2,
     events_with_world_time: 1,
     events_missing_world_time: 2,
     coverage_percent: 33,
-    semantics: "Counts active ledger events, not scenes. Field coverage does not establish temporal ordering or whole-book continuity.",
+    semantics: "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
   });
   assert.equal(result.timeline.event_count, events.length);
   assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.events)), events);
@@ -162,8 +165,8 @@ test("timeline world-time coverage counts active ledger events and flags invalid
 
 test("timeline world-time coverage reports full active-event coverage", () => {
   const result = build("project-tidal-echo", [
-    eventFixture({ active: true }),
-    eventFixture({ id: "event-active-2", active: true, world_time: " 2062-09-18T11:00:00Z " }),
+    eventFixture({ active: true, event_type: "SCENE_OCCURRED" }),
+    eventFixture({ id: "event-active-2", active: true, event_type: "STATE_CHANGE", world_time: " 2062-09-18T11:00:00Z " }),
   ], []);
 
   assert.equal(result.timeline.world_time_coverage.status, "COMPLETE");
@@ -174,10 +177,12 @@ test("timeline world-time coverage reports full active-event coverage", () => {
 test("timeline world-time coverage is unverifiable without active events", () => {
   const result = build("project-tidal-echo", [
     eventFixture({ active: false, world_time: null }),
+    eventFixture({ id: "active-non-scene", active: true, scene_id: null, world_time: null }),
   ], []);
 
   assert.equal(result.timeline.world_time_coverage.status, "UNVERIFIABLE");
-  assert.equal(result.timeline.world_time_coverage.event_count, 0);
+  assert.equal(result.timeline.world_time_coverage.active_scene_timeline_event_count, 0);
+  assert.equal(result.timeline.world_time_coverage.active_non_scene_event_count, 1);
   assert.equal(result.timeline.world_time_coverage.coverage_percent, null);
 });
 
