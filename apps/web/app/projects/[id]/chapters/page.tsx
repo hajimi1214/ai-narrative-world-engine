@@ -13,6 +13,7 @@ import { mapFindingSpan } from "../../../finding-span";
 import { assessEventEvidence, requiredEventEvidenceRows } from "../../../event-evidence";
 import { qualityFreshnessDetails as describeQualityFreshness } from "../../../quality-freshness";
 import { buildChapterVersionHistory } from "../../../chapter-version-history";
+import { buildLiteraryQualityReport } from "../../../literary-quality-export";
 
 type PlanChapter = Record<string, any> & { id: string; number: number; title: string };
 type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<string, any> & { number: number; title?: string; chapter?: ({ id?: string; current_writer_draft_id?: string | null; status?: string; word_count?: number; [key: string]: any } | null) }>; summary?: Record<string, any>; continuity?: Record<string, any> };
@@ -285,6 +286,33 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       setError("无法导出全书草稿版本记录。请检查服务连接后重试；未生成下载文件。");
     } finally { setBusy(false); }
   };
+  const downloadLiteraryQualityReport = async () => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const chapters = evaluation?.chapters || [];
+      const formalChapters = chapters.filter((item) => item.chapter?.id);
+      const qualityByChapter = new Map<number, Record<string, any>>();
+      for (let offset = 0; offset < formalChapters.length; offset += 8) {
+        const results = await Promise.all(formalChapters.slice(offset, offset + 8).map(async (item) => {
+          const quality = await api(`/projects/${params.id}/chapters/${item.chapter!.id!}/quality`);
+          if (!quality || typeof quality !== "object" || Array.isArray(quality)) throw new Error("Invalid quality response");
+          return [item.number, quality] as const;
+        }));
+        for (const [number, quality] of results) qualityByChapter.set(number, quality);
+      }
+      const report = buildLiteraryQualityReport(params.id, evaluation!, qualityByChapter);
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `literary-quality-evidence-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("整书文学审校证据已下载；内容来自 AI Critic 与确定性检查，不代表真实读者评分。");
+    } catch {
+      setError("无法导出整书文学审校证据。请检查服务连接后重试；未生成下载文件。");
+    } finally { setBusy(false); }
+  };
 
   if (!evaluation && !error) return <LoadingState />;
   if (error && !evaluation) return <ErrorState message={error} retry={() => void load()} />;
@@ -293,7 +321,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const summary = evaluation.summary || {};
   return <main className="stack chapter-workspace">
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
-    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="成稿格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><span role="note">普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
+    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="成稿格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport()} disabled={busy}><Download size={15} />下载文学审校报告 JSON</button><span role="note">普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
     {error && <ErrorState message={error} retry={() => setError("")} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
     {exportBlockers && <SectionCard title="全书 ZIP 暂未就绪" description="处理下列章节后，再试一次全书导出。">
       {exportBlockers.length ? <div className="stack" aria-label="阻止全书导出的章节">
