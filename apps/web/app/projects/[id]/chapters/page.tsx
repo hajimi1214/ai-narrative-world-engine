@@ -10,7 +10,7 @@ import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBa
 import styles from "./authoring.module.css";
 import { compareDraftLines } from "../../../draft-diff";
 import { mapFindingSpan } from "../../../finding-span";
-import { assessEventEvidence, requiredEventEvidenceRows } from "../../../event-evidence";
+import { assessEventEvidence, pendingEventEvidenceRows, requiredEventEvidenceRows } from "../../../event-evidence";
 import { qualityFreshnessDetails as describeQualityFreshness } from "../../../quality-freshness";
 import { buildChapterVersionHistory } from "../../../chapter-version-history";
 import { buildLiteraryQualityReport } from "../../../literary-quality-export";
@@ -32,6 +32,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [next, setNext] = useState<any>(null);
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
   const [chapterFilter, setChapterFilter] = useState("");
+  const [pendingEventEvidenceOnly, setPendingEventEvidenceOnly] = useState(false);
   const [task, setTask] = useState<any>(null);
   const [draft, setDraft] = useState<any>(null);
   const [drafts, setDrafts] = useState<any[]>([]);
@@ -112,6 +113,9 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const eventReviews = list(quality?.current_assessment?.critic_report?.mandatory_event_reviews);
   const eventEvidence = requiredEventEvidenceRows(task, eventReviews);
   const requiredEventCount = eventEvidence.rows.length;
+  const visibleEventEvidenceRows = pendingEventEvidenceOnly
+    ? pendingEventEvidenceRows(eventEvidence.rows, draft?.content || draft?.prose, findingsMatchDraft)
+    : eventEvidence.rows;
   const timelineWarnings = list(evaluation?.continuity?.timeline_warnings);
   const targetWords = Number.isSafeInteger(task?.target_words) && task.target_words > 0 ? task.target_words : null;
   const savedDraftAvailable = Boolean(draft);
@@ -446,7 +450,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           {(requiredEventCount > 0 || eventReviews.length > 0) && <SectionCard title="必需剧情事件证据" description="必需事件和伏笔回收逐项对应审核稿原文；未确认、缺少引用或引用不匹配正文的项目不会作为已完成。"><div className={styles.eventEvidenceList}>
             {!findingsMatchDraft && <div className={styles.eventEvidenceNotice} role="status">当前打开的草稿与审核记录不匹配。请切换到审核对应版本，核对事件原文。</div>}
             {findingsMatchDraft && eventEvidence.unmatchedReviews.length > 0 && <div className={styles.eventEvidenceNotice} role="status">有 {eventEvidence.unmatchedReviews.length} 条审核记录无法对应当前章节任务。</div>}
-            {eventEvidence.rows.map((item, index) => {
+            {requiredEventCount > 0 && <label><input type="checkbox" checked={pendingEventEvidenceOnly} onChange={(event) => setPendingEventEvidenceOnly(event.target.checked)} />仅显示待处理证据</label>}
+            {visibleEventEvidenceRows.map((item, index) => {
               const review = item.review;
               const evidence = review ? assessEventEvidence(draft?.content || draft?.prose, review, findingsMatchDraft) : { status: "MISSING_REVIEW" as const, span: null };
               const statusText = evidence.status === "CONFIRMED" ? "审核确认" : evidence.status === "NOT_CONFIRMED" ? "未确认" : evidence.status === "INVALID_EVIDENCE" ? "引用不匹配正文" : evidence.status === "MISSING_REVIEW" ? "缺少审核记录" : "稿件版本不匹配";
@@ -464,6 +469,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
                 </div>
               </article>;
             })}
+            {pendingEventEvidenceOnly && requiredEventCount > 0 && visibleEventEvidenceRows.length === 0 && <div className="compact-empty" role="status"><strong>全部必需事件证据已确认。</strong><button type="button" className="secondary" onClick={() => setPendingEventEvidenceOnly(false)}>显示全部证据</button></div>}
             {requiredEventCount === 0 && eventReviews.length === 0 && <p className="muted">本章没有待确认的必需事件。</p>}
           </div></SectionCard>}
           {writerPreview && <div className="preview-warning"><FileCheck2 size={17} /><span>Writer 已读取 {writerPreview.source_counts?.scenes || 0} 个场景，目标 {writerPreview.target_words || 0} 字；上下文指纹 <code>{writerPreview.writer_context_fingerprint?.slice(0, 12)}</code></span></div>}

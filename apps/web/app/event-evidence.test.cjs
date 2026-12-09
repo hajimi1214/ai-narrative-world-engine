@@ -71,3 +71,48 @@ test("every required event and foreshadow payoff gets a row even when review is 
   assert.equal(rows[1].review, null);
   assert.deepEqual(JSON.parse(JSON.stringify(result.unmatchedReviews)), []);
 });
+
+test("pending evidence keeps missing, unconfirmed, invalid, and unknown rows while hiding confirmed rows", () => {
+  const rows = [
+    { id: "confirmed", review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "钥匙" } },
+    { id: "missing", review: null },
+    { id: "unconfirmed", review: { confirmed: false, start_offset: 0, end_offset: 2, excerpt: "钥匙" } },
+    { id: "invalid", review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "信件" } },
+    { id: "unknown", status: "FUTURE_STATUS", review: null },
+  ];
+
+  const pending = api.pendingEventEvidenceRows(rows, "钥匙交回。", true);
+
+  assert.deepEqual(pending.map((row) => row.id), ["missing", "unconfirmed", "invalid", "unknown"]);
+});
+
+test("stale reviews remain pending even when their saved excerpt otherwise matches", () => {
+  const rows = [{
+    id: "stale",
+    review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "钥匙" },
+  }];
+
+  assert.deepEqual(api.pendingEventEvidenceRows(rows, "钥匙交回。", false).map((row) => row.id), ["stale"]);
+});
+
+test("empty pending result is empty for no rows or only confirmed evidence", () => {
+  assert.deepEqual(api.pendingEventEvidenceRows([], "钥匙交回。", true), []);
+  assert.deepEqual(api.pendingEventEvidenceRows([
+    { id: "confirmed", review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "钥匙" } },
+  ], "钥匙交回。", true), []);
+});
+
+test("pending evidence filtering preserves row order and does not mutate source rows", () => {
+  const rows = [
+    Object.freeze({ id: "first", review: null }),
+    Object.freeze({ id: "second", review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "钥匙" } }),
+    Object.freeze({ id: "third", review: { confirmed: false } }),
+  ];
+  Object.freeze(rows);
+
+  const pending = api.pendingEventEvidenceRows(rows, "钥匙交回。", true);
+
+  assert.deepEqual(pending.map((row) => row.id), ["first", "third"]);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].review, null);
+});

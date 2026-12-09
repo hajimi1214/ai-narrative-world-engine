@@ -74,3 +74,12 @@ export function assessEventEvidence(
   if (!review.confirmed) return { status: "NOT_CONFIRMED" as const, span };
   return { status: span ? "CONFIRMED" as const : "INVALID_EVIDENCE" as const, span };
 }
+
+export function pendingEventEvidenceRows(
+  rows: RequiredEventEvidenceRow[],
+  draftContent: string | null | undefined,
+  reviewMatchesDraft: boolean,
+) {
+  return rows.filter((row) => !row.review ||
+    assessEventEvidence(draftContent, row.review, reviewMatchesDraft).status !== "CONFIRMED");
+}
