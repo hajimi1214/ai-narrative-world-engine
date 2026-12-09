@@ -6,6 +6,7 @@ import { ArrowRight, BookOpen, CheckCircle2, CircleAlert, Clock3, FileText, Gaug
 import { api } from "../../app/lib";
 import { displayStatus } from "../../app/terminology";
 import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../ui/primitives";
+import { nextWorkflowAction, qualityProgress } from "./workflow-progress";
 
 const stats = [
   { key:"active_characters", title:"活跃人物", icon:Users, note:"可参与世界的角色", href:"characters" },
@@ -48,17 +49,17 @@ function WorkflowOverview({ projectId, data }: { projectId: string; data: any })
   const plan = data.plan; const evaluation = data.evaluation; const next = data.next;
   const planned = evaluation?.summary?.planned || plan?.counts?.chapters || 0;
   const started = evaluation?.summary?.started || 0;
+  const quality = qualityProgress(started, evaluation?.summary?.quality_pass_rate);
   const approved = plan?.status === "APPROVED";
   const chaptersProgress = planned ? Math.min(100, Math.round((started / planned) * 100)) : 0;
   const steps = [
     { label: "整本规划", detail: plan ? (approved ? "已审批" : "可审阅") : "尚未建立", done: approved, href: "planning", icon: FileText },
     { label: "人物与世界", detail: `${(data.active_characters || []).length} 人物 · ${(data.canon || []).length} 条事实`, done: (data.active_characters || []).length > 0 && (data.canon || []).length > 0, href: "characters", icon: Users },
     { label: "章节任务", detail: planned ? `${started} / ${planned} 章已开始` : "等待整本规划", done: started > 0, href: "chapters", icon: ListChecks },
-    { label: "正文质量", detail: evaluation?.summary?.quality_pass_rate ? `${Math.round(evaluation.summary.quality_pass_rate * 100)}% 通过` : "尚未检查", done: Boolean(evaluation?.summary?.quality_pass_rate === 1), href: "chapters", icon: Gauge },
+    { label: "正文质量", detail: quality.label, done: quality.complete, href: "chapters", icon: Gauge },
   ];
-  const nextLabel = next?.task?.number ? `继续第 ${next.task.number} 章：${next.task.title || "打开任务单"}` : "启动自动导演：自动生成整书规划与正文";
-  const nextHref = `/projects/${projectId}/${next?.task?.number ? "chapters" : "director/auto"}`;
-  return <section className="control-overview"><div className="control-overview-head"><div><p className="eyebrow">CREATIVE CHECKPOINT</p><h2>你的长篇进度</h2><p>从整本承诺到章节正文，每一步都能回到具体任务。</p></div><div className="control-meter"><strong>{chaptersProgress}%</strong><span>正文推进</span><div className="meter-track"><i style={{ width: `${chaptersProgress}%` }} /></div></div></div><div className="workflow-steps">{steps.map(({ label, detail, done, href, icon: Icon }, index) => <Link href={`/projects/${projectId}/${href}`} className={`workflow-step ${done ? "done" : ""}`} key={label}><span className="workflow-index">{done ? <CheckCircle2 size={16} /> : String(index + 1).padStart(2, "0")}</span><Icon size={16} /><div><strong>{label}</strong><small>{detail}</small></div><ArrowRight size={14} /></Link>)}</div><Link className="control-next" href={nextHref}><span><CircleAlert size={16} /><b>下一步</b><em>{nextLabel}</em></span><ArrowRight size={17} /></Link></section>;
+  const nextAction = nextWorkflowAction(projectId, next);
+  return <section className="control-overview"><div className="control-overview-head"><div><p className="eyebrow">CREATIVE CHECKPOINT</p><h2>你的长篇进度</h2><p>从整本承诺到章节正文，每一步都能回到具体任务。</p></div><div className="control-meter"><strong>{chaptersProgress}%</strong><span>正文推进</span><div className="meter-track"><i style={{ width: `${chaptersProgress}%` }} /></div></div></div><div className="workflow-steps">{steps.map(({ label, detail, done, href, icon: Icon }, index) => <Link href={`/projects/${projectId}/${href}`} className={`workflow-step ${done ? "done" : ""}`} key={label}><span className="workflow-index">{done ? <CheckCircle2 size={16} /> : String(index + 1).padStart(2, "0")}</span><Icon size={16} /><div><strong>{label}</strong><small>{detail}</small></div><ArrowRight size={14} /></Link>)}</div><Link className="control-next" href={nextAction.href}><span><CircleAlert size={16} /><b>下一步</b><em>{nextAction.label}</em></span><ArrowRight size={17} /></Link></section>;
 }
 
 function StatGrid({ projectId, data }: { projectId:string; data:any }) { return <section className="stat-grid">{stats.map(stat => { const Icon = stat.icon; const count = (data[stat.key] || []).length; return <Link className="stat-card" href={`/projects/${projectId}/${stat.href}`} key={stat.key}><div className="stat-top"><span>{stat.title}</span><Icon size={17} /></div><strong>{count}</strong><small>{stat.note}</small></Link>; })}</section>; }
