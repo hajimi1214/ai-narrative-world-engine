@@ -151,6 +151,19 @@ def test_repeated_paragraph_opening_is_detected():
     assert any(item["rule_code"] == "REPEATED_PARAGRAPH_OPENING" for item in findings)
 
 
+def test_repetition_findings_point_to_first_unicode_occurrence_after_newlines():
+    prose = "先行🛰。\n\n🧭甲乙起步。\n\n🧭甲乙停下。\n\n🧭甲乙回望。\n\n主线开启。🌊海岸退去。🌊海岸再退。🌊海岸又退。"
+    findings, _ = NarrativeRepetitionDetector().detect(prose, {})
+
+    for rule_code, excerpt in (
+        ("REPEATED_PARAGRAPH_OPENING", "🧭甲乙"),
+        ("REPEATED_SENTENCE_PREFIX", "🌊海岸"),
+    ):
+        finding = next(item for item in findings if item["rule_code"] == rule_code)
+        assert finding["start_offset"] == prose.index(excerpt)
+        assert prose[finding["start_offset"] : finding["end_offset"]] == finding["excerpt"] == excerpt
+
+
 def test_normal_name_repetition_does_not_block():
     report = AntiAIStyleRuleEngine().evaluate("Lin came. Lin spoke. Lin left.", AntiAIBibleResolver.DEFAULT)
     assert not any(item["severity"] == "BLOCKING" for item in report["findings"])

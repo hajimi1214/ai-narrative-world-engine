@@ -487,6 +487,20 @@ class NarrativeRepetitionDetector:
     def detect(self, prose: str, limits: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         sentences = [item.strip() for item in self.sentence_splitter.split(prose) if item.strip()]
         paragraphs = [item.strip() for item in re.split(r"\n\s*\n|\n", prose) if item.strip()]
+        def offsets(parts: list[str]) -> list[tuple[str, int]]:
+            spans = []
+            cursor = 0
+            for part in parts:
+                start = prose.find(part, cursor)
+                if start >= 0:
+                    spans.append((part, start))
+                    cursor = start + len(part)
+            return spans
+
+        paragraph_opening_offsets = {}
+        for paragraph, start in offsets(paragraphs):
+            if len(paragraph) >= 3:
+                paragraph_opening_offsets.setdefault(paragraph[:3], start)
         exact_limit = limits.get("repeated_exact_sentence", 3)
         sentence_counts = Counter(sentences)
         findings = []
@@ -497,12 +511,18 @@ class NarrativeRepetitionDetector:
         openings = Counter(item[:3] for item in paragraphs if len(item) >= 3)
         for opening, count in sorted(openings.items()):
             if count >= opening_limit:
-                findings.append(_finding(source="DETERMINISTIC", category="REPETITION", severity="MAJOR", rule_code="REPEATED_PARAGRAPH_OPENING", message="Paragraph openings repeat too often.", excerpt=opening, metadata={"count": count, "limit": opening_limit}))
+                start = paragraph_opening_offsets[opening]
+                findings.append(_finding(source="DETERMINISTIC", category="REPETITION", severity="MAJOR", rule_code="REPEATED_PARAGRAPH_OPENING", message="Paragraph openings repeat too often.", start_offset=start, end_offset=start + len(opening), excerpt=opening, metadata={"count": count, "limit": opening_limit}))
         prefix_limit = limits.get("repeated_sentence_prefix", 3)
         prefixes = Counter(item[:3] for item in sentences if len(item) >= 3)
+        sentence_prefix_offsets = {}
+        for sentence, start in offsets(sentences):
+            if len(sentence) >= 3:
+                sentence_prefix_offsets.setdefault(sentence[:3], start)
         for prefix, count in sorted(prefixes.items()):
             if count >= prefix_limit and not any(item["rule_code"] == "REPEATED_PARAGRAPH_OPENING" and item["excerpt"] == prefix for item in findings):
-                findings.append(_finding(source="DETERMINISTIC", category="REPETITION", severity="MINOR", rule_code="REPEATED_SENTENCE_PREFIX", message="Sentence openings repeat too often.", excerpt=prefix, metadata={"count": count, "limit": prefix_limit}))
+                start = sentence_prefix_offsets[prefix]
+                findings.append(_finding(source="DETERMINISTIC", category="REPETITION", severity="MINOR", rule_code="REPEATED_SENTENCE_PREFIX", message="Sentence openings repeat too often.", start_offset=start, end_offset=start + len(prefix), excerpt=prefix, metadata={"count": count, "limit": prefix_limit}))
         return findings, {"repeated_exact_sentences": sum(1 for value in sentence_counts.values() if value >= exact_limit), "repeated_paragraph_openings": sum(1 for value in openings.values() if value >= opening_limit), "repeated_sentence_prefixes": sum(1 for value in prefixes.values() if value >= prefix_limit)}
 
 
