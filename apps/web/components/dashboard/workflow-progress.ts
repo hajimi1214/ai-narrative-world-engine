@@ -1,7 +1,10 @@
-export function qualityProgress(started: unknown, rate: unknown): { label: string; complete: boolean } {
-  const validStarted = typeof started === "number" && Number.isSafeInteger(started) && started > 0;
+export function qualityProgress(chapters: unknown, rate: unknown): { label: string; complete: boolean } {
+  const qualityStatuses = new Set(["RUNNING", "PASS", "REPAIR_REQUIRED", "BLOCKED", "FAILED", "STALE", "SUPERSEDED"]);
+  const hasAssessment = Array.isArray(chapters) && chapters.some((chapter) =>
+    chapter && typeof chapter === "object" && qualityStatuses.has((chapter as Record<string, unknown>).quality_status as string),
+  );
   const validRate = typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 1;
-  if (!validStarted || !validRate) return { label: "尚未检查", complete: false };
+  if (!hasAssessment || !validRate) return { label: "尚未检查", complete: false };
   return { label: `${Math.round(rate * 100)}% 通过`, complete: rate === 1 };
 }
 

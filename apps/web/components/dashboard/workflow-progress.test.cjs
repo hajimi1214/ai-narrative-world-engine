@@ -12,21 +12,44 @@ const code = ts.transpileModule(source, {
 const helper = {};
 vm.runInNewContext(code, { exports: helper });
 
-test("zero quality pass rate after chapter checks is reported as zero", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress(3, 0))), {
+test("zero quality pass rate is shown only when a chapter has a quality result", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
+    { quality_status: "PASS" },
+    { quality_status: "BLOCKED" },
+  ], 0))), {
     label: "0% 通过",
     complete: false,
   });
 });
 
-test("no started chapters stays unchecked and full pass marks completion", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress(0, 0))), {
+test("unassessed chapters stay unchecked and full pass marks completion", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
+    { quality_status: "NOT_ASSESSED" },
+    { quality_status: "NOT_STARTED" },
+  ], 0))), {
     label: "尚未检查",
     complete: false,
   });
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress(2, 1))), {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
+    { quality_status: "PASS" },
+    { quality_status: "STALE" },
+  ], 1))), {
     label: "100% 通过",
     complete: true,
+  });
+});
+
+test("missing or invalid quality rates stay unavailable", () => {
+  const checked = [{ quality_status: "FAILED" }];
+  for (const rate of [undefined, NaN, -0.1, 1.1]) {
+    assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress(checked, rate))), {
+      label: "尚未检查",
+      complete: false,
+    });
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([], 0))), {
+    label: "尚未检查",
+    complete: false,
   });
 });
 
