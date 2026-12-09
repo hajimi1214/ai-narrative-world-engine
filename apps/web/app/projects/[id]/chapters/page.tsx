@@ -169,8 +169,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const totalSavedWords = savedCountsValid
     ? evaluation!.chapters.reduce((total, chapter) => total + (chapter.chapter?.word_count || 0), 0)
     : null;
-  const bookLengthProgress = totalTargetWords && totalSavedWords !== null
-    ? Math.min(100, Math.round(totalSavedWords / totalTargetWords * 100))
+  const bookLengthProgress = totalTargetWords !== null && totalSavedWords !== null
+    ? lengthProgressPercent(totalSavedWords, totalTargetWords)
     : null;
   const bookLengthStatus = totalSavedWords === null || totalTargetWords === null
     ? "全书规划目标或已保存字数不完整，无法计算"

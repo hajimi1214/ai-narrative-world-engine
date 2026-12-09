@@ -39,6 +39,10 @@ test("saved and editing word progress does not round up before reaching the targ
   assert.equal(helper.editorLengthProgress("潮".repeat(3001), 3000).percent, 100);
 });
 
+test("whole-book saved progress reuses the downward-rounded chapter target helper", () => {
+  assert.match(source, /const bookLengthProgress = totalTargetWords !== null && totalSavedWords !== null\s*\?\s*lengthProgressPercent\(totalSavedWords, totalTargetWords\)\s*:\s*null;/);
+});
+
 test("a missing target retains the live count without inventing progress", () => {
   const result = helper.editorLengthProgress("潮汐回声", null);
   assert.equal(result.wordCount, 4);
