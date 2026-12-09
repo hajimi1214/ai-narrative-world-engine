@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Archive, BookOpen, Lock } from "lucide-react";
+import { Archive, Download, Lock } from "lucide-react";
 import { api, ApiError } from "../../../lib";
 import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
@@ -14,6 +14,22 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [snapshot, setSnapshot] = useState<Record<string, any>>();
   useEffect(() => { void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
   async function read(volume: Volume) { try { setSnapshot(await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>); } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "无法读取封存快照"); } }
+  function downloadSnapshot() {
+    if (!snapshot?.snapshot) return;
+    const volumeNumber = snapshot.volume?.volume_number;
+    const filename = Number.isSafeInteger(volumeNumber) && volumeNumber > 0
+      ? `volume-${volumeNumber}-continuity-snapshot.json`
+      : "continuity-snapshot.json";
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
   return <main className="stack">
     <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" />
     {error && <ErrorState message={error} />}
@@ -24,7 +40,7 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
         <h3>{volume.title || "未命名卷"}</h3>
         <p>{volume.status === "SEALED" ? "可读取封存快照" : "当前卷仍在变化，暂无不可变快照"}</p>
       </button>)}</div>
-      {snapshot && <SectionCard title={snapshot.volume?.title || "连续性快照"}>
+      {snapshot && <SectionCard title={snapshot.volume?.title || "连续性快照"} action={snapshot.snapshot ? <button type="button" className="secondary" onClick={downloadSnapshot} aria-label="下载当前连续性快照 JSON"><Download size={15} />下载快照 JSON</button> : undefined}>
         <div className="task-summary">
           <div><small>摘要</small><p>{snapshot.snapshot?.summary || "暂无"}</p></div>
           <div><small>采用章节</small><p>{list(snapshot.snapshot?.timeline_end?.adopted_chapters).map((item) => `第 ${item.chapter_number} 章 · ${item.content_fingerprint}`).join("、") || "无"}</p></div>
