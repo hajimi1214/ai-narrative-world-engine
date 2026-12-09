@@ -17,7 +17,44 @@ test("diff normalizes CRLF and keeps identical text unchanged", () => {
   assert.equal(api.compareDraftLines("甲\r\n乙\r\n", "甲\n乙\n").every((line) => line.kind === "same"), true);
 });
 test("very long chapters use a bounded summary instead of quadratic alignment", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines("甲\n乙", "甲\n丙", 2))), [
+  assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines("甲\n乙", "丙\n丁", 2))), [
     { kind: "removed", text: "旧版共 2 行" }, { kind: "added", text: "当前工作稿共 2 行；章节过长，按行数摘要对比" },
+  ]);
+});
+test("a local revision in a long chapter retains the changed sentence and both sides of context", () => {
+  const oldLines = Array.from({ length: 460 }, (_, index) => `第 ${index + 1} 段原文`);
+  const newLines = [...oldLines];
+  newLines[230] = "第 231 段修订后的句子";
+  assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines(oldLines.join("\n"), newLines.join("\n")))), [
+    { kind: "same", text: oldLines.slice(0, 230).join("\n") },
+    { kind: "removed", text: oldLines[230] },
+    { kind: "added", text: newLines[230] },
+    { kind: "same", text: oldLines.slice(231).join("\n") },
+  ]);
+});
+test("identical long chapters remain unchanged after newline normalization", () => {
+  const lines = Array.from({ length: 460 }, (_, index) => `第 ${index + 1} 段`);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines(lines.join("\r\n"), lines.join("\n")))), [
+    { kind: "same", text: lines.join("\n") },
+  ]);
+});
+test("long-chapter insertions and deletions preserve empty lines and reconstruct both versions", () => {
+  const oldLines = Array.from({ length: 460 }, (_, index) => `第 ${index + 1} 段`);
+  for (const position of [0, 230, oldLines.length]) {
+    const newLines = [...oldLines.slice(0, position), "", ...oldLines.slice(position)];
+    for (const [before, after, changedKind] of [[oldLines, newLines, "added"], [newLines, oldLines, "removed"]]) {
+      const changes = api.compareDraftLines(before.join("\n"), after.join("\n"));
+      assert.deepEqual(Array.from(changes.filter((change) => change.kind !== "same"), (change) => ({ ...change })), [{ kind: changedKind, text: "" }]);
+      assert.equal(changes.filter((change) => change.kind !== "added").map((change) => change.text).join("\n"), before.join("\n"));
+      assert.equal(changes.filter((change) => change.kind !== "removed").map((change) => change.text).join("\n"), after.join("\n"));
+    }
+  }
+});
+test("a large rewritten middle still falls back to the bounded summary", () => {
+  const oldText = ["共同开头", ...Array.from({ length: 460 }, (_, index) => `旧段 ${index}`), "共同结尾"].join("\n");
+  const newText = ["共同开头", ...Array.from({ length: 460 }, (_, index) => `新段 ${index}`), "共同结尾"].join("\n");
+  assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines(oldText, newText))), [
+    { kind: "removed", text: "旧版共 462 行" },
+    { kind: "added", text: "当前工作稿共 462 行；章节过长，按行数摘要对比" },
   ]);
 });
