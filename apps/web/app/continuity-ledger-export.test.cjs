@@ -13,6 +13,60 @@ const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
 const build = helper.buildContinuityLedgerExport;
+const summarizePublishedSceneWorldTime = helper.summarizePublishedSceneWorldTime;
+
+test("published scene world-time coverage is complete only for valid timestamps", () => {
+  const result = summarizePublishedSceneWorldTime([
+    { scene_id: "scene-1", chapter_number: 1, sequence: 4, world_time: " 2062-09-18T10:00:00Z " },
+    { scene_id: "scene-2", chapter_number: 1, sequence: 5, world_time: "2062-09-18T11:00:00Z" },
+  ], 2);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    status: "COMPLETE",
+    total: 2,
+    withWorldTime: 2,
+    missing: [],
+    coveragePercent: 100,
+  });
+});
+
+test("published scene coverage identifies missing and invalid world times", () => {
+  const result = summarizePublishedSceneWorldTime([
+    { scene_id: "scene-1", chapter_number: 2, sequence: 8, world_time: null },
+    { scene_id: "scene-2", chapter_number: 3, sequence: 11, world_time: "not-a-date" },
+    { scene_id: "scene-3", chapter_number: 3, sequence: 12, world_time: "2026-04-01T12:00:00Z" },
+  ], 3);
+
+  assert.equal(result.status, "INCOMPLETE");
+  assert.equal(result.withWorldTime, 1);
+  assert.equal(result.coveragePercent, 33);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.missing)), [
+    { chapter_number: 2, sequence: 8, scene_id: "scene-1" },
+    { chapter_number: 3, sequence: 11, scene_id: "scene-2" },
+  ]);
+});
+
+test("empty published scene coverage is unverifiable rather than complete", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(summarizePublishedSceneWorldTime([], 0))), {
+    status: "UNVERIFIABLE",
+    reason: "NO_SCENES",
+    total: 0,
+    withWorldTime: 0,
+    missing: [],
+  });
+});
+
+test("published scene coverage is unverifiable when the declared count disagrees", () => {
+  const result = summarizePublishedSceneWorldTime([
+    { scene_id: "scene-1", chapter_number: 1, sequence: 2, world_time: "2026-04-01T12:00:00Z" },
+  ], 2);
+
+  assert.equal(result.status, "UNVERIFIABLE");
+  assert.equal(result.reason, "COUNT_MISMATCH");
+  assert.equal(result.total, 1);
+  assert.equal(result.withWorldTime, 1);
+  assert.equal("coveragePercent" in result, false);
+});
 
 const eventFixture = (overrides = {}) => ({
   id: "event-1",
