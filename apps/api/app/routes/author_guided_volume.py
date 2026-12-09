@@ -21,7 +21,7 @@ from ..model_router import ModelRouter
 from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ProjectModelConfig, ResolutionStatus, Scene, SceneExecutionBinding, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldEntity, WorldResolution
 from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim, utc_now
 from ..settings import get_settings
-from ..tidal_echo_connection import DEFAULT_OUTPUT_TOKEN_CAP, preview_capability_reservation
+from ..tidal_echo_connection import DEFAULT_OUTPUT_TOKEN_CAP, preview_capability_reservation, read_additional_spend_summary
 from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON, LLMWorldResolver, WorldResolutionContextBuilder
 from .common import get_db, require_project, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
@@ -569,6 +569,29 @@ def _world_resolution_preflight_ledger(project_id: str, **request: object) -> di
         }
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return unavailable
+
+
+def _require_retry_spend_clearance(project_id: str) -> None:
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    try:
+        workspace = Path(workspace_value).resolve() if workspace_value else None
+        summary = read_additional_spend_summary(workspace, project_id)
+    except Exception:
+        summary = None
+
+    in_flight_count = summary.get("in_flight_call_count") if isinstance(summary, dict) else None
+    if (
+        not isinstance(summary, dict)
+        or summary.get("available") is not True
+        or summary.get("control_status") != "ACTIVE"
+        or summary.get("unknown_usage_reservation_held") is not False
+        or type(in_flight_count) is not int
+        or in_flight_count != 0
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "RETRY_SPEND_RECONCILIATION_REQUIRED",
+            "reason_code": summary.get("reason_code") if isinstance(summary, dict) else "SPEND_CONTROL_UNAVAILABLE",
+        })
 
 
 def _world_resolution_cost_preflight_payload(
@@ -1733,6 +1756,7 @@ def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(
         return _run_payload(db, run)
     if run.status == AutoDirectorRunStatus.RUNNING:
         return _run_payload(db, run)
+    _require_retry_spend_clearance(project_id)
     checkpoint = _retry_checkpoint(db, run)
     if _retry_limit_reached(run, checkpoint):
         if payload:

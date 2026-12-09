@@ -2356,7 +2356,16 @@ def test_author_run_takeover_and_continue_are_durable(monkeypatch):
 
 @pytest.mark.parametrize("attempt,maximum,expected", [(1, 2, "RUNNING"), (3, 2, "BLOCKED"), (1, 0, "BLOCKED")])
 def test_author_retry_uses_current_checkpoint_budget(monkeypatch, attempt, maximum, expected):
+    import app.routes.author_guided_volume as author_route
+
     client, Session, project_id = _setup(monkeypatch)
+    monkeypatch.setattr(author_route, "read_additional_spend_summary", lambda *_args: {
+        "available": True,
+        "control_status": "ACTIVE",
+        "unknown_usage_reservation_held": False,
+        "in_flight_call_count": 0,
+        "unknown_usage_calls": 0,
+    })
     created = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"idempotency_key": "author-retry-budget"}).json()
     with Session() as db:
         run = db.get(AutoDirectorRun, created["id"])
@@ -2375,6 +2384,125 @@ def test_author_retry_uses_current_checkpoint_budget(monkeypatch, attempt, maxim
     if expected == "BLOCKED":
         assert body["pause_reason"] == "MAX_RETRIES_REACHED"
         assert client.post(f"{url}/continue").json()["status"] == "BLOCKED"
+
+
+def _author_retry_state(Session, run_id):
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        steps = db.scalars(select(AutoDirectorStep).where(AutoDirectorStep.run_id == run_id).order_by(AutoDirectorStep.id)).all()
+        return {
+            "status": run.status.value,
+            "current_stage": run.current_stage.value,
+            "pause_reason": run.pause_reason,
+            "next_action": run.next_action,
+            "context": dict(run.context or {}),
+            "worker_claim_token": run.worker_claim_token,
+            "worker_lease_until": run.worker_lease_until,
+            "steps": [(step.id, step.status.value, step.attempt) for step in steps],
+        }
+
+
+@pytest.mark.parametrize(
+    ("summary", "reason"),
+    [
+        ({"available": False, "control_status": "UNAVAILABLE", "unknown_usage_reservation_held": False, "in_flight_call_count": 0, "reason_code": "WORKSPACE_NOT_CONFIGURED"}, "unavailable"),
+        ({"available": True, "control_status": "USAGE_UNKNOWN", "unknown_usage_reservation_held": False, "in_flight_call_count": 0}, "non-active control"),
+        ({"available": True, "control_status": "ACTIVE", "unknown_usage_reservation_held": True, "in_flight_call_count": 0}, "held unknown-use reservation"),
+        ({"available": True, "control_status": "ACTIVE", "unknown_usage_reservation_held": False, "in_flight_call_count": 1}, "in-flight call"),
+    ],
+)
+def test_author_retry_requires_reconciled_spend_before_changing_run(monkeypatch, tmp_path, summary, reason):
+    import app.routes.author_guided_volume as author_route
+
+    client, Session, project_id = _setup(monkeypatch)
+    workspace = tmp_path / "synthetic-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    read_calls = []
+
+    def read_summary(actual_workspace, actual_project_id):
+        read_calls.append((actual_workspace, actual_project_id))
+        return dict(summary)
+
+    monkeypatch.setattr(author_route, "read_additional_spend_summary", read_summary)
+    created = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={"idempotency_key": f"retry-spend-gate-{reason}"},
+    ).json()
+    with Session() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        prior = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=1,
+            input_fingerprint="retry-spend-current-checkpoint",
+        )
+        db.add(prior)
+        db.flush()
+        run.status = AutoDirectorRunStatus.FAILED
+        run.current_stage = AutoDirectorStage.FAILED
+        run.context = {**run.context, "failed_step_id": prior.id}
+        db.commit()
+
+    run_id = created["id"]
+    before = _author_retry_state(Session, run_id)
+    response = client.post(f"/projects/{project_id}/author-guided-volume/runs/{run_id}/retry")
+
+    assert response.status_code == 409, f"{reason}: {response.text}"
+    assert response.json()["detail"]["code"] == "RETRY_SPEND_RECONCILIATION_REQUIRED"
+    assert _author_retry_state(Session, run_id) == before
+    assert read_calls == [(workspace.resolve(), project_id)]
+
+
+def test_author_retry_allows_active_spend_control_with_historical_unknown_calls(monkeypatch, tmp_path):
+    import app.routes.author_guided_volume as author_route
+
+    client, Session, project_id = _setup(monkeypatch)
+    workspace = tmp_path / "synthetic-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    read_calls = []
+
+    def read_summary(actual_workspace, actual_project_id):
+        read_calls.append((actual_workspace, actual_project_id))
+        return {
+            "available": True,
+            "control_status": "ACTIVE",
+            "unknown_usage_reservation_held": False,
+            "in_flight_call_count": 0,
+            "unknown_usage_calls": 31,
+        }
+
+    monkeypatch.setattr(author_route, "read_additional_spend_summary", read_summary)
+    created = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={"idempotency_key": "retry-spend-gate-active"},
+    ).json()
+    with Session() as db:
+        run = db.get(AutoDirectorRun, created["id"])
+        checkpoint = AutoDirectorStep(
+            run_id=run.id,
+            stage=AutoDirectorStage.CHAPTER_EXECUTION,
+            status=AutoDirectorStepStatus.FAILED,
+            attempt=1,
+            input_fingerprint="retry-spend-active-checkpoint",
+        )
+        db.add(checkpoint)
+        db.flush()
+        run.status = AutoDirectorRunStatus.FAILED
+        run.current_stage = AutoDirectorStage.FAILED
+        run.context = {**run.context, "failed_step_id": checkpoint.id}
+        db.commit()
+
+    response = client.post(f"/projects/{project_id}/author-guided-volume/runs/{created['id']}/retry")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "RUNNING"
+    assert read_calls == [(workspace.resolve(), project_id)]
+    state = _author_retry_state(Session, created["id"])
+    assert state["status"] == "RUNNING"
+    assert state["worker_claim_token"] is None
 
 
 def test_next_volume_window_inherits_only_sealed_snapshot_reference(monkeypatch):
