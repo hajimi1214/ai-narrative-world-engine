@@ -34,6 +34,15 @@ const spendSummaryFixture = (overrides = {}) => ({
   price_schedule_fresh: true,
   cost_basis: "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE",
   provider_billed_cost_status: "CONFIRMED",
+  token_usage_summary: {
+    prompt_tokens: 1200,
+    completion_tokens: 800,
+    total_tokens: 2000,
+    usage_records: 2,
+    unknown_usage_calls: 1,
+    completeness: "UNKNOWN",
+    scope: "recorder_reported_known_recorded_subtotal_only",
+  },
   authorization_id: "PRIVATE_AUTHORIZATION_ID",
   authorization_reference: "PRIVATE_AUTHORIZATION_REFERENCE",
   base_url: "PRIVATE_BASE_URL",
@@ -56,6 +65,15 @@ const unavailableSpendSummary = () => ({
   reserved_spend_cny: null,
   remaining_cny: null,
   provider_billed_cost_status: "UNKNOWN",
+  token_usage_summary: {
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+    usage_records: 0,
+    unknown_usage_calls: 0,
+    completeness: "UNKNOWN",
+    scope: "recorder_reported_known_recorded_subtotal_only",
+  },
 });
 
 const usageFixture = () => ({
@@ -192,11 +210,56 @@ test("execution traces use an explicit metadata allowlist, excluding identifiers
   assert.doesNotMatch(JSON.stringify(result), /900|0\.03/);
 });
 
-test("report states token usage and provider billing are unavailable from these endpoints", () => {
+test("report includes Recorder token totals and distinguishes an incomplete subtotal", () => {
   const result = build("project-tidal-echo", usageFixture(), [traceFixture()], spendSummaryFixture());
 
-  assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
+  assert.deepEqual(JSON.parse(JSON.stringify(result.token_usage)), {
+    completeness: "UNKNOWN",
+    usage_records: 2,
+    unknown_usage_calls: 1,
+    prompt_tokens: 1200,
+    completion_tokens: 800,
+    reported_total_tokens: 2000,
+    total_tokens_basis: "recorded_subtotal_incomplete",
+    scope: "recorder_reported_known_recorded_subtotal_only",
+  });
   assert.equal(result.provider_billed_cost_status, "UNKNOWN");
+});
+
+test("unknown token completeness is explicit and sensitive spend fields stay excluded", () => {
+  const result = build("project-tidal-echo", usageFixture(), [], spendSummaryFixture({
+    token_usage_summary: {
+      prompt_tokens: 12,
+      completion_tokens: 8,
+      total_tokens: 20,
+      usage_records: 1,
+      unknown_usage_calls: 3,
+      completeness: "UNKNOWN",
+      api_key: "PRIVATE_TOKEN_API_KEY",
+      request_id: "PRIVATE_TOKEN_REQUEST_ID",
+    },
+  }));
+
+  assert.equal(result.token_usage.total_tokens_basis, "recorded_subtotal_incomplete");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_TOKEN_/);
+});
+
+test("confirmed token completeness marks the reported total as complete recorded usage", () => {
+  const result = build("project-tidal-echo", usageFixture(), [], spendSummaryFixture({
+    token_usage_summary: {
+      prompt_tokens: 1200,
+      completion_tokens: 800,
+      total_tokens: 2000,
+      usage_records: 2,
+      unknown_usage_calls: 0,
+      completeness: "CONFIRMED",
+      scope: "recorder_reported_known_recorded_subtotal_only",
+    },
+  }));
+
+  assert.equal(result.token_usage.completeness, "CONFIRMED");
+  assert.equal(result.token_usage.reported_total_tokens, 2000);
+  assert.equal(result.token_usage.total_tokens_basis, "recorded_usage_complete");
 });
 
 test("Recorder spend summary preserves estimate, unknown reserve, and remaining allowance without exporting raw details", () => {
@@ -247,7 +310,8 @@ test("empty telemetry exports an empty summary and trace sample", () => {
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.api_summary)), {});
   assert.deepEqual(JSON.parse(JSON.stringify(result.traces)), []);
-  assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
+  assert.equal(result.token_usage.completeness, "UNKNOWN");
+  assert.equal(result.token_usage.total_tokens_basis, "recorded_subtotal_incomplete");
   assert.equal(result.provider_billed_cost_status, "UNKNOWN");
 });
 

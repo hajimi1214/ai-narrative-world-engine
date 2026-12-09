@@ -73,6 +73,27 @@ function spendGateValue(value: RecordValue) {
   };
 }
 
+function tokenUsageValue(value: unknown) {
+  const usage = isRecord(value) ? value : {};
+  const completeness = usage.completeness === "CONFIRMED" || usage.completeness === "UNKNOWN" || usage.completeness === "NOT_RECORDED"
+    ? usage.completeness
+    : "UNKNOWN";
+  return {
+    completeness,
+    usage_records: nonNegativeIntegerOrNull(usage.usage_records),
+    unknown_usage_calls: nonNegativeIntegerOrNull(usage.unknown_usage_calls),
+    prompt_tokens: nonNegativeIntegerOrNull(usage.prompt_tokens),
+    completion_tokens: nonNegativeIntegerOrNull(usage.completion_tokens),
+    reported_total_tokens: nonNegativeIntegerOrNull(usage.total_tokens),
+    total_tokens_basis: completeness === "UNKNOWN"
+      ? "recorded_subtotal_incomplete"
+      : completeness === "CONFIRMED"
+        ? "recorded_usage_complete"
+        : "no_usage_records",
+    scope: "recorder_reported_known_recorded_subtotal_only",
+  };
+}
+
 export function buildRealModelExecutionReport(projectId: string, usage: RecordValue, traces: unknown[], spendSummary: RecordValue) {
   const summary = isRecord(usage.summary) ? usage.summary : {};
 
@@ -84,7 +105,7 @@ export function buildRealModelExecutionReport(projectId: string, usage: RecordVa
     scope: "most_recent_up_to_200_traces",
     api_summary: Object.fromEntries(Object.entries(summary).map(([stage, value]) => [stage, summaryValue(value)])),
     traces: traces.map(traceValue),
-    token_usage_status: "not_available_from_these_endpoints",
+    token_usage: tokenUsageValue(spendSummary.token_usage_summary),
     provider_billed_cost_status: "UNKNOWN",
     spend_gate_summary: spendGateValue(spendSummary),
   };

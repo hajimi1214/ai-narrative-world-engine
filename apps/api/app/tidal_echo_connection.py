@@ -476,7 +476,43 @@ def _unavailable_spend_summary(reason_code: str, *, control_status: str = "UNAVA
         "price_schedule_fresh": False,
         "cost_basis": None,
         "provider_billed_cost_status": "UNKNOWN",
+        "token_usage_summary": _token_usage_summary([], 0, 0, source_available=False),
         "semantics": "本地峰值费率估算与未知用量预留不等同于供应商账单；读取摘要不会授权或预留后续请求。",
+    }
+
+
+def _token_usage_summary(
+    calls: list[dict[str, Any]],
+    unknown_usage_calls: int,
+    in_flight_count: int,
+    *,
+    source_available: bool = True,
+) -> dict[str, Any]:
+    """Aggregate only token counters already persisted by the Recorder."""
+    totals = {field: 0 for field in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    usage_records = 0
+    for call in calls:
+        usage = call.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        usage_records += 1
+        for field in totals:
+            value = usage.get(field)
+            if type(value) is int and value >= 0:
+                totals[field] += value
+
+    completeness = (
+        "UNKNOWN" if not source_available or unknown_usage_calls > 0 or in_flight_count > 0
+        else "CONFIRMED" if usage_records > 0
+        else "NOT_RECORDED"
+    )
+    return {
+        **totals,
+        "usage_records": usage_records,
+        "unknown_usage_calls": unknown_usage_calls,
+        "completeness": completeness,
+        "scope": "recorder_reported_known_recorded_subtotal_only",
+        "semantics": "仅累计 Recorder 已记录的提供商回报 token 字段；完整性为 UNKNOWN 时，数值是部分记录小计，不代表完整总量。",
     }
 
 
@@ -539,6 +575,7 @@ def read_additional_spend_summary(workspace: Path | None, project_id: str) -> di
                 and type(count := call["usage"].get("unknown_usage_calls")) is int
                 and count >= 0
             )
+            token_usage_summary = _token_usage_summary(calls, unknown_usage_calls, in_flight_count)
             if control is None:
                 result = _unavailable_spend_summary(
                     "SPEND_CONTROL_NOT_CONFIGURED", control_status="UNCONFIGURED",
@@ -546,22 +583,29 @@ def read_additional_spend_summary(workspace: Path | None, project_id: str) -> di
                 result.update({
                     "unknown_usage_calls": unknown_usage_calls,
                     "in_flight_call_count": in_flight_count,
+                    "token_usage_summary": token_usage_summary,
                 })
                 return result
             if not isinstance(control, dict):
-                return _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+                result = _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+                result["token_usage_summary"] = token_usage_summary
+                return result
 
             micros = [control.get("additional_limit_micros"), control.get("estimated_spend_micros"), control.get("reserved_spend_micros")]
             if any(type(value) is not int or value < 0 for value in micros):
-                return _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+                result = _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+                result["token_usage_summary"] = token_usage_summary
+                return result
             limit_micros, estimated_micros, reserved_micros = micros
             price_schedule_as_of, price_schedule_fresh = _valid_price_schedule(control, control.get("price_schedule"))
             control_status = control.get("status")
             if control_status not in {"ACTIVE", "USAGE_UNKNOWN"}:
-                return _unavailable_spend_summary(
+                result = _unavailable_spend_summary(
                     "SPEND_CONTROL_STATUS_UNSUPPORTED",
                     control_status="UNSUPPORTED",
                 )
+                result["token_usage_summary"] = token_usage_summary
+                return result
             return {
                 "schema_version": "tidal-echo-spend-summary.v1",
                 "available": True,
@@ -586,6 +630,7 @@ def read_additional_spend_summary(workspace: Path | None, project_id: str) -> di
                     else None
                 ),
                 "provider_billed_cost_status": "UNKNOWN",
+                "token_usage_summary": token_usage_summary,
                 "semantics": "本地峰值费率估算与未知用量预留不等同于供应商账单；读取摘要不会授权或预留后续请求。",
             }
     except ValueError as exc:

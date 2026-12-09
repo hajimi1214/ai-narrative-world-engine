@@ -82,6 +82,16 @@ def _workspace(tmp_path: Path, *, project_id: str = PROJECT_ID, control: dict | 
     return workspace, ledger_path, lock_path
 
 
+def _replace_calls(workspace: Path, *, attempts: list[dict], capability_calls: list[dict]) -> tuple[bytes, bytes]:
+    ledger_path = workspace / LEDGER_NAME
+    lock_path = workspace / LOCK_NAME
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["attempts"] = attempts
+    ledger["capability_calls"] = capability_calls
+    ledger_path.write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
+    return ledger_path.read_bytes(), lock_path.read_bytes()
+
+
 def _assert_no_sensitive_values(payload: object) -> None:
     encoded = json.dumps(payload, ensure_ascii=False)
     for secret in (
@@ -147,6 +157,173 @@ def test_unknown_usage_keeps_reserved_amount_inside_remaining_budget(tmp_path: P
     assert ledger_path.read_bytes() == ledger_before
     assert lock_path.read_bytes() == lock_before
     _assert_no_sensitive_values(summary)
+
+
+def test_token_usage_summary_aggregates_confirmed_reported_counters_without_writing(tmp_path: Path):
+    workspace, ledger_path, lock_path = _workspace(tmp_path)
+    ledger_before, lock_before = _replace_calls(
+        workspace,
+        attempts=[
+            {
+                "status": "SUCCEEDED",
+                "usage": {
+                    "usage_status": "CONFIRMED",
+                    "unknown_usage_calls": 0,
+                    "prompt_tokens": 11,
+                    "completion_tokens": 4,
+                    "total_tokens": 15,
+                    "request_id": "PRIVATE_TOKEN_USAGE_REQUEST_ID",
+                    "prompt": "PRIVATE_TOKEN_USAGE_PROMPT",
+                },
+                "call_id": "PRIVATE_TOKEN_USAGE_CALL_ID",
+            },
+            {
+                "status": "FAILED",
+                "usage": {
+                    "usage_status": "CONFIRMED",
+                    "unknown_usage_calls": 0,
+                    "prompt_tokens": 9,
+                    "completion_tokens": 2,
+                    "total_tokens": 11,
+                    "response_text": "PRIVATE_TOKEN_USAGE_RESPONSE",
+                },
+            },
+        ],
+        capability_calls=[
+            {
+                "status": "SUCCEEDED",
+                "usage": {
+                    "usage_status": "CONFIRMED",
+                    "unknown_usage_calls": 0,
+                    "prompt_tokens": 3,
+                    "completion_tokens": 0,
+                    "total_tokens": 3,
+                },
+            },
+        ],
+    )
+
+    summary = read_additional_spend_summary(workspace, PROJECT_ID)
+    token_usage = summary["token_usage_summary"]
+
+    assert token_usage == {
+        "prompt_tokens": 23,
+        "completion_tokens": 6,
+        "total_tokens": 29,
+        "usage_records": 3,
+        "unknown_usage_calls": 0,
+        "completeness": "CONFIRMED",
+        "scope": "recorder_reported_known_recorded_subtotal_only",
+        "semantics": "仅累计 Recorder 已记录的提供商回报 token 字段；完整性为 UNKNOWN 时，数值是部分记录小计，不代表完整总量。",
+    }
+    assert ledger_path.read_bytes() == ledger_before
+    assert lock_path.read_bytes() == lock_before
+    _assert_no_sensitive_values(summary)
+    encoded = json.dumps(summary, ensure_ascii=False)
+    for secret in (
+        "PRIVATE_TOKEN_USAGE_REQUEST_ID",
+        "PRIVATE_TOKEN_USAGE_PROMPT",
+        "PRIVATE_TOKEN_USAGE_RESPONSE",
+        "PRIVATE_TOKEN_USAGE_CALL_ID",
+    ):
+        assert secret not in encoded
+
+
+def test_unknown_usage_returns_only_the_partial_recorded_token_subtotal(tmp_path: Path):
+    workspace, ledger_path, lock_path = _workspace(tmp_path)
+    ledger_before, lock_before = _replace_calls(
+        workspace,
+        attempts=[
+            {
+                "status": "SUCCEEDED",
+                "usage": {
+                    "usage_status": "CONFIRMED",
+                    "unknown_usage_calls": 0,
+                    "prompt_tokens": 20,
+                    "completion_tokens": 5,
+                    "total_tokens": 25,
+                },
+            },
+            {
+                "status": "FAILED",
+                "usage": {
+                    "usage_status": "UNKNOWN",
+                    "unknown_usage_calls": 1,
+                    "prompt_tokens": 7,
+                },
+                "request_id": "PRIVATE_UNKNOWN_TOKEN_REQUEST_ID",
+            },
+        ],
+        capability_calls=[],
+    )
+
+    summary = read_additional_spend_summary(workspace, PROJECT_ID)
+    token_usage = summary["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 27
+    assert token_usage["completion_tokens"] == 5
+    assert token_usage["total_tokens"] == 25
+    assert token_usage["usage_records"] == 2
+    assert token_usage["unknown_usage_calls"] == 1
+    assert token_usage["completeness"] == "UNKNOWN"
+    assert token_usage["scope"] == "recorder_reported_known_recorded_subtotal_only"
+    assert "部分记录小计，不代表完整总量" in token_usage["semantics"]
+    assert "PRIVATE_UNKNOWN_TOKEN_REQUEST_ID" not in json.dumps(summary)
+    assert ledger_path.read_bytes() == ledger_before
+    assert lock_path.read_bytes() == lock_before
+
+
+def test_in_flight_call_makes_token_usage_completeness_unknown(tmp_path: Path):
+    workspace, ledger_path, lock_path = _workspace(tmp_path)
+    ledger_before, lock_before = _replace_calls(
+        workspace,
+        attempts=[
+            {
+                "status": "SUCCEEDED",
+                "usage": {
+                    "usage_status": "CONFIRMED",
+                    "unknown_usage_calls": 0,
+                    "prompt_tokens": 8,
+                    "completion_tokens": 3,
+                    "total_tokens": 11,
+                },
+            },
+        ],
+        capability_calls=[
+            {"status": "IN_FLIGHT", "usage": None, "call_id": "PRIVATE_IN_FLIGHT_CALL_ID"},
+        ],
+    )
+
+    summary = read_additional_spend_summary(workspace, PROJECT_ID)
+    token_usage = summary["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 8
+    assert token_usage["completion_tokens"] == 3
+    assert token_usage["total_tokens"] == 11
+    assert token_usage["usage_records"] == 1
+    assert token_usage["unknown_usage_calls"] == 0
+    assert token_usage["completeness"] == "UNKNOWN"
+    assert summary["in_flight_call_count"] == 1
+    assert "PRIVATE_IN_FLIGHT_CALL_ID" not in json.dumps(summary)
+    assert ledger_path.read_bytes() == ledger_before
+    assert lock_path.read_bytes() == lock_before
+
+
+def test_token_usage_summary_without_records_is_not_recorded(tmp_path: Path):
+    workspace, ledger_path, lock_path = _workspace(tmp_path)
+    ledger_before, lock_before = _replace_calls(workspace, attempts=[], capability_calls=[])
+
+    summary = read_additional_spend_summary(workspace, PROJECT_ID)
+    token_usage = summary["token_usage_summary"]
+
+    assert token_usage["prompt_tokens"] == 0
+    assert token_usage["completion_tokens"] == 0
+    assert token_usage["total_tokens"] == 0
+    assert token_usage["usage_records"] == 0
+    assert token_usage["unknown_usage_calls"] == 0
+    assert token_usage["completeness"] == "NOT_RECORDED"
+    assert ledger_path.read_bytes() == ledger_before
+    assert lock_path.read_bytes() == lock_before
 
 
 def test_missing_spend_control_reports_unconfigured_without_claiming_costs(tmp_path: Path):

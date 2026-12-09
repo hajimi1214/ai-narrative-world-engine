@@ -186,6 +186,13 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         || !spendSummary || typeof spendSummary !== "object" || Array.isArray(spendSummary)
         || spendSummary.schema_version !== "tidal-echo-spend-summary.v1"
         || typeof spendSummary.available !== "boolean"
+        || !spendSummary.token_usage_summary || typeof spendSummary.token_usage_summary !== "object" || Array.isArray(spendSummary.token_usage_summary)
+        || !["CONFIRMED", "UNKNOWN", "NOT_RECORDED"].includes(spendSummary.token_usage_summary.completeness)
+        || spendSummary.token_usage_summary.scope !== "recorder_reported_known_recorded_subtotal_only"
+        || !Number.isSafeInteger(spendSummary.token_usage_summary.usage_records) || spendSummary.token_usage_summary.usage_records < 0
+        || !Number.isSafeInteger(spendSummary.token_usage_summary.unknown_usage_calls) || spendSummary.token_usage_summary.unknown_usage_calls < 0
+        || ["prompt_tokens", "completion_tokens", "total_tokens"].some((key) =>
+          !Number.isSafeInteger(spendSummary.token_usage_summary[key]) || spendSummary.token_usage_summary[key] < 0)
       ) throw new Error("Invalid model telemetry response");
       if (spendSummary.available && (
         spendSummary.currency !== "CNY"
@@ -206,9 +213,14 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       anchor.download = `real-model-execution-report-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const tokenMessage = spendSummary.token_usage_summary.completeness === "UNKNOWN"
+        ? "token 为已记录小计，完整性未知"
+        : spendSummary.token_usage_summary.completeness === "CONFIRMED"
+          ? "token 为已记录用量"
+          : "暂无已记录 token";
       setMessage(spendSummary.available
-        ? "真实模型运行报告已下载，含本地费用估算与预留（不是供应商账单）；未知用量继续占用额度，导出不授权后续请求。"
-        : "真实模型运行报告已下载；费用闸门摘要不可用，未包含当前额度。token 用量和供应商账单费用仍未知。");
+        ? `真实模型运行报告已下载，${tokenMessage}；费用为本地估算与预留（不是供应商账单），未知用量继续占用额度，导出不授权后续请求。`
+        : `真实模型运行报告已下载；费用闸门摘要不可用，${tokenMessage}，供应商账单仍未知。`);
     } catch {
       setError("无法导出真实模型运行报告。请检查服务连接后重试；未生成下载文件。");
     } finally {
