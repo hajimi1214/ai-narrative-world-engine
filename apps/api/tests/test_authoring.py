@@ -471,6 +471,10 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         provider="synthetic", model="safe-model", latency_ms=2,
         request_id="BUNDLE-PRIVATE-REQUEST-ID",
     )
+    failed_trace = ExecutionTrace(
+        project_id=project.id, stage="CRITIC", status="FAILED",
+        provider="synthetic", model="safe-model", error_code="SYNTHETIC_TEST_FAILURE",
+    )
     timeline_events = [
         TimelineEvent(
             project_id=project.id, event_type=TimelineEventType.SCENE_OCCURRED,
@@ -508,7 +512,7 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
             before_value=None, after_value=None, structured_payload={}, event_fingerprint="bundle-replay-no-time",
         ),
     ]
-    session.add_all([character, trace, *timeline_events])
+    session.add_all([character, trace, failed_trace, *timeline_events])
     session.flush()
     client = client_for(session, monkeypatch)
 
@@ -526,13 +530,17 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
             "planning/chapter-summaries.json",
             "setting/story-bible.json", "continuity/timeline-and-foreshadowings.json",
             "chapters/version-history.json", "review/literary-quality-evidence.json",
-            "reports/real-model-execution.json", "engineering/roadmap.json",
+            "reports/real-model-execution.json", "engineering/issues.json",
+            "engineering/roadmap.json",
             "manifest.json",
         } <= names
         manifest = json.loads(package.read("manifest.json"))
         assert manifest["consistency"] == "independent_api_reads"
         assert manifest["chapter_count"] == len(chapters)
         assert manifest["manuscript_quality_gate"] == "PASSED_CURRENT_ASSESSMENT_FOR_ALL_SELECTED_CHAPTERS"
+        assert manifest["files"]["engineering/issues.json"]["status"] == "AVAILABLE"
+        assert manifest["files"]["engineering/roadmap.json"]["status"] == "UNAVAILABLE"
+        assert "engineering/roadmap.json" in manifest["missing_files"]
         for name, details in manifest["files"].items():
             assert hashlib.sha256(package.read(name)).hexdigest() == details["sha256"]
         summaries = json.loads(package.read("planning/chapter-summaries.json"))
@@ -541,6 +549,12 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         assert len(literary["assessments"]) == len(chapters)
         assert {item["freshness"] for item in literary["assessments"]} == {"VERIFIED_CURRENT_PASS"}
         continuity = json.loads(package.read("continuity/timeline-and-foreshadowings.json"))
+        engineering_issues = json.loads(package.read("engineering/issues.json"))
+        engineering_roadmap = json.loads(package.read("engineering/roadmap.json"))
+        assert engineering_issues["failure_code_counts"] == {"SYNTHETIC_TEST_FAILURE": 1}
+        assert engineering_issues["trace_count"] >= 2
+        assert engineering_roadmap["status"] == "UNAVAILABLE"
+        assert engineering_roadmap["reason"] == "NO_REVIEWED_ROADMAP_SOURCE"
         assert continuity["timeline_world_time_coverage"] == {
             "status": "INCOMPLETE",
             "scope": "active_scene_timeline_events",

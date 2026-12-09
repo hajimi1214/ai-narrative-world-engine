@@ -384,13 +384,19 @@ def export_phase07_delivery_package(
             model_summary, "AVAILABLE" if model_summary["trace_count"] else "UNAVAILABLE",
             None,
         ),
-        "engineering/roadmap.json": ({
-            "schema_version": "engineering-evidence-summary.v1",
+        "engineering/issues.json": ({
+            "schema_version": "engineering-issues-summary.v1",
             "source": "project_scoped_execution_trace_errors",
             "failure_code_counts": engineering_failures,
             "trace_count": model_summary["trace_count"],
-            "semantics": "这是项目执行记录中的失败类别摘要，不等同于完整工程测试报告或部署验收。",
+            "semantics": "这是项目执行记录中的失败类别摘要，不等同于完整工程测试报告、部署验收或优先级评估。",
         }, "AVAILABLE" if model_summary["trace_count"] else "UNAVAILABLE", None),
+        "engineering/roadmap.json": ({
+            "schema_version": "engineering-roadmap.v1",
+            "status": "UNAVAILABLE",
+            "reason": "NO_REVIEWED_ROADMAP_SOURCE",
+            "message": "没有独立的已审阅升级路线图来源；未从执行错误摘要推测路线或优先级。",
+        }, "UNAVAILABLE", None),
     }
 
     archive = io.BytesIO()
