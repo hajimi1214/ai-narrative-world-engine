@@ -117,6 +117,33 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       : savedWordCount > targetWords ? `超出目标 ${savedWordCount - targetWords} 字`
         : savedWordCount === targetWords ? "达到目标"
           : savedDraftAvailable ? `还差 ${targetWords - savedWordCount} 字` : "尚无已保存正文";
+  const plannedChapters = Array.isArray(plan?.chapters) ? plan.chapters as PlanChapter[] : [];
+  const plannedChapterNumbers = plannedChapters.map((chapter) => chapter.number);
+  const evaluatedChapterNumbers = evaluation?.chapters.map((chapter) => chapter.number) || [];
+  const allPlannedTargetsValid = plannedChapters.length > 0
+    && new Set(plannedChapterNumbers).size === plannedChapterNumbers.length
+    && plannedChapters.every((chapter) => Number.isSafeInteger(chapter.target_words) && chapter.target_words > 0)
+    && evaluatedChapterNumbers.length === plannedChapterNumbers.length
+    && new Set(evaluatedChapterNumbers).size === evaluatedChapterNumbers.length
+    && plannedChapterNumbers.every((number) => evaluatedChapterNumbers.includes(number));
+  const totalTargetWords = allPlannedTargetsValid
+    ? plannedChapters.reduce((total, chapter) => total + chapter.target_words, 0)
+    : null;
+  const savedCountsValid = allPlannedTargetsValid && evaluation!.chapters.every((chapter) => {
+    const wordCount = chapter.chapter?.word_count;
+    return !chapter.chapter || (typeof wordCount === "number" && Number.isSafeInteger(wordCount) && wordCount >= 0);
+  });
+  const totalSavedWords = savedCountsValid
+    ? evaluation!.chapters.reduce((total, chapter) => total + (chapter.chapter?.word_count || 0), 0)
+    : null;
+  const bookLengthProgress = totalTargetWords && totalSavedWords !== null
+    ? Math.min(100, Math.round(totalSavedWords / totalTargetWords * 100))
+    : null;
+  const bookLengthStatus = totalSavedWords === null || totalTargetWords === null
+    ? "全书规划目标或已保存字数不完整，无法计算"
+    : totalSavedWords > totalTargetWords ? `超出规划目标 ${ (totalSavedWords - totalTargetWords).toLocaleString("zh-CN")} 字`
+      : totalSavedWords === totalTargetWords ? "达到规划总字数"
+        : `还差 ${(totalTargetWords - totalSavedWords).toLocaleString("zh-CN")} 字`;
 
   const loadChapterData = async (selectedRow = row) => {
     const selectedChapterId = selectedRow?.chapter?.id;
@@ -367,7 +394,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         {exportBlockerListLong && <p className="muted">阻断信息较多，部分章节可能未列出。</p>}
       </div> : <p className="muted">服务端未返回具体章节。请检查书籍完结合同或已审批的全书规划。</p>}
     </SectionCard>}
-    <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div></section>
+    <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div><div className={styles.bookLengthProgress}><small>全书已保存字数 / 规划目标</small><strong>{totalSavedWords === null || totalTargetWords === null ? "不可用" : `${totalSavedWords.toLocaleString("zh-CN")} / ${totalTargetWords.toLocaleString("zh-CN")} 字`}</strong>{bookLengthProgress !== null && <div className={styles.bookLengthTrack} role="progressbar" aria-label="全书已保存字数进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={bookLengthProgress}><span className={styles.bookLengthFill} style={{ width: `${bookLengthProgress}%` }} /></div>}<small className={styles.bookLengthStatus}>{bookLengthStatus}</small></div></section>
     <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{evaluation.chapters.length} 章</span></div>{evaluation.chapters.map((item) => {
       const planned = plan?.chapters?.find((chapter: PlanChapter) => chapter.number === item.number);
       const targetValue = planned?.target_words;
