@@ -82,6 +82,19 @@ const missingFieldLabels: Record<string, string> = {
   target_closing_state: "结束状态",
 };
 
+function volumeActionSubmittedMessage(
+  volumeNumber: number,
+  path: "start" | "continue" | "extend" | "seal",
+) {
+  const action = {
+    start: "开始",
+    continue: "继续",
+    extend: "扩展",
+    seal: "封存",
+  }[path];
+  return `第 ${volumeNumber} 卷已提交${action}请求。`;
+}
+
 export default function VolumesPage({ params }: { params: { id: string } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]);
   const [busy, setBusy] = useState(false);
@@ -176,11 +189,13 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   ) {
     setBusy(true);
     setError("");
+    setMessage("");
     try {
       await api(`/projects/${params.id}/volumes/${volume.id}/${path}`, {
         method: "POST",
         body: JSON.stringify(body),
       });
+      setMessage(volumeActionSubmittedMessage(volume.volume_number, path));
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
       showActionError(reason, "卷操作失败");
