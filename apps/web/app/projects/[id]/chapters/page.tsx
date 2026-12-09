@@ -58,6 +58,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [drafts, setDrafts] = useState<any[]>([]);
   const [quality, setQuality] = useState<any>(null);
   const [qualityFindings, setQualityFindings] = useState<any[]>([]);
+  const [qualityFindingsStatus, setQualityFindingsStatus] = useState<"idle" | "loading" | "failed" | "empty" | "ready">("idle");
   const [writerPreview, setWriterPreview] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -185,7 +186,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     chapterRequest.current = controller;
     ++draftLoad.current;
     setTask(selectedRow ? plan?.chapters?.find((item: PlanChapter) => item.number === selectedRow.number) || null : null);
-    setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setSelectedFinding(null); setWriterPreview(null); setError("");
+    setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingsStatus("idle"); setSelectedFinding(null); setWriterPreview(null); setError("");
     if (!selectedChapterId) { setEditing(false); setEditBase(null); setBusy(false); return; }
     setBusy(true); setError("");
     try {
@@ -197,9 +198,17 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       if (loadId !== chapterLoad.current || controller.signal.aborted) return;
       setTask(taskValue?.task || planChapter); setQuality(qualityValue); setDrafts(drafts || []);
       const assessmentId = qualityValue?.current_assessment?.id;
+      setQualityFindingsStatus(assessmentId ? "loading" : qualityValue?.current_assessment ? "failed" : "idle");
       const assessmentDetail = assessmentId ? await api(`/projects/${params.id}/chapters/${selectedChapterId}/quality/assessments/${assessmentId}`, { signal: controller.signal }).catch(() => null) : null;
       if (loadId !== chapterLoad.current || controller.signal.aborted) return;
-      setQualityFindings(assessmentDetail?.findings || []);
+      const findings = assessmentDetail?.findings;
+      if (Array.isArray(findings)) {
+        setQualityFindings(findings);
+        setQualityFindingsStatus(findings.length ? "ready" : "empty");
+      } else {
+        setQualityFindings([]);
+        setQualityFindingsStatus(qualityValue?.current_assessment ? "failed" : "idle");
+      }
       const latest = drafts?.find((item: any) => item.id === selectedRow?.chapter?.current_writer_draft_id) || drafts?.find((item: any) => !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(item.status)) || drafts?.[0];
       const fullDraft = latest ? await api(`/projects/${params.id}/writer-drafts/${latest.id}`, { signal: controller.signal }) : null;
       if (loadId !== chapterLoad.current || controller.signal.aborted) return;
@@ -464,11 +473,16 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         </SectionCard>
         {!chapterId ? <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p><Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
           <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。"><div className="task-summary"><div><small>章节目标</small><p>{display(task?.objective)}</p></div><div><small>核心冲突</small><p>{display(task?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{JSON.stringify(task?.start_state || {})} → {JSON.stringify(task?.end_state || {})}</p></div><div><small>必须事件</small><p>{list(task?.must_events).join("；") || "无"}</p></div><div><small>禁止事件 / 揭示</small><p>{list(task?.forbidden_events).join("；") || "无"} · {list(task?.forbidden_reveals).join("；") || "无"}</p></div></div></SectionCard>
-          {qualityFindings.length > 0 && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。"><div className={styles.findingsList}>{qualityFindings.map((finding) => {
+          {quality?.current_assessment && qualityFindingsStatus !== "idle" && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。">
+          {qualityFindingsStatus === "loading" && <p className="muted" role="status">正在读取逐条审阅意见。</p>}
+          {qualityFindingsStatus === "failed" && <p className="muted" role="status">逐条审阅意见暂不可用，请刷新状态重试。</p>}
+          {qualityFindingsStatus === "empty" && <p className="muted" role="status">本次评估没有逐条审阅意见。</p>}
+          {qualityFindingsStatus === "ready" && <div className={styles.findingsList}>{qualityFindings.map((finding) => {
             const span = mapFindingSpan(draft?.content, finding.start_offset, finding.end_offset, finding.excerpt);
             const severity = String(finding.severity || "INFO");
             return <article key={finding.id} className={styles.findingCard}><div className={styles.findingTitle}><StatusBadge value={severity === "BLOCKING" ? "必须修改" : severity === "MAJOR" ? "建议修复" : severity === "MINOR" ? "小建议" : "参考"} /><strong>{finding.message}</strong></div>{finding.excerpt ? <blockquote className={styles.findingExcerpt}>{finding.excerpt}</blockquote> : null}<div className={styles.findingFooter}><small>{finding.source === "DETERMINISTIC" ? "规则检查" : "模型审核"} · {finding.rule_code}</small>{span && isCurrentDraft && findingsMatchDraft ? <button className="secondary" onClick={() => locateFinding(finding)} disabled={busy}><MapPin size={13} />跳到正文</button> : span && !findingsMatchDraft ? <small>质量意见对应的稿件版本已变化，请刷新并重新运行质量检查。</small> : span ? <small>当前正在查看历史版本；请先回到工作稿再定位。</small> : !draft && quality?.current_assessment?.writer_draft_id ? <small>正在读取正文并核对审阅版本。</small> : <small>没有可验证的正文原句，需根据意见手动查看。</small>}</div></article>;
-          })}</div></SectionCard>}
+          })}</div>}
+        </SectionCard>}
           {(requiredEventCount > 0 || eventReviews.length > 0) && <SectionCard title="必需剧情事件证据" description="必需事件和伏笔回收逐项对应审核稿原文；未确认、缺少引用或引用不匹配正文的项目不会作为已完成。"><div className={styles.eventEvidenceList}>
             {!findingsMatchDraft && <div className={styles.eventEvidenceNotice} role="status">当前打开的草稿与审核记录不匹配。请切换到审核对应版本，核对事件原文。</div>}
             {findingsMatchDraft && eventEvidence.unmatchedReviews.length > 0 && <div className={styles.eventEvidenceNotice} role="status">有 {eventEvidence.unmatchedReviews.length} 条审核记录无法对应当前章节任务。</div>}

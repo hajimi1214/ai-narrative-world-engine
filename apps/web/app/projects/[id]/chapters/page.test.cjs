@@ -66,3 +66,12 @@ test("chapter navigation reuses guarded chapter selection and the full chapter l
   assert.match(source, /const selectChapter = \(number: number, alreadyConfirmed = false\) => \{ if \(!alreadyConfirmed && !leaveEditor\(\)\) return;/);
   assert.match(source, /router\.replace\(`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{number\}`/);
 });
+
+test("chapter findings distinguish a failed detail read from a successful empty assessment", () => {
+  assert.match(source, /setQualityFindingsStatus\(assessmentId \? "loading" : qualityValue\?\.current_assessment \? "failed" : "idle"\)/);
+  assert.match(source, /if \(Array\.isArray\(findings\)\) \{[\s\S]*setQualityFindingsStatus\(findings\.length \? "ready" : "empty"\)/);
+  assert.match(source, /setQualityFindingsStatus\(qualityValue\?\.current_assessment \? "failed" : "idle"\)/);
+  assert.match(source, /逐条审阅意见暂不可用，请刷新状态重试/);
+  assert.match(source, /本次评估没有逐条审阅意见/);
+  assert.ok(source.indexOf("const latest = drafts?") > source.indexOf("quality\/assessments\/${assessmentId}") , "draft loading should continue after the optional assessment detail request");
+});
