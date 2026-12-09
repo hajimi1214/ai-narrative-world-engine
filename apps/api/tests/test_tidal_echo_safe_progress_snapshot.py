@@ -160,6 +160,20 @@ def test_safe_snapshot_uses_run_context_chapter_number_without_exposing_context(
     assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
 
 
+def test_safe_snapshot_ignores_malformed_run_context(tmp_path):
+    workspace, database_path = _synthetic_workspace(tmp_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE auto_director_runs SET current_chapter_id = NULL, context = ? WHERE id = ?",
+            ("{broken PRIVATE_RUN_CONTEXT_SENTINEL", "run-1"),
+        )
+
+    result = snapshot_module.build_safe_progress_snapshot(workspace)
+
+    assert result["latest_auto_director_run"]["current_chapter_number"] is None
+    assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
+
+
 def test_snapshot_engine_is_read_only(tmp_path):
     _, database_path = _synthetic_workspace(tmp_path)
     engine = snapshot_module._read_only_engine(database_path)

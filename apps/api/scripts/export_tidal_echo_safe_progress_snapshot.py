@@ -57,7 +57,12 @@ LATEST_RUN_SQL = text("""
     SELECT
         r.status,
         r.current_stage AS stage,
-        COALESCE(c.number, CAST(json_extract(r.context, '$.current_chapter_number') AS INTEGER)) AS current_chapter_number,
+        COALESCE(
+            c.number,
+            CASE WHEN json_valid(r.context)
+                 THEN CAST(json_extract(r.context, '$.current_chapter_number') AS INTEGER)
+            END
+        ) AS current_chapter_number,
         r.total_calls,
         r.total_tokens
     FROM auto_director_runs AS r
