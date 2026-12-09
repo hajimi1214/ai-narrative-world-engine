@@ -245,6 +245,65 @@ def test_openai_provider_redacts_api_key_from_success_request_id(monkeypatch):
     assert "synthetic-secret-key" not in (result.request_id or "")
 
 
+@pytest.mark.parametrize(
+    ("reported_model", "expected_reported_model"),
+    [
+        ("provider-model-v2", "provider-model-v2"),
+        ("Bearer synthetic-secret-key", "Bearer [REDACTED]"),
+    ],
+)
+def test_openai_provider_stream_preserves_content_usage_and_safe_reported_model(
+    monkeypatch, reported_model, expected_reported_model,
+):
+    class MockStreamResponse:
+        status_code = 200
+        headers = {"x-request-id": "synthetic-stream-request"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_lines(self):
+            yield 'data: ' + json.dumps({
+                "model": reported_model,
+                "choices": [{"delta": {"content": "潮汐"}}],
+            })
+            yield 'data: ' + json.dumps({
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            })
+            yield "data: [DONE]"
+
+    captured = {}
+
+    def stream(method, url, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured.update(kwargs)
+        return MockStreamResponse()
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    deltas = []
+    result = OpenAICompatibleProvider(
+        "https://provider.example/v1", "synthetic-secret-key"
+    ).generate_stream(
+        [{"role": "user", "content": "synthetic prompt"}],
+        "requested-model",
+        deltas.append,
+    )
+
+    assert result.content == "潮汐"
+    assert deltas == ["潮汐"]
+    assert result.reported_model == expected_reported_model
+    assert "synthetic-secret-key" not in (result.reported_model or "")
+    assert result.usage == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://provider.example/v1/chat/completions"
+    assert captured["json"]["stream"] is True
+
+
 def test_openai_provider_applies_frozen_sampling_and_output_limit(monkeypatch):
     captured = {}
 

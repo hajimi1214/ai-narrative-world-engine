@@ -226,7 +226,7 @@ class OpenAICompatibleProvider:
     def generate_stream(self, messages: list[dict[str, str]], model: str, on_delta) -> ModelResult:
         """Consume provider SSE server-side; callers receive only a safe preview callback."""
         self._check_rate_limit(model)
-        started = time.perf_counter(); chunks: list[str] = []; usage: dict[str, int] = {}; request_id = None
+        started = time.perf_counter(); chunks: list[str] = []; usage: dict[str, int] = {}; request_id = None; reported_model = None
         try:
             with httpx.stream("POST", f"{self.base_url}/chat/completions", headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}, json={"model": model, "messages": messages, "stream": True, **self.generation_options}, timeout=self.timeout_seconds) as response:
                 request_id = _response_request_id(response, self.api_key)
@@ -254,6 +254,10 @@ class OpenAICompatibleProvider:
                     if data == "[DONE]": break
                     try: body = json.loads(data)
                     except json.JSONDecodeError: continue
+                    if not isinstance(body, dict): continue
+                    chunk_model = body.get("model")
+                    if reported_model is None and isinstance(chunk_model, str) and chunk_model.strip():
+                        reported_model = _safe_provider_text(chunk_model.strip(), self.api_key, limit=200)
                     delta = (((body.get("choices") or [{}])[0].get("delta") or {}).get("content"))
                     if delta:
                         text = str(delta); chunks.append(text); on_delta(text)
@@ -266,5 +270,4 @@ class OpenAICompatibleProvider:
             raise ModelProviderError(MODEL_UPSTREAM_ERROR, accounted_calls=1) from exc
         content = "".join(chunks)
         if not content: raise ModelProviderError(MODEL_UPSTREAM_ERROR, "Stream completed without content", accounted_calls=1)
-        reported_model = None
         return ModelResult(content=content, latency_ms=int((time.perf_counter() - started) * 1000), request_id=request_id, provider=self.name, model=model, usage=reported_usage(usage), reported_model=reported_model)
