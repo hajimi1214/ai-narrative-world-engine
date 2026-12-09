@@ -4,6 +4,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { Activity, Check, CheckCircle2, CircleAlert, Database, Download, LoaderCircle, RotateCcw, Save, Zap, WandSparkles } from "lucide-react";
 import { api } from "../../../lib";
 import { buildRealModelExecutionReport } from "../../../real-model-report";
+import { buildEngineeringRoadmapExport } from "../../../engineering-roadmap-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard } from "../../../../components/ui/primitives";
 import styles from "./model-config.module.css";
 
@@ -197,6 +198,37 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       setSaving(false);
     }
   }
+  async function downloadEngineeringRoadmap() {
+    setSaving(true); setError(""); setMessage("");
+    try {
+      const [evaluation, traces] = await Promise.all([
+        api(`/projects/${params.id}/long-form/evaluation`),
+        api(`/projects/${params.id}/execution-traces?limit=200`),
+      ]);
+      if (
+        !evaluation || typeof evaluation !== "object" || Array.isArray(evaluation)
+        || typeof evaluation.status !== "string"
+        || !evaluation.summary || typeof evaluation.summary !== "object" || Array.isArray(evaluation.summary)
+        || !evaluation.continuity || typeof evaluation.continuity !== "object" || Array.isArray(evaluation.continuity)
+        || !Array.isArray(evaluation.continuity.timeline_errors)
+        || !Array.isArray(evaluation.continuity.quality_errors)
+        || !Array.isArray(traces) || traces.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
+      ) throw new Error("Invalid engineering evidence response");
+      const report = buildEngineeringRoadmapExport(params.id, evaluation, traces);
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `engineering-upgrade-evidence-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("工程问题清单与升级路线图证据已下载。它仅整理当前评估与最多 200 条近期记录；P0-P3 分类和建议仍需人工分诊。");
+    } catch {
+      setError("无法导出工程升级证据。请检查服务连接后重试；未生成下载文件。");
+    } finally {
+      setSaving(false);
+    }
+  }
   async function indexMemories(rebuild = false) {
     setSaving(true); setError("");
     try { const result = await api(`/projects/${params.id}/memory-embeddings/${rebuild ? "rebuild" : "index-missing"}`, { method: "POST" }) as any; setMessage(`索引完成：${result.indexed || 0} 条更新，${result.skipped || 0} 条跳过。`); setIndexStatus(await api(`/projects/${params.id}/memory-embeddings/status`) as Config); }
@@ -221,7 +253,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       <label className="field"><span>请求超时（秒）</span><input type="number" min="1" max="600" value={config.request_timeout_seconds} onChange={(e) => update("request_timeout_seconds", Number(e.target.value))} /></label>
       <label className="field"><span>失败重试次数</span><input type="number" min="0" max="3" value={config.max_retries} onChange={(e) => update("max_retries", Number(e.target.value))} /></label>
       <label className="field"><span>每分钟限流（0 为不限）</span><input type="number" min="0" value={config.rate_limit_per_minute} onChange={(e) => update("rate_limit_per_minute", Number(e.target.value))} /></label>
-    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving || connectionTestUsed || !providerCapConfirmed || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)} onClick={testGeneration}><Zap size={16} />测试生成连接</button><button className="button secondary" type="button" disabled={saving} onClick={() => void downloadRealModelReport()}><Download size={16} />导出真实模型运行报告 JSON</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
+    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving || connectionTestUsed || !providerCapConfirmed || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)} onClick={testGeneration}><Zap size={16} />测试生成连接</button><button className="button secondary" type="button" disabled={saving} onClick={() => void downloadRealModelReport()}><Download size={16} />导出真实模型运行报告 JSON</button><button className="button secondary" type="button" disabled={saving} onClick={() => void downloadEngineeringRoadmap()}><Download size={16} />导出工程问题清单与路线图 JSON</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
     <SectionCard title="角色记忆向量检索" description="默认保持确定性召回；启用混合模式后，向量结果只作为 RRF 候选排序。"><div className="form-grid">
       <label className="field"><span>记忆模式</span><select value={config.memory_retrieval_mode} onChange={(e) => update("memory_retrieval_mode", e.target.value)}><option value="DETERMINISTIC">确定性</option><option value="HYBRID_RRF">混合 RRF</option></select></label>
       <label className="field"><span>启用嵌入</span><select value={String(config.embedding_enabled)} onChange={(e) => update("embedding_enabled", e.target.value === "true")}><option value="false">否</option><option value="true">是</option></select></label>
