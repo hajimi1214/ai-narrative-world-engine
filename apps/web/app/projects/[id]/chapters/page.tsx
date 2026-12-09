@@ -76,6 +76,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [approvedOnly, setApprovedOnly] = useState(false);
   const [exportBlockers, setExportBlockers] = useState<ManuscriptExportBlocker[] | null>(null);
   const [exportBlockerListLong, setExportBlockerListLong] = useState(false);
+  const [deliveryExportError, setDeliveryExportError] = useState("");
   const chapterLoad = useRef(0);
   const draftLoad = useRef(0);
   const workspaceLoad = useRef(0);
@@ -356,6 +357,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     finally { setBusy(false); }
   };
   const downloadDeliveryPackage = async () => {
+    setDeliveryExportError("");
     setBusy(true); setError(""); setMessage(""); setExportBlockers(null); setExportBlockerListLong(false);
     try {
       const response = await fetch(`${apiUrl}/projects/${params.id}/manuscript/delivery-package?format=${exportFormat}`);
@@ -364,17 +366,18 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         const detail = result?.detail;
         const blockers = normalizeManuscriptExportBlockers(response.status, detail);
         if (blockers !== null) {
+          setDeliveryExportError("");
           setExportBlockers(blockers);
           setExportBlockerListLong(Array.isArray(detail?.chapters) && detail.chapters.length > 100);
           return;
         }
-        setError(typeof detail?.message === "string" && detail.message.trim() ? detail.message : "无法导出阶段七完整交付包。请稍后重试或检查全书状态。");
+        setDeliveryExportError(typeof detail?.message === "string" && detail.message.trim() ? detail.message : "无法导出阶段七完整交付包。请稍后重试或检查全书状态。");
         return;
       }
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement("a"); anchor.href = url; anchor.download = "小说-阶段七完整交付包.zip"; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("阶段七完整交付包已下载；正文须通过全书当前审校门槛，附加报告状态以 manifest 为准，AI 评分不代表人工读者评价。");
-    } catch { setError("阶段七完整交付包导出失败。请检查服务连接后重试。"); }
+    } catch { setDeliveryExportError("阶段七完整交付包导出失败。请检查服务连接后重试。"); }
     finally { setBusy(false); }
   };
   const downloadVersionHistory = async () => {
@@ -441,6 +444,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
     <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}><Download size={15} />下载阶段七完整交付包</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport()} disabled={busy}><Download size={15} />下载文学审校报告 JSON</button><span role="note">阶段七完整交付包始终同时包含 Markdown 和 TXT，格式选择不会改变 ZIP 内容；普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
     {error && <ErrorState message={error} retry={() => { setError(""); void load(true); }} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
+    {deliveryExportError && <div className="error-state" role="alert"><span>{deliveryExportError}</span><button type="button" className="button secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}>重试下载</button></div>}
     {exportBlockers && <SectionCard title="全书 ZIP 暂未就绪" description="处理下列章节后，再试一次全书导出。">
       {exportBlockers.length ? <div className="stack" aria-label="阻止全书导出的章节">
         {exportBlockers.map((blocker) => {

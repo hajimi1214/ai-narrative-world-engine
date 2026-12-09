@@ -30,6 +30,16 @@ test("delivery package uses a fixed ZIP filename for its fixed dual-format conte
   assert.match(source, /anchor\.download = "小说-阶段七完整交付包\.zip"/);
 });
 
+test("delivery package failures can retry the GET download and clear stale errors", () => {
+  assert.match(source, /const \[deliveryExportError, setDeliveryExportError\] = useState\(""\)/);
+  const deliveryDownload = source.slice(source.indexOf("const downloadDeliveryPackage = async () => {"), source.indexOf("const downloadVersionHistory = async () => {"));
+  assert.match(deliveryDownload, /^const downloadDeliveryPackage = async \(\) => \{\s*setDeliveryExportError\(""\)/);
+  assert.match(deliveryDownload, /setDeliveryExportError\(typeof detail\?\.message === "string"[^\n]+\);/);
+  assert.match(deliveryDownload, /catch \{ setDeliveryExportError\("阶段七完整交付包导出失败。请检查服务连接后重试。"\); \}/);
+  assert.match(source, /\{deliveryExportError && <div className="error-state" role="alert"><span>\{deliveryExportError\}<\/span><button type="button" className="button secondary" onClick=\{\(\) => void downloadDeliveryPackage\(\)\} disabled=\{busy\}>重试下载<\/button><\/div>\}/);
+  assert.ok(deliveryDownload.indexOf("setDeliveryExportError(\"\")") < deliveryDownload.indexOf("fetch(`${apiUrl}/projects/${params.id}/manuscript/delivery-package"), "a new download clears the previous failure before retrying the GET");
+});
+
 test("editing progress updates from content, handles empty text and caps over-target length", () => {
   assert.equal(helper.editorLengthProgress("", 3).percent, 0);
   assert.equal(helper.editorLengthProgress("潮", 3).percent, 33);
