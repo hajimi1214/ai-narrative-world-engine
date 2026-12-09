@@ -11,6 +11,8 @@ const nonNegativeNumberOrNull = (value: unknown) =>
 const booleanOrNull = (value: unknown) => typeof value === "boolean" ? value : null;
 const timestampOrNull = (value: unknown) =>
   typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+const safeCodeOrNull = (value: unknown) =>
+  typeof value === "string" && /^[A-Z0-9_]{1,80}$/.test(value) ? value : null;
 
 function summaryValue(value: unknown) {
   const summary = isRecord(value) ? value : {};
@@ -42,7 +44,36 @@ function traceValue(value: unknown) {
   };
 }
 
-export function buildRealModelExecutionReport(projectId: string, usage: RecordValue, traces: unknown[]) {
+function spendGateValue(value: RecordValue) {
+  return {
+    schema_version: value.schema_version === "tidal-echo-spend-summary.v1" ? value.schema_version : null,
+    available: value.available === true,
+    reason_code: safeCodeOrNull(value.reason_code),
+    read_at: timestampOrNull(value.read_at),
+    currency: value.currency === "CNY" ? "CNY" : null,
+    control_status: safeCodeOrNull(value.control_status),
+    limit_cny: nonNegativeNumberOrNull(value.limit_cny),
+    estimated_spend_cny: nonNegativeNumberOrNull(value.estimated_spend_cny),
+    reserved_spend_cny: nonNegativeNumberOrNull(value.reserved_spend_cny),
+    remaining_cny: nonNegativeNumberOrNull(value.remaining_cny),
+    unknown_usage_reservation_held: booleanOrNull(value.unknown_usage_reservation_held),
+    unknown_usage_calls: nonNegativeIntegerOrNull(value.unknown_usage_calls),
+    in_flight_call_count: nonNegativeIntegerOrNull(value.in_flight_call_count),
+    previous_spend_reconciled: booleanOrNull(value.previous_spend_reconciled),
+    provider_account_limit_changed: booleanOrNull(value.provider_account_limit_changed),
+    price_schedule_as_of: timestampOrNull(value.price_schedule_as_of),
+    price_schedule_fresh: booleanOrNull(value.price_schedule_fresh),
+    cost_basis: safeCodeOrNull(value.cost_basis),
+    provider_billed_cost_status: "UNKNOWN",
+    interpretation: {
+      estimates_and_reservations: "local_recorder_spend_gate_not_supplier_invoice",
+      unknown_usage_reservation_included_in_remaining: true,
+      authorizes_future_requests: false,
+    },
+  };
+}
+
+export function buildRealModelExecutionReport(projectId: string, usage: RecordValue, traces: unknown[], spendSummary: RecordValue) {
   const summary = isRecord(usage.summary) ? usage.summary : {};
 
   return {
@@ -54,6 +85,7 @@ export function buildRealModelExecutionReport(projectId: string, usage: RecordVa
     api_summary: Object.fromEntries(Object.entries(summary).map(([stage, value]) => [stage, summaryValue(value)])),
     traces: traces.map(traceValue),
     token_usage_status: "not_available_from_these_endpoints",
-    provider_billed_cost_status: "not_available_from_these_endpoints",
+    provider_billed_cost_status: "UNKNOWN",
+    spend_gate_summary: spendGateValue(spendSummary),
   };
 }

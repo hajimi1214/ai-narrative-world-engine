@@ -14,6 +14,50 @@ vm.runInNewContext(compiled, { exports: helper });
 
 const build = helper.buildRealModelExecutionReport;
 
+const spendSummaryFixture = (overrides = {}) => ({
+  schema_version: "tidal-echo-spend-summary.v1",
+  available: true,
+  reason_code: null,
+  read_at: "2026-12-09T08:00:00Z",
+  currency: "CNY",
+  control_status: "USAGE_UNKNOWN",
+  limit_cny: 20,
+  estimated_spend_cny: 18,
+  reserved_spend_cny: 1.5,
+  remaining_cny: 0.5,
+  unknown_usage_reservation_held: true,
+  unknown_usage_calls: 1,
+  in_flight_call_count: 0,
+  previous_spend_reconciled: false,
+  provider_account_limit_changed: false,
+  price_schedule_as_of: "2026-12-08T00:00:00Z",
+  price_schedule_fresh: true,
+  cost_basis: "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE",
+  provider_billed_cost_status: "CONFIRMED",
+  authorization_id: "PRIVATE_AUTHORIZATION_ID",
+  authorization_reference: "PRIVATE_AUTHORIZATION_REFERENCE",
+  base_url: "PRIVATE_BASE_URL",
+  model_id: "PRIVATE_MODEL_ID",
+  api_key: "PRIVATE_API_KEY",
+  request_id: "PRIVATE_REQUEST_ID",
+  prompt: "PRIVATE_PROMPT",
+  ledger_path: "PRIVATE_LEDGER_PATH",
+  capability_calls: [{ id: "PRIVATE_CALL_ID", actual_billed_cost_cny: 0.04 }],
+  ...overrides,
+});
+
+const unavailableSpendSummary = () => ({
+  schema_version: "tidal-echo-spend-summary.v1",
+  available: false,
+  reason_code: "WORKSPACE_NOT_CONFIGURED",
+  currency: null,
+  limit_cny: null,
+  estimated_spend_cny: null,
+  reserved_spend_cny: null,
+  remaining_cny: null,
+  provider_billed_cost_status: "UNKNOWN",
+});
+
 const usageFixture = () => ({
   summary: {
     WRITER: {
@@ -77,7 +121,7 @@ function deepFreeze(value) {
 }
 
 test("report declares schema, independent reads, and the bounded trace sample", () => {
-  const result = build("project-tidal-echo", usageFixture(), [traceFixture()]);
+  const result = build("project-tidal-echo", usageFixture(), [traceFixture()], spendSummaryFixture());
 
   assert.equal(result.schema_version, "real-model-execution-report.v1");
   assert.equal(result.project_id, "project-tidal-echo");
@@ -87,7 +131,7 @@ test("report declares schema, independent reads, and the bounded trace sample", 
 });
 
 test("aggregate usage summary keeps only documented fields and preserves zero boundaries", () => {
-  const result = build("project-tidal-echo", usageFixture(), []);
+  const result = build("project-tidal-echo", usageFixture(), [], spendSummaryFixture());
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.api_summary)), {
     WRITER: {
@@ -128,7 +172,7 @@ test("execution traces use an explicit metadata allowlist, excluding identifiers
       created_at: null,
     }),
   ];
-  const result = build("project-tidal-echo", usageFixture(), traces);
+  const result = build("project-tidal-echo", usageFixture(), traces, spendSummaryFixture());
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.traces)), traces.map((trace) => ({
     stage: trace.stage,
@@ -149,27 +193,71 @@ test("execution traces use an explicit metadata allowlist, excluding identifiers
 });
 
 test("report states token usage and provider billing are unavailable from these endpoints", () => {
-  const result = build("project-tidal-echo", usageFixture(), [traceFixture()]);
+  const result = build("project-tidal-echo", usageFixture(), [traceFixture()], spendSummaryFixture());
 
   assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
-  assert.equal(result.provider_billed_cost_status, "not_available_from_these_endpoints");
+  assert.equal(result.provider_billed_cost_status, "UNKNOWN");
+});
+
+test("Recorder spend summary preserves estimate, unknown reserve, and remaining allowance without exporting raw details", () => {
+  const result = build("project-tidal-echo", usageFixture(), [], spendSummaryFixture());
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.spend_gate_summary)), {
+    schema_version: "tidal-echo-spend-summary.v1",
+    available: true,
+    reason_code: null,
+    read_at: "2026-12-09T08:00:00Z",
+    currency: "CNY",
+    control_status: "USAGE_UNKNOWN",
+    limit_cny: 20,
+    estimated_spend_cny: 18,
+    reserved_spend_cny: 1.5,
+    remaining_cny: 0.5,
+    unknown_usage_reservation_held: true,
+    unknown_usage_calls: 1,
+    in_flight_call_count: 0,
+    previous_spend_reconciled: false,
+    provider_account_limit_changed: false,
+    price_schedule_as_of: "2026-12-08T00:00:00Z",
+    price_schedule_fresh: true,
+    cost_basis: "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE",
+    provider_billed_cost_status: "UNKNOWN",
+    interpretation: {
+      estimates_and_reservations: "local_recorder_spend_gate_not_supplier_invoice",
+      unknown_usage_reservation_included_in_remaining: true,
+      authorizes_future_requests: false,
+    },
+  });
+  assert.equal(result.provider_billed_cost_status, "UNKNOWN");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+  assert.doesNotMatch(JSON.stringify(result), /0\.04/);
+});
+
+test("an unavailable Recorder summary remains unavailable while the execution report is still exportable", () => {
+  const result = build("project-tidal-echo", usageFixture(), [], unavailableSpendSummary());
+
+  assert.equal(result.spend_gate_summary.available, false);
+  assert.equal(result.spend_gate_summary.reason_code, "WORKSPACE_NOT_CONFIGURED");
+  assert.equal(result.spend_gate_summary.remaining_cny, null);
+  assert.equal(result.provider_billed_cost_status, "UNKNOWN");
 });
 
 test("empty telemetry exports an empty summary and trace sample", () => {
-  const result = build("project-empty", {}, []);
+  const result = build("project-empty", {}, [], unavailableSpendSummary());
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.api_summary)), {});
   assert.deepEqual(JSON.parse(JSON.stringify(result.traces)), []);
   assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
-  assert.equal(result.provider_billed_cost_status, "not_available_from_these_endpoints");
+  assert.equal(result.provider_billed_cost_status, "UNKNOWN");
 });
 
 test("report building does not mutate frozen API responses", () => {
   const usage = deepFreeze(usageFixture());
   const traces = deepFreeze([traceFixture()]);
-  const before = JSON.stringify({ usage, traces });
+  const spendSummary = deepFreeze(spendSummaryFixture());
+  const before = JSON.stringify({ usage, traces, spendSummary });
 
-  build("project-tidal-echo", usage, traces);
+  build("project-tidal-echo", usage, traces, spendSummary);
 
-  assert.equal(JSON.stringify({ usage, traces }), before);
+  assert.equal(JSON.stringify({ usage, traces, spendSummary }), before);
 });

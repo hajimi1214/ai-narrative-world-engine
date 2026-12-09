@@ -173,17 +173,32 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
   async function downloadRealModelReport() {
     setSaving(true); setError(""); setMessage("");
     try {
-      const [telemetry, traces] = await Promise.all([
+      const [telemetry, traces, spendSummary] = await Promise.all([
         api(`/projects/${params.id}/model-config/usage?limit=200`),
         api(`/projects/${params.id}/execution-traces?limit=200`),
+        api(`/projects/${params.id}/model-config/spend-summary`),
       ]);
       if (
         !telemetry || typeof telemetry !== "object" || Array.isArray(telemetry)
         || !telemetry.summary || typeof telemetry.summary !== "object" || Array.isArray(telemetry.summary)
         || !Array.isArray(telemetry.recent) || telemetry.recent.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
         || !Array.isArray(traces) || traces.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
+        || !spendSummary || typeof spendSummary !== "object" || Array.isArray(spendSummary)
+        || spendSummary.schema_version !== "tidal-echo-spend-summary.v1"
+        || typeof spendSummary.available !== "boolean"
       ) throw new Error("Invalid model telemetry response");
-      const report = buildRealModelExecutionReport(params.id, telemetry, traces);
+      if (spendSummary.available && (
+        spendSummary.currency !== "CNY"
+        || ["limit_cny", "estimated_spend_cny", "reserved_spend_cny", "remaining_cny"].some((key) =>
+          typeof spendSummary[key] !== "number" || !Number.isFinite(spendSummary[key]) || spendSummary[key] < 0)
+        || !Number.isSafeInteger(spendSummary.unknown_usage_calls) || spendSummary.unknown_usage_calls < 0
+        || !Number.isSafeInteger(spendSummary.in_flight_call_count) || spendSummary.in_flight_call_count < 0
+        || typeof spendSummary.unknown_usage_reservation_held !== "boolean"
+        || typeof spendSummary.previous_spend_reconciled !== "boolean"
+        || typeof spendSummary.provider_account_limit_changed !== "boolean"
+        || typeof spendSummary.price_schedule_fresh !== "boolean"
+      )) throw new Error("Invalid spend summary response");
+      const report = buildRealModelExecutionReport(params.id, telemetry, traces, spendSummary);
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -191,7 +206,9 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       anchor.download = `real-model-execution-report-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage("真实模型运行报告已下载。它包含最多 200 条近期执行记录；token 用量和供应商账单费用在当前接口中不可用。");
+      setMessage(spendSummary.available
+        ? "真实模型运行报告已下载，含本地费用估算与预留（不是供应商账单）；未知用量继续占用额度，导出不授权后续请求。"
+        : "真实模型运行报告已下载；费用闸门摘要不可用，未包含当前额度。token 用量和供应商账单费用仍未知。");
     } catch {
       setError("无法导出真实模型运行报告。请检查服务连接后重试；未生成下载文件。");
     } finally {

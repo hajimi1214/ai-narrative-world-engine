@@ -1525,6 +1525,27 @@ def get_model_config_usage(project_id: str, limit: int = Query(default=40, ge=1,
     for bucket in by_role.values():
         bucket["latency_ms_avg"] = round(bucket["latency_ms_total"] / max(1, bucket["calls"]))
     return {"summary": by_role, "recent": [_trace_payload(row, db) for row in rows]}
+
+
+@router.get("/projects/{project_id}/model-config/spend-summary")
+def get_model_config_spend_summary(project_id: str, db: Session = Depends(get_db)):
+    """Return the Tidal Echo Recorder's read-only spend-gate summary."""
+    require_project(db, project_id)
+    import os
+
+    from .tidal_echo_connection import read_additional_spend_summary
+
+    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    try:
+        return read_additional_spend_summary(Path(workspace_value) if workspace_value else None, project_id)
+    except ValueError as exc:
+        if str(exc) == "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH":
+            raise HTTPException(status_code=409, detail={"code": "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH"}) from exc
+        # The helper only raises for project identity conflicts; all ledger
+        # availability and parse failures return a redacted fixed-code payload.
+        raise HTTPException(status_code=503, detail={"code": "TIDAL_ECHO_SPEND_SUMMARY_UNAVAILABLE"}) from exc
+
+
 @router.put("/projects/{project_id}/model-config")
 def put_model_config(project_id:str,payload:Payload,db:Session=Depends(get_db)):
     require_project(db,project_id)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -415,6 +416,190 @@ def _read(path: Path, project_id: str) -> dict[str, Any]:
     if record.get("project_id") != project_id:
         raise ValueError("TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH")
     return record
+
+
+@contextmanager
+def _existing_provider_ledger_lock(lock_path: Path):
+    """Lock an existing Recorder lock file without creating or modifying it."""
+    if not lock_path.is_file():
+        raise ValueError("TIDAL_ECHO_SPEND_SUMMARY_LOCK_UNAVAILABLE")
+    descriptor = None
+    unlock = None
+    try:
+        descriptor = os.open(lock_path, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+        if os.name == "nt":
+            import msvcrt
+
+            # Recorder writes a single lock byte during initialization. A zero-byte
+            # file is not safe to initialize from this strictly read-only endpoint.
+            if os.fstat(descriptor).st_size < 1:
+                raise ValueError("TIDAL_ECHO_SPEND_SUMMARY_LOCK_UNAVAILABLE")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            unlock = lambda: msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unlock = lambda: fcntl.flock(descriptor, fcntl.LOCK_UN)
+        yield
+    except OSError as exc:
+        raise ValueError("TIDAL_ECHO_SPEND_SUMMARY_LOCK_UNAVAILABLE") from exc
+    finally:
+        if unlock:
+            try:
+                unlock()
+            except OSError:
+                pass
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _unavailable_spend_summary(reason_code: str, *, control_status: str = "UNAVAILABLE") -> dict[str, Any]:
+    return {
+        "schema_version": "tidal-echo-spend-summary.v1",
+        "available": False,
+        "reason_code": reason_code,
+        "read_at": _now(),
+        "currency": "CNY",
+        "control_status": control_status,
+        "limit_cny": None,
+        "estimated_spend_cny": None,
+        "reserved_spend_cny": None,
+        "remaining_cny": None,
+        "unknown_usage_reservation_held": False,
+        "unknown_usage_calls": 0,
+        "in_flight_call_count": 0,
+        "previous_spend_reconciled": False,
+        "provider_account_limit_changed": False,
+        "price_schedule_as_of": None,
+        "price_schedule_fresh": False,
+        "cost_basis": None,
+        "provider_billed_cost_status": "UNKNOWN",
+        "semantics": "本地峰值费率估算与未知用量预留不等同于供应商账单；读取摘要不会授权或预留后续请求。",
+    }
+
+
+def _valid_price_schedule(control: dict[str, Any], schedule: Any) -> tuple[str | None, bool]:
+    if not isinstance(schedule, dict):
+        return None, False
+    as_of = schedule.get("as_of") if isinstance(schedule.get("as_of"), str) else None
+    try:
+        timestamp = datetime.fromisoformat(str(schedule["as_of"]).replace("Z", "+00:00"))
+        age_seconds = (datetime.now(timezone.utc) - timestamp).total_seconds()
+        fresh = (
+            timestamp.tzinfo is not None
+            and 0 <= age_seconds <= 7 * 24 * 60 * 60
+            and schedule.get("model_id", control.get("model_id")) == control.get("model_id")
+            and schedule.get("currency") == "CNY"
+            and type(schedule.get("billing_unit")) is int
+            and schedule["billing_unit"] == 1_000_000
+            and all(
+                type(schedule.get(field)) in {int, float}
+                and math.isfinite(schedule[field])
+                and schedule[field] > 0
+                for field in ("peak_input_price_cny_per_million", "peak_output_price_cny_per_million")
+            )
+        )
+        return as_of, bool(fresh)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return as_of, False
+
+
+def read_additional_spend_summary(workspace: Path | None, project_id: str) -> dict[str, Any]:
+    """Return a safe, strictly read-only summary of the Tidal Echo Recorder gate."""
+    if workspace is None:
+        return _unavailable_spend_summary("WORKSPACE_NOT_CONFIGURED")
+
+    try:
+        root = Path(workspace).resolve()
+        lock_path = root / ".provider-call-ledger.lock"
+        ledger_path = root / "provider-call-ledger.json"
+        summary_path = root / "workspace-summary.json"
+        with _existing_provider_ledger_lock(lock_path):
+            workspace_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if not isinstance(workspace_summary, dict) or not isinstance(workspace_summary.get("project_id"), str):
+                return _unavailable_spend_summary("WORKSPACE_SUMMARY_INVALID")
+            if workspace_summary["project_id"] != project_id:
+                raise ValueError("TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH")
+            ledger = _read(ledger_path, project_id)
+            if not isinstance(ledger, dict):
+                return _unavailable_spend_summary("LEDGER_INVALID")
+            control = ledger.get("additional_spend_control")
+            calls = []
+            for key in ("attempts", "capability_calls"):
+                rows = ledger.get(key)
+                if isinstance(rows, list):
+                    calls.extend(row for row in rows if isinstance(row, dict) and isinstance(row.get("status"), str))
+            in_flight_count = sum(call.get("status") == "IN_FLIGHT" for call in calls)
+            unknown_usage_calls = sum(
+                count
+                for call in calls
+                if isinstance(call.get("usage"), dict)
+                and type(count := call["usage"].get("unknown_usage_calls")) is int
+                and count >= 0
+            )
+            if control is None:
+                result = _unavailable_spend_summary(
+                    "SPEND_CONTROL_NOT_CONFIGURED", control_status="UNCONFIGURED",
+                )
+                result.update({
+                    "unknown_usage_calls": unknown_usage_calls,
+                    "in_flight_call_count": in_flight_count,
+                })
+                return result
+            if not isinstance(control, dict):
+                return _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+
+            micros = [control.get("additional_limit_micros"), control.get("estimated_spend_micros"), control.get("reserved_spend_micros")]
+            if any(type(value) is not int or value < 0 for value in micros):
+                return _unavailable_spend_summary("SPEND_CONTROL_INVALID")
+            limit_micros, estimated_micros, reserved_micros = micros
+            price_schedule_as_of, price_schedule_fresh = _valid_price_schedule(control, control.get("price_schedule"))
+            control_status = control.get("status")
+            if control_status not in {"ACTIVE", "USAGE_UNKNOWN"}:
+                return _unavailable_spend_summary(
+                    "SPEND_CONTROL_STATUS_UNSUPPORTED",
+                    control_status="UNSUPPORTED",
+                )
+            return {
+                "schema_version": "tidal-echo-spend-summary.v1",
+                "available": True,
+                "reason_code": None,
+                "read_at": _now(),
+                "currency": "CNY",
+                "control_status": control_status,
+                "limit_cny": limit_micros / 1_000_000,
+                "estimated_spend_cny": estimated_micros / 1_000_000,
+                "reserved_spend_cny": reserved_micros / 1_000_000,
+                "remaining_cny": max(0, limit_micros - estimated_micros - reserved_micros) / 1_000_000,
+                "unknown_usage_reservation_held": control_status == "USAGE_UNKNOWN" and reserved_micros > 0,
+                "unknown_usage_calls": unknown_usage_calls,
+                "in_flight_call_count": in_flight_count,
+                "previous_spend_reconciled": control.get("previous_spend_reconciled") is True,
+                "provider_account_limit_changed": control.get("provider_account_limit_changed") is True,
+                "price_schedule_as_of": price_schedule_as_of,
+                "price_schedule_fresh": price_schedule_fresh,
+                "cost_basis": (
+                    "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE"
+                    if control.get("cost_basis") == "PEAK_PUBLISHED_CNY_RATE_WITH_PADDED_PROMPT_ESTIMATE"
+                    else None
+                ),
+                "provider_billed_cost_status": "UNKNOWN",
+                "semantics": "本地峰值费率估算与未知用量预留不等同于供应商账单；读取摘要不会授权或预留后续请求。",
+            }
+    except ValueError as exc:
+        if str(exc) == "TIDAL_ECHO_CONNECTION_PROJECT_MISMATCH":
+            raise
+        reason_code = str(exc)
+        if reason_code not in {
+            "TIDAL_ECHO_SPEND_SUMMARY_LOCK_UNAVAILABLE",
+            "EXPERIMENT_LEDGER_LOCKED",
+        }:
+            reason_code = "LEDGER_UNAVAILABLE"
+        return _unavailable_spend_summary(reason_code)
+    except (OSError, TypeError, AttributeError, json.JSONDecodeError, UnicodeError):
+        return _unavailable_spend_summary("LEDGER_UNAVAILABLE")
 
 
 def _write_atomic(path: Path, record: dict[str, Any]) -> None:
