@@ -12,42 +12,47 @@ const code = ts.transpileModule(source, {
 const helper = {};
 vm.runInNewContext(code, { exports: helper });
 
-test("zero quality pass rate is shown only when a chapter has a quality result", () => {
+test("quality percentage uses only completed assessment chapters", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
-    { quality_status: "PASS" },
-    { quality_status: "BLOCKED" },
-  ], 0))), {
-    label: "0% 通过",
+    { chapter: { id: "one" }, quality_status: "PASS" },
+    { chapter: { id: "two" }, quality_status: "BLOCKED" },
+    { chapter: { id: "three" }, quality_status: "RUNNING" },
+    { chapter: { id: "four" }, quality_status: "NOT_ASSESSED" },
+    { chapter: null, quality_status: "NOT_STARTED" },
+  ]))), {
+    label: "50% 通过（已审校 2 章） · 1 章审校中",
     complete: false,
   });
 });
 
-test("unassessed chapters stay unchecked and full pass marks completion", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
-    { quality_status: "NOT_ASSESSED" },
-    { quality_status: "NOT_STARTED" },
-  ], 0))), {
+test("running and stale assessments stay distinct when there is no completed review", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([{ chapter: { id: "one" }, quality_status: "RUNNING" }]))), {
+    label: "1 章审校中",
+    complete: false,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([{ chapter: { id: "one" }, quality_status: "STALE" }]))), {
+    label: "1 章待重新审校",
+    complete: false,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([{ chapter: { id: "one" }, quality_status: "NOT_ASSESSED" }]))), {
     label: "尚未检查",
     complete: false,
   });
+});
+
+test("quality step completes only when all started chapters have passed", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([
-    { quality_status: "PASS" },
-    { quality_status: "STALE" },
-  ], 1))), {
-    label: "100% 通过",
+    { chapter: { id: "one" }, quality_status: "PASS" },
+    { chapter: { id: "two" }, quality_status: "PASS" },
+    { chapter: null, quality_status: "NOT_STARTED" },
+  ]))), {
+    label: "100% 通过（已审校 2 章）",
     complete: true,
   });
 });
 
-test("missing or invalid quality rates stay unavailable", () => {
-  const checked = [{ quality_status: "FAILED" }];
-  for (const rate of [undefined, NaN, -0.1, 1.1]) {
-    assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress(checked, rate))), {
-      label: "尚未检查",
-      complete: false,
-    });
-  }
-  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([], 0))), {
+test("planned chapters without any created chapter stay unchecked", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.qualityProgress([{ chapter: null, quality_status: "NOT_STARTED" }]))), {
     label: "尚未检查",
     complete: false,
   });
@@ -68,5 +73,44 @@ test("next chapter and missing-plan actions keep their intended destinations", (
   assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", { status: "PLAN_REQUIRED" }))), {
     label: "启动自动导演：自动生成整书规划与正文",
     href: "/projects/book/director/auto",
+  });
+});
+
+test("blocked unlocked tasks return to planning before other blockers", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", {
+    status: "BLOCKED",
+    blocked_reasons: ["CHAPTER_SOURCE_NOT_READY", "CHAPTER_TASK_NOT_LOCKED"],
+    task: { number: 4 },
+  }))), {
+    label: "先完成并锁定第 4 章任务单",
+    href: "/projects/book/planning",
+  });
+});
+
+test("blocked chapters with unavailable prose open that chapter", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", {
+    status: "BLOCKED",
+    blocked_reasons: ["CHAPTER_SOURCE_NOT_READY"],
+    task: { number: 7 },
+  }))), {
+    label: "准备第 7 章正文",
+    href: "/projects/book/chapters?chapter_number=7",
+  });
+});
+
+test("unknown blocked reasons fall back to chapter status instead of promising continuation", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", {
+    status: "BLOCKED",
+    blocked_reasons: ["FUTURE_REASON"],
+    task: { number: 2 },
+  }))), {
+    label: "查看第 2 章任务状态",
+    href: "/projects/book/chapters?chapter_number=2",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", {
+    status: "BLOCKED",
+  }))), {
+    label: "检查被阻断的章节任务",
+    href: "/projects/book/chapters",
   });
 });

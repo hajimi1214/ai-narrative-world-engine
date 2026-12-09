@@ -49,7 +49,7 @@ function WorkflowOverview({ projectId, data }: { projectId: string; data: any })
   const plan = data.plan; const evaluation = data.evaluation; const next = data.next;
   const planned = evaluation?.summary?.planned || plan?.counts?.chapters || 0;
   const started = evaluation?.summary?.started || 0;
-  const quality = qualityProgress(evaluation?.chapters, evaluation?.summary?.quality_pass_rate);
+  const quality = qualityProgress(evaluation?.chapters);
   const approved = plan?.status === "APPROVED";
   const chaptersProgress = planned ? Math.min(100, Math.round((started / planned) * 100)) : 0;
   const steps = [
