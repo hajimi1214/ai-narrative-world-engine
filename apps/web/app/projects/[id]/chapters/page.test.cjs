@@ -17,6 +17,38 @@ const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper, TextDecoder });
 
+const chapterFilterSource = fs.readFileSync(path.join(__dirname, "../../../chapter-list-filter.ts"), "utf8");
+const chapterFilterCompiled = ts.transpileModule(chapterFilterSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const chapterFilterHelper = {};
+vm.runInNewContext(chapterFilterCompiled, { exports: chapterFilterHelper });
+let filteredChaptersCallback;
+const findFilteredChapters = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "filteredChapters"
+    && node.initializer && ts.isCallExpression(node.initializer) && ts.isIdentifier(node.initializer.expression)
+    && node.initializer.expression.text === "useMemo") {
+    filteredChaptersCallback = node.initializer.arguments[0];
+  }
+  ts.forEachChild(node, findFilteredChapters);
+};
+findFilteredChapters(sourceFile);
+assert.ok(filteredChaptersCallback, "chapter-list filtering should stay testable as the production memo callback");
+const filteredChaptersCompiled = ts.transpileModule(`exports.filterChapters = (${filteredChaptersCallback.getText(sourceFile)})();`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+function filterChapters(chapters, query = "", missingOnly = false) {
+  const result = {};
+  vm.runInNewContext(filteredChaptersCompiled, {
+    exports: result,
+    filterChapterList: chapterFilterHelper.filterChapterList,
+    evaluation: { chapters },
+    chapterFilter: query,
+    onlyMissingProse: missingOnly,
+  });
+  return result.filterChapters;
+}
+
 let downloadEditInitializer;
 const findDownloadEdit = (node) => {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "downloadEdit") {
@@ -246,6 +278,48 @@ test("the next-workflow chapter can be opened directly without changing completi
   assert.match(nextCard, /disabled=\{busy\}/, "the shortcut should be disabled while the workspace is busy");
   assert.match(nextCard, /打开第 \{next\.task\.number\} 章/, "the action should identify its destination chapter");
   assert.match(nextCard, /next\?\.status === "PLAN_COMPLETE" \? "规划已完成"/, "completed plans should keep their existing status message");
+});
+
+test("the default prose filter leaves the existing chapter search result unchanged", () => {
+  const chapters = [
+    { number: 1, title: "风暴将至", chapter: { id: "chapter-1" } },
+    { number: 2, title: "潮汐回声", chapter: null },
+  ];
+  assert.equal(filterChapters(chapters), chapters, "with no active filters, the full list should be preserved");
+  assert.deepEqual(Array.from(filterChapters(chapters, "风暴").map((item) => item.number)), [1], "existing text search still controls results when the new toggle is off");
+});
+
+test("the missing-prose filter includes absent and zero-word chapter records in order", () => {
+  const chapters = [
+    { number: 5, title: "已有正文但无草稿关联", chapter: { id: "chapter-5", word_count: 120 } },
+    { number: 2, title: "待创作 A", chapter: null },
+    { number: 9, title: "待创作 B" },
+    { number: 1, title: "空正文记录", chapter: { id: "chapter-1", status: "DRAFT", word_count: 0, current_writer_draft_id: null } },
+    { number: 4, title: "纯空白正文记录", chapter: { id: "chapter-4", status: "DRAFT", word_count: 0, current_writer_draft_id: "draft-4" } },
+    { number: 7, title: "字数缺失", chapter: { id: "chapter-7", status: "DRAFT", current_writer_draft_id: null } },
+    { number: 8, title: "无效字数", chapter: { id: "chapter-8", status: "DRAFT", word_count: "0", current_writer_draft_id: null } },
+  ];
+  assert.deepEqual(Array.from(filterChapters(chapters, "", true).map((item) => item.number)), [2, 9, 1, 4]);
+});
+
+test("the missing-prose filter combines with chapter search", () => {
+  const chapters = [
+    { number: 2, title: "潮汐观测", chapter: { id: "chapter-2", word_count: 120 } },
+    { number: 12, title: "潮汐记录", chapter: null },
+    { number: 3, title: "风暴预案", chapter: null },
+    { number: 7, title: "潮汐空正文", chapter: { id: "chapter-7", word_count: 0, current_writer_draft_id: "draft-7" } },
+  ];
+  assert.deepEqual(Array.from(filterChapters(chapters, "潮汐", true).map((item) => item.number)), [12, 7]);
+  assert.deepEqual(Array.from(filterChapters(chapters, "没有匹配", true).map((item) => item.number)), []);
+});
+
+test("the chapter list announces active filter counts, empty results, and a hidden selected chapter", () => {
+  assert.match(source, /const chapterListFilterActive = Boolean\(chapterFilter\.trim\(\) \|\| onlyMissingProse\)/);
+  assert.match(source, /\{chapterListFilterActive \? `\$\{filteredChapters\.length\} \/ \$\{evaluation\.chapters\.length\} 章`/);
+  assert.match(source, /id="chapter-missing-prose" type="checkbox" checked=\{onlyMissingProse\}/);
+  assert.match(source, /selectedNumber !== null && chapterListFilterActive && !filteredChapters\.some\(\(item\) => item\.number === selectedNumber\)/);
+  assert.match(source, /没有尚无正文的章节。|没有符合筛选条件的章节。/);
+  assert.match(source, /setChapterFilter\(""\); setOnlyMissingProse\(false\)/, "clear filter should reset both search and missing-prose selection");
 });
 
 test("page-level retry reloads the current chapter workspace instead of only dismissing the error", () => {
