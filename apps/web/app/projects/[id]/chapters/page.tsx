@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, ArrowRight, CheckCircle2, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
 import { api, apiUrl, ApiError } from "../../../lib";
 import { normalizeManuscriptExportBlockers, type ManuscriptExportBlocker } from "../../../manuscript-export";
 import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
@@ -32,6 +32,15 @@ function editorLengthProgress(content: string, targetWords: number | null) {
   // Match WriterWordCounter so editing and saving use the same length rule.
   const wordCount = (content.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+/g) || []).length;
   return { wordCount, percent: lengthProgressPercent(wordCount, targetWords) };
+}
+
+function adjacentChapterNumbers(chapters: Array<{ number: number }>, selectedNumber: number | null) {
+  const ordered = chapters.map((chapter) => chapter.number).filter(Number.isSafeInteger).sort((a, b) => a - b);
+  const index = selectedNumber === null ? -1 : ordered.indexOf(selectedNumber);
+  return {
+    previous: index > 0 ? ordered[index - 1] : null,
+    next: index >= 0 && index < ordered.length - 1 ? ordered[index + 1] : null,
+  };
 }
 
 export default function ChaptersPage({ params }: { params: { id: string } }) {
@@ -104,6 +113,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
 
   useEffect(() => { void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
   const row = useMemo(() => evaluation?.chapters?.find((item) => item.number === selectedNumber) || null, [evaluation, selectedNumber]);
+  const adjacentChapters = adjacentChapterNumbers(evaluation?.chapters || [], selectedNumber);
   const filteredChapters = useMemo(() => filterChapterList(evaluation?.chapters || [], chapterFilter), [evaluation, chapterFilter]);
   const overallQualityProgress = qualityProgress(evaluation?.chapters);
   const planChapter: PlanChapter | null = useMemo(() => plan?.chapters?.find((item: PlanChapter) => item.number === selectedNumber) || null, [plan, selectedNumber]);
@@ -444,7 +454,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       const hasChapter = Boolean(item.chapter);
       return <button type="button" key={item.number} className={`chapter-row ${item.number === selectedNumber ? "active" : ""}`} onClick={() => selectChapter(item.number)}><span>{String(item.number).padStart(2, "0")}</span><div><strong>{item.title || `第 ${item.number} 章`}</strong><small>{item.task_locked ? "任务已锁定" : "任务待锁定"} · {item.quality_status || "未开始"}</small>{target !== null && <small className={styles.chapterLength}>{hasChapter ? `已保存 ${saved === null ? "—" : saved.toLocaleString("zh-CN")} / ${target.toLocaleString("zh-CN")} 字` : `目标 ${target.toLocaleString("zh-CN")} 字`}</small>}</div><StatusBadge value={item.quality_status || (item.chapter ? item.chapter.status : "未开始")} /></button>;
     }) : chapterFilter.trim() ? <div className="compact-empty"><strong>没有匹配的章节。</strong><button type="button" className="secondary" onClick={() => setChapterFilter("")}>清除搜索</button></div> : <p className="muted">暂无章节任务。</p>}</section>
-          <section className="chapter-editor-panel">{!row ? <div className="chapter-placeholder"><PenLine size={30} /><strong>选择一个章节</strong><p>从左侧选择任务单，查看本章目标和正文状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(row.number).padStart(2, "0")}</p><h2>{row.title || `第 ${row.number} 章`}</h2><p>{row.chapter ? `工作流记录：${display(row.chapter.status)} · ${row.chapter.word_count || 0} 字` : "尚未形成正式章节正文"}</p></div><StatusBadge value={row.quality_status || (row.task_locked ? "已锁定任务" : "待锁定任务")} /></div>
+          <section className="chapter-editor-panel">{!row ? <div className="chapter-placeholder"><PenLine size={30} /><strong>选择一个章节</strong><p>从左侧选择任务单，查看本章目标和正文状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(row.number).padStart(2, "0")}</p><h2>{row.title || `第 ${row.number} 章`}</h2><p>{row.chapter ? `工作流记录：${display(row.chapter.status)} · ${row.chapter.word_count || 0} 字` : "尚未形成正式章节正文"}</p><nav aria-label="章节导航" style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}><button type="button" className="secondary" aria-label="上一章" onClick={() => { if (adjacentChapters.previous !== null) selectChapter(adjacentChapters.previous); }} disabled={busy || adjacentChapters.previous === null}><ArrowLeft size={15} />上一章</button><button type="button" className="secondary" aria-label="下一章" onClick={() => { if (adjacentChapters.next !== null) selectChapter(adjacentChapters.next); }} disabled={busy || adjacentChapters.next === null}><ArrowRight size={15} />下一章</button></nav></div><StatusBadge value={row.quality_status || (row.task_locked ? "已锁定任务" : "待锁定任务")} /></div>
         <SectionCard title="篇幅进度" description="按当前查看的已保存版本计算；编辑中的未保存修改不计入。">
           {targetWords ? <div className={styles.lengthProgress}>
             <div className={styles.lengthProgressHeader}><strong>{savedWordCount === null ? "—" : `${savedWordCount.toLocaleString("zh-CN")} / ${targetWords.toLocaleString("zh-CN")} 字`}</strong><span>{lengthProgressStatus}</span></div>

@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress"].includes(statement.name?.text));
-assert.equal(declarations.length, 2, "shared chapter length calculations should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers"].includes(statement.name?.text));
+assert.equal(declarations.length, 3, "shared chapter calculations and navigation should stay available");
 const compiled = ts.transpileModule(`${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -44,4 +44,25 @@ test("a missing target retains the live count without inventing progress", () =>
   assert.equal(result.wordCount, 4);
   assert.equal(result.percent, null);
   assert.equal(helper.lengthProgressPercent(3000, null), null);
+});
+
+test("chapter navigation follows chapter number and disables at both ends", () => {
+  const chapters = [{ number: 5 }, { number: 1 }, { number: 3 }];
+  const first = helper.adjacentChapterNumbers(chapters, 1);
+  assert.equal(first.previous, null);
+  assert.equal(first.next, 3);
+  const middle = helper.adjacentChapterNumbers(chapters, 3);
+  assert.equal(middle.previous, 1);
+  assert.equal(middle.next, 5);
+  const last = helper.adjacentChapterNumbers(chapters, 5);
+  assert.equal(last.previous, 3);
+  assert.equal(last.next, null);
+});
+
+test("chapter navigation reuses guarded chapter selection and the full chapter list", () => {
+  assert.match(source, /adjacentChapterNumbers\(evaluation\?\.chapters \|\| \[\], selectedNumber\)/);
+  assert.match(source, /aria-label="上一章" onClick=\{\(\) => \{ if \(adjacentChapters\.previous !== null\) selectChapter\(adjacentChapters\.previous\); \}\} disabled=\{busy \|\| adjacentChapters\.previous === null\}/);
+  assert.match(source, /aria-label="下一章" onClick=\{\(\) => \{ if \(adjacentChapters\.next !== null\) selectChapter\(adjacentChapters\.next\); \}\} disabled=\{busy \|\| adjacentChapters\.next === null\}/);
+  assert.match(source, /const selectChapter = \(number: number, alreadyConfirmed = false\) => \{ if \(!alreadyConfirmed && !leaveEditor\(\)\) return;/);
+  assert.match(source, /router\.replace\(`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{number\}`/);
 });
