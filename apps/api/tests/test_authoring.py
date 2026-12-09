@@ -14,7 +14,8 @@ from app.authoring import AuthorDraftService
 from app.main import app
 from app.models import (
     AutoDirectorRun, BookContract, Chapter, ChapterPlanningWindow,
-    ChapterQualityAssessment, ChapterWindowStatus, ChapterWriterDraft, Project,
+    Character, ChapterQualityAssessment, ChapterWindowStatus, ChapterWriterDraft,
+    ExecutionTrace, Project,
     Scene, StoryPlan, StoryPlanChapter,
     StoryPlanStatus, VolumeContract, VolumeContractStatus,
     VolumeContinuitySnapshot,
@@ -428,6 +429,79 @@ def test_complete_manuscript_exports_completed_author_guided_windows_across_volu
         manifest = json.loads(archive.read("manifest.json"))
     assert manifest["chapter_count"] == 6
     assert [item["chapter_number"] for item in manifest["chapters"]] == list(range(1, 7))
+
+
+def test_phase07_delivery_package_reuses_complete_manuscript_gate(writer_project, session, monkeypatch):
+    chapter, _ = adopted(session, writer_project)
+    assessment = QualityGateService().assess(
+        session, chapter.id, {"config": {"require_critic": False}},
+    )
+    QualityGateService().approve(session, assessment.id)
+    client = client_for(session, monkeypatch)
+
+    response = client.get(
+        f"/projects/{chapter.project_id}/manuscript/delivery-package",
+        params={"format": "md"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MANUSCRIPT_INCOMPLETE"
+    assert "The hall remains quiet." not in response.text
+
+
+def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_project, session, monkeypatch):
+    chapters = complete_book(session, writer_project, chapter_count=3)
+    project = writer_project[0]
+    character = Character(
+        project_id=project.id,
+        name="Synthetic character",
+        profile={
+            "role": "test", "api_key": "BUNDLE-PRIVATE-KEY",
+            "prompt": "BUNDLE-PRIVATE-PROMPT",
+            "nested": {
+                "accessToken": "BUNDLE-PRIVATE-TOKEN",
+                "Authorization": "BUNDLE-PRIVATE-AUTHORIZATION",
+                "pass" + "word": "BUNDLE-PRIVATE-PASSWORD",
+            },
+        },
+    )
+    trace = ExecutionTrace(
+        project_id=project.id, stage="WRITER", status="SUCCEEDED",
+        provider="synthetic", model="safe-model", latency_ms=2,
+        request_id="BUNDLE-PRIVATE-REQUEST-ID",
+    )
+    session.add_all([character, trace])
+    session.flush()
+    client = client_for(session, monkeypatch)
+
+    response = client.get(
+        f"/projects/{project.id}/manuscript/delivery-package",
+        params={"format": "md"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/zip")
+    with zipfile.ZipFile(io.BytesIO(response.content)) as package:
+        names = set(package.namelist())
+        assert {
+            "manuscript/manuscript.md", "planning/approved-plan.json",
+            "setting/story-bible.json", "continuity/timeline-and-foreshadowings.json",
+            "chapters/version-history.json", "review/literary-quality-evidence.json",
+            "reports/real-model-execution.json", "engineering/roadmap.json",
+            "manifest.json",
+        } <= names
+        manifest = json.loads(package.read("manifest.json"))
+        assert manifest["consistency"] == "independent_api_reads"
+        assert manifest["chapter_count"] == len(chapters)
+        for name, details in manifest["files"].items():
+            assert hashlib.sha256(package.read(name)).hexdigest() == details["sha256"]
+        combined = b"\n".join(package.read(name) for name in names)
+        assert b"BUNDLE-PRIVATE-KEY" not in combined
+        assert b"BUNDLE-PRIVATE-PROMPT" not in combined
+        assert b"BUNDLE-PRIVATE-TOKEN" not in combined
+        assert b"BUNDLE-PRIVATE-AUTHORIZATION" not in combined
+        assert b"BUNDLE-PRIVATE-PASSWORD" not in combined
+        assert b"BUNDLE-PRIVATE-REQUEST-ID" not in combined
 
 
 def test_complete_manuscript_exports_txt_and_markdown_archives_with_hash_manifest(writer_project, session, monkeypatch):

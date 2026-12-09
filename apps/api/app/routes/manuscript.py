@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+import re
+from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -13,14 +15,402 @@ from sqlalchemy.orm import Session
 from ..authoring import volume_chapter_ranges
 from ..models import (
     BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter,
-    ChapterQualityAssessment, ChapterWriterDraft, StoryPlan, StoryPlanChapter,
-    StoryPlanStatus, VolumeContract,
+    CanonFact, Character, ChapterQualityAssessment, ChapterWriterDraft,
+    ExecutionTrace, ForeshadowingLedger, StoryPlan, StoryPlanArc,
+    StoryPlanChapter, StoryPlanStatus, StoryPlanVolume, StoryThread,
+    TimelineEvent, VolumeContract, WorldEntity,
 )
 from ..planning import approved_plan
 from ..quality import QualityAssessmentAudit, QualityAssessmentFreshnessChecker, QualityDomainError
 from .common import get_db, require_project
 
 router = APIRouter(tags=["manuscript"])
+
+
+def _delivery_json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, default=str).encode("utf-8")
+
+
+def _enum_value(value: object) -> object:
+    return getattr(value, "value", value)
+
+
+_DELIVERY_PRIVATE_FIELDS = {
+    "apikey",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "authorization",
+    "secret",
+    "secretkey",
+    "secretciphertext",
+    "privatekey",
+    "password",
+    "passphrase",
+    "passwd",
+    "credential",
+    "credentials",
+    "prompt",
+    "prompttext",
+    "responsetext",
+    "requestid",
+    "modelrequestid",
+    "criticrequestid",
+    "callid",
+    "traceid",
+    "validation",
+    "rawledger",
+    "authorizationreference",
+    "headers",
+    "cookie",
+    "sessioncookie",
+}
+
+
+def _safe_delivery_value(value: object) -> object:
+    """Redact private operational fields from nested project JSON before packaging."""
+    if isinstance(value, dict):
+        return {
+            key: _safe_delivery_value(item)
+            for key, item in value.items()
+            if not (
+                isinstance(key, str)
+                and re.sub(r"[^a-z0-9]", "", key.casefold()) in _DELIVERY_PRIVATE_FIELDS
+            )
+        }
+    if isinstance(value, list):
+        return [_safe_delivery_value(item) for item in value]
+    return value
+
+
+def _story_bible(db: Session, project_id: str) -> dict[str, object]:
+    characters = db.scalars(select(Character).where(
+        Character.project_id == project_id, Character.active.is_(True),
+    ).order_by(Character.name, Character.id)).all()
+    entities = db.scalars(select(WorldEntity).where(
+        WorldEntity.project_id == project_id, WorldEntity.active.is_(True),
+    ).order_by(WorldEntity.name, WorldEntity.id)).all()
+    facts = db.scalars(select(CanonFact).where(
+        CanonFact.project_id == project_id,
+    ).order_by(CanonFact.created_at, CanonFact.id)).all()
+    threads = db.scalars(select(StoryThread).where(
+        StoryThread.project_id == project_id,
+    ).order_by(StoryThread.id)).all()
+    return {
+        "schema_version": "tidal-echo-story-bible.v1",
+        "characters": [{
+            "name": item.name, "profile": item.profile, "personality": item.personality,
+            "core_values": item.core_values, "boundaries": item.boundaries,
+            "goals": item.goals, "current_state": item.current_state,
+            "physical_state": item.physical_state, "emotional_state": item.emotional_state,
+            "abilities": item.abilities, "voice_profile": item.voice_profile,
+            "relationships": item.relationships, "inventory": item.inventory,
+            "secrets": item.secrets, "narrative_relevance": item.narrative_relevance,
+        } for item in characters],
+        "world_entities": [{
+            "entity_type": _enum_value(item.entity_type), "name": item.name,
+            "profile": item.profile,
+        } for item in entities],
+        "canon_facts": [{
+            "fact_type": _enum_value(item.fact_type), "proposition": item.proposition,
+            "data": item.data, "locked": item.locked,
+        } for item in facts],
+        "story_threads": [{
+            "title": item.title, "type": item.type, "status": _enum_value(item.status),
+            "weight": item.weight, "goal": item.goal, "progress": item.progress,
+            "state": item.state,
+        } for item in threads],
+    }
+
+
+def _approved_plan_export(db: Session, project_id: str) -> dict[str, object] | None:
+    plan = approved_plan(db, project_id)
+    if not plan:
+        return None
+    chapters = db.scalars(select(StoryPlanChapter).where(
+        StoryPlanChapter.project_id == project_id,
+        StoryPlanChapter.plan_id == plan.id,
+    ).order_by(StoryPlanChapter.number)).all()
+    arcs = db.scalars(select(StoryPlanArc).where(
+        StoryPlanArc.plan_id == plan.id,
+    ).order_by(StoryPlanArc.volume_number, StoryPlanArc.number)).all()
+    volumes = db.scalars(select(StoryPlanVolume).where(
+        StoryPlanVolume.plan_id == plan.id,
+    ).order_by(StoryPlanVolume.number)).all()
+    return {
+        "schema_version": "approved-story-plan.v1",
+        "version": plan.version,
+        "status": _enum_value(plan.status),
+        "source_fingerprint": plan.source_fingerprint,
+        "framing": plan.framing,
+        "premise": plan.premise,
+        "macro_plan": plan.macro_plan,
+        "style_guide": plan.style_guide,
+        "anti_ai_rules": plan.anti_ai_rules,
+        "volumes": [{
+            "number": item.number, "title": item.title, "summary": item.summary,
+            "start_chapter": item.start_chapter, "end_chapter": item.end_chapter,
+            "arc_numbers": item.arc_numbers, "turning_points": item.turning_points,
+            "theme": item.theme, "core_question": item.core_question,
+            "major_conflict": item.major_conflict, "start_state": item.start_state,
+            "end_state": item.end_state, "main_thread": item.main_thread,
+            "ending_turn": item.ending_turn, "foreshadowing": item.foreshadowing,
+        } for item in volumes],
+        "arcs": [{
+            "volume_number": item.volume_number, "number": item.number,
+            "title": item.title, "goal": item.goal, "summary": item.summary,
+            "turning_points": item.turning_points, "thread_refs": item.thread_refs,
+            "core_question": item.core_question, "start_state": item.start_state,
+            "end_state": item.end_state,
+        } for item in arcs],
+        "chapters": [{
+            "number": item.number, "volume_number": item.volume_number,
+            "arc_number": item.arc_number, "title": item.title,
+            "summary": item.summary, "pov_mode": item.pov_mode,
+            "pov_character_ref": item.pov_character_ref, "cast_refs": item.cast_refs,
+            "location": item.location, "time_anchor": item.time_anchor,
+            "objective": item.objective, "conflict": item.conflict,
+            "must_events": item.must_events, "forbidden_events": item.forbidden_events,
+            "allowed_reveals": item.allowed_reveals,
+            "forbidden_reveals": item.forbidden_reveals,
+            "foreshadow_create": item.foreshadow_create,
+            "foreshadow_payoff": item.foreshadow_payoff,
+            "character_changes": item.character_changes,
+            "consequences": item.consequences, "scene_beats": item.scene_beats,
+            "target_words": item.target_words, "pace": item.pace,
+        } for item in chapters],
+    }
+
+
+def _literary_evidence(db: Session, project_id: str, chapters: list[Chapter]) -> dict[str, object]:
+    chapter_ids = [chapter.id for chapter in chapters]
+    assessments = db.scalars(select(ChapterQualityAssessment).where(
+        ChapterQualityAssessment.project_id == project_id,
+        ChapterQualityAssessment.chapter_id.in_(chapter_ids),
+        ChapterQualityAssessment.active.is_(True),
+    ).order_by(ChapterQualityAssessment.chapter_id, ChapterQualityAssessment.version)).all() if chapter_ids else []
+    rows = []
+    for assessment in assessments:
+        critic = assessment.critic_report if isinstance(assessment.critic_report, dict) else {}
+        scores = critic.get("scores") if isinstance(critic.get("scores"), dict) else {}
+        safe_scores = {
+            key: value for key, value in scores.items()
+            if isinstance(key, str) and type(value) in {int, float}
+        }
+        rows.append({
+            "chapter_id": assessment.chapter_id,
+            "version": assessment.version,
+            "status": _enum_value(assessment.status),
+            "overall_score": assessment.overall_score,
+            "decision_reason_codes": assessment.decision_reason_codes,
+            "deterministic_metrics": (assessment.deterministic_report or {}).get("metrics", {}),
+            "critic_decision": critic.get("decision") if isinstance(critic.get("decision"), str) else None,
+            "critic_scores": safe_scores,
+            "created_at": assessment.created_at,
+            "approved_at": assessment.approved_at,
+        })
+    return {
+        "schema_version": "literary-quality-evidence.v1",
+        "interpretation": "Critic 与确定性规则证据仅作辅助，不代表真实读者评分。正文审校状态已在全书导出门槛中复核。",
+        "assessments": rows,
+    }
+
+
+def _chapter_versions(db: Session, project_id: str, chapters: list[Chapter]) -> dict[str, object]:
+    chapter_ids = [chapter.id for chapter in chapters]
+    drafts = db.scalars(select(ChapterWriterDraft).where(
+        ChapterWriterDraft.project_id == project_id,
+        ChapterWriterDraft.chapter_id.in_(chapter_ids),
+    ).order_by(ChapterWriterDraft.chapter_id, ChapterWriterDraft.version)).all() if chapter_ids else []
+    return {
+        "schema_version": "chapter-version-history.v1",
+        "chapters": [{"chapter_number": item.number, "chapter_id": item.id, "title": item.title} for item in chapters],
+        "drafts": [{
+            "chapter_id": item.chapter_id, "version": item.version,
+            "status": _enum_value(item.status), "origin": _enum_value(item.origin),
+            "word_count": item.word_count, "content_fingerprint": item.content_fingerprint,
+            "writer_context_fingerprint": item.writer_context_fingerprint,
+            "created_at": item.created_at, "completed_at": item.completed_at,
+            "adopted_at": item.adopted_at, "stale_at": item.stale_at,
+        } for item in drafts],
+    }
+
+
+def _continuity_export(db: Session, project_id: str) -> dict[str, object]:
+    events = db.scalars(select(TimelineEvent).where(
+        TimelineEvent.project_id == project_id,
+    ).order_by(TimelineEvent.sequence, TimelineEvent.ordinal, TimelineEvent.id)).all()
+    foreshadowings = db.scalars(select(ForeshadowingLedger).where(
+        ForeshadowingLedger.project_id == project_id,
+    ).order_by(ForeshadowingLedger.id)).all()
+    return {
+        "schema_version": "narrative-ledger-export.v1",
+        "timeline": [{
+            "event_type": _enum_value(item.event_type), "source_type": item.source_type,
+            "sequence": item.sequence, "ordinal": item.ordinal,
+            "world_time": item.world_time, "origin": _enum_value(item.origin),
+            "active": item.active, "target_type": item.target_type,
+            "path": item.path, "event_fingerprint": item.event_fingerprint,
+        } for item in events],
+        "foreshadowings": [{
+            "foreshadow_ref": item.foreshadow_ref, "title": item.title,
+            "description": item.description, "status": _enum_value(item.status),
+            "earliest_payoff_volume": item.earliest_payoff_volume,
+            "target_payoff_volume": item.target_payoff_volume,
+            "allowed_reveal_level": item.allowed_reveal_level,
+            "related_character_ids": item.related_character_ids,
+            "related_fact_ids": item.related_fact_ids, "aliases": item.aliases,
+        } for item in foreshadowings],
+    }
+
+
+def _safe_execution_summary(db: Session, project_id: str) -> tuple[dict[str, object], dict[str, int]]:
+    traces = db.scalars(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == project_id,
+    ).order_by(ExecutionTrace.created_at.desc(), ExecutionTrace.id.desc())).all()
+    stage_counts: dict[str, int] = {}
+    status_counts: dict[str, int] = {}
+    failures: dict[str, int] = {}
+    def safe_code(value: object) -> str | None:
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", value) else None
+
+    for item in traces:
+        stage = str(item.stage)
+        status = str(_enum_value(item.status))
+        stage_counts[stage] = stage_counts.get(stage, 0) + 1
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status in {"FAILED", "BLOCKED", "ERROR"}:
+            code = safe_code(item.error_code) or safe_code(item.error_type) or "UNCLASSIFIED"
+            failures[code] = failures.get(code, 0) + 1
+    summary = {
+        "schema_version": "real-model-execution-summary.v1",
+        "source": "project_scoped_execution_trace_metadata",
+        "provider_billed_cost_status": "UNKNOWN",
+        "trace_count": len(traces), "status_counts": status_counts,
+        "stage_counts": stage_counts,
+        "recent_traces": [{
+            "stage": item.stage, "status": _enum_value(item.status),
+            "provider": item.provider, "model": item.model,
+            "latency_ms": item.latency_ms, "error_type": safe_code(item.error_type),
+            "error_code": safe_code(item.error_code), "upstream_status": item.upstream_status,
+            "attempt_number": item.attempt_number, "created_at": item.created_at,
+        } for item in traces[:200]],
+        "semantics": "仅包含项目级调用元数据，不包含原始账本、凭据、提示词、响应正文、请求标识或供应商账单金额。",
+    }
+    return summary, failures
+
+
+@router.get("/projects/{project_id}/manuscript/delivery-package")
+def export_phase07_delivery_package(
+    project_id: str,
+    format: Literal["txt", "md"] = "md",
+    db: Session = Depends(get_db),
+):
+    """Bundle the complete approved manuscript with project-scoped evidence."""
+    project = require_project(db, project_id)
+    # Reuse the single source of truth for completion, freshness, and quality gates.
+    manuscript_response = export_manuscript(project_id, format, None, False, True, db)
+    with ZipFile(io.BytesIO(manuscript_response.body), "r") as manuscript_archive:
+        manuscript_bytes = manuscript_archive.read(f"manuscript.{format}")
+        source_manifest = json.loads(manuscript_archive.read("manifest.json"))
+
+    chapter_ids = [
+        row.get("chapter_id") for row in source_manifest.get("chapters", [])
+        if isinstance(row, dict) and isinstance(row.get("chapter_id"), str)
+    ]
+    chapters = db.scalars(select(Chapter).where(
+        Chapter.project_id == project_id,
+        Chapter.id.in_(chapter_ids),
+    ).order_by(Chapter.number)).all() if chapter_ids else []
+
+    plan = _approved_plan_export(db, project_id)
+    versions = _chapter_versions(db, project_id, chapters)
+    literary = _literary_evidence(db, project_id, chapters)
+    continuity = _continuity_export(db, project_id)
+    story_bible = _story_bible(db, project_id)
+    model_summary, engineering_failures = _safe_execution_summary(db, project_id)
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    artifacts: dict[str, tuple[object, str, str | None]] = {
+        "planning/approved-plan.json": (
+            plan if plan is not None else {"status": "UNAVAILABLE", "reason": "NO_APPROVED_PLAN"},
+            "AVAILABLE" if plan is not None else "UNAVAILABLE",
+            plan.get("source_fingerprint") if plan else None,
+        ),
+        "setting/story-bible.json": (story_bible, "AVAILABLE", None),
+        "continuity/timeline-and-foreshadowings.json": (continuity, "AVAILABLE", None),
+        "chapters/version-history.json": (
+            versions, "AVAILABLE" if versions["drafts"] else "UNAVAILABLE",
+            None,
+        ),
+        "review/literary-quality-evidence.json": (
+            literary, "AVAILABLE" if literary["assessments"] else "UNAVAILABLE",
+            None,
+        ),
+        "reports/real-model-execution.json": (
+            model_summary, "AVAILABLE" if model_summary["trace_count"] else "UNAVAILABLE",
+            None,
+        ),
+        "engineering/roadmap.json": ({
+            "schema_version": "engineering-evidence-summary.v1",
+            "source": "project_scoped_execution_trace_errors",
+            "failure_code_counts": engineering_failures,
+            "trace_count": model_summary["trace_count"],
+            "semantics": "这是项目执行记录中的失败类别摘要，不等同于完整工程测试报告或部署验收。",
+        }, "AVAILABLE" if model_summary["trace_count"] else "UNAVAILABLE", None),
+    }
+
+    archive = io.BytesIO()
+    manifest_files: dict[str, dict[str, object]] = {}
+    missing_files: list[str] = []
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as output:
+        manuscript_path = f"manuscript/manuscript.{format}"
+        output.writestr(manuscript_path, manuscript_bytes)
+        manifest_files[manuscript_path] = {
+            "status": "AVAILABLE",
+            "generated_at": generated_at,
+            "source_freshness": "READ_AT_EXPORT",
+            "sha256": hashlib.sha256(manuscript_bytes).hexdigest(),
+            "source_fingerprint": source_manifest.get("manuscript_sha256"),
+        }
+        for path, (data, status, fingerprint) in artifacts.items():
+            payload = _delivery_json_bytes(_safe_delivery_value(data))
+            output.writestr(path, payload)
+            manifest_files[path] = {
+                "status": status,
+                "generated_at": generated_at,
+                "source_freshness": "READ_AT_EXPORT" if status == "AVAILABLE" else "UNAVAILABLE",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "source_fingerprint": fingerprint,
+            }
+            if status != "AVAILABLE":
+                missing_files.append(path)
+        manifest = {
+            "schema_version": "tidal-echo-phase07-delivery.v1",
+            "exported_at": generated_at,
+            "project_id": project_id,
+            "project_name": project.name,
+            "manuscript_format": format,
+            "chapter_count": len(chapters),
+            "consistency": "independent_api_reads",
+            "freshness_semantics": "每项是在打包时独立读取；不保证跨来源原子快照。",
+            "source_manuscript_manifest": source_manifest,
+            "files": manifest_files,
+            "missing_files": missing_files,
+            "sensitive_data_policy": "仅导出字段白名单和脱敏摘要；模型运行报告不包含账本、凭据、提示词、响应正文、请求标识或供应商账单金额。",
+        }
+        output.writestr("manifest.json", _delivery_json_bytes(manifest))
+
+    return Response(
+        content=archive.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": "attachment; filename=phase07-delivery.zip",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Manuscript-Chapters": str(len(chapters)),
+        },
+    )
 
 
 def _author_guided_task_matches_draft(db: Session, draft: ChapterWriterDraft | None, project_id: str, chapter_number: int) -> bool:
