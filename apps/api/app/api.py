@@ -701,18 +701,19 @@ def generate_story_plan(project_id: str, payload: PlanCreatePayload, db: Session
         trace.validation_report = {"live_phase": phase, "live_message": message}
         live_execution_broker.phase(live_session_id, phase, message)
         db.commit()
+    result = None
     try:
         generated, result = generate_plan(db, project, values["framing"], values.get("premise"), values.get("style_guide") or {}, values.get("anti_ai_rules") or {}, on_phase=update_live_phase, on_delta=lambda content: live_execution_broker.append(live_session_id, content))
         generated.setdefault("framing", values["framing"]); generated.setdefault("premise", values.get("premise")); generated.setdefault("style_guide", values.get("style_guide") or {}); generated.setdefault("anti_ai_rules", values.get("anti_ai_rules") or {})
         generated["framing"] = values["framing"] | (generated.get("framing") or {})
         errors = validate_plan_references(db, project_id, generated)
         if errors:
-            ExecutionTraceRecorder().block(trace, "PLAN_REFERENCE_INVALID", validation_report={"errors": errors})
+            ExecutionTraceRecorder().block(trace, "PLAN_REFERENCE_INVALID", validation_report={"errors": errors}, reported_model=getattr(result, "reported_model", None))
             db.commit()
             raise HTTPException(status_code=422, detail={"code": "PLAN_REFERENCE_INVALID", "errors": errors})
         update_live_phase("PERSISTING", "正在保存整书规划版本")
         plan = persist_plan(db, project, generated, provider=result.provider if result else None, model=result.model if result else None, request_id=result.request_id if result else None, report={"latency_ms": result.latency_ms if result else None, "direction_options": generated.get("direction_options", []), "generation_warning": generated.get("generation_warning")})
-        ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms if result else None, request_id=result.request_id if result else None, output_fingerprint=stable_fingerprint({"plan_id": plan.id, "warning": generated.get("generation_warning")}, "story-plan-output-v1"))
+        ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms if result else None, request_id=result.request_id if result else None, output_fingerprint=stable_fingerprint({"plan_id": plan.id, "warning": generated.get("generation_warning")}, "story-plan-output-v1"), reported_model=getattr(result, "reported_model", None))
         trace.validation_report = {"live_phase": "COMPLETED", "live_message": "整书规划已保存，可继续查看卷纲和首批章节任务", "generation_warning": generated.get("generation_warning")}
         live_execution_broker.complete(live_session_id, "整书规划已保存，可继续查看卷纲和首批章节任务")
         db.commit(); db.refresh(plan)
@@ -722,7 +723,7 @@ def generate_story_plan(project_id: str, payload: PlanCreatePayload, db: Session
     except Exception as exc:
         db.rollback()
         code = getattr(exc, "code", None) or getattr(exc, "error_code", None) or "PLAN_GENERATION_FAILED"
-        ExecutionTraceRecorder().fail(trace, code, upstream_status=getattr(exc, "upstream_status", None))
+        ExecutionTraceRecorder().fail(trace, code, upstream_status=getattr(exc, "upstream_status", None), reported_model=getattr(result, "reported_model", None))
         live_execution_broker.fail(live_session_id, code, "模型调用未完成，正式规划没有被覆盖")
         db.commit()
         raise HTTPException(status_code=502, detail={"code": code, "message": str(exc)}) from exc
@@ -1333,10 +1334,10 @@ def character_ai_dry_run(project_id: str, proposal_id: str, character_id: str, d
     report = CharacterDecisionConstraintChecker().validate(db, context, decision)
     decision.status = CharacterDecisionStatus.VALID if report.valid else CharacterDecisionStatus.REJECTED
     if trace:
-        if report.valid: ExecutionTraceRecorder().succeed(trace, latency_ms=model_result.latency_ms, request_id=model_result.request_id, output_fingerprint=stable_fingerprint(payload))
+        if report.valid: ExecutionTraceRecorder().succeed(trace, latency_ms=model_result.latency_ms, request_id=model_result.request_id, output_fingerprint=stable_fingerprint(payload), reported_model=model_result.reported_model)
         else:
             code = primary_issue(report); safe_report = report.as_dict()
-            ExecutionTraceRecorder().block(trace, code, validation_report=safe_report, latency_ms=model_result.latency_ms, request_id=model_result.request_id)
+            ExecutionTraceRecorder().block(trace, code, validation_report=safe_report, latency_ms=model_result.latency_ms, request_id=model_result.request_id, reported_model=model_result.reported_model)
             RecoveryCandidateService().create(db, project_id=project_id, trace=trace, candidate_type="CHARACTER_DECISION", payload=payload, context_fingerprint=context["fingerprint"], locator={"project_id": project_id, "proposal_id": proposal.id, "character_id": character.id}, error_code=code, validation_report=safe_report, stage=ExecutionStage.CHARACTER_ACTOR.value, source_type="CHARACTER", source_id=character.id)
     db.add(decision); db.commit(); db.refresh(decision)
     return {"character_context_summary": actor_view, "decision": record_dict(decision), "validation_report": report.as_dict(), "model_metadata": {"provider": model_result.provider, "model": model_result.model, "latency_ms": model_result.latency_ms, "request_id": model_result.request_id}}
@@ -2068,24 +2069,25 @@ def repair_recovery_candidate(project_id: str, candidate_id: str, db: Session = 
     last_repair = db.scalar(select(ExecutionTrace).where(ExecutionTrace.project_id == project_id, ExecutionTrace.stage == ExecutionStage.REPAIR, ExecutionTrace.source_id == candidate.id).order_by(ExecutionTrace.created_at.desc(), ExecutionTrace.id.desc()))
     settings = get_settings(); route = ModelRouter().resolve(db, project_id, settings, "REPAIR")
     trace = ExecutionTraceRecorder().start(db, project_id=project_id, stage=ExecutionStage.REPAIR, source_type="RECOVERY_CANDIDATE", source_id=candidate.id, provider=route.provider, model=route.model, input_fingerprint=candidate.context_fingerprint, attempt_number=previous_repairs + 1, parent_trace_id=(last_repair.id if last_repair else parent.id))
+    result = None
     try:
         _, repaired, result = CandidateRepairAgent().repair(routed_provider(settings, route, db, project_id), route.model, candidate.candidate_type, sanitized, current.payload, current.validation_report)
         safe_payload = service._payload(candidate.candidate_type, repaired)
     except ModelProviderError as exc:
-        ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status); db.commit(); raise HTTPException(status_code={MODEL_AUTH_FAILED: 503, MODEL_RATE_LIMITED: 429, MODEL_TIMEOUT: 504}.get(exc.code, 502), detail={"code": exc.code, "upstream_status": exc.upstream_status}) from exc
+        ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(result, "reported_model", None)); db.commit(); raise HTTPException(status_code={MODEL_AUTH_FAILED: 503, MODEL_RATE_LIMITED: 429, MODEL_TIMEOUT: 504}.get(exc.code, 502), detail={"code": exc.code, "upstream_status": exc.upstream_status}) from exc
     except Exception as exc:
-        ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, validation_report={"issues": [{"path": "$", "message": "Repair output did not match the candidate contract."}]}); db.commit(); raise HTTPException(status_code=502, detail={"code": MODEL_OUTPUT_INVALID}) from exc
+        ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, validation_report={"issues": [{"path": "$", "message": "Repair output did not match the candidate contract."}]}, reported_model=getattr(result, "reported_model", None)); db.commit(); raise HTTPException(status_code=502, detail={"code": MODEL_OUTPUT_INVALID}) from exc
     validation = service.validate(db, candidate, safe_payload)
     valid, report = validation.constraint_valid, validation.validation_report
     if validation.context_stale:
-        ExecutionTraceRecorder().block(trace, "RECOVERY_CONTEXT_STALE", validation_report=report); db.commit(); raise HTTPException(status_code=409, detail={"code": "RECOVERY_CONTEXT_STALE"})
+        ExecutionTraceRecorder().block(trace, "RECOVERY_CONTEXT_STALE", validation_report=report, reported_model=result.reported_model); db.commit(); raise HTTPException(status_code=409, detail={"code": "RECOVERY_CONTEXT_STALE"})
     if validation.normalized_payload is not None:
         safe_payload = validation.normalized_payload
     number = candidate.current_version_number + 1
     version = RecoveryCandidateVersion(candidate_id=candidate.id, version_number=number, origin=RecoveryVersionOrigin.AI_REPAIR.value, parent_version_id=current.id, payload=safe_payload, payload_fingerprint=target_fingerprint(safe_payload), schema_valid=validation.schema_valid, constraint_valid=valid, validation_report=report, repair_trace_id=trace.id)
     db.add(version); candidate.current_version_number = number; candidate.status = RecoveryCandidateStatus.VALIDATED.value if valid else RecoveryCandidateStatus.OPEN.value
-    if valid: ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=stable_fingerprint(safe_payload))
-    else: ExecutionTraceRecorder().block(trace, primary_issue(report), validation_report=report, latency_ms=result.latency_ms, request_id=result.request_id)
+    if valid: ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=stable_fingerprint(safe_payload), reported_model=result.reported_model)
+    else: ExecutionTraceRecorder().block(trace, primary_issue(report), validation_report=report, latency_ms=result.latency_ms, request_id=result.request_id, reported_model=result.reported_model)
     db.commit(); db.refresh(candidate); return _candidate_payload(db, candidate)
 
 @router.post("/projects/{project_id}/recovery-candidates/{candidate_id}/abort")
@@ -2256,10 +2258,10 @@ def performance_step(project_id: str, performance_id: str, db: Session = Depends
     action_report = PerformanceActionConstraintChecker().validate(db, context, proposal, decision, action, performance.active_participant_ids)
     valid = decision_report.valid and action_report.valid
     if trace:
-        if valid: ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=stable_fingerprint(raw_payload))
+        if valid: ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=stable_fingerprint(raw_payload), reported_model=result.reported_model)
         else:
             code = primary_issue({"issues": decision_report.as_dict().get("issues", []) + action_report.as_dict().get("issues", [])}); report_data = {"decision": decision_report.as_dict(), "action": action_report.as_dict()}
-            ExecutionTraceRecorder().block(trace, code, validation_report=report_data, latency_ms=result.latency_ms, request_id=result.request_id)
+            ExecutionTraceRecorder().block(trace, code, validation_report=report_data, latency_ms=result.latency_ms, request_id=result.request_id, reported_model=result.reported_model)
             recovery_performance_data = (code, report_data)
     decision.status = CharacterDecisionStatus.VALID if valid else CharacterDecisionStatus.REJECTED
     db.add(decision); db.flush()
@@ -2325,6 +2327,7 @@ def resolve_world(project_id: str, performance_id: str, payload: Payload, db: Se
     context = WorldResolutionContextBuilder().build(db, performance, turn, proposal, turn.world_resolution_request)
     context_fingerprint = context["fingerprint"]
     trace = None
+    model_result = None
     requested_mode = payload.model_dump().get("mode") or performance.mode.value
     try:
         mode = ResolverMode(requested_mode)
@@ -2346,22 +2349,22 @@ def resolve_world(project_id: str, performance_id: str, payload: Payload, db: Se
         raise HTTPException(status_code=error_status, detail={"code": exc.code, "upstream_status": exc.upstream_status}) from exc
     except Exception as exc:
         if trace:
-            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, validation_report={"schema": "World resolver output was invalid."})
+            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, validation_report={"schema": "World resolver output was invalid."}, reported_model=getattr(model_result, "reported_model", None))
             db.commit()
         raise HTTPException(status_code=502, detail={"code": MODEL_OUTPUT_INVALID, "message": "World resolver output was invalid."}) from exc
     context_after = WorldResolutionContextBuilder().build(db, performance, turn, proposal, turn.world_resolution_request)
     if context_after["fingerprint"] != context_fingerprint:
         if trace:
-            ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+            ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE", reported_model=model_result.reported_model)
             db.commit()
         raise HTTPException(status_code=409, detail={"code": "WORLD_CONTEXT_STALE"})
     report = WorldResolutionConstraintChecker().validate(db, context_after, world_payload, project_id)
     if trace:
         if report["valid"] and world_payload.outcome != ResolutionOutcome.UNRESOLVED:
-            ExecutionTraceRecorder().succeed(trace, latency_ms=model_result.latency_ms, request_id=model_result.request_id, output_fingerprint=stable_fingerprint(world_payload.model_dump(mode="json")))
+            ExecutionTraceRecorder().succeed(trace, latency_ms=model_result.latency_ms, request_id=model_result.request_id, output_fingerprint=stable_fingerprint(world_payload.model_dump(mode="json")), reported_model=model_result.reported_model)
         else:
             code = "WORLD_INFORMATION_MISSING" if world_payload.outcome == ResolutionOutcome.UNRESOLVED else primary_issue(report)
-            ExecutionTraceRecorder().block(trace, code, validation_report={"issues": report.get("issues", [])}, latency_ms=model_result.latency_ms, request_id=model_result.request_id)
+            ExecutionTraceRecorder().block(trace, code, validation_report={"issues": report.get("issues", [])}, latency_ms=model_result.latency_ms, request_id=model_result.request_id, reported_model=model_result.reported_model)
     resolution_status = ResolutionStatus.VALID if report["valid"] and world_payload.outcome != ResolutionOutcome.UNRESOLVED else (ResolutionStatus.UNRESOLVED if report["valid"] else ResolutionStatus.REJECTED)
     resolution = db.scalar(select(WorldResolution).where(WorldResolution.performance_turn_id == turn.id))
     if resolution and resolution.status == ResolutionStatus.VALID:

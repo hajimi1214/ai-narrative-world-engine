@@ -97,7 +97,7 @@ def _approved_transition_response(location, actor, *, canon_ids=None):
     }
 
 
-def _fake_world_provider(monkeypatch, responses):
+def _fake_world_provider(monkeypatch, responses, *, reported_model=None):
     class Provider:
         name = "fake"
 
@@ -113,6 +113,7 @@ def _fake_world_provider(monkeypatch, responses):
                 request_id=f"transition-runtime-{len(self.messages)}",
                 provider="fake",
                 model=model,
+                reported_model=reported_model,
                 usage={"total_tokens": 3},
             )
 
@@ -1109,6 +1110,29 @@ def test_runtime_normalizes_approved_transition_before_first_constraint_check(se
     assert {effect["target_id"] for effect in resolution.state_effects} == set(proposal.participants)
     assert all(effect["value"] == location.id for effect in resolution.state_effects)
     assert all(effect["evidence"]["source"] == "APPROVED_CHAPTER_TRANSITION" for effect in resolution.state_effects)
+
+
+def test_runtime_trace_persists_reported_model_separately_from_requested_model(session, monkeypatch):
+    project, location, actor, _, proposal, take, _ = _approved_transition_runtime_setup(session, monkeypatch)
+    _fake_world_provider(
+        monkeypatch,
+        [_approved_transition_response(location, actor)],
+        reported_model="provider-world-v4",
+    )
+
+    result = WorldResolutionRuntimeService().resolve(
+        session, project.id, take, proposal, ResolverMode.LLM,
+    )
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == project.id,
+        ExecutionTrace.stage == "WORLD_RESOLVER",
+        ExecutionTrace.source_type == "SCENE_PERFORMANCE_TURN",
+    ))
+
+    assert result["resolution"].status == ResolutionStatus.VALID
+    assert trace is not None and trace.status == ExecutionStatus.SUCCEEDED
+    assert trace.model == "fake-world" and trace.reported_model == "provider-world-v4"
+    assert trace.request_id == "transition-runtime-1"
 
 
 def test_runtime_normalizes_again_after_world_constraint_repair(session, monkeypatch):

@@ -1,7 +1,7 @@
 import json
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -12,7 +12,7 @@ from app.ai.errors import MODEL_UPSTREAM_ERROR, ModelProviderError
 from app.ai.provider import ModelResult
 from app.db import Base
 from app.main import app
-from app.models import Project, ProjectModelConfig
+from app.models import ExecutionTrace, Project, ProjectModelConfig
 
 
 def test_phase2_plan_generation_creates_versioned_chapter_task_sheets(monkeypatch):
@@ -24,7 +24,21 @@ def test_phase2_plan_generation_creates_versioned_chapter_task_sheets(monkeypatc
         db.add(project); db.flush()
         db.add(ProjectModelConfig(project_id=project.id, provider="openai_compatible", base_url="https://tokenrhythm.studio/v1", director_model="deepseek-v4-pro")); db.commit()
         output = {"premise": "修复师发现城市记忆被篡改", "macro_plan": {"logline": "每次修复都会暴露新的代价"}, "volumes": [{"number": 1, "title": "雾港", "summary": "建立谜团", "start_chapter": 1, "end_chapter": 2}], "arcs": [{"number": 1, "volume_number": 1, "title": "追索", "goal": "找到记录源头", "summary": "从失踪案进入主线"}], "chapters": [{"number": 1, "title": "失真的回声", "summary": "主角接到委托", "objective": "接受调查", "conflict": "委托人隐瞒代价", "start_state": {"case": "open"}, "end_state": {"case": "accepted"}, "must_events": ["接案"], "forbidden_events": ["揭示真相"], "scene_beats": ["雨夜来客", "查看残片"]}, {"number": 2, "title": "旧档案", "summary": "发现矛盾", "objective": "确认记录异常", "conflict": "档案管理员阻拦", "start_state": {"case": "accepted"}, "end_state": {"case": "complicated"}, "must_events": ["发现矛盾"], "forbidden_events": [], "scene_beats": ["进入档案库"]}]}
-        fake = FakeModelProvider(json.dumps(output, ensure_ascii=False))
+        class Provider:
+            name = "synthetic-provider"
+
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, _messages, model):
+                self.calls += 1
+                return ModelResult(
+                    content=json.dumps(output, ensure_ascii=False), latency_ms=7,
+                    request_id="synthetic-plan-request", provider=self.name, model=model,
+                    reported_model="provider-director-v5",
+                )
+
+        fake = Provider()
         monkeypatch.setattr(planning_module, "get_model_provider", lambda *args, **kwargs: fake)
         monkeypatch.setattr(api_module, "SessionLocal", sessionmaker(bind=engine, expire_on_commit=False))
         payload = {"framing": {"inspiration": "修复师追查失踪战争记录", "genre": "悬疑", "target_chapters": 3, "target_words_per_chapter": 2500, "pov": "THIRD_PERSON_LIMITED", "audience": "成人读者", "ending_known": True, "tone": "克制"}, "premise": "修复师发现城市记忆被篡改"}
@@ -35,9 +49,15 @@ def test_phase2_plan_generation_creates_versioned_chapter_task_sheets(monkeypatc
         assert body["counts"]["chapters"] == 2
         assert body["chapters"][0]["must_events"] == ["接案"]
         assert fake.calls == 1
-        traces = TestClient(app).get(f"/projects/{project.id}/execution-traces?source_type=STORY_PLAN").json()
-        assert traces[0]["stage"] == "DIRECTOR"
-        assert traces[0]["status"] == "SUCCEEDED"
+        trace = db.scalar(select(ExecutionTrace).where(
+            ExecutionTrace.project_id == project.id,
+            ExecutionTrace.stage == "DIRECTOR",
+            ExecutionTrace.source_type == "STORY_PLAN",
+        ))
+        assert trace is not None and trace.status == "SUCCEEDED"
+        assert trace.model == "deepseek-v4-pro"
+        assert trace.reported_model == "provider-director-v5"
+        assert trace.request_id == "synthetic-plan-request"
         live = TestClient(app).get(f"/projects/{project.id}/ai-live").json()
         assert live[0]["label"] == "整书规划"
         assert live[0]["status"] == "COMPLETED"

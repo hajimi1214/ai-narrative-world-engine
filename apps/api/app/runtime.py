@@ -118,6 +118,11 @@ def _primary_issue(report: dict[str, Any]) -> str:
     return codes[0] if codes else "VALIDATION_BLOCKED"
 
 
+def _last_model_result(component):
+    results = getattr(component, "results", None)
+    return results[-1] if results else None
+
+
 def _block_world_output_error(trace, error: WorldResolutionOutputError) -> None:
     ExecutionTraceRecorder().block(
         trace,
@@ -131,6 +136,7 @@ def _block_world_output_error(trace, error: WorldResolutionOutputError) -> None:
         },
         latency_ms=getattr(error.result, "latency_ms", None),
         request_id=getattr(error.result, "request_id", None),
+        reported_model=getattr(error.result, "reported_model", None),
     )
 
 
@@ -261,6 +267,8 @@ class PerformanceRuntimeService:
         route_provider = None
         route_model = None
         resolver = None
+        performer = None
+        model_result = None
         try:
             if performance.mode == PerformanceMode.HEURISTIC:
                 raw, model_result = (heuristic_performer or HeuristicCharacterPerformer)().perform(context)
@@ -279,7 +287,8 @@ class PerformanceRuntimeService:
                         _emit_usage(usage_collector, result, fallback_provider=route_provider, fallback_model=route_model)
         except ModelProviderError as exc:
             _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
-            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+            prior_result = _last_model_result(performer)
+            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(prior_result, "reported_model", None))
             performance.status, performance.stop_reason = initial_status, initial_stop_reason
             raise RuntimeFailure(exc.code, {
                 "upstream_status": exc.upstream_status,
@@ -291,7 +300,7 @@ class PerformanceRuntimeService:
         try:
             action = PerformanceActionPayload.model_validate(raw["action"])
         except Exception as exc:
-            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, reported_model=getattr(model_result, "reported_model", None))
             raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
         decision = CharacterDecision(project_id=project_id, scene_proposal_id=proposal.id, character_id=actor_id, context_fingerprint=context["fingerprint"], **raw["decision"])
         decision_report = CharacterDecisionConstraintChecker().validate(db, context, decision)
@@ -328,7 +337,7 @@ class PerformanceRuntimeService:
         performance.turn_count = len(turns) + 1
         if not valid:
             code = _primary_issue({"issues": report["decision"]["issues"] + report["action"]["issues"]})
-            ExecutionTraceRecorder().block(trace, code, validation_report=report)
+            ExecutionTraceRecorder().block(trace, code, validation_report=report, reported_model=getattr(model_result, "reported_model", None))
             candidate = RecoveryCandidateService().create(
                 db, project_id=project_id, trace=trace, candidate_type="CHARACTER_PERFORMANCE", payload=raw,
                 context_fingerprint=context["fingerprint"],
@@ -338,7 +347,7 @@ class PerformanceRuntimeService:
             )
             performance.status, performance.stop_reason = PerformanceStatus.PAUSED, "CHARACTER_DECISION_REJECTED"
             return {"performance": performance, "turn": turn, "decision": decision, "validation_report": report, "recovery_candidate_id": candidate.id}
-        ExecutionTraceRecorder().succeed(trace, latency_ms=getattr(model_result, "latency_ms", None), request_id=getattr(model_result, "request_id", None), output_fingerprint=stable_fingerprint(raw))
+        ExecutionTraceRecorder().succeed(trace, latency_ms=getattr(model_result, "latency_ms", None), request_id=getattr(model_result, "request_id", None), output_fingerprint=stable_fingerprint(raw), reported_model=getattr(model_result, "reported_model", None))
         PerformancePostTurnStateResolver().apply(performance, turns + [turn], turn, decision, action, db)
         return {"performance": performance, "turn": turn, "decision": decision, "validation_report": report}
 
@@ -379,6 +388,7 @@ class WorldResolutionRuntimeService:
         route_provider = None
         route_model = None
         resolver = None
+        model_result = None
         try:
             if mode == ResolverMode.HEURISTIC:
                 raw, model_result = (heuristic_resolver or HeuristicWorldResolver)().resolve(context)
@@ -398,7 +408,8 @@ class WorldResolutionRuntimeService:
             payload = WorldResolutionPayload.model_validate(raw)
         except ModelProviderError as exc:
             _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
-            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+            prior_result = _last_model_result(resolver)
+            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(prior_result, "reported_model", None))
             raise RuntimeFailure(exc.code, {
                 "upstream_status": exc.upstream_status,
                 "retry_after": exc.retry_after,
@@ -408,11 +419,12 @@ class WorldResolutionRuntimeService:
             _block_world_output_error(trace, exc)
             raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
         except Exception as exc:
-            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+            prior_result = _last_model_result(resolver)
+            ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, reported_model=getattr(prior_result, "reported_model", None))
             raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
         fresh = WorldResolutionContextBuilder().build(db, performance, turn, proposal, request)
         if fresh["fingerprint"] != context_fingerprint:
-            ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+            ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE", reported_model=getattr(model_result, "reported_model", None))
             raise RuntimeFailure("WORLD_CONTEXT_STALE")
         # Approved chapter movement is engine-owned, including during a
         # recovered resolver attempt. Validate the exact payload we persist.
@@ -431,7 +443,8 @@ class WorldResolutionRuntimeService:
                 payload, repair_result = repair_with_usage()
             except ModelProviderError as exc:
                 _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
-                ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+                prior_result = _last_model_result(resolver)
+                ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(prior_result, "reported_model", None))
                 raise RuntimeFailure(exc.code, {
                     "upstream_status": exc.upstream_status,
                     "retry_after": exc.retry_after,
@@ -441,12 +454,13 @@ class WorldResolutionRuntimeService:
                 _block_world_output_error(trace, exc)
                 raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
             except Exception as exc:
-                ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+                prior_result = _last_model_result(resolver)
+                ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, reported_model=getattr(prior_result, "reported_model", None))
                 raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
             model_result = repair_result
             fresh = WorldResolutionContextBuilder().build(db, performance, turn, proposal, request)
             if fresh["fingerprint"] != context_fingerprint:
-                ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+                ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE", reported_model=getattr(model_result, "reported_model", None))
                 raise RuntimeFailure("WORLD_CONTEXT_STALE")
             payload = apply_approved_chapter_transition_effects(payload, fresh)
             report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
@@ -460,7 +474,8 @@ class WorldResolutionRuntimeService:
                     payload, repair_result = repair_with_usage()
                 except ModelProviderError as exc:
                     _emit_usage(usage_collector, error=exc, fallback_provider=route_provider, fallback_model=route_model)
-                    ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status)
+                    prior_result = _last_model_result(resolver)
+                    ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(prior_result, "reported_model", None))
                     raise RuntimeFailure(exc.code, {
                         "upstream_status": exc.upstream_status,
                         "retry_after": exc.retry_after,
@@ -470,12 +485,13 @@ class WorldResolutionRuntimeService:
                     _block_world_output_error(trace, exc)
                     raise RuntimeFailure(MODEL_OUTPUT_INVALID, {"phase": exc.phase, "attempts": exc.attempts}) from exc
                 except Exception as exc:
-                    ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID)
+                    prior_result = _last_model_result(resolver)
+                    ExecutionTraceRecorder().block(trace, MODEL_OUTPUT_INVALID, reported_model=getattr(prior_result, "reported_model", None))
                     raise RuntimeFailure(MODEL_OUTPUT_INVALID) from exc
                 model_result = repair_result
                 fresh = WorldResolutionContextBuilder().build(db, performance, turn, proposal, request)
                 if fresh["fingerprint"] != context_fingerprint:
-                    ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE")
+                    ExecutionTraceRecorder().block(trace, "WORLD_CONTEXT_STALE", reported_model=getattr(model_result, "reported_model", None))
                     raise RuntimeFailure("WORLD_CONTEXT_STALE")
                 payload = apply_approved_chapter_transition_effects(payload, fresh)
                 report = WorldResolutionConstraintChecker().validate(db, fresh, payload, project_id)
@@ -494,12 +510,12 @@ class WorldResolutionRuntimeService:
         db.add(resolution)
         db.flush()
         if status == ResolutionStatus.VALID:
-            ExecutionTraceRecorder().succeed(trace, latency_ms=getattr(model_result, "latency_ms", None), request_id=getattr(model_result, "request_id", None), output_fingerprint=stable_fingerprint(payload.model_dump(mode="json")))
+            ExecutionTraceRecorder().succeed(trace, latency_ms=getattr(model_result, "latency_ms", None), request_id=getattr(model_result, "request_id", None), output_fingerprint=stable_fingerprint(payload.model_dump(mode="json")), reported_model=getattr(model_result, "reported_model", None))
             performance.status, performance.stop_reason = PerformanceStatus.RUNNING, None
             candidate = None
         else:
             code = "WORLD_INFORMATION_MISSING" if status == ResolutionStatus.UNRESOLVED else _primary_issue(report)
-            ExecutionTraceRecorder().block(trace, code, validation_report=report)
+            ExecutionTraceRecorder().block(trace, code, validation_report=report, reported_model=getattr(model_result, "reported_model", None))
             candidate = RecoveryCandidateService().create(
                 db, project_id=project_id, trace=trace, candidate_type="WORLD_RESOLUTION", payload=payload.model_dump(mode="json"),
                 context_fingerprint=context_fingerprint,
