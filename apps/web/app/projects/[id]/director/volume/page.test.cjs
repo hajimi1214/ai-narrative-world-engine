@@ -10,7 +10,14 @@ const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Lates
 const declarations = new Map(sourceFile.statements
   .filter((statement) => ts.isFunctionDeclaration(statement) && statement.name)
   .map((statement) => [statement.name.text, statement]));
-const requiredFunctions = ["hasSupportedWorldResolutionContract", "normalizeWorldResolutionCostPreflight"];
+const requiredFunctions = [
+  "hasSupportedWorldResolutionContract",
+  "normalizeWorldResolutionCostPreflight",
+  "canConfirmBookCompletion",
+  "bookCompletionConfirmationMessage",
+  "acquireOperationLockToken",
+  "releaseOperationLockToken",
+];
 for (const name of requiredFunctions) assert.ok(declarations.has(name), `${name} should remain defined in the page`);
 const compiled = ts.transpileModule(requiredFunctions
   .map((name) => `export ${declarations.get(name).getText(sourceFile)}`)
@@ -77,4 +84,53 @@ test("preflight display keeps only sanitized reason and server-redacted estimate
   assert.equal(unsupported.reasonCode, "PREFLIGHT_VERSION_UNSUPPORTED");
   assert.equal(unsupported.estimatedInputTokens, null);
   assert.equal(unsupported.maxOutputTokens, null);
+});
+
+test("book completion can only be confirmed from an explicit PROPOSED response", () => {
+  assert.equal(helper.canConfirmBookCompletion({ status: "PROPOSED" }), true);
+  for (const proposal of [
+    { status: "NOT_READY" },
+    { status: "AUTHOR_CONFIRMED" },
+    { status: "COMPLETED" },
+    { status: "proposed" },
+    {},
+    null,
+    [],
+    "PROPOSED",
+  ]) {
+    assert.equal(helper.canConfirmBookCompletion(proposal), false, JSON.stringify(proposal));
+  }
+});
+
+test("completion result reports the contract as completed only for boolean true", () => {
+  const completed = helper.bookCompletionConfirmationMessage({ book_completed: true });
+  assert.match(completed, /完结/);
+  assert.doesNotMatch(completed, /保持开放/);
+
+  const stillOpen = helper.bookCompletionConfirmationMessage({ book_completed: false });
+  assert.match(stillOpen, /保持开放/);
+  assert.doesNotMatch(stillOpen, /已完结/);
+});
+
+test("malformed completion result does not claim the book is complete or echo server text", () => {
+  for (const value of [null, undefined, [], {}, { book_completed: "true", next_action: "PRIVATE_RESPONSE_MUST_NOT_RENDER" }, { book_completed: 1 }]) {
+    const message = helper.bookCompletionConfirmationMessage(value);
+    assert.equal(typeof message, "string");
+    assert.ok(message.length > 0);
+    assert.doesNotMatch(message, /已完结/);
+    assert.doesNotMatch(message, /PRIVATE_RESPONSE_MUST_NOT_RENDER/);
+  }
+});
+
+test("operation lock blocks duplicate writes and can only be released by its owner", () => {
+  const first = helper.acquireOperationLockToken(null);
+  assert.ok(first);
+  assert.equal(helper.acquireOperationLockToken(first), null);
+
+  const second = helper.acquireOperationLockToken(null);
+  assert.ok(second);
+  assert.notEqual(second, first);
+  assert.equal(helper.releaseOperationLockToken(first, second), first);
+  assert.equal(helper.releaseOperationLockToken(second, first), second);
+  assert.equal(helper.releaseOperationLockToken(second, second), null);
 });
