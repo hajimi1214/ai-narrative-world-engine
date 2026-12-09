@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Archive, Download, Lock } from "lucide-react";
 import { api, ApiError } from "../../../lib";
@@ -14,10 +14,22 @@ type Volume = { id: string; volume_number: number; title?: string; status: strin
 const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
 const mapEntries = (value: unknown): Array<[string, any]> => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, any>) : [];
 const recordLabel = (item: any) => item.label || item.title || item.foreshadow_ref || item.event_ref || item.id || "未命名记录";
+function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
 export default function ContinuityPage({ params }: { params: { id: string } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>();
+  const snapshotRequestSequence = useRef(0);
+  useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
   useEffect(() => { void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
-  async function read(volume: Volume) { try { setSnapshot(await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>); } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "无法读取封存快照"); } }
+  async function read(volume: Volume) {
+    const requestId = ++snapshotRequestSequence.current;
+    setError(""); setSnapshot(undefined);
+    try {
+      const nextSnapshot = await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>;
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setSnapshot(nextSnapshot);
+    } catch (reason: unknown) {
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setError(reason instanceof ApiError ? reason.message : "无法读取封存快照");
+    }
+  }
   async function downloadNarrativeLedger() {
     setExporting(true); setError(""); setMessage("");
     try {
