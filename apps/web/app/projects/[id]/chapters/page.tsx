@@ -24,10 +24,14 @@ type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<str
 const display = (value: unknown) => String(value || "未设置");
 const list = (value: unknown) => Array.isArray(value) ? value : [];
 
+function lengthProgressPercent(wordCount: number, targetWords: number | null) {
+  return targetWords !== null && targetWords > 0 ? Math.min(100, Math.floor(wordCount / targetWords * 100)) : null;
+}
+
 function editorLengthProgress(content: string, targetWords: number | null) {
   // Match WriterWordCounter so editing and saving use the same length rule.
   const wordCount = (content.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+/g) || []).length;
-  return { wordCount, percent: targetWords !== null && targetWords > 0 ? Math.min(100, Math.round(wordCount / targetWords * 100)) : null };
+  return { wordCount, percent: lengthProgressPercent(wordCount, targetWords) };
 }
 
 export default function ChaptersPage({ params }: { params: { id: string } }) {
@@ -128,7 +132,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const editingLength = useMemo(() => editorLengthProgress(editContent, targetWords), [editContent, targetWords]);
   const savedDraftAvailable = Boolean(draft);
   const savedWordCount = !draft ? (busy ? null : 0) : Number.isSafeInteger(draft.word_count) && draft.word_count >= 0 ? draft.word_count : null;
-  const lengthProgress = targetWords && savedWordCount !== null ? Math.min(100, Math.round(savedWordCount / targetWords * 100)) : null;
+  const lengthProgress = savedWordCount !== null ? lengthProgressPercent(savedWordCount, targetWords) : null;
   const lengthProgressStatus = savedWordCount === null
     ? !draft && busy ? "正在读取已保存版本" : !draft ? "尚无已保存正文" : "已保存字数不可用"
     : targetWords === null ? "目标字数不可用"
