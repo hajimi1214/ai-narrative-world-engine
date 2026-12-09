@@ -22,6 +22,14 @@ test("editing counts match Writer CJK characters and contiguous alphanumeric run
   assert.equal(helper.editorLengthProgress(" \n，。🌊", 20).wordCount, 0);
 });
 
+test("delivery package note explains both formats are included regardless of format selection", () => {
+  assert.match(source, /阶段七完整交付包始终同时包含 Markdown 和 TXT，格式选择不会改变 ZIP 内容/);
+});
+
+test("delivery package uses a fixed ZIP filename for its fixed dual-format contents", () => {
+  assert.match(source, /anchor\.download = "小说-阶段七完整交付包\.zip"/);
+});
+
 test("editing progress updates from content, handles empty text and caps over-target length", () => {
   assert.equal(helper.editorLengthProgress("", 3).percent, 0);
   assert.equal(helper.editorLengthProgress("潮", 3).percent, 33);
