@@ -17,7 +17,7 @@ type Evaluation = {
 };
 
 const assessmentFields = [
-  "version", "status", "overall_score", "decision_reason_codes", "critic_provider", "critic_model",
+  "version", "status", "writer_draft_id", "overall_score", "decision_reason_codes", "critic_provider", "critic_model",
   "created_at", "completed_at", "deterministic_report", "continuity_report", "critic_report",
 ] as const;
 
@@ -27,10 +27,36 @@ function assessmentEvidence(quality: Record<string, any> | undefined) {
   return Object.fromEntries(assessmentFields.map((field) => [field, assessment[field] ?? null]));
 }
 
+function findingEvidence(quality: Record<string, any> | undefined) {
+  if (!quality?.current_assessment) return { status: "NO_ASSESSMENT", findings: [] };
+  if (quality.assessment_findings_status === "UNAVAILABLE" || !Array.isArray(quality.assessment_findings)) {
+    return { status: "UNAVAILABLE", findings: [] };
+  }
+  const findings = quality.assessment_findings.map((finding: Record<string, any>) => ({
+    ordinal: Number.isSafeInteger(finding?.ordinal) && finding.ordinal > 0 ? finding.ordinal : null,
+    source: typeof finding?.source === "string" ? finding.source : null,
+    category: typeof finding?.category === "string" ? finding.category : null,
+    severity: typeof finding?.severity === "string" ? finding.severity : null,
+    rule_code: typeof finding?.rule_code === "string" ? finding.rule_code : null,
+    message: typeof finding?.message === "string" ? finding.message : null,
+    start_offset: Number.isSafeInteger(finding?.start_offset) ? finding.start_offset : null,
+    end_offset: Number.isSafeInteger(finding?.end_offset) ? finding.end_offset : null,
+    source_refs: Array.isArray(finding?.source_refs) ? finding.source_refs.flatMap((ref: Record<string, any>) =>
+      typeof ref?.source_type === "string" && typeof ref?.source_id === "string"
+        ? [{ source_type: ref.source_type, source_id: ref.source_id }]
+        : [],
+    ) : [],
+    finding_fingerprint: typeof finding?.finding_fingerprint === "string" ? finding.finding_fingerprint : null,
+  }));
+  findings.sort((left, right) => (left.ordinal ?? Number.MAX_SAFE_INTEGER) - (right.ordinal ?? Number.MAX_SAFE_INTEGER));
+  return { status: findings.length ? "AVAILABLE" : "EMPTY", findings };
+}
+
 export function buildLiteraryQualityReport(projectId: string, evaluation: Evaluation, qualityByChapter: Map<number, Record<string, any>>) {
   const chapters = [...(evaluation.chapters || [])].sort((left, right) => left.number - right.number).map((item) => {
     const quality = qualityByChapter.get(item.number);
     const assessment = assessmentEvidence(quality);
+    const review = findingEvidence(quality);
     return {
       chapter_number: item.number,
       title: item.title || `第 ${item.number} 章`,
@@ -44,6 +70,8 @@ export function buildLiteraryQualityReport(projectId: string, evaluation: Evalua
       overall_score: assessment?.overall_score ?? item.overall_score ?? null,
       decision_reason_codes: assessment?.decision_reason_codes ?? item.decision_reason_codes ?? [],
       assessment,
+      assessment_findings_status: review.status,
+      findings: review.findings,
     };
   });
 

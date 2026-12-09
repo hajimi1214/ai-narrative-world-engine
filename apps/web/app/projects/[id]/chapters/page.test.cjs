@@ -407,3 +407,13 @@ test("chapter findings distinguish a failed detail read from a successful empty 
   assert.match(source, /本次评估没有逐条审阅意见/);
   assert.ok(source.indexOf("const latest = drafts?") > source.indexOf("quality\/assessments\/${assessmentId}") , "draft loading should continue after the optional assessment detail request");
 });
+
+test("whole-book literary evidence export requires and maps current assessment findings details", () => {
+  const handler = source.slice(source.indexOf("const downloadLiteraryQualityReport = async () => {"), source.indexOf("if (!evaluation && !error) return <LoadingState />;"));
+  assert.match(handler, /if \(!currentAssessment\) return \[item\.number, \{ \.\.\.quality, assessment_findings_status: "NO_ASSESSMENT" \}\] as const/);
+  assert.match(handler, /quality\/assessments\/\$\{currentAssessment\.id\}/);
+  assert.match(handler, /!Array\.isArray\(detail\.findings\)/, "a summary or incomplete detail response must not be exported as complete");
+  assert.match(handler, /assessment_findings_status: detail\.findings\.length \? "AVAILABLE" : "EMPTY",\s*assessment_findings: detail\.findings/);
+  assert.ok(handler.indexOf("!Array.isArray(detail.findings)") < handler.indexOf("assessment_findings: detail.findings"), "validate the details before adding them to the export map");
+  assert.ok(handler.indexOf("assessment_findings: detail.findings") < handler.indexOf("buildLiteraryQualityReport(params.id, evaluation!, qualityByChapter)"), "the report builder must receive validated assessment details");
+});

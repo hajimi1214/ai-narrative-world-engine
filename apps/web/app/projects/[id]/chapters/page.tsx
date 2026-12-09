@@ -495,7 +495,25 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         const results = await Promise.all(formalChapters.slice(offset, offset + 8).map(async (item) => {
           const quality = await api(`/projects/${params.id}/chapters/${item.chapter!.id!}/quality`);
           if (!quality || typeof quality !== "object" || Array.isArray(quality)) throw new Error("Invalid quality response");
-          return [item.number, quality] as const;
+          const currentAssessment = quality.current_assessment;
+          if (!currentAssessment) return [item.number, { ...quality, assessment_findings_status: "NO_ASSESSMENT" }] as const;
+          if (typeof currentAssessment.id !== "string" || !currentAssessment.id) throw new Error("Invalid current assessment");
+          const detail = await api(`/projects/${params.id}/chapters/${item.chapter!.id!}/quality/assessments/${currentAssessment.id}`);
+          if (
+            !detail || typeof detail !== "object" || Array.isArray(detail)
+            || detail.id !== currentAssessment.id
+            || detail.project_id !== params.id
+            || detail.chapter_id !== item.chapter!.id
+            || !Object.prototype.hasOwnProperty.call(detail, "writer_draft_id")
+            || (currentAssessment.writer_draft_id != null && detail.writer_draft_id !== currentAssessment.writer_draft_id)
+            || !Array.isArray(detail.findings)
+          ) throw new Error("Invalid assessment findings response");
+          return [item.number, {
+            ...quality,
+            current_assessment: { ...currentAssessment, writer_draft_id: detail.writer_draft_id },
+            assessment_findings_status: detail.findings.length ? "AVAILABLE" : "EMPTY",
+            assessment_findings: detail.findings,
+          }] as const;
         }));
         for (const [number, quality] of results) qualityByChapter.set(number, quality);
       }
@@ -507,7 +525,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       anchor.download = `literary-quality-evidence-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage("整书文学审校证据已下载；内容来自 AI Critic 与确定性检查，不代表真实读者评分。");
+      setMessage("整书文学审校证据已下载；逐条意见和字符范围已包含，原文摘录未导出。内容来自 AI Critic 与确定性检查，不代表真实读者评分。");
     } catch {
       setError("无法导出整书文学审校证据。请检查服务连接后重试；未生成下载文件。");
     } finally { setBusy(false); }

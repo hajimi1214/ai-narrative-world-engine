@@ -52,6 +52,7 @@ const qualityFixture = (overrides = {}) => ({
     id: "assessment-2",
     version: 4,
     status: "PASS",
+    writer_draft_id: "draft-2",
     overall_score: 86,
     decision_reason_codes: [],
     critic_provider: "provider-fixture",
@@ -128,7 +129,7 @@ test("current assessment keeps the report allowlist and excludes prose, credenti
 
   assert.deepEqual(Object.keys(assessment).sort(), [
     "completed_at", "continuity_report", "created_at", "critic_model", "critic_provider",
-    "critic_report", "decision_reason_codes", "deterministic_report", "overall_score", "status", "version",
+    "critic_report", "decision_reason_codes", "deterministic_report", "overall_score", "status", "version", "writer_draft_id",
   ]);
   assert.equal(assessment.status, "PASS");
   assert.equal(assessment.version, 4);
@@ -136,6 +137,80 @@ test("current assessment keeps the report allowlist and excludes prose, credenti
   assert.equal(assessment.critic_model, "model-fixture");
   assert.deepEqual(JSON.parse(JSON.stringify(assessment.decision_reason_codes)), []);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+});
+
+test("assessment findings export their allowlisted review fields in ordinal order", () => {
+  const quality = qualityFixture({
+    assessment_findings_status: "AVAILABLE",
+    assessment_findings: [
+      {
+        ordinal: 2,
+        source: "CRITIC",
+        category: "CONTINUITY",
+        severity: "MAJOR",
+        rule_code: "TIMELINE_CONFLICT",
+        message: "角色返程时间与前文不一致。",
+        start_offset: 18,
+        end_offset: 26,
+        excerpt: "PRIVATE_FINDING_EXCERPT",
+        source_refs: [{ source_type: "CHAPTER", source_id: "chapter-1", secret: "PRIVATE_SOURCE_REF_SECRET" }],
+        finding_fingerprint: "finding-2",
+        metadata: { raw: "PRIVATE_FINDING_METADATA" },
+        api_key: "PRIVATE_FINDING_API_KEY",
+      },
+      {
+        ordinal: 1,
+        source: "DETERMINISTIC",
+        category: "STYLE",
+        severity: "MINOR",
+        rule_code: "REPEATED_OPENING",
+        message: "相邻段落开头重复。",
+        start_offset: 0,
+        end_offset: 5,
+        excerpt: "PRIVATE_FIRST_EXCERPT",
+        source_refs: [],
+        finding_fingerprint: "finding-1",
+        metadata: { raw: "PRIVATE_FIRST_METADATA" },
+        request_id: "PRIVATE_FINDING_REQUEST_ID",
+      },
+    ],
+  });
+  const result = build("project-tidal-echo", evaluationFixture(), new Map([[2, quality]]));
+  const chapter = result.chapters.find((item) => item.chapter_number === 2);
+
+  assert.equal(chapter.assessment.writer_draft_id, "draft-2");
+  assert.equal(chapter.assessment_findings_status, "AVAILABLE");
+  assert.deepEqual(JSON.parse(JSON.stringify(chapter.findings.map((finding) => finding.ordinal))), [1, 2]);
+  assert.deepEqual(Object.keys(chapter.findings[0]).sort(), [
+    "category", "end_offset", "finding_fingerprint", "message", "ordinal", "rule_code",
+    "severity", "source", "source_refs", "start_offset",
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(chapter.findings[1].source_refs)), [
+    { source_type: "CHAPTER", source_id: "chapter-1" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(chapter), /PRIVATE_|excerpt|metadata|api_key|request_id|prose/);
+});
+
+test("literary report distinguishes chapters without assessment, unavailable details, and empty findings", () => {
+  const evaluation = {
+    chapters: [
+      { number: 3, title: "意见暂不可用", chapter: { id: "chapter-3", word_count: 20 } },
+      { number: 2, title: "尚未评估", chapter: { id: "chapter-2", word_count: 0 } },
+      { number: 1, title: "本次无意见", chapter: { id: "chapter-1", word_count: 30 } },
+    ],
+  };
+  const qualityByChapter = new Map([
+    [1, qualityFixture({ assessment_findings_status: "EMPTY", assessment_findings: [] })],
+    [3, qualityFixture({ assessment_findings_status: "UNAVAILABLE" })],
+  ]);
+  const result = build("project-tidal-echo", evaluation, qualityByChapter);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map((item) => [item.chapter_number, item.assessment_findings_status, item.findings.length]))), [
+    [1, "EMPTY", 0],
+    [2, "NO_ASSESSMENT", 0],
+    [3, "UNAVAILABLE", 0],
+  ]);
+  assert.ok(result.chapters.every((item) => !Object.hasOwn(item, "prose")));
 });
 
 test("empty evaluation exports an empty report without inventing chapters", () => {
