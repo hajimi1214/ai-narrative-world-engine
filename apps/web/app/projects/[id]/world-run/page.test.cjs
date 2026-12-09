@@ -30,6 +30,16 @@ test("advance retries keep the run key while committed scenes advance the reques
 test("a failed run lookup is shown as an error instead of an empty run list", () => {
   assert.match(source, /const \[loading, setLoading\] = useState\(true\)/);
   assert.match(source, /setLoadFailed\(true\); setError\(/);
-  assert.match(source, /if \(loading && !run\) return <LoadingState \/>;/);
+  assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
   assert.match(source, /\{!run && !loadFailed \?/);
+});
+
+test("run reloads discard stale project responses and clear the previous run before retrying", () => {
+  assert.match(source, /const loadRequest = useRef\(0\)/);
+  assert.match(source, /const run = runProjectId === params\.id \? storedRun : undefined/);
+  assert.match(source, /const requestId = \+\+loadRequest\.current/);
+  assert.match(source, /requestId !== loadRequest\.current \|\| projectId !== currentProjectId\.current/);
+  assert.match(source, /setMessage\(""\); setRun\(undefined\); setRunProjectId\(projectId\)/);
+  assert.match(source, /setRun\(undefined\); setLoadFailed\(true\); setError\(/);
+  assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
 });
