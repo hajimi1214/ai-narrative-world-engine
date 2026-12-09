@@ -2045,6 +2045,7 @@ class QualityGateService:
             assessment.critic_prompt_fingerprint = _fp(prompt, "quality-critic-prompt-v1")
             trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="CRITIC", source_type="CHAPTER_QUALITY_ASSESSMENT", source_id=assessment.id, provider=provider_name, model=route_model, input_fingerprint=context["quality_context_fingerprint"])
             critic_validator = CriticOutputValidator()
+            result = None
             try:
                 result = route_provider.generate(prompt, route_model)
                 validation_error: QualityDomainError | None = None
@@ -2113,9 +2114,9 @@ class QualityGateService:
                     validation_report["finding_span_warnings"] = list(critic_validator.validation_warnings)
                 if critic_validator.event_review_warnings:
                     validation_report["event_review_warnings"] = list(critic_validator.event_review_warnings)
-                ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=_fp(critic, "critic-output-v2"), validation_report=validation_report or None)
+                ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=_fp(critic, "critic-output-v2"), validation_report=validation_report or None, reported_model=result.reported_model)
             except ModelProviderError as exc:
-                assessment.status = QualityAssessmentStatus.FAILED; assessment.active = False; assessment.decision_reason_codes = [exc.code]; assessment.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status); db.flush(); return assessment
+                assessment.status = QualityAssessmentStatus.FAILED; assessment.active = False; assessment.decision_reason_codes = [exc.code]; assessment.completed_at = datetime.utcnow(); ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, reported_model=getattr(result, "reported_model", None)); db.flush(); return assessment
             except QualityDomainError as exc:
                 validation_report = None
                 if (
@@ -2134,6 +2135,7 @@ class QualityGateService:
                     trace,
                     exc.code,
                     validation_report=validation_report,
+                    reported_model=getattr(result, "reported_model", None),
                 )
                 db.flush()
                 return assessment
@@ -2422,6 +2424,7 @@ class QualityRepairService:
         db.add(draft); db.flush()
         trace = ExecutionTraceRecorder().start(db, project_id=chapter.project_id, stage="REPAIR", source_type="CHAPTER_QUALITY_ASSESSMENT", source_id=assessment.id, provider=provider_name, model=model, input_fingerprint=context["quality_context_fingerprint"])
         model_attempts: list[dict[str, Any]] = []
+        result = None
 
         def generate_repair_response(messages, purpose):
             attempt = {
@@ -2547,11 +2550,12 @@ class QualityRepairService:
                     report["issues"][0]["code"],
                     validation_report=trace_report,
                     request_id=result.request_id,
+                    reported_model=result.reported_model,
                 )
                 db.flush(); return draft, None
             draft.status = WriterDraftStatus.VALIDATED
             current_attempt["outcome"] = "VALIDATED"
-            ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint, validation_report=trace_attempts())
+            ExecutionTraceRecorder().succeed(trace, latency_ms=result.latency_ms, request_id=result.request_id, output_fingerprint=draft.content_fingerprint, validation_report=trace_attempts(), reported_model=result.reported_model)
             db.flush()
             if not assess_child:
                 return draft, None
@@ -2560,10 +2564,10 @@ class QualityRepairService:
             return draft, child
         except ModelProviderError as exc:
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
-            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=trace_attempts()); db.flush(); return draft, None
+            ExecutionTraceRecorder().fail(trace, exc.code, upstream_status=exc.upstream_status, validation_report=trace_attempts(), reported_model=getattr(result, "reported_model", None)); db.flush(); return draft, None
         except QualityDomainError as exc:
             draft.status = WriterDraftStatus.FAILED; draft.validation_report = {"valid": False, "issues": [{"code": exc.code, "blocking": True}]}; draft.completed_at = datetime.utcnow()
-            ExecutionTraceRecorder().fail(trace, exc.code, validation_report=trace_attempts()); db.flush(); return draft, None
+            ExecutionTraceRecorder().fail(trace, exc.code, validation_report=trace_attempts(), reported_model=getattr(result, "reported_model", None)); db.flush(); return draft, None
 
     def adopt(self, db: Session, draft_id: str) -> Chapter:
         draft = db.scalar(select(ChapterWriterDraft).where(ChapterWriterDraft.id == draft_id).with_for_update())

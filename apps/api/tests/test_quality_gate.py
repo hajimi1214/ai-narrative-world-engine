@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 import app.api as api
 from app.ai.errors import MODEL_TIMEOUT, ModelProviderError
 from app.ai.fake import FakeModelProvider
+from app.ai.provider import ModelResult
 from app.db import Base
 from app.main import app
 from app.models import (
@@ -1946,6 +1947,11 @@ def test_provider_failure_persists_failed_assessment(quality_project, session):
     assessment = QualityGateService().assess(session, quality_project[3].id, {}, provider=provider, model="critic")
     assert assessment.status.value == "FAILED" and assessment.active is False and assessment.decision_reason_codes == [MODEL_TIMEOUT]
     assert quality_project[3].status == "DRAFT"
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.source_id == assessment.id,
+        ExecutionTrace.stage == "CRITIC",
+    ))
+    assert trace is not None and trace.model == "critic" and trace.reported_model is None
 
 
 def test_trace_does_not_store_raw_prose(quality_project, session):
@@ -2055,6 +2061,67 @@ def test_quality_repair_can_refine_validated_candidate_without_replacing_current
     assert child is not None
     assert chapter.current_writer_draft_id == original.id
     assert chapter.content == original.content
+
+
+def test_critic_trace_persists_reported_model_separately_from_requested_model(quality_project, session):
+    chapter = quality_project[3]
+
+    class Provider:
+        name = "synthetic-critic"
+
+        def generate(self, _messages, model):
+            return ModelResult(
+                content=critic_response(), latency_ms=12, request_id="synthetic-critic-request",
+                provider=self.name, model=model, reported_model="provider-critic-v2",
+            )
+
+    assessment = QualityGateService().assess(
+        session, chapter.id, {"client_request_id": "reported-critic-model"},
+        provider=Provider(), model="requested-critic-v1",
+    )
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == chapter.project_id,
+        ExecutionTrace.stage == "CRITIC",
+        ExecutionTrace.source_id == assessment.id,
+    ))
+
+    assert assessment.status.value == "PASS"
+    assert trace is not None and trace.model == "requested-critic-v1"
+    assert trace.reported_model == "provider-critic-v2"
+    assert trace.request_id == "synthetic-critic-request"
+
+
+def test_quality_repair_trace_persists_reported_model_separately_from_requested_model(quality_project, session):
+    chapter = quality_project[3]
+    assessment = QualityGateService().assess(
+        session, chapter.id, {"client_request_id": "reported-repair-model-source"},
+        provider=FakeModelProvider(critic_response(overall=1)), model="critic-test",
+    )
+
+    class Provider:
+        name = "synthetic-repair"
+
+        def generate(self, _messages, model):
+            return ModelResult(
+                content=writer_response(chapter, "A repaired chapter."), latency_ms=18,
+                request_id="synthetic-repair-request", provider=self.name, model=model,
+                reported_model="provider-repair-v3",
+            )
+
+    draft, child = QualityRepairService().repair(
+        session, assessment.id, {"client_request_id": "reported-repair-model"},
+        repair_provider=Provider(), repair_model="requested-repair-v1", assess_child=False,
+    )
+    trace = session.scalar(select(ExecutionTrace).where(
+        ExecutionTrace.project_id == chapter.project_id,
+        ExecutionTrace.stage == "REPAIR",
+        ExecutionTrace.source_id == assessment.id,
+    ))
+
+    assert draft.status.value == "VALIDATED" and child is None
+    assert trace is not None and trace.model == "requested-repair-v1"
+    assert trace.reported_model == "provider-repair-v3"
+    assert trace.request_id == "synthetic-repair-request"
 
 
 def test_quality_repair_rejects_candidate_below_writer_length_contract(quality_project, session):
