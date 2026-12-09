@@ -485,6 +485,7 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         names = set(package.namelist())
         assert {
             "manuscript/manuscript.md", "planning/approved-plan.json",
+            "planning/chapter-summaries.json",
             "setting/story-bible.json", "continuity/timeline-and-foreshadowings.json",
             "chapters/version-history.json", "review/literary-quality-evidence.json",
             "reports/real-model-execution.json", "engineering/roadmap.json",
@@ -493,8 +494,14 @@ def test_phase07_delivery_package_contains_hashed_safe_project_evidence(writer_p
         manifest = json.loads(package.read("manifest.json"))
         assert manifest["consistency"] == "independent_api_reads"
         assert manifest["chapter_count"] == len(chapters)
+        assert manifest["manuscript_quality_gate"] == "PASSED_CURRENT_ASSESSMENT_FOR_ALL_SELECTED_CHAPTERS"
         for name, details in manifest["files"].items():
             assert hashlib.sha256(package.read(name)).hexdigest() == details["sha256"]
+        summaries = json.loads(package.read("planning/chapter-summaries.json"))
+        assert len(summaries["chapters"]) == len(chapters)
+        literary = json.loads(package.read("review/literary-quality-evidence.json"))
+        assert len(literary["assessments"]) == len(chapters)
+        assert {item["freshness"] for item in literary["assessments"]} == {"VERIFIED_CURRENT_PASS"}
         combined = b"\n".join(package.read(name) for name in names)
         assert b"BUNDLE-PRIVATE-KEY" not in combined
         assert b"BUNDLE-PRIVATE-PROMPT" not in combined

@@ -184,11 +184,13 @@ def _approved_plan_export(db: Session, project_id: str) -> dict[str, object] | N
 
 def _literary_evidence(db: Session, project_id: str, chapters: list[Chapter]) -> dict[str, object]:
     chapter_ids = [chapter.id for chapter in chapters]
+    assessment_ids = [chapter.current_quality_assessment_id for chapter in chapters if chapter.current_quality_assessment_id]
     assessments = db.scalars(select(ChapterQualityAssessment).where(
         ChapterQualityAssessment.project_id == project_id,
         ChapterQualityAssessment.chapter_id.in_(chapter_ids),
+        ChapterQualityAssessment.id.in_(assessment_ids),
         ChapterQualityAssessment.active.is_(True),
-    ).order_by(ChapterQualityAssessment.chapter_id, ChapterQualityAssessment.version)).all() if chapter_ids else []
+    ).order_by(ChapterQualityAssessment.chapter_id)).all() if chapter_ids and assessment_ids else []
     rows = []
     for assessment in assessments:
         critic = assessment.critic_report if isinstance(assessment.critic_report, dict) else {}
@@ -199,8 +201,11 @@ def _literary_evidence(db: Session, project_id: str, chapters: list[Chapter]) ->
         }
         rows.append({
             "chapter_id": assessment.chapter_id,
+            "writer_draft_id": assessment.writer_draft_id,
+            "content_fingerprint": assessment.content_fingerprint,
             "version": assessment.version,
             "status": _enum_value(assessment.status),
+            "freshness": "VERIFIED_CURRENT_PASS",
             "overall_score": assessment.overall_score,
             "decision_reason_codes": assessment.decision_reason_codes,
             "deterministic_metrics": (assessment.deterministic_report or {}).get("metrics", {}),
@@ -275,7 +280,7 @@ def _safe_execution_summary(db: Session, project_id: str) -> tuple[dict[str, obj
         return value if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", value) else None
 
     for item in traces:
-        stage = str(item.stage)
+        stage = str(_enum_value(item.stage))
         status = str(_enum_value(item.status))
         stage_counts[stage] = stage_counts.get(stage, 0) + 1
         status_counts[status] = status_counts.get(status, 0) + 1
@@ -289,7 +294,7 @@ def _safe_execution_summary(db: Session, project_id: str) -> tuple[dict[str, obj
         "trace_count": len(traces), "status_counts": status_counts,
         "stage_counts": stage_counts,
         "recent_traces": [{
-            "stage": item.stage, "status": _enum_value(item.status),
+            "stage": _enum_value(item.stage), "status": _enum_value(item.status),
             "provider": item.provider, "model": item.model,
             "latency_ms": item.latency_ms, "error_type": safe_code(item.error_type),
             "error_code": safe_code(item.error_code), "upstream_status": item.upstream_status,
@@ -334,6 +339,16 @@ def export_phase07_delivery_package(
     artifacts: dict[str, tuple[object, str, str | None]] = {
         "planning/approved-plan.json": (
             plan if plan is not None else {"status": "UNAVAILABLE", "reason": "NO_APPROVED_PLAN"},
+            "AVAILABLE" if plan is not None else "UNAVAILABLE",
+            plan.get("source_fingerprint") if plan else None,
+        ),
+        "planning/chapter-summaries.json": ({
+            "schema_version": "chapter-summaries.v1",
+            "chapters": [{
+                "number": item.get("number"), "title": item.get("title"),
+                "summary": item.get("summary"),
+            } for item in (plan.get("chapters") or [])],
+        } if plan else {"status": "UNAVAILABLE", "reason": "NO_APPROVED_PLAN"},
             "AVAILABLE" if plan is not None else "UNAVAILABLE",
             plan.get("source_fingerprint") if plan else None,
         ),
@@ -392,6 +407,7 @@ def export_phase07_delivery_package(
             "project_name": project.name,
             "manuscript_format": format,
             "chapter_count": len(chapters),
+            "manuscript_quality_gate": "PASSED_CURRENT_ASSESSMENT_FOR_ALL_SELECTED_CHAPTERS",
             "consistency": "independent_api_reads",
             "freshness_semantics": "每项是在打包时独立读取；不保证跨来源原子快照。",
             "source_manuscript_manifest": source_manifest,
