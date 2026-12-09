@@ -272,7 +272,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           setExportBlockerListLong(Array.isArray(detail?.chapters) && detail.chapters.length > 100);
           return;
         }
-        throw new Error("无法导出阶段七完整交付包。请稍后重试或检查全书状态。");
+        setError(typeof detail?.message === "string" && detail.message.trim() ? detail.message : "无法导出阶段七完整交付包。请稍后重试或检查全书状态。");
+        return;
       }
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-阶段七完整交付包.${exportFormat}.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
