@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "continuity-evidence-links.ts"), "utf8");
+const pageSource = fs.readFileSync(path.join(__dirname, "projects", "[id]", "continuity", "page.tsx"), "utf8");
 const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -35,4 +36,9 @@ test("non-finite chapter numbers do not create a link", () => {
   for (const chapterNumber of [NaN, Infinity, -Infinity]) {
     assert.equal(helper.continuityEvidenceChapterHref("tidal-echo", chapterNumber), null);
   }
+});
+
+test("published scene titles link to valid chapters and remain plain text otherwise", () => {
+  assert.match(pageSource, /publishedScenes\.map\(\(item\) => \{ const chapterHref = continuityEvidenceChapterHref\(params\.id, item\.chapter_number\);/);
+  assert.ok(pageSource.includes("chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章 · 场景 {item.sequence}</Link> : `第 ${item.chapter_number} 章 · 场景 ${item.sequence}`"));
 });
