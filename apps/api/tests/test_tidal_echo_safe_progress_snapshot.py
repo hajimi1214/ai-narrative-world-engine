@@ -36,7 +36,7 @@ def _synthetic_workspace(tmp_path):
             CREATE TABLE auto_director_runs (
                 id TEXT PRIMARY KEY, project_id TEXT, status TEXT, current_stage TEXT,
                 current_chapter_id TEXT, total_calls INTEGER, total_tokens INTEGER,
-                created_at TEXT, settings TEXT
+                created_at TEXT, settings TEXT, context TEXT
             );
             CREATE TABLE scenes (
                 id TEXT PRIMARY KEY, project_id TEXT, history_status TEXT, status TEXT,
@@ -59,7 +59,7 @@ def _synthetic_workspace(tmp_path):
                 ('plan-chapter-1','synthetic-project','plan-1',1,'SECRET_PLAN_SUMMARY_SENTINEL');
             INSERT INTO auto_director_runs VALUES
                 ('run-1','synthetic-project','FAILED','WORLD_RESOLVER','chapter-2',12,3456,
-                 '2026-12-08T00:00:00','SECRET_RUN_SETTINGS_SENTINEL');
+                 '2026-12-08T00:00:00','SECRET_RUN_SETTINGS_SENTINEL','{}');
         """)
     (workspace / "workspace-summary.json").write_text(
         json.dumps({"project_id": "synthetic-project"}), encoding="utf-8",
@@ -144,6 +144,20 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
         "PRIVATE_SCENE_ID_", "PRIVATE_SCENE_CONTENT_SENTINEL", "2062-09-18T10:00:00Z",
     ):
         assert private_value not in serialized
+
+
+def test_safe_snapshot_uses_run_context_chapter_number_without_exposing_context(tmp_path):
+    workspace, database_path = _synthetic_workspace(tmp_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE auto_director_runs SET current_chapter_id = NULL, context = ? WHERE id = ?",
+            (json.dumps({"current_chapter_number": 9, "private_marker": "PRIVATE_RUN_CONTEXT_SENTINEL"}), "run-1"),
+        )
+
+    result = snapshot_module.build_safe_progress_snapshot(workspace)
+
+    assert result["latest_auto_director_run"]["current_chapter_number"] == 9
+    assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
 
 
 def test_snapshot_engine_is_read_only(tmp_path):
