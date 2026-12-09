@@ -14,6 +14,7 @@ import { assessEventEvidence, requiredEventEvidenceRows } from "../../../event-e
 import { qualityFreshnessDetails as describeQualityFreshness } from "../../../quality-freshness";
 import { buildChapterVersionHistory } from "../../../chapter-version-history";
 import { buildLiteraryQualityReport } from "../../../literary-quality-export";
+import { requestedChapterNumber } from "../../../chapter-selection";
 
 type PlanChapter = Record<string, any> & { id: string; number: number; title: string };
 type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<string, any> & { number: number; title?: string; chapter?: ({ id?: string; current_writer_draft_id?: string | null; status?: string; word_count?: number; [key: string]: any } | null) }>; summary?: Record<string, any>; continuity?: Record<string, any> };
@@ -23,6 +24,7 @@ const list = (value: unknown) => Array.isArray(value) ? value : [];
 export default function ChaptersPage({ params }: { params: { id: string } }) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const searchKey = searchParams.toString();
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [plan, setPlan] = useState<any>(null);
   const [next, setNext] = useState<any>(null);
@@ -77,10 +79,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       if (generation !== workspaceLoad.current || controller.signal.aborted) return;
       setVolumes(Array.isArray(volumeValue) ? volumeValue : []);
       setEvaluation(evaluationValue); setNext(nextValue); setPlan(planValue?.plan === null ? null : planValue);
-      const requestedId = searchParams.get("chapter");
-      const requestedNumber = Number(searchParams.get("chapter_number"));
-      const requested = requestedId ? evaluationValue.chapters.find((item) => item.chapter?.id === requestedId || item.id === requestedId) : evaluationValue.chapters.find((item) => item.number === requestedNumber);
-      const number = requested?.number || (keepSelection && selectedNumber ? selectedNumber : nextValue?.task?.number || evaluationValue?.chapters?.[0]?.number || null);
+      const fallbackNumber = keepSelection && selectedNumber ? selectedNumber : nextValue?.task?.number || evaluationValue?.chapters?.[0]?.number || null;
+      const number = requestedChapterNumber(evaluationValue.chapters, searchParams.get("chapter"), searchParams.get("chapter_number"), fallbackNumber);
       setSelectedNumber(number);
       return evaluationValue;
     } catch (reason) { if (generation === workspaceLoad.current && !controller.signal.aborted) setError(reason instanceof ApiError ? reason.message : "无法读取章节工作台"); }
@@ -196,7 +196,25 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     catch (reason) { if (loadId === draftLoad.current) setError(reason instanceof ApiError ? reason.message : "无法读取草稿版本"); }
     finally { if (loadId === draftLoad.current) setBusy(false); }
   };
-  const selectChapter = (number: number) => { if (!leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  useEffect(() => {
+    if (!evaluation) return;
+    const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
+    const requestedNumber = requestedChapterNumber(
+      evaluation.chapters,
+      new URLSearchParams(searchKey).get("chapter"),
+      new URLSearchParams(searchKey).get("chapter_number"),
+      fallbackNumber,
+    );
+    if (requestedNumber === null || requestedNumber === selectedNumber) return;
+    if (!leaveEditor()) {
+      router.replace(selectedNumber
+        ? `/projects/${params.id}/chapters?chapter_number=${selectedNumber}`
+        : `/projects/${params.id}/chapters`, { scroll: false });
+      return;
+    }
+    selectChapter(requestedNumber, true);
+  }, [params.id, searchKey, evaluation, next, selectedNumber]);
 
   const run = async (path: string, options: RequestInit = {}, success?: string) => {
     if (!chapterId) return;
