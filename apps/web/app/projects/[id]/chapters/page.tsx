@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, ArrowRight, CheckCircle2, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
 import { api, apiUrl, ApiError } from "../../../lib";
+import { normalizeManuscriptExportBlockers, type ManuscriptExportBlocker } from "../../../manuscript-export";
 import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import styles from "./authoring.module.css";
 import { compareDraftLines } from "../../../draft-diff";
@@ -17,19 +18,6 @@ type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<str
 
 const display = (value: unknown) => String(value || "未设置");
 const list = (value: unknown) => Array.isArray(value) ? value : [];
-const manuscriptGateReasons: Record<string, string> = {
-  CHAPTER_MISSING: "章节不存在",
-  CHAPTER_DUPLICATE: "章节重复",
-  CHAPTER_CONTENT_EMPTY: "正文为空",
-  CURRENT_DRAFT_MISSING: "缺少当前工作稿",
-  CURRENT_DRAFT_MISMATCH: "当前工作稿与正文不一致",
-  CURRENT_PASS_ASSESSMENT_MISSING: "缺少当前通过的质量审校",
-  CURRENT_PASS_ASSESSMENT_MISMATCH: "质量审校与当前稿件不一致",
-  CURRENT_PASS_ASSESSMENT_STALE: "质量审校已过期",
-  CURRENT_PASS_ASSESSMENT_INVALID: "质量审校记录无效",
-  CHAPTER_OUT_OF_RANGE: "章节号超出全书范围",
-};
-
 export default function ChaptersPage({ params }: { params: { id: string } }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -57,6 +45,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [exportVolume, setExportVolume] = useState("");
   const [exportFormat, setExportFormat] = useState("txt");
   const [approvedOnly, setApprovedOnly] = useState(false);
+  const [exportBlockers, setExportBlockers] = useState<ManuscriptExportBlocker[] | null>(null);
+  const [exportBlockerListLong, setExportBlockerListLong] = useState(false);
   const chapterLoad = useRef(0);
   const draftLoad = useRef(0);
   const workspaceLoad = useRef(0);
@@ -166,7 +156,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     catch (reason) { if (loadId === draftLoad.current) setError(reason instanceof ApiError ? reason.message : "无法读取草稿版本"); }
     finally { if (loadId === draftLoad.current) setBusy(false); }
   };
-  const selectChapter = (number: number) => { if (!leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number) => { if (!leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
 
   const run = async (path: string, options: RequestInit = {}, success?: string) => {
     if (!chapterId) return;
@@ -233,7 +223,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     if (value) { setDraft(value); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setSelectedFinding(null); }
   };
   const downloadManuscript = async () => {
-    setBusy(true); setError(""); setMessage("");
+    setBusy(true); setError(""); setMessage(""); setExportBlockers(null); setExportBlockerListLong(false);
     try {
       const query = new URLSearchParams({ format: exportFormat, approved_only: String(approvedOnly) });
       if (exportVolume) query.set("volume_id", exportVolume);
@@ -246,22 +236,25 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     finally { setBusy(false); }
   };
   const downloadCompleteManuscript = async () => {
-    setBusy(true); setError(""); setMessage("");
+    setBusy(true); setError(""); setMessage(""); setExportBlockers(null); setExportBlockerListLong(false);
     try {
       const query = new URLSearchParams({ format: exportFormat, complete: "true" });
       const response = await fetch(`${apiUrl}/projects/${params.id}/manuscript?${query}`);
       if (!response.ok) {
         const result = await response.json().catch(() => null);
         const detail = result?.detail;
-        const failedChapters = response.status === 409 && detail?.code === "MANUSCRIPT_INCOMPLETE" && Array.isArray(detail.chapters)
-          ? detail.chapters.map((chapter: { chapter_number?: number; reasons?: string[] }) => `第 ${chapter.chapter_number} 章：${(Array.isArray(chapter.reasons) ? chapter.reasons : []).map((reason) => manuscriptGateReasons[reason] || reason).join("、")}`).join("；")
-          : "";
-        throw new Error([detail?.message || "无法导出全书稿件 ZIP。", failedChapters && `未通过章节：${failedChapters}`].filter(Boolean).join(" "));
+        const blockers = normalizeManuscriptExportBlockers(response.status, detail);
+        if (blockers !== null) {
+          setExportBlockers(blockers);
+          setExportBlockerListLong(Array.isArray(detail?.chapters) && detail.chapters.length > 100);
+          return;
+        }
+        throw new Error("无法导出全书稿件 ZIP。请稍后重试或检查全书状态。");
       }
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-全书稿件.${exportFormat}.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("全书稿件 ZIP 已下载；仅包含通过全书导出门禁的当前章节正文，不会标记小说完成。");
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "全书稿件 ZIP 导出失败"); }
+    } catch { setError("全书稿件 ZIP 导出失败。请检查服务连接后重试。"); }
     finally { setBusy(false); }
   };
 
@@ -274,6 +267,18 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
     <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="成稿格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><span role="note">普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
     {error && <ErrorState message={error} retry={() => setError("")} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
+    {exportBlockers && <SectionCard title="全书 ZIP 暂未就绪" description="处理下列章节后，再试一次全书导出。">
+      {exportBlockers.length ? <div className="stack" aria-label="阻止全书导出的章节">
+        {exportBlockers.map((blocker) => {
+          const chapterExists = evaluation?.chapters.some((chapter) => chapter.number === blocker.chapterNumber) || false;
+          return <div className="row" key={blocker.chapterNumber}>
+            <span><strong>第 {blocker.chapterNumber} 章</strong>：{blocker.reasons.join("、")}</span>
+            {chapterExists ? <button className="secondary" onClick={() => selectChapter(blocker.chapterNumber)} disabled={busy}>打开本章</button> : <span className="muted">该章节不在当前计划列表中</span>}
+          </div>;
+        })}
+        {exportBlockerListLong && <p className="muted">阻断信息较多，部分章节可能未列出。</p>}
+      </div> : <p className="muted">服务端未返回具体章节。请检查书籍完结合同或已审批的全书规划。</p>}
+    </SectionCard>}
     <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div></section>
     <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{evaluation.chapters.length} 章</span></div>{evaluation.chapters.map((item) => <button type="button" key={item.number} className={`chapter-row ${item.number === selectedNumber ? "active" : ""}`} onClick={() => selectChapter(item.number)}><span>{String(item.number).padStart(2, "0")}</span><div><strong>{item.title || `第 ${item.number} 章`}</strong><small>{item.task_locked ? "任务已锁定" : "任务待锁定"} · {item.quality_status || "未开始"}</small></div><StatusBadge value={item.quality_status || (item.chapter ? item.chapter.status : "未开始")} /></button>)}</section>
           <section className="chapter-editor-panel">{!row ? <div className="chapter-placeholder"><PenLine size={30} /><strong>选择一个章节</strong><p>从左侧选择任务单，查看本章目标和正文状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(row.number).padStart(2, "0")}</p><h2>{row.title || `第 ${row.number} 章`}</h2><p>{row.chapter ? `工作流记录：${display(row.chapter.status)} · ${row.chapter.word_count || 0} 字` : "尚未形成正式章节正文"}</p></div><StatusBadge value={row.quality_status || (row.task_locked ? "已锁定任务" : "待锁定任务")} /></div>
