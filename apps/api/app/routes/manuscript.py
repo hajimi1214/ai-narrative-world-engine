@@ -465,6 +465,94 @@ def export_phase07_delivery_package(
         }, "UNAVAILABLE", None),
     }
 
+    assessments = literary.get("assessments") if isinstance(literary.get("assessments"), list) else []
+    verified_assessment_count = sum(
+        item.get("freshness") == "VERIFIED_CURRENT_PASS"
+        and _enum_value(item.get("status")) == "PASS"
+        for item in assessments if isinstance(item, dict)
+    )
+    word_counts = [chapter.word_count for chapter in chapters]
+    word_counts_valid = all(type(count) is int and count >= 0 for count in word_counts)
+    total_word_count = sum(word_counts) if word_counts_valid else None
+    draft_threshold_met = len(chapters) == 12 and total_word_count is not None and total_word_count >= 30000
+    continuity_coverage = continuity.get("timeline_world_time_coverage")
+    continuity_coverage = continuity_coverage if isinstance(continuity_coverage, dict) else {}
+    foreshadowings = continuity.get("foreshadowings")
+    foreshadowings = foreshadowings if isinstance(foreshadowings, list) else []
+    foreshadowing_status_counts: dict[str, int] = {}
+    for item in foreshadowings:
+        if isinstance(item, dict):
+            status = str(_enum_value(item.get("status") or "UNKNOWN"))
+            foreshadowing_status_counts[status] = foreshadowing_status_counts.get(status, 0) + 1
+    roadmap_data = artifacts["engineering/roadmap.json"][0]
+    roadmap_data = roadmap_data if isinstance(roadmap_data, dict) else {}
+    unavailable_artifacts = [
+        path for path, (_, status, _) in artifacts.items() if status != "AVAILABLE"
+    ]
+    final_acceptance = {
+        "schema_version": "phase07-final-acceptance.v1",
+        "ENGINEERING_STATUS": {
+            "status": "PARTIAL",
+            "evidence": {
+                "execution_trace_count": model_summary["trace_count"],
+                "recorded_failure_code_count": len(engineering_failures),
+                "reviewed_roadmap_status": roadmap_data.get("status", "UNAVAILABLE"),
+            },
+            "pending": ["NO_REVIEWED_ROADMAP_SOURCE", "NO_FINAL_ENGINEERING_TEST_OR_DEPLOYMENT_ACCEPTANCE"],
+        },
+        "REAL_MODEL_STATUS": {
+            "status": "UNVERIFIED",
+            "evidence": {
+                "execution_trace_summary_available": model_summary["trace_count"] > 0,
+                "execution_trace_summary_proves_real_model_identity_or_content_provenance": False,
+                "provider_billed_cost_status": model_summary.get("provider_billed_cost_status", "UNKNOWN"),
+            },
+            "pending": ["VERIFIED_REAL_MODEL_IDENTITY_AND_CAPABILITY_EVIDENCE_MISSING", "CONTENT_TO_MODEL_PROVENANCE_MISSING"],
+        },
+        "NOVEL_COMPLETION_STATUS": {
+            "status": "PARTIAL",
+            "scope": "DRAFT_COMPLETENESS_THRESHOLD_ONLY",
+            "evidence": {
+                "exported_chapter_count": len(chapters),
+                "total_stored_word_count": total_word_count,
+                "required_chapter_count": 12,
+                "minimum_word_count": 30000,
+                "draft_threshold_met": draft_threshold_met,
+                "complete_export_quality_gate_passed": True,
+            },
+            "pending": ["VERIFIED_REAL_MODEL_CONTENT_PROVENANCE_MISSING", "RECORDED_LITERARY_REVISION_EVIDENCE_MISSING"],
+        },
+        "NARRATIVE_CONSISTENCY_STATUS": {
+            "status": "PARTIAL",
+            "evidence": {
+                "timeline_world_time_coverage_status": continuity_coverage.get("status", "UNVERIFIABLE"),
+                "active_scene_timeline_event_count": continuity_coverage.get("active_scene_timeline_event_count", 0),
+                "foreshadowing_status_counts": foreshadowing_status_counts,
+                "complete_export_quality_gate_passed": True,
+            },
+            "pending": ["WHOLE_BOOK_HUMAN_CONTINUITY_REVIEW_MISSING", "FORESHADOWING_PAYOFF_EVIDENCE_REVIEW_MISSING"],
+        },
+        "LITERARY_QUALITY_STATUS": {
+            "status": "PARTIAL" if verified_assessment_count else "UNVERIFIED",
+            "evidence": {
+                "current_pass_assessment_count": verified_assessment_count,
+                "exported_chapter_count": len(chapters),
+                "assessments_are_reader_scores": False,
+            },
+            "pending": ["HUMAN_LITERARY_REVIEW_MISSING", "RECORDED_BEFORE_AFTER_REVISION_EVIDENCE_MISSING"],
+        },
+        "EXPORT_STATUS": {
+            "status": "PARTIAL" if unavailable_artifacts else "COMPLETE",
+            "evidence": {
+                "complete_export_quality_gate_passed": True,
+                "included_manuscript_formats": ["md", "txt"],
+                "unavailable_artifact_paths": unavailable_artifacts,
+            },
+            "pending": ["REQUIRED_DELIVERY_ARTIFACTS_UNAVAILABLE"] if unavailable_artifacts else [],
+        },
+    }
+    artifacts["reports/final-acceptance.json"] = (final_acceptance, "AVAILABLE", None)
+
     archive = io.BytesIO()
     manifest_files: dict[str, dict[str, object]] = {}
     missing_files: list[str] = []

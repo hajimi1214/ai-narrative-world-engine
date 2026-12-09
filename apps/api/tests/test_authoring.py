@@ -665,9 +665,10 @@ def test_phase07_delivery_package_contains_both_manuscript_formats_from_same_app
         markdown_path = "manuscript/manuscript.md"
         text_path = "manuscript/manuscript.txt"
         names = set(package.namelist())
-        assert {markdown_path, text_path, "manifest.json"} <= names
+        assert {markdown_path, text_path, "reports/final-acceptance.json", "manifest.json"} <= names
         markdown_bytes = package.read(markdown_path)
         text_bytes = package.read(text_path)
+        acceptance = json.loads(package.read("reports/final-acceptance.json"))
         manifest = json.loads(package.read("manifest.json"))
 
     assert manifest["manuscript_format"] == requested_format
@@ -677,6 +678,30 @@ def test_phase07_delivery_package_contains_both_manuscript_formats_from_same_app
     assert [item["chapter_id"] for item in source_chapters] == [chapter.id for chapter in chapters]
     assert [item["draft_id"] for item in source_chapters] == [chapter.current_writer_draft_id for chapter in chapters]
     assert [item["assessment_id"] for item in source_chapters] == [chapter.current_quality_assessment_id for chapter in chapters]
+
+    status_names = {
+        "ENGINEERING_STATUS", "REAL_MODEL_STATUS", "NOVEL_COMPLETION_STATUS",
+        "NARRATIVE_CONSISTENCY_STATUS", "LITERARY_QUALITY_STATUS", "EXPORT_STATUS",
+    }
+    assert status_names <= acceptance.keys()
+    for name in status_names:
+        assert isinstance(acceptance[name].get("status"), str), name
+        assert isinstance(acceptance[name].get("evidence"), dict), name
+        assert "pending" in acceptance[name] or "reason" in acceptance[name], name
+    assert acceptance["ENGINEERING_STATUS"]["status"] == "PARTIAL"
+    assert acceptance["REAL_MODEL_STATUS"]["status"] == "UNVERIFIED"
+    assert acceptance["REAL_MODEL_STATUS"]["evidence"]["execution_trace_summary_proves_real_model_identity_or_content_provenance"] is False
+    assert acceptance["NOVEL_COMPLETION_STATUS"]["status"] == "PARTIAL"
+    novel_evidence = acceptance["NOVEL_COMPLETION_STATUS"]["evidence"]
+    assert novel_evidence["exported_chapter_count"] == 12
+    assert novel_evidence["total_stored_word_count"] == sum(chapter.word_count for chapter in chapters)
+    assert novel_evidence["draft_threshold_met"] is (
+        len(chapters) == 12 and sum(chapter.word_count for chapter in chapters) >= 30000
+    )
+    assert "RECORDED_LITERARY_REVISION_EVIDENCE_MISSING" in acceptance["NOVEL_COMPLETION_STATUS"]["pending"]
+    assert acceptance["NARRATIVE_CONSISTENCY_STATUS"]["status"] == "PARTIAL"
+    assert acceptance["LITERARY_QUALITY_STATUS"]["status"] == "PARTIAL"
+    assert acceptance["EXPORT_STATUS"]["status"] == "PARTIAL"
 
     files = manifest["files"]
     for path, content in ((markdown_path, markdown_bytes), (text_path, text_bytes)):
