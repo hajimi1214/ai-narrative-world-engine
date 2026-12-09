@@ -9,9 +9,11 @@ const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentSnapshotRequest");
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
+const timelineChapterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "timelineEventChapterNumber");
 assert.ok(declaration, "snapshot request currentness should stay testable");
 assert.ok(filterDeclaration, "unresolved foreshadowing filtering should stay testable");
-const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;`, {
+assert.ok(timelineChapterDeclaration, "timeline event source chapters should stay testable");
+const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -66,4 +68,14 @@ test("the unresolved-foreshadowing filter resets when another volume snapshot is
 
 test("a non-matching unresolved-foreshadowing query exposes an empty-result message", () => {
   assert.match(source, /没有匹配的未解决伏笔|未找到匹配的未解决伏笔/);
+});
+
+test("timeline events link to their direct chapter or fall back through the published scene map", () => {
+  const chaptersByScene = new Map([["scene-1", 4], ["scene-2", 9]]);
+  assert.equal(helper.timelineEventChapterNumber({ chapter_number: 2, scene_id: "scene-1" }, chaptersByScene), 2);
+  assert.equal(helper.timelineEventChapterNumber({ scene_id: "scene-1" }, chaptersByScene), 4);
+  assert.equal(helper.timelineEventChapterNumber({ chapter_number: 0, scene_id: "scene-2" }, chaptersByScene), 9);
+  assert.equal(helper.timelineEventChapterNumber({ scene_id: "missing" }, chaptersByScene), null);
+  assert.match(source, /const chapterNumber = timelineEventChapterNumber\(item, [A-Za-z]+\)/);
+  assert.match(source, /continuityEvidenceChapterHref\(params\.id, chapterNumber\)/);
 });
