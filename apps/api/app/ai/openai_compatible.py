@@ -220,7 +220,12 @@ class OpenAICompatibleProvider:
             content = body["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ModelProviderError(MODEL_UPSTREAM_ERROR, accounted_calls=attempt + 1) from exc
-        reported_model = body.get("model") if isinstance(body.get("model"), str) and body["model"].strip() else None
+        reported_model = body.get("model")
+        reported_model = (
+            _safe_provider_text(reported_model.strip(), self.api_key, limit=200)
+            if isinstance(reported_model, str) and reported_model.strip()
+            else None
+        )
         return ModelResult(content=str(content), latency_ms=latency_ms, request_id=_response_request_id(response, self.api_key), provider=self.name, model=model, usage=reported_usage(body.get("usage")), attempts=attempt + 1, reported_model=reported_model)
 
     def generate_stream(self, messages: list[dict[str, str]], model: str, on_delta) -> ModelResult:

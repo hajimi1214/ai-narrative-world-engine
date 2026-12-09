@@ -252,6 +252,35 @@ def test_openai_provider_redacts_api_key_from_success_request_id(monkeypatch):
         ("Bearer synthetic-secret-key", "Bearer [REDACTED]"),
     ],
 )
+def test_openai_provider_redacts_api_key_from_reported_model(
+    monkeypatch, reported_model, expected_reported_model,
+):
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *args, **kwargs: httpx.Response(
+            200,
+            json={"model": reported_model, "choices": [{"message": {"content": "ok"}}]},
+            request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+        ),
+    )
+
+    result = OpenAICompatibleProvider(
+        "https://provider.example/v1",
+        "synthetic-secret-key",
+    ).generate([], "requested-model")
+
+    assert result.reported_model == expected_reported_model
+    assert "synthetic-secret-key" not in (result.reported_model or "")
+
+
+@pytest.mark.parametrize(
+    ("reported_model", "expected_reported_model"),
+    [
+        ("provider-model-v2", "provider-model-v2"),
+        ("Bearer synthetic-secret-key", "Bearer [REDACTED]"),
+    ],
+)
 def test_openai_provider_stream_preserves_content_usage_and_safe_reported_model(
     monkeypatch, reported_model, expected_reported_model,
 ):
