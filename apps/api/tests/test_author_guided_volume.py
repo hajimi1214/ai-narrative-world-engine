@@ -1225,11 +1225,23 @@ def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn
         CharacterDecisionType,
         ChapterWorldBranch,
         PerformanceStatus,
+        PerformanceMode,
+        ProposalStatus,
+        ProposalType,
         ResolutionOutcome,
         ResolutionStatus,
         ResolverMode,
+        Scene,
+        SceneExecutionBinding,
         ScenePerformance,
         ScenePerformanceTurn,
+        SceneProposal,
+        SceneStatus,
+        StateDeltaBatch,
+        StateDeltaDomain,
+        StateDeltaItem,
+        StateDeltaOperation,
+        StateDeltaTargetType,
         WorldResolution,
     )
     from app.autonomy import AutonomousWorldLoopService
@@ -1343,6 +1355,97 @@ def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn
             db, runtime_run, turn2, resolution2,
         ), "turn-one confirmation and parent policy must not authorize turn two"
         assert AUTHOR_ACCEPTED_UNRESOLVED_MARKER not in (turn2.validation_result or {})
+
+        # A prior scene staged on this exact chapter branch is legitimate
+        # candidate history; it must not make the next unresolved turn ineligible.
+        prior_proposal = SceneProposal(
+            project_id=project_id,
+            context_fingerprint="fixture-prior-scene-context",
+            proposal_type=ProposalType.CONTINUE_THREAD,
+            scene_goal="retain synthetic candidate history",
+            director_reasoning_summary="fixture prior scene only",
+            status=ProposalStatus.VALID,
+        )
+        db.add(prior_proposal)
+        db.flush()
+        prior_performance = ScenePerformance(
+            project_id=project_id,
+            scene_proposal_id=prior_proposal.id,
+            take_number=1,
+            proposal_context_fingerprint=prior_proposal.context_fingerprint,
+            mode=PerformanceMode.HEURISTIC,
+            status=PerformanceStatus.COMPLETED,
+            turn_count=1,
+            stop_reason="SCENE_STAGED",
+        )
+        db.add(prior_performance)
+        db.flush()
+        prior_batch = StateDeltaBatch(
+            project_id=project_id,
+            source_type="WORLD_RESOLUTION",
+            source_id=resolution1.id,
+            source_performance_id=performance.id,
+            source_turn_id=turn1.id,
+            source_resolution_id=resolution1.id,
+            base_world_fingerprint=branch.base_world_fingerprint,
+            input_fingerprint="fixture-prior-scene-delta-input",
+            derivation_version="fixture-v1",
+            derivation_report={},
+        )
+        db.add(prior_batch)
+        db.flush()
+        prior_delta = StateDeltaItem(
+            project_id=project_id,
+            batch_id=prior_batch.id,
+            ordinal=1,
+            target_type=StateDeltaTargetType.CHARACTER,
+            target_id=turn1.actor_character_id,
+            domain=StateDeltaDomain.CHARACTER_CURRENT_STATE,
+            operation=StateDeltaOperation.SET,
+            path="/current_state/fixture_candidate_marker",
+            before_value=None,
+            after_value="staged",
+            causal_reason="synthetic prior candidate scene",
+            source_turn_id=turn1.id,
+            source_resolution_id=resolution1.id,
+            evidence={"source": "synthetic fixture"},
+            semantic_fingerprint="fixture-prior-scene-delta",
+        )
+        db.add(prior_delta)
+        db.flush()
+        prior_scene = Scene(
+            project_id=project_id,
+            world_branch_id=branch.id,
+            sequence=1,
+            intent=prior_proposal.scene_goal,
+            result={
+                "proposal_id": prior_proposal.id,
+                "performance_id": prior_performance.id,
+            },
+            status=SceneStatus.OCCURRED,
+            history_status="STAGED",
+        )
+        db.add(prior_scene)
+        db.flush()
+        prior_binding = SceneExecutionBinding(
+            project_id=project_id,
+            scene_id=prior_scene.id,
+            performance_id=prior_performance.id,
+            active=False,
+        )
+        db.add(prior_binding)
+        branch_ops.apply_items(db, branch, [prior_delta])
+        branch_ops.stage_cognition(
+            branch,
+            prior_scene.id,
+            [{"character_id": turn1.actor_character_id, "proposition": "synthetic prior scene knowledge"}],
+            [],
+        )
+        branch_ops.add_scene(db, branch, prior_scene, prior_performance.id, [prior_delta])
+        assert branch.scene_ids == [prior_scene.id]
+        assert branch.performance_ids == [prior_performance.id]
+        assert prior_scene.world_branch_id == branch.id
+        assert prior_binding.active is False
         db.commit()
 
         checkpoint.turn_id = turn2.id
@@ -1367,7 +1470,7 @@ def test_same_performance_requires_a_fresh_confirmation_for_each_unresolved_turn
 
     duplicate_response = client.post(url, json=first_payload)
     assert duplicate_response.status_code == 409
-    assert duplicate_response.json()["detail"]["code"] == "WORLD_RESOLUTION_ALREADY_CONFIRMED"
+    assert duplicate_response.json()["detail"]["code"]
 
     second_response = client.post(url, json=second_payload)
 

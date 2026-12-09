@@ -18,7 +18,7 @@ from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeSe
 from ..execution_trace import stable_fingerprint
 from ..character_mind import ContextBudgetController
 from ..model_router import ModelRouter
-from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ProjectModelConfig, ResolutionStatus, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldEntity, WorldResolution
+from ..models import AuthorGuidance, AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, AutonomousRunStatus, AutonomousStepStatus, AutonomousWorldRun, AutonomousWorldStep, BookCompletionProposal, BookCompletionProposalStatus, BookContract, Chapter, ChapterPlanningWindow, ChapterWindowStatus, ChapterWorldBranch, ChapterWorldBranchStatus, ChapterWriterDraft, Character, ForeshadowingLedger, ForeshadowingStatus, PerformanceStatus, Project, ProjectModelConfig, ResolutionStatus, Scene, SceneExecutionBinding, ScenePerformance, ScenePerformanceTurn, SceneProposal, StoryPlanChapter, VolumeContract, VolumeContractStatus, VolumeContinuitySnapshot, WorldEntity, WorldResolution
 from ..author_recovery import budget_usage, configured_token_budget, recovery_payload, revoke_claim, utc_now
 from ..settings import get_settings
 from ..tidal_echo_connection import DEFAULT_OUTPUT_TOKEN_CAP, preview_capability_reservation
@@ -36,6 +36,111 @@ def _enum_value(value) -> str | None:
 
 def _world_resolution_conflict(code: str) -> HTTPException:
     return HTTPException(status_code=409, detail={"code": code})
+
+
+def _world_branch_history_is_scoped(db: Session, branch: ChapterWorldBranch, pending_performance_id: str) -> bool:
+    """Accept only completed candidate history explicitly attached to this branch."""
+    scene_ids = branch.scene_ids or []
+    performance_ids = branch.performance_ids or []
+    state_overrides = branch.state_overrides or {}
+    extra_override_keys = set(state_overrides) - {"author_confirmed_world_contexts"}
+    has_candidate_history = bool(
+        extra_override_keys or branch.staged_cognition or branch.state_changes or scene_ids or performance_ids
+    )
+    if not has_candidate_history:
+        return not (branch.writer_source_manifest or branch.source_fingerprint)
+    if (
+        branch.writer_source_manifest
+        or branch.source_fingerprint
+        or not isinstance(scene_ids, list)
+        or not isinstance(performance_ids, list)
+        or not scene_ids
+        or any(not isinstance(item, str) or not item for item in [*scene_ids, *performance_ids])
+        or len(scene_ids) != len(set(scene_ids))
+        or len(performance_ids) != len(set(performance_ids))
+        or pending_performance_id in performance_ids
+        or not isinstance(state_overrides, dict)
+        or not isinstance(branch.state_changes or [], list)
+        or not isinstance(branch.staged_cognition or {}, dict)
+    ):
+        return False
+
+    valid_override_collections = {"characters", "world_entities", "story_threads", "project"}
+    if extra_override_keys - valid_override_collections:
+        return False
+    override_targets = set()
+    for collection in extra_override_keys:
+        records = state_overrides[collection]
+        if not isinstance(records, dict):
+            return False
+        for target_id, record in records.items():
+            if not isinstance(record, dict):
+                return False
+            override_targets.add((collection, target_id))
+
+    target_collection = {
+        "CHARACTER": "characters",
+        "WORLD_ENTITY": "world_entities",
+        "STORY_THREAD": "story_threads",
+        "PROJECT": "project",
+    }
+    changed_targets = set()
+    for change in branch.state_changes or []:
+        collection = target_collection.get(str(change.get("target_type"))) if isinstance(change, dict) else None
+        if (
+            not collection
+            or not change.get("target_id")
+            or change.get("scene_id") not in scene_ids
+        ):
+            return False
+        changed_targets.add((collection, change["target_id"]))
+    if changed_targets != override_targets:
+        return False
+
+    staged_scenes = (branch.staged_cognition or {}).get("scenes", {})
+    if not isinstance(staged_scenes, dict) or set(staged_scenes) - set(scene_ids):
+        return False
+
+    scenes = {row.id: row for row in db.scalars(select(Scene).where(Scene.id.in_(scene_ids))).all()}
+    performances = {row.id: row for row in db.scalars(
+        select(ScenePerformance).where(ScenePerformance.id.in_(performance_ids))
+    ).all()}
+    bindings = db.scalars(select(SceneExecutionBinding).where(
+        SceneExecutionBinding.scene_id.in_(scene_ids),
+    )).all()
+    bindings_by_scene: dict[str, list[SceneExecutionBinding]] = {}
+    for binding in bindings:
+        bindings_by_scene.setdefault(binding.scene_id, []).append(binding)
+
+    if len(scenes) != len(scene_ids) or len(performances) != len(performance_ids):
+        return False
+    for scene_id in scene_ids:
+        scene = scenes[scene_id]
+        scene_bindings = bindings_by_scene.get(scene_id, [])
+        if (
+            scene.project_id != branch.project_id
+            or scene.world_branch_id != branch.id
+            or scene.history_status != "STAGED"
+            or len(scene_bindings) != 1
+            or scene_bindings[0].project_id != branch.project_id
+            or scene_bindings[0].active
+        ):
+            return False
+        binding = scene_bindings[0]
+        performance = performances.get(binding.performance_id)
+        proposal = db.get(SceneProposal, performance.scene_proposal_id) if performance else None
+        if (
+            binding.performance_id not in performance_ids
+            or not performance
+            or performance.project_id != branch.project_id
+            or performance.status != PerformanceStatus.COMPLETED
+            or not proposal
+            or proposal.project_id != branch.project_id
+            or (scene.result or {}).get("performance_id") != performance.id
+            or (scene.result or {}).get("proposal_id") != proposal.id
+        ):
+            return False
+    return {binding.performance_id for rows in bindings_by_scene.values() for binding in rows} == set(performance_ids)
 
 
 def _updated_at_is_current(db: Session, column, observed: datetime):
@@ -271,15 +376,7 @@ def _world_resolution_target(db: Session, run: AutoDirectorRun, *, lock_resoluti
         ):
             raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
         raise _world_resolution_conflict("WORLD_RESOLUTION_ALREADY_CONFIRMED")
-    if (
-        (set(state_overrides) - {"author_confirmed_world_contexts"})
-        or branch.staged_cognition
-        or branch.state_changes
-        or branch.scene_ids
-        or branch.performance_ids
-        or branch.writer_source_manifest
-        or branch.source_fingerprint
-    ):
+    if not _world_branch_history_is_scoped(db, branch, performance.id):
         raise _world_resolution_conflict("WORLD_RESOLUTION_NOT_ELIGIBLE")
 
     fingerprint_input = {
