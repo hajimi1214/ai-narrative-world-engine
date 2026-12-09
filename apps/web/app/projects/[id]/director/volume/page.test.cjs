@@ -15,6 +15,7 @@ const requiredFunctions = [
   "normalizeWorldResolutionCostPreflight",
   "canConfirmBookCompletion",
   "bookCompletionConfirmationMessage",
+  "chapterWorkbenchHref",
   "acquireOperationLockToken",
   "releaseOperationLockToken",
 ];
@@ -120,6 +121,15 @@ test("malformed completion result does not claim the book is complete or echo se
     assert.doesNotMatch(message, /已完结/);
     assert.doesNotMatch(message, /PRIVATE_RESPONSE_MUST_NOT_RENDER/);
   }
+});
+
+test("chapter workbench deep link only accepts positive safe chapter numbers", () => {
+  assert.equal(helper.chapterWorkbenchHref("book", 4), "/projects/book/chapters?chapter_number=4");
+  assert.equal(helper.chapterWorkbenchHref("book", null), "/projects/book/chapters");
+  for (const chapterNumber of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "4", NaN]) {
+    assert.equal(helper.chapterWorkbenchHref("book", chapterNumber), "/projects/book/chapters");
+  }
+  assert.match(source, /chapterWorkbenchHref\(params\.id, statusForRun\?\.current_chapter_number\)/);
 });
 
 test("operation lock blocks duplicate writes and can only be released by its owner", () => {
