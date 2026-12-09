@@ -30,6 +30,55 @@ test("only the latest volume snapshot request may update result or error state",
   assert.match(source, /useEffect\(\(\) => \(\) => \{ snapshotRequestSequence\.current \+= 1; \}, \[params\.id\]\)/);
 });
 
+test("starting another snapshot request keeps its loading state when an older request finishes", async () => {
+  let readDeclaration;
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "read") readDeclaration = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(readDeclaration, "volume snapshot read should remain testable");
+  const readCompiled = ts.transpileModule(`exports.read = ${readDeclaration.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const requests = [];
+  let loadingVolumeId = null;
+  const runtime = {
+    exports: {},
+    params: { id: "test-project" },
+    snapshotRequestSequence: { current: 0 },
+    setLoadingVolumeId(value) { loadingVolumeId = value; },
+    setError() {}, setSnapshot() {}, setUnresolvedForeshadowingQuery() {},
+    api(path) {
+      let resolve;
+      const promise = new Promise((complete) => { resolve = complete; });
+      requests.push({ path, resolve });
+      return promise;
+    },
+    isCurrentSnapshotRequest: helper.isCurrentSnapshotRequest,
+    ApiError: class ApiError extends Error {},
+  };
+  vm.runInNewContext(readCompiled, runtime);
+
+  const first = runtime.exports.read({ id: "volume-a" });
+  assert.equal(loadingVolumeId, "volume-a", "the selected volume should enter loading state immediately");
+  const second = runtime.exports.read({ id: "volume-b" });
+  assert.equal(loadingVolumeId, "volume-b", "the latest selection should own the loading state");
+  requests[0].resolve({ snapshot: {} });
+  await first;
+  assert.equal(loadingVolumeId, "volume-b", "an obsolete request must not clear a newer selection's loading state");
+  requests[1].resolve({ snapshot: {} });
+  await second;
+  assert.equal(loadingVolumeId, null, "the current request should clear its loading state when it settles");
+});
+
+test("only the selected snapshot card is disabled and marked busy while it loads", () => {
+  assert.match(source, /const \[loadingVolumeId, setLoadingVolumeId\] = useState<string \| null>\(null\)/);
+  assert.match(source, /const loading = loadingVolumeId === volume\.id; return <button type="button" className="world-card" key=\{volume\.id\} onClick=\{\(\) => void read\(volume\)\} disabled=\{loading\} aria-busy=\{loading\}/);
+  assert.match(source, /loading \? "正在读取封存快照…" : volume\.status === "SEALED"/);
+  assert.doesNotMatch(source, /disabled=\{Boolean\(loadingVolumeId\)\}/, "loading one snapshot should not lock every other volume card");
+});
+
 test("an empty unresolved-foreshadowing query keeps every record", () => {
   const records = [
     { title: "旧警报", foreshadow_ref: "alarm-origin", evidence_status: "OPEN", chapter_number: 2 },

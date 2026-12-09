@@ -31,18 +31,21 @@ function timelineEventChapterNumber(event: any, chapterBySceneId: Map<string, nu
 }
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
 export default function ContinuityPage({ params }: { params: { id: string } }) {
-  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>(); const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState("");
+  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>(); const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
   const snapshotRequestSequence = useRef(0);
   useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
-  useEffect(() => { void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
+  useEffect(() => { setLoadingVolumeId(null); void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
   async function read(volume: Volume) {
     const requestId = ++snapshotRequestSequence.current;
+    setLoadingVolumeId(volume.id);
     setError(""); setSnapshot(undefined); setUnresolvedForeshadowingQuery("");
     try {
       const nextSnapshot = await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>;
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setSnapshot(nextSnapshot);
     } catch (reason: unknown) {
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setError(reason instanceof ApiError ? reason.message : "无法读取封存快照");
+    } finally {
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setLoadingVolumeId(null);
     }
   }
   async function downloadNarrativeLedger() {
@@ -124,11 +127,11 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
     {message && <div className="success-state" role="status">{message}</div>}
     <AutoCrossVolumeSetting projectId={params.id} />
     {!volumes.length && !error ? <LoadingState /> : <>
-      <div className="library-grid">{volumes.map((volume) => <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)}>
+      <div className="library-grid">{volumes.map((volume) => { const loading = loadingVolumeId === volume.id; return <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)} disabled={loading} aria-busy={loading}>
         <div className="world-card-top"><span><Archive size={15} />第 {volume.volume_number} 卷</span><StatusBadge value={volume.status} /></div>
         <h3>{volume.title || "未命名卷"}</h3>
-        <p>{volume.status === "SEALED" ? "可读取封存快照" : "当前卷仍在变化，暂无不可变快照"}</p>
-      </button>)}</div>
+        <p>{loading ? "正在读取封存快照…" : volume.status === "SEALED" ? "可读取封存快照" : "当前卷仍在变化，暂无不可变快照"}</p>
+      </button>; })}</div>
       {snapshot && <SectionCard title={snapshot.volume?.title || "连续性快照"} action={snapshot.snapshot ? <button type="button" className="secondary" onClick={downloadSnapshot} aria-label="下载当前连续性快照 JSON"><Download size={15} />下载快照 JSON</button> : undefined}>
         <div className="task-summary">
           <div><small>摘要</small><p>{snapshot.snapshot?.summary || "暂无"}</p></div>
