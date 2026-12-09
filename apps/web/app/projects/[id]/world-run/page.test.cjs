@@ -26,3 +26,10 @@ test("advance retries keep the run key while committed scenes advance the reques
   assert.deepEqual(JSON.parse(JSON.stringify(helper.advanceRequestPayload({ id: "run-1" }))), first);
   assert.match(source, /body: JSON\.stringify\(advanceRequestPayload\(run\)\)/);
 });
+
+test("a failed run lookup is shown as an error instead of an empty run list", () => {
+  assert.match(source, /const \[loading, setLoading\] = useState\(true\)/);
+  assert.match(source, /setLoadFailed\(true\); setError\(/);
+  assert.match(source, /if \(loading && !run\) return <LoadingState \/>;/);
+  assert.match(source, /\{!run && !loadFailed \?/);
+});
