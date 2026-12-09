@@ -1,0 +1,175 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+const source = fs.readFileSync(path.join(__dirname, "real-model-report.ts"), "utf8");
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const helper = {};
+vm.runInNewContext(compiled, { exports: helper });
+
+const build = helper.buildRealModelExecutionReport;
+
+const usageFixture = () => ({
+  summary: {
+    WRITER: {
+      calls: 4,
+      succeeded: 3,
+      failed: 1,
+      blocked: 0,
+      latency_ms_avg: 1250,
+      latency_ms_total: 5000,
+      last_error: "MODEL_TIMEOUT",
+      provider: "PRIVATE_PROVIDER_EXTRA",
+      model: "PRIVATE_MODEL_EXTRA",
+      prompt: "PRIVATE_PROMPT_EXTRA",
+      request_id: "PRIVATE_REQUEST_ID_EXTRA",
+      api_key: "PRIVATE_API_KEY_EXTRA",
+      raw: { token_usage: 456, provider_billed_cost: 1.25 },
+    },
+    CRITIC: {
+      calls: 0,
+      succeeded: 0,
+      failed: 0,
+      blocked: 0,
+      latency_ms_avg: 0,
+      latency_ms_total: 0,
+      last_error: null,
+    },
+  },
+  recent: [{ id: "PRIVATE_USAGE_TRACE_ID", request_id: "PRIVATE_USAGE_REQUEST_ID", prompt: "PRIVATE_USAGE_PROMPT" }],
+  api_key: "PRIVATE_USAGE_API_KEY",
+});
+
+const traceFixture = (overrides = {}) => ({
+  id: "PRIVATE_TRACE_ID",
+  project_id: "PRIVATE_PROJECT_ID",
+  stage: "WRITER",
+  status: "SUCCEEDED",
+  provider: "openai_compatible",
+  model: "deepseek-fiction-fixture",
+  latency_ms: 1250,
+  error_code: null,
+  upstream_status: null,
+  attempt_number: 1,
+  created_at: "2026-12-09T08:00:00Z",
+  retryable: false,
+  repairable: false,
+  request_id: "PRIVATE_REQUEST_ID",
+  prompt: "PRIVATE_PROMPT",
+  messages: ["PRIVATE_MESSAGES"],
+  validation_report: { output: "PRIVATE_VALIDATION" },
+  token_usage: { total_tokens: 900 },
+  provider_billed_cost: 0.03,
+  ...overrides,
+});
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+}
+
+test("report declares schema, independent reads, and the bounded trace sample", () => {
+  const result = build("project-tidal-echo", usageFixture(), [traceFixture()]);
+
+  assert.equal(result.schema_version, "real-model-execution-report.v1");
+  assert.equal(result.project_id, "project-tidal-echo");
+  assert.equal(result.consistency, "independent_api_reads");
+  assert.equal(result.scope, "most_recent_up_to_200_traces");
+  assert.ok(Number.isFinite(Date.parse(result.exported_at)));
+});
+
+test("aggregate usage summary keeps only documented fields and preserves zero boundaries", () => {
+  const result = build("project-tidal-echo", usageFixture(), []);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.api_summary)), {
+    WRITER: {
+      calls: 4,
+      succeeded: 3,
+      failed: 1,
+      blocked: 0,
+      latency_ms_avg: 1250,
+      latency_ms_total: 5000,
+      last_error: "MODEL_TIMEOUT",
+    },
+    CRITIC: {
+      calls: 0,
+      succeeded: 0,
+      failed: 0,
+      blocked: 0,
+      latency_ms_avg: 0,
+      latency_ms_total: 0,
+      last_error: null,
+    },
+  });
+});
+
+test("execution traces use an explicit metadata allowlist, excluding identifiers and payloads", () => {
+  const traces = [
+    traceFixture(),
+    traceFixture({
+      stage: "CRITIC",
+      status: "FAILED",
+      provider: null,
+      model: null,
+      latency_ms: 0,
+      error_code: "MODEL_UPSTREAM_ERROR",
+      upstream_status: 503,
+      attempt_number: 3,
+      retryable: true,
+      repairable: false,
+      created_at: null,
+    }),
+  ];
+  const result = build("project-tidal-echo", usageFixture(), traces);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.traces)), traces.map((trace) => ({
+    stage: trace.stage,
+    status: trace.status,
+    provider: trace.provider,
+    model: trace.model,
+    latency_ms: trace.latency_ms,
+    error_code: trace.error_code,
+    upstream_status: trace.upstream_status,
+    attempt_number: trace.attempt_number,
+    created_at: trace.created_at,
+    retryable: trace.retryable,
+    repairable: trace.repairable,
+  })));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+  assert.doesNotMatch(JSON.stringify(result), /"validation_report"|"total_tokens"|"actual_billed_cost"/);
+  assert.doesNotMatch(JSON.stringify(result), /900|0\.03/);
+});
+
+test("report states token usage and provider billing are unavailable from these endpoints", () => {
+  const result = build("project-tidal-echo", usageFixture(), [traceFixture()]);
+
+  assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
+  assert.equal(result.provider_billed_cost_status, "not_available_from_these_endpoints");
+});
+
+test("empty telemetry exports an empty summary and trace sample", () => {
+  const result = build("project-empty", {}, []);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.api_summary)), {});
+  assert.deepEqual(JSON.parse(JSON.stringify(result.traces)), []);
+  assert.equal(result.token_usage_status, "not_available_from_these_endpoints");
+  assert.equal(result.provider_billed_cost_status, "not_available_from_these_endpoints");
+});
+
+test("report building does not mutate frozen API responses", () => {
+  const usage = deepFreeze(usageFixture());
+  const traces = deepFreeze([traceFixture()]);
+  const before = JSON.stringify({ usage, traces });
+
+  build("project-tidal-echo", usage, traces);
+
+  assert.equal(JSON.stringify({ usage, traces }), before);
+});

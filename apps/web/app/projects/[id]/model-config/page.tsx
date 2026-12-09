@@ -1,8 +1,9 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
-import { Activity, Check, CheckCircle2, CircleAlert, Database, LoaderCircle, RotateCcw, Save, Zap, WandSparkles } from "lucide-react";
+import { Activity, Check, CheckCircle2, CircleAlert, Database, Download, LoaderCircle, RotateCcw, Save, Zap, WandSparkles } from "lucide-react";
 import { api } from "../../../lib";
+import { buildRealModelExecutionReport } from "../../../real-model-report";
 import { ErrorState, LoadingState, PageHeader, SectionCard } from "../../../../components/ui/primitives";
 import styles from "./model-config.module.css";
 
@@ -168,6 +169,34 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       setSaving(false);
     }
   }
+  async function downloadRealModelReport() {
+    setSaving(true); setError(""); setMessage("");
+    try {
+      const [telemetry, traces] = await Promise.all([
+        api(`/projects/${params.id}/model-config/usage?limit=200`),
+        api(`/projects/${params.id}/execution-traces?limit=200`),
+      ]);
+      if (
+        !telemetry || typeof telemetry !== "object" || Array.isArray(telemetry)
+        || !telemetry.summary || typeof telemetry.summary !== "object" || Array.isArray(telemetry.summary)
+        || !Array.isArray(telemetry.recent) || telemetry.recent.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
+        || !Array.isArray(traces) || traces.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
+      ) throw new Error("Invalid model telemetry response");
+      const report = buildRealModelExecutionReport(params.id, telemetry, traces);
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `real-model-execution-report-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMessage("真实模型运行报告已下载。它包含最多 200 条近期执行记录；token 用量和供应商账单费用在当前接口中不可用。");
+    } catch {
+      setError("无法导出真实模型运行报告。请检查服务连接后重试；未生成下载文件。");
+    } finally {
+      setSaving(false);
+    }
+  }
   async function indexMemories(rebuild = false) {
     setSaving(true); setError("");
     try { const result = await api(`/projects/${params.id}/memory-embeddings/${rebuild ? "rebuild" : "index-missing"}`, { method: "POST" }) as any; setMessage(`索引完成：${result.indexed || 0} 条更新，${result.skipped || 0} 条跳过。`); setIndexStatus(await api(`/projects/${params.id}/memory-embeddings/status`) as Config); }
@@ -192,7 +221,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       <label className="field"><span>请求超时（秒）</span><input type="number" min="1" max="600" value={config.request_timeout_seconds} onChange={(e) => update("request_timeout_seconds", Number(e.target.value))} /></label>
       <label className="field"><span>失败重试次数</span><input type="number" min="0" max="3" value={config.max_retries} onChange={(e) => update("max_retries", Number(e.target.value))} /></label>
       <label className="field"><span>每分钟限流（0 为不限）</span><input type="number" min="0" value={config.rate_limit_per_minute} onChange={(e) => update("rate_limit_per_minute", Number(e.target.value))} /></label>
-    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving || connectionTestUsed || !providerCapConfirmed || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)} onClick={testGeneration}><Zap size={16} />测试生成连接</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
+    </div><div className="button-row"><button className="button secondary" type="button" disabled={saving} onClick={applyOneModel}><WandSparkles size={16} />统一使用 DeepSeek</button><button className="button secondary" type="button" disabled={saving || connectionTestUsed || !providerCapConfirmed || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)} onClick={testGeneration}><Zap size={16} />测试生成连接</button><button className="button secondary" type="button" disabled={saving} onClick={() => void downloadRealModelReport()}><Download size={16} />导出真实模型运行报告 JSON</button></div>{usage && <div className="gateway-usage"><div className="section-heading"><h3><Activity size={15} />模型调用统计</h3><span className="muted">仅显示调用元数据，不显示密钥和正文</span></div><div className="metric-grid">{Object.entries(usage.summary || {}).map(([role, item]: [string, any]) => <div key={role}><strong>{item.calls}</strong><span>{role} · 成功 {item.succeeded} · 失败 {item.failed + item.blocked} · 平均 {item.latency_ms_avg}ms</span></div>)}</div></div>}</SectionCard>
     <SectionCard title="角色记忆向量检索" description="默认保持确定性召回；启用混合模式后，向量结果只作为 RRF 候选排序。"><div className="form-grid">
       <label className="field"><span>记忆模式</span><select value={config.memory_retrieval_mode} onChange={(e) => update("memory_retrieval_mode", e.target.value)}><option value="DETERMINISTIC">确定性</option><option value="HYBRID_RRF">混合 RRF</option></select></label>
       <label className="field"><span>启用嵌入</span><select value={String(config.embedding_enabled)} onChange={(e) => update("embedding_enabled", e.target.value === "true")}><option value="false">否</option><option value="true">是</option></select></label>
