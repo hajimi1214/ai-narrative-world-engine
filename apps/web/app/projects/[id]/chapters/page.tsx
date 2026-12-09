@@ -15,6 +15,7 @@ import { qualityFreshnessDetails as describeQualityFreshness } from "../../../qu
 import { buildChapterVersionHistory } from "../../../chapter-version-history";
 import { buildLiteraryQualityReport } from "../../../literary-quality-export";
 import { requestedChapterNumber } from "../../../chapter-selection";
+import { filterChapterList } from "../../../chapter-list-filter";
 
 type PlanChapter = Record<string, any> & { id: string; number: number; title: string };
 type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<string, any> & { number: number; title?: string; chapter?: ({ id?: string; current_writer_draft_id?: string | null; status?: string; word_count?: number; [key: string]: any } | null) }>; summary?: Record<string, any>; continuity?: Record<string, any> };
@@ -29,6 +30,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [plan, setPlan] = useState<any>(null);
   const [next, setNext] = useState<any>(null);
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
+  const [chapterFilter, setChapterFilter] = useState("");
   const [task, setTask] = useState<any>(null);
   const [draft, setDraft] = useState<any>(null);
   const [drafts, setDrafts] = useState<any[]>([]);
@@ -89,6 +91,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
 
   useEffect(() => { void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
   const row = useMemo(() => evaluation?.chapters?.find((item) => item.number === selectedNumber) || null, [evaluation, selectedNumber]);
+  const filteredChapters = useMemo(() => filterChapterList(evaluation?.chapters || [], chapterFilter), [evaluation, chapterFilter]);
   const planChapter: PlanChapter | null = useMemo(() => plan?.chapters?.find((item: PlanChapter) => item.number === selectedNumber) || null, [plan, selectedNumber]);
   const chapterId = row?.chapter?.id;
   currentChapterId.current = chapterId;
@@ -414,7 +417,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       </div> : <p className="muted">服务端未返回具体章节。请检查书籍完结合同或已审批的全书规划。</p>}
     </SectionCard>}
     <section className="chapter-progress"><div><small>已开始 / 计划</small><strong>{summary.started || 0} / {summary.planned || 0}</strong></div><div><small>质量通过率</small><strong>{Math.round((summary.quality_pass_rate || 0) * 100)}%</strong></div><div><small>任务进度</small><strong>{Math.round((summary.task_progress || 0) * 100)}%</strong></div><div><small>当前状态</small><StatusBadge value={evaluation.status === "HEALTHY" ? "正常" : "需要处理"} /></div><div className="chapter-next"><small>下一章</small><strong>{next?.status === "PLAN_COMPLETE" ? "规划已完成" : next?.task?.number ? `第 ${next.task.number} 章` : "先审批规划"}</strong>{next?.blocked_reasons?.length ? <span><AlertTriangle size={13} />{next.blocked_reasons.join("、")}</span> : null}</div><div className={styles.bookLengthProgress}><small>全书已保存字数 / 规划目标</small><strong>{totalSavedWords === null || totalTargetWords === null ? "不可用" : `${totalSavedWords.toLocaleString("zh-CN")} / ${totalTargetWords.toLocaleString("zh-CN")} 字`}</strong>{bookLengthProgress !== null && <div className={styles.bookLengthTrack} role="progressbar" aria-label="全书已保存字数进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={bookLengthProgress}><span className={styles.bookLengthFill} style={{ width: `${bookLengthProgress}%` }} /></div>}<small className={styles.bookLengthStatus}>{bookLengthStatus}</small></div></section>
-    <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{evaluation.chapters.length} 章</span></div>{evaluation.chapters.map((item) => {
+    <div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节任务</h2><span className="muted">{chapterFilter.trim() ? `${filteredChapters.length} / ${evaluation.chapters.length} 章` : `${evaluation.chapters.length} 章`}</span></div><div className={styles.chapterListFilter}><label htmlFor="chapter-list-search">搜索章节号、标题或状态</label><input id="chapter-list-search" className="search-input" type="search" value={chapterFilter} onChange={(event) => setChapterFilter(event.target.value)} placeholder="例如：12、风暴或 BLOCKED" />{selectedNumber !== null && chapterFilter.trim() && !filteredChapters.some((item) => item.number === selectedNumber) && <small role="status">当前查看第 {selectedNumber} 章，不在筛选结果中。</small>}</div>{filteredChapters.length ? filteredChapters.map((item) => {
       const planned = plan?.chapters?.find((chapter: PlanChapter) => chapter.number === item.number);
       const targetValue = planned?.target_words;
       const target = typeof targetValue === "number" && Number.isSafeInteger(targetValue) && targetValue > 0 ? targetValue : null;
@@ -422,7 +425,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       const saved = typeof chapterWordCount === "number" && Number.isSafeInteger(chapterWordCount) && chapterWordCount >= 0 ? chapterWordCount : null;
       const hasChapter = Boolean(item.chapter);
       return <button type="button" key={item.number} className={`chapter-row ${item.number === selectedNumber ? "active" : ""}`} onClick={() => selectChapter(item.number)}><span>{String(item.number).padStart(2, "0")}</span><div><strong>{item.title || `第 ${item.number} 章`}</strong><small>{item.task_locked ? "任务已锁定" : "任务待锁定"} · {item.quality_status || "未开始"}</small>{target !== null && <small className={styles.chapterLength}>{hasChapter ? `已保存 ${saved === null ? "—" : saved.toLocaleString("zh-CN")} / ${target.toLocaleString("zh-CN")} 字` : `目标 ${target.toLocaleString("zh-CN")} 字`}</small>}</div><StatusBadge value={item.quality_status || (item.chapter ? item.chapter.status : "未开始")} /></button>;
-    })}</section>
+    }) : chapterFilter.trim() ? <div className="compact-empty"><strong>没有匹配的章节。</strong><button type="button" className="secondary" onClick={() => setChapterFilter("")}>清除搜索</button></div> : <p className="muted">暂无章节任务。</p>}</section>
           <section className="chapter-editor-panel">{!row ? <div className="chapter-placeholder"><PenLine size={30} /><strong>选择一个章节</strong><p>从左侧选择任务单，查看本章目标和正文状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(row.number).padStart(2, "0")}</p><h2>{row.title || `第 ${row.number} 章`}</h2><p>{row.chapter ? `工作流记录：${display(row.chapter.status)} · ${row.chapter.word_count || 0} 字` : "尚未形成正式章节正文"}</p></div><StatusBadge value={row.quality_status || (row.task_locked ? "已锁定任务" : "待锁定任务")} /></div>
         <SectionCard title="篇幅进度" description="按当前查看的已保存版本计算；编辑中的未保存修改不计入。">
           {targetWords ? <div className={styles.lengthProgress}>
