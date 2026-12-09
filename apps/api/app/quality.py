@@ -483,6 +483,7 @@ def _finding(*, source: str, category: str, severity: str, rule_code: str, messa
 
 class NarrativeRepetitionDetector:
     sentence_splitter = re.compile(r"(?<=[。！？.!?])")
+    time_prefixed_sentence = re.compile(r"^(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?=$|[^\d:])")
 
     def detect(self, prose: str, limits: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         sentences = [item.strip() for item in self.sentence_splitter.split(prose) if item.strip()]
@@ -514,9 +515,10 @@ class NarrativeRepetitionDetector:
                 start = paragraph_opening_offsets[opening]
                 findings.append(_finding(source="DETERMINISTIC", category="REPETITION", severity="MAJOR", rule_code="REPEATED_PARAGRAPH_OPENING", message="Paragraph openings repeat too often.", start_offset=start, end_offset=start + len(opening), excerpt=opening, metadata={"count": count, "limit": opening_limit}))
         prefix_limit = limits.get("repeated_sentence_prefix", 3)
-        prefixes = Counter(item[:3] for item in sentences if len(item) >= 3)
+        prose_sentences = [item for item in sentences if not self.time_prefixed_sentence.match(item)]
+        prefixes = Counter(item[:3] for item in prose_sentences if len(item) >= 3)
         sentence_prefix_offsets = {}
-        for sentence, start in offsets(sentences):
+        for sentence, start in offsets(prose_sentences):
             if len(sentence) >= 3:
                 sentence_prefix_offsets.setdefault(sentence[:3], start)
         for prefix, count in sorted(prefixes.items()):

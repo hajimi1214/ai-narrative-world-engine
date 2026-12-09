@@ -151,6 +151,22 @@ def test_repeated_paragraph_opening_is_detected():
     assert any(item["rule_code"] == "REPEATED_PARAGRAPH_OPENING" for item in findings)
 
 
+def test_time_prefixed_sentences_are_excluded_from_repeated_sentence_prefixes():
+    prose = "06:00，潮汐站亮起一盏灯。06:30，值班员打开闸门。06:45，警报再次响起。"
+    findings, metrics = NarrativeRepetitionDetector().detect(prose, {})
+
+    assert not any(item["rule_code"] == "REPEATED_SENTENCE_PREFIX" for item in findings)
+    assert metrics["repeated_sentence_prefixes"] == 0
+
+
+def test_repeated_chinese_sentence_opening_is_still_detected():
+    prose = "潮汐站亮起一盏灯。潮汐站打开闸门。潮汐站发出警报。"
+    findings, metrics = NarrativeRepetitionDetector().detect(prose, {})
+
+    assert any(item["rule_code"] == "REPEATED_SENTENCE_PREFIX" for item in findings)
+    assert metrics["repeated_sentence_prefixes"] == 1
+
+
 def test_repetition_findings_point_to_first_unicode_occurrence_after_newlines():
     prose = "先行🛰。\n\n🧭甲乙起步。\n\n🧭甲乙停下。\n\n🧭甲乙回望。\n\n主线开启。🌊海岸退去。🌊海岸再退。🌊海岸又退。"
     findings, _ = NarrativeRepetitionDetector().detect(prose, {})
