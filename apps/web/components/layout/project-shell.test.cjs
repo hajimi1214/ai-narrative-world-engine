@@ -68,7 +68,9 @@ function createProjectLoadHarness(initialProjectId = "project-a") {
   let projectId = initialProjectId;
   let retryCount = 0;
   const requestSequence = { current: 0 };
+  const pageDraftSyncSequence = { current: 0 };
   const projectIdRef = { current: initialProjectId };
+  const currentProjectRef = { current: null };
   function makeRuntime() {
     const runtime = {};
     vm.runInNewContext(projectLoadRuntimeCompiled, {
@@ -78,10 +80,12 @@ function createProjectLoadHarness(initialProjectId = "project-a") {
       projectId,
       projectRetry: retryCount,
       projectLoadSequence: requestSequence,
+      pageDraftSyncSequence,
       currentProjectId: projectIdRef,
+      currentProjectRef,
       isCurrentProjectLoad: projectLoadHelper.isCurrentProjectLoad,
       setCollapsed() {},
-      setProjectLoadState(value) { states.push(value); },
+      setProjectLoadState(value) { states.push(JSON.parse(JSON.stringify(value))); },
       setProjectRetry(update) { retryCount = typeof update === "function" ? update(retryCount) : update; },
       api(url, options) {
         const request = deferred();
@@ -104,19 +108,20 @@ function createProjectLoadHarness(initialProjectId = "project-a") {
     },
     loadEffect() { return makeRuntime().loadEffect(); },
     retry() {
-      runtime.retry = vm.runInNewContext(`(${retryHandler.getText(sourceFile)})`, {
+      const retryRuntime = {};
+      vm.runInNewContext(`exports.retry = ${retryHandler.getText(sourceFile)};`, {
+        exports: retryRuntime,
         projectId,
-        setProjectLoadState(value) { states.push(value); },
+        setProjectLoadState(value) { states.push(JSON.parse(JSON.stringify(value))); },
         setProjectRetry(update) { retryCount = typeof update === "function" ? update(retryCount) : update; },
       });
-      makeRuntime().retry();
+      retryRuntime.retry();
     },
   };
 }
 
 async function flushPromises() {
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
 }
 
 test("nested routes select only the longest matching sidebar destination", () => {
@@ -171,6 +176,7 @@ test("project header failure exposes an in-place retry that reloads and shows th
 test("late project responses cannot replace a newer project or retry state", async () => {
   const harness = createProjectLoadHarness();
   const cleanupA = harness.loadEffect();
+  cleanupA();
   harness.setProjectId("project-b");
   const cleanupB = harness.loadEffect();
   assert.equal(harness.calls[0].signal.aborted, true);
@@ -183,7 +189,7 @@ test("late project responses cannot replace a newer project or retry state", asy
   harness.calls[1].resolve({ name: "Current project B" });
   await flushPromises();
   assert.deepEqual(harness.states.at(-1), { projectId: "project-b", status: "ready", project: { name: "Current project B" } });
-  cleanupA(); cleanupB();
+  cleanupB();
 });
 
 test("a superseded same-project request cannot turn a successful retry back into failure", async () => {
@@ -199,4 +205,216 @@ test("a superseded same-project request cannot turn a successful retry back into
   await flushPromises();
   assert.deepEqual(harness.states.at(-1), { projectId: "project-a", status: "ready", project: { name: "Latest project" } });
   cleanupNew();
+});
+
+function pageDraftFunctionSource(name) {
+  let functionSource;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(sourceFile) === name) functionSource = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(functionSource && ts.isArrowFunction(functionSource), `${name} should remain directly testable`);
+  return functionSource.getText(sourceFile);
+}
+
+function createPageDraftHarness() {
+  const requests = [];
+  const localDrafts = new Map();
+  const states = [];
+  const fields = [
+    { tagName: "TEXTAREA", type: "value", value: "原始草稿", checked: false },
+    { tagName: "INPUT", type: "text", value: "初始标题", checked: false },
+  ];
+  let saveState = null;
+  const runtime = {
+    exports: {},
+    fields,
+    projectId: "project-a",
+    pathname: "/planning",
+    visiblePageDraftSaveState: null,
+    pageDraftIsForCurrentPath: true,
+    currentProjectId: { current: "project-a" },
+    currentProjectRef: {
+      current: {
+        projectId: "project-a",
+        project: { autonomy_settings: { existing_setting: true, page_drafts: { "/other": { marker: "kept" } } } },
+      },
+    },
+    pageDraftSyncSequence: { current: 0 },
+    pageDraftSyncQueue: { current: Promise.resolve() },
+    Date,
+    HTMLInputElement: class HTMLInputElement {},
+    editableFields() { return fields; },
+    draftKey() { return `nwe-page-draft:${runtime.projectId}:${runtime.pathname}`; },
+    localStorage: {
+      setItem(key, value) { localDrafts.set(key, value); },
+    },
+    setPageDraftSaveState(value) {
+      saveState = value;
+      states.push(value);
+      refreshVisibleState();
+    },
+    setProjectLoadState(update) {
+      const current = runtime.projectLoadState;
+      runtime.projectLoadState = typeof update === "function" ? update(current) : update;
+    },
+    projectLoadState: { projectId: "project-a", status: "ready", project: { autonomy_settings: {} } },
+    api(url, options) {
+      const request = deferred();
+      requests.push({ url, options, ...request });
+      return request.promise;
+    },
+  };
+
+  function refreshVisibleState() {
+    runtime.visiblePageDraftSaveState = saveState?.projectId === runtime.projectId ? saveState : null;
+    runtime.pageDraftIsForCurrentPath = runtime.visiblePageDraftSaveState?.pathname === runtime.pathname;
+  }
+
+  const extractedFunctions = ["syncPageDraft", "savePageDraft", "retryPageDraftSave", "handlePageDraftButton"]
+    .map((name) => `const ${name} = ${pageDraftFunctionSource(name)};`)
+    .join("\n");
+  const compiledActions = ts.transpileModule(`${extractedFunctions}\nexports.actions = { savePageDraft, retryPageDraftSave, handlePageDraftButton };`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiledActions, runtime);
+  return {
+    fields,
+    localDrafts,
+    requests,
+    states,
+    runtime,
+    get saveState() { return saveState; },
+    savePageDraft: () => runtime.exports.actions.savePageDraft(),
+    retryPageDraft: () => runtime.exports.actions.handlePageDraftButton(),
+    setPathname(pathname) {
+      runtime.pathname = pathname;
+      refreshVisibleState();
+    },
+    draft: (pathname = runtime.pathname) => JSON.parse(localDrafts.get(`nwe-page-draft:project-a:${pathname}`)),
+  };
+}
+
+test("page draft is retained locally immediately while project synchronization is pending", () => {
+  const harness = createPageDraftHarness();
+  harness.savePageDraft();
+
+  assert.equal(harness.draft().values[0].value, "原始草稿");
+  assert.equal(harness.draft().values[1].value, "初始标题");
+  assert.equal(harness.saveState.localStatus, "saved");
+  assert.equal(harness.saveState.syncStatus, "saving");
+  assert.match(source, /正在同步到项目/);
+  assert.match(source, /pageDraftStatusPrefix/);
+  assert.match(source, /onClick=\{handlePageDraftButton\}/);
+  assert.match(source, /onClick=\{\(\) => \{ savePageDraft\(\); setDrawer\(false\); \}\}/);
+});
+
+test("page draft shows synchronized success only after the project PATCH resolves", async () => {
+  const harness = createPageDraftHarness();
+  harness.savePageDraft();
+  await flushPromises();
+
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].url, "/projects/project-a");
+  assert.equal(harness.requests[0].options.method, "PATCH");
+  assert.equal(harness.saveState.syncStatus, "saving");
+  const body = JSON.parse(harness.requests[0].options.body);
+  assert.deepEqual(body.autonomy_settings.page_drafts["/planning"].values.map((item) => item.value), ["原始草稿", "初始标题"]);
+  assert.equal(body.autonomy_settings.existing_setting, true);
+  assert.deepEqual(body.autonomy_settings.page_drafts["/other"], { marker: "kept" });
+
+  harness.requests[0].resolve({ name: "project-a", autonomy_settings: body.autonomy_settings });
+  await flushPromises();
+
+  assert.equal(harness.saveState.syncStatus, "synced");
+  assert.match(source, /visiblePageDraftSaveState\?\.syncStatus === "synced"/);
+  assert.match(source, /已保存到本机并同步到项目/);
+});
+
+test("failed project synchronization uses a generic error and retry saves the latest current-page values", async () => {
+  const harness = createPageDraftHarness();
+  harness.savePageDraft();
+  await flushPromises();
+  harness.requests[0].reject(new Error("private synthetic backend detail"));
+  await flushPromises();
+
+  assert.equal(harness.saveState.syncStatus, "failed");
+  assert.match(source, /项目同步失败/);
+  assert.match(source, /重试保存当前草稿/);
+  assert.doesNotMatch(source, /private synthetic backend detail/);
+
+  harness.fields[0].value = "修订后的最新草稿";
+  harness.fields[1].value = "最新标题";
+  harness.retryPageDraft();
+  assert.equal(harness.draft().values[0].value, "修订后的最新草稿");
+  assert.equal(harness.draft().values[1].value, "最新标题");
+  await flushPromises();
+
+  assert.equal(harness.requests.length, 2);
+  const retryBody = JSON.parse(harness.requests[1].options.body);
+  assert.deepEqual(retryBody.autonomy_settings.page_drafts["/planning"].values.map((item) => item.value), ["修订后的最新草稿", "最新标题"]);
+  harness.requests[1].resolve({ name: "project-a", autonomy_settings: retryBody.autonomy_settings });
+  await flushPromises();
+  assert.equal(harness.saveState.syncStatus, "synced");
+});
+
+test("failed previous-page synchronization stays visible after navigation and retries its saved path and draft", async () => {
+  const harness = createPageDraftHarness();
+  harness.savePageDraft();
+  await flushPromises();
+  harness.requests[0].reject(new Error("private synthetic backend detail"));
+  await flushPromises();
+
+  assert.equal(harness.saveState.pathname, "/planning");
+  assert.equal(harness.saveState.syncStatus, "failed");
+  harness.setPathname("/volumes");
+  assert.equal(harness.runtime.visiblePageDraftSaveState.syncStatus, "failed");
+  assert.equal(harness.runtime.pageDraftIsForCurrentPath, false);
+  assert.match(source, /pageDraftSaveState\?\.projectId === projectId/);
+  assert.doesNotMatch(source.match(/const visiblePageDraftSaveState = ([\s\S]*?);/)?.[1] || "", /pathname/);
+
+  harness.retryPageDraft();
+  await flushPromises();
+
+  assert.equal(harness.requests.length, 2);
+  const retryBody = JSON.parse(harness.requests[1].options.body);
+  assert.deepEqual(retryBody.autonomy_settings.page_drafts["/planning"].values.map((item) => item.value), ["原始草稿", "初始标题"]);
+  assert.equal(retryBody.autonomy_settings.page_drafts["/volumes"], undefined);
+  assert.match(source, /syncPageDraft\(visiblePageDraftSaveState\)/);
+
+  harness.requests[1].resolve({ name: "project-a", autonomy_settings: retryBody.autonomy_settings });
+  await flushPromises();
+  assert.equal(harness.saveState.syncStatus, "synced");
+  assert.equal(harness.saveState.pathname, "/planning");
+});
+
+test("serialized saves on different paths preserve an earlier successful draft when its status is stale", async () => {
+  const harness = createPageDraftHarness();
+  harness.savePageDraft();
+  await flushPromises();
+  assert.equal(harness.requests.length, 1);
+
+  const firstBody = JSON.parse(harness.requests[0].options.body);
+  harness.setPathname("/volumes");
+  harness.fields[0].value = "新卷草稿";
+  harness.fields[1].value = "新卷标题";
+  harness.savePageDraft();
+  await flushPromises();
+  assert.equal(harness.requests.length, 1, "the second PATCH waits for the first queued request");
+
+  harness.requests[0].resolve({ name: "project-a", autonomy_settings: firstBody.autonomy_settings });
+  await flushPromises();
+
+  assert.equal(harness.requests.length, 2);
+  const secondBody = JSON.parse(harness.requests[1].options.body);
+  assert.deepEqual(secondBody.autonomy_settings.page_drafts["/planning"].values.map((item) => item.value), ["原始草稿", "初始标题"]);
+  assert.deepEqual(secondBody.autonomy_settings.page_drafts["/volumes"].values.map((item) => item.value), ["新卷草稿", "新卷标题"]);
+  assert.equal(harness.saveState.pathname, "/volumes");
+  assert.equal(harness.saveState.syncStatus, "saving");
+
+  harness.requests[1].resolve({ name: "project-a", autonomy_settings: secondBody.autonomy_settings });
+  await flushPromises();
+  assert.equal(harness.saveState.pathname, "/volumes");
+  assert.equal(harness.saveState.syncStatus, "synced");
 });
