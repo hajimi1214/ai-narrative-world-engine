@@ -8,6 +8,7 @@ import { DeveloperData, EmptyState, ErrorState, PageHeader, SectionCard, StatusB
 
 type Run = { context_summary: Record<string, unknown>; proposal: { id: string; participants: string[]; status: string; title?: string }; validation_report: { valid: boolean; issues: unknown[] } };
 type AutonomyRun = { id: string; status: string; scene_budget: number; committed_scene_count?: number; stop_reason?: string; active?: boolean };
+type AutonomyAction = "create" | "advance" | "pause" | "resume";
 type SceneAction = "dry-run" | "simulate-rule" | "simulate-ai" | "approve" | "reject" | "create-heuristic" | "create-ai" | "step" | "resolve-heuristic" | "resolve-ai";
 const taskItemsText = (items: unknown) => Array.isArray(items) && items.length
   ? items.map((item) => typeof item === "string" ? item : JSON.stringify(item) ?? String(item)).join("；")
@@ -23,7 +24,7 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
   const [characterId, setCharacterId] = useState("");
   const [characterRun, setCharacterRun] = useState<any>();
   const [performance, setPerformance] = useState<any>();
-  const [message, setMessage] = useState(""); const [autonomyState, setAutonomyState] = useState<{ projectId: string; value?: AutonomyRun }>({ projectId: "" }); const [busy, setBusy] = useState(false); const [error, setError] = useState("");
+  const [message, setMessage] = useState(""); const [autonomyState, setAutonomyState] = useState<{ projectId: string; value?: AutonomyRun }>({ projectId: "" }); const [busy, setBusy] = useState(false); const [activeAutonomyAction, setActiveAutonomyAction] = useState<AutonomyAction | null>(null); const [error, setError] = useState("");
   const [autonomyLoadState, setAutonomyLoadState] = useState<{ projectId: string; status: "loading" | "ready" | "failed" }>({ projectId: "", status: "loading" });
   const [autonomyRetry, setAutonomyRetry] = useState(0);
   const projectIdRef = useRef(params.id);
@@ -66,6 +67,7 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     autonomyController.current = controller;
     autonomyActionRevision.current += 1;
     setBusy(false);
+    setActiveAutonomyAction(null);
     setAutonomyState({ projectId });
     setAutonomyLoadState({ projectId, status: "loading" });
 
@@ -124,7 +126,7 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
   async function startAutonomy() {
     const projectId = params.id;
     const revision = ++autonomyActionRevision.current;
-    setBusy(true); setError("");
+    setBusy(true); setActiveAutonomyAction("create"); setError("");
     try {
       const created = await api(`/projects/${projectId}/autonomy/runs`, { method: "POST", body: JSON.stringify({ scene_budget: 3, max_turns_per_scene: 6, performance_mode: "HEURISTIC", resolver_mode: "HEURISTIC", idempotency_key: `ui-${Date.now()}` }) }) as AutonomyRun;
       if (projectIdRef.current !== projectId || autonomyActionRevision.current !== revision) return;
@@ -136,14 +138,14 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
       setAutonomyLoadState({ projectId, status: "failed" });
       setError(reason instanceof Error ? reason.message : "无法创建自治运行。");
     } finally {
-      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setBusy(false);
+      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) { setBusy(false); setActiveAutonomyAction(null); }
     }
   }
   async function advanceAutonomy() {
     if (!autonomy) return;
     const projectId = params.id;
     const revision = ++autonomyActionRevision.current;
-    setBusy(true);
+    setBusy(true); setActiveAutonomyAction("advance");
     try {
       const result = await api(`/projects/${projectId}/autonomy/runs/${autonomy.id}/advance`, { method: "POST", body: JSON.stringify({ max_scenes: 1, idempotency_key: `ui-${autonomy.id}` }) }) as { run: AutonomyRun; steps: unknown[] };
       if (projectIdRef.current !== projectId || autonomyActionRevision.current !== revision) return;
@@ -152,14 +154,14 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     } catch (reason) {
       if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setError(reason instanceof Error ? reason.message : "推进失败。");
     } finally {
-      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setBusy(false);
+      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) { setBusy(false); setActiveAutonomyAction(null); }
     }
   }
   async function pauseAutonomy() {
     if (!autonomy) return;
     const projectId = params.id;
     const revision = ++autonomyActionRevision.current;
-    setBusy(true);
+    setBusy(true); setActiveAutonomyAction("pause");
     try {
       const paused = await api(`/projects/${projectId}/autonomy/runs/${autonomy.id}/pause`, { method: "POST", body: JSON.stringify({ reason: "USER_PAUSED" }) }) as AutonomyRun;
       if (projectIdRef.current !== projectId || autonomyActionRevision.current !== revision) return;
@@ -168,14 +170,14 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     } catch (reason) {
       if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setError(reason instanceof Error ? reason.message : "暂停失败。");
     } finally {
-      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setBusy(false);
+      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) { setBusy(false); setActiveAutonomyAction(null); }
     }
   }
   async function resumeAutonomy() {
     if (!autonomy) return;
     const projectId = params.id;
     const revision = ++autonomyActionRevision.current;
-    setBusy(true);
+    setBusy(true); setActiveAutonomyAction("resume");
     try {
       const resumed = await api(`/projects/${projectId}/autonomy/runs/${autonomy.id}/resume`, { method: "POST" }) as AutonomyRun;
       if (projectIdRef.current !== projectId || autonomyActionRevision.current !== revision) return;
@@ -184,10 +186,19 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     } catch (reason) {
       if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setError(reason instanceof Error ? reason.message : "恢复失败。");
     } finally {
-      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) setBusy(false);
+      if (projectIdRef.current === projectId && autonomyActionRevision.current === revision) { setBusy(false); setActiveAutonomyAction(null); }
     }
   }
   const characterName = (id: string) => overview?.active_characters?.find((item: any) => item.id === id)?.name || id;
+  const autonomyActionMessage = activeAutonomyAction === "create"
+    ? "正在创建自治运行…"
+    : activeAutonomyAction === "advance"
+      ? "正在推进一场…"
+      : activeAutonomyAction === "pause"
+        ? "正在暂停自治运行…"
+        : activeAutonomyAction === "resume"
+          ? "正在恢复自治运行…"
+          : null;
 
   if (!directorLoaded) return <main className="stack"><PageHeader title="导演台" description="正在切换并读取当前项目的导演上下文。" /><SectionCard><p className="muted" role="status">正在读取当前项目…</p></SectionCard></main>;
   return <main className="stack">
@@ -199,8 +210,9 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     <SectionCard title="自治运行" description="规则模式不会调用真实 LLM；每次推进最多提交一场正式 Scene。" aside={<StatusBadge value={autonomyLoadStatus === "loading" ? "读取中" : autonomyLoadStatus === "failed" ? "读取失败" : autonomy?.status || "未启动"} />}>
       {autonomyLoadStatus === "loading" && <p className="muted" role="status" aria-live="polite">正在读取自治运行状态…</p>}
       {autonomyLoadStatus === "failed" && <ErrorState message="暂时无法读取自治运行状态。" retry={retryAutonomyLoad} />}
-      {autonomyLoadStatus === "ready" && !autonomy && <div className="row"><button onClick={startAutonomy} disabled={busy || sceneAction !== null}><PlayCircle size={16} /> 创建自治运行</button><span className="muted">准备好人物和剧情线程后即可开始。</span></div>}
-      {autonomyLoadStatus === "ready" && autonomy && <div className="run-control"><div><strong>{autonomy.committed_scene_count || 0} / {autonomy.scene_budget} 场</strong><small>{autonomy.stop_reason || "运行边界由正式验证控制"}</small></div><div className="row"><button onClick={advanceAutonomy} disabled={busy || sceneAction !== null || autonomy.status !== "RUNNING"}><Play size={15} /> 推进一场</button>{autonomy.status === "RUNNING" ? <button className="secondary" onClick={pauseAutonomy} disabled={busy || sceneAction !== null}><Pause size={15} /> 暂停</button> : autonomy.status === "PAUSED" && <button className="secondary" onClick={resumeAutonomy} disabled={busy || sceneAction !== null}><RotateCcw size={15} /> 恢复</button>}</div></div>}
+      {autonomyActionMessage && <p className="muted" role="status" aria-live="polite">{autonomyActionMessage}</p>}
+      {autonomyLoadStatus === "ready" && !autonomy && <div className="row"><button onClick={startAutonomy} disabled={busy || sceneAction !== null}><PlayCircle size={16} /> {activeAutonomyAction === "create" ? "正在创建…" : "创建自治运行"}</button><span className="muted">准备好人物和剧情线程后即可开始。</span></div>}
+      {autonomyLoadStatus === "ready" && autonomy && <div className="run-control"><div><strong>{autonomy.committed_scene_count || 0} / {autonomy.scene_budget} 场</strong><small>{autonomy.stop_reason || "运行边界由正式验证控制"}</small></div><div className="row"><button onClick={advanceAutonomy} disabled={busy || sceneAction !== null || autonomy.status !== "RUNNING"}><Play size={15} /> {activeAutonomyAction === "advance" ? "正在推进…" : "推进一场"}</button>{autonomy.status === "RUNNING" ? <button className="secondary" onClick={pauseAutonomy} disabled={busy || sceneAction !== null}><Pause size={15} /> {activeAutonomyAction === "pause" ? "正在暂停…" : "暂停"}</button> : autonomy.status === "PAUSED" && <button className="secondary" onClick={resumeAutonomy} disabled={busy || sceneAction !== null}><RotateCcw size={15} /> {activeAutonomyAction === "resume" ? "正在恢复…" : "恢复"}</button>}</div></div>}
     </SectionCard>
     {!run && <EmptyState title="尚未开始推演" description="导演会基于当前人物、世界事实和剧情线程生成一份待审核的场景提案。" />}
     {run && <section className="stack">

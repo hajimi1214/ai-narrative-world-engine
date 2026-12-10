@@ -20,6 +20,20 @@ assert.ok(runSceneActionDeclaration, "scene workflow operations should share a t
 const compiledAction = ts.transpileModule(`exports.runSceneAction = ${runSceneActionDeclaration.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
+const autonomyActionNames = ["startAutonomy", "advanceAutonomy", "pauseAutonomy", "resumeAutonomy"];
+const autonomyActionDeclarations = new Map();
+const findAutonomyActions = (node) => {
+  if (ts.isFunctionDeclaration(node) && autonomyActionNames.includes(node.name?.text)) {
+    autonomyActionDeclarations.set(node.name.text, node);
+  }
+  ts.forEachChild(node, findAutonomyActions);
+};
+findAutonomyActions(sourceFile);
+assert.equal(autonomyActionDeclarations.size, autonomyActionNames.length, "all autonomy actions should remain testable through their existing handlers");
+const compiledAutonomyActions = ts.transpileModule(
+  [...autonomyActionDeclarations.values()].map((declaration) => `${declaration.getText(sourceFile)}\nexports.${declaration.name.text} = ${declaration.name.text};`).join("\n"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
 const projectHelpers = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["isCurrentDirectorProject", "isCurrentDirectorAction"].includes(statement.name?.text));
 assert.equal(projectHelpers.length, 2, "project reads and actions should expose testable ownership guards");
 const compiledProjectHelpers = ts.transpileModule(projectHelpers.map((statement) => `exports.${statement.name.text} = ${statement.getText(sourceFile)}`).join("; "), {
@@ -47,6 +61,34 @@ function createActionHarness(busy = false) {
     setError(value) { calls.errors.push(value); },
   });
   return { calls, sceneActionRef, sceneActionRevision, projectIdRef, run: exports.runSceneAction };
+}
+
+function createAutonomyActionHarness(projectId = "project-a") {
+  const calls = { requests: [], busy: [], activeActions: [], errors: [], messages: [], autonomy: [], loadStates: [] };
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    projectIdRef: { current: projectId },
+    autonomyActionRevision: { current: 0 },
+    autonomy: { id: "run-a", status: "RUNNING", scene_budget: 3 },
+    busy: false,
+    activeAction: null,
+    Date,
+    setBusy(value) { runtime.busy = value; calls.busy.push(value); },
+    setActiveAutonomyAction(value) { runtime.activeAction = value; calls.activeActions.push(value); },
+    setError(value) { calls.errors.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    setAutonomyState(value) { calls.autonomy.push(value); },
+    setAutonomyLoadState(value) { calls.loadStates.push(value); },
+    updateAutonomy(id, value) { calls.autonomy.push({ projectId: id, value }); },
+    api(path, options) {
+      const request = deferred();
+      calls.requests.push({ path, options, ...request });
+      return request.promise;
+    },
+  };
+  vm.runInNewContext(compiledAutonomyActions, runtime);
+  return { runtime, calls, actions: Object.fromEntries(autonomyActionNames.map((name) => [name, runtime.exports[name]])) };
 }
 
 test("one scene action blocks duplicate and conflicting operations until finally releases the guard", async () => {
@@ -144,6 +186,7 @@ function createAutonomyRuntime(projectId = "project-a") {
     autonomyActionRevision: { current: 0 },
     AbortController,
     setBusy() {},
+    setActiveAutonomyAction() {},
     setAutonomyState(value) { states.autonomy.push(value); },
     setAutonomyLoadState(value) { states.load.push(value); },
     api(path, options) {
@@ -235,4 +278,65 @@ test("switching projects aborts the prior autonomy lookup and ignores its late r
   await flushAutonomyEffect();
   assert.deepEqual(JSON.parse(JSON.stringify(states.load.at(-1))), { projectId: "project-b", status: "ready" });
   cleanupSecond();
+});
+
+test("autonomy start and run actions show the matching pending label and accessible status", async (t) => {
+  const cases = [
+    { name: "startAutonomy", action: "create", label: "正在创建…", path: "/projects/project-a/autonomy/runs", result: { id: "run-new", status: "RUNNING", scene_budget: 3 } },
+    { name: "advanceAutonomy", action: "advance", label: "正在推进…", path: "/projects/project-a/autonomy/runs/run-a/advance", result: { run: { id: "run-a", status: "RUNNING", scene_budget: 3, committed_scene_count: 1 }, steps: [] } },
+    { name: "pauseAutonomy", action: "pause", label: "正在暂停…", path: "/projects/project-a/autonomy/runs/run-a/pause", result: { id: "run-a", status: "PAUSED", scene_budget: 3 } },
+    { name: "resumeAutonomy", action: "resume", label: "正在恢复…", path: "/projects/project-a/autonomy/runs/run-a/resume", result: { id: "run-a", status: "RUNNING", scene_budget: 3 } },
+  ];
+
+  for (const item of cases) {
+    await t.test(item.name, async () => {
+      const harness = createAutonomyActionHarness();
+      const pending = harness.actions[item.name]();
+
+      assert.equal(harness.runtime.busy, true);
+      assert.equal(harness.runtime.activeAction, item.action);
+      assert.equal(harness.calls.requests[0].path, item.path);
+      assert.ok(source.includes(item.label), `${item.name} should expose its pending label`);
+      assert.match(source, /<p className="muted" role="status" aria-live="polite">\{autonomyActionMessage\}<\/p>/);
+      assert.match(source, new RegExp(`activeAutonomyAction === "${item.action}" \\? "${item.label}"`));
+
+      harness.calls.requests[0].resolve(item.result);
+      await pending;
+
+      assert.equal(harness.runtime.busy, false, "the current request should clear busy after completion");
+      assert.equal(harness.runtime.activeAction, null, "the current request should clear its pending label after completion");
+      assert.deepEqual(harness.calls.busy, [true, false]);
+      assert.deepEqual(harness.calls.activeActions, [item.action, null]);
+    });
+  }
+
+  for (const [label, handler] of [
+    ["正在创建…", "startAutonomy"],
+    ["正在推进…", "advanceAutonomy"],
+    ["正在暂停…", "pauseAutonomy"],
+    ["正在恢复…", "resumeAutonomy"],
+  ]) {
+    const buttonHandler = handler === "startAutonomy" ? "startAutonomy" : handler;
+    assert.match(source, new RegExp(`onClick=\\{${buttonHandler}\\}[\\s\\S]{0,120}disabled=\\{busy \\|\\| sceneAction !== null`), `${label} button should stay disabled while busy`);
+  }
+});
+
+test("a stale autonomy completion cannot clear a newer project's pending action", async () => {
+  const harness = createAutonomyActionHarness();
+  const oldRequest = harness.actions.startAutonomy();
+  assert.equal(harness.runtime.activeAction, "create");
+
+  harness.runtime.projectIdRef.current = "project-b";
+  harness.runtime.autonomyActionRevision.current += 1;
+  harness.runtime.busy = true;
+  harness.runtime.activeAction = "pause";
+
+  harness.calls.requests[0].resolve({ id: "stale-run", status: "RUNNING", scene_budget: 3 });
+  await oldRequest;
+
+  assert.equal(harness.runtime.busy, true, "the stale finally handler must not clear the new project's busy state");
+  assert.equal(harness.runtime.activeAction, "pause", "the stale finally handler must not erase the new action label");
+  assert.deepEqual(harness.calls.busy, [true], "the old request must not publish a cleanup update");
+  assert.deepEqual(harness.calls.activeActions, ["create"], "the old request must not publish a pending-label cleanup");
+  assert.deepEqual(harness.calls.autonomy, [], "the stale response must not update autonomy data");
 });
