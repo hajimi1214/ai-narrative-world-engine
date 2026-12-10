@@ -40,6 +40,10 @@ const checkpointLabels: Record<string, string> = {
   FAILED: "运行失败",
 };
 
+function runStageLabel(stage: string): string {
+  return checkpointLabels[stage] || "阶段信息待识别";
+}
+
 const branchStatusLabels: Record<string, string> = {
   OPEN: "推演中",
   READY: "等待审核与采用",
@@ -100,7 +104,7 @@ export function RunRecoveryPanel({
       </p>
       {stage && (
         <p>
-          {stageHeading}：{checkpointLabels[stage] || stage}
+          {stageHeading}：{runStageLabel(stage)}
         </p>
       )}
       <p className="muted">
