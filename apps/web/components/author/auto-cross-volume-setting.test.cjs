@@ -45,6 +45,169 @@ test("initial automation state reads the saved book contract setting without req
 
 test("late setting saves do not publish old-project status in the new project", () => {
   assert.match(source, /const requestedProjectId = projectId/);
-  assert.match(source, /if \(projectIdRef\.current === requestedProjectId\) \{\s*setEnabled/);
-  assert.match(source, /if \(projectIdRef\.current === requestedProjectId\) setBusy\(false\)/);
+  assert.match(source, /const projectRequestId = requestSequence\.current/);
+  assert.match(source, /const saveRequestId = \+\+saveRequestSequence\.current/);
+  assert.match(source, /if \(isCurrentSave\(\)\) \{\s*setEnabled/);
+  assert.match(source, /if \(isCurrentSave\(\)\) setBusy\(false\)/);
+});
+
+let updateDeclaration;
+const findUpdate = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "update") {
+    updateDeclaration = node;
+    return;
+  }
+  ts.forEachChild(node, findUpdate);
+};
+findUpdate(sourceFile);
+assert.ok(updateDeclaration, "automation setting saves should stay testable through their shared handler");
+
+const saveOwnershipDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentBookAutomationSave");
+assert.ok(saveOwnershipDeclaration, "automation save freshness should stay independently testable");
+const saveOwnershipCompiled = ts.transpileModule(
+  `${helperDeclaration.getText(sourceFile)}\n${saveOwnershipDeclaration.getText(sourceFile)}\nexports.isCurrentBookAutomationSave = isCurrentBookAutomationSave;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const saveOwnershipHelper = {};
+vm.runInNewContext(saveOwnershipCompiled, { exports: saveOwnershipHelper });
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function createUpdateHarness(projectId, shared = null) {
+  const state = shared?.state || { enabled: false, busy: false, error: "", message: "" };
+  const requests = shared?.requests || [];
+  const refs = shared?.refs || new Map();
+  if (!shared) {
+    const collectRefs = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+        && node.initializer && ts.isCallExpression(node.initializer)
+        && node.initializer.expression.getText(sourceFile) === "useRef") {
+        const name = node.name.text;
+        refs.set(name, { current: name === "projectIdRef" ? projectId : 0 });
+      }
+      ts.forEachChild(node, collectRefs);
+    };
+    collectRefs(sourceFile);
+  }
+  const compiledUpdate = ts.transpileModule(`exports.update = ${updateDeclaration.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports: {},
+    projectId,
+    loaded: true,
+    isCurrentBookAutomationSave: saveOwnershipHelper.isCurrentBookAutomationSave,
+    ApiError: class ApiError extends Error {},
+    ...Object.fromEntries(refs),
+    setBusy(value) { state.busy = value; },
+    setError(value) { state.error = value; },
+    setMessage(value) { state.message = value; },
+    setEnabled(value) { state.enabled = value; },
+    api(path, options) {
+      const request = deferred();
+      requests.push({ path, options, ...request });
+      return request.promise;
+    },
+  };
+  vm.runInNewContext(compiledUpdate, runtime);
+  return { state, refs, requests, update: runtime.exports.update };
+}
+
+function beginProjectVisit(harness, projectId) {
+  harness.refs.get("projectIdRef").current = projectId;
+  for (const [name, ref] of harness.refs) {
+    if (name !== "projectIdRef" && /Sequence|Generation/.test(name) && typeof ref.current === "number") {
+      ref.current += 1;
+    }
+  }
+  harness.state.enabled = false;
+  harness.state.busy = false;
+  harness.state.error = "";
+  harness.state.message = "";
+}
+
+const flushPromises = async () => {
+  await new Promise((resolve) => setImmediate(resolve));
+};
+
+test("A to B to A saves ignore the response from the earlier A visit", async () => {
+  const harness = createUpdateHarness("project-a");
+  const oldProjectASave = harness.update(true);
+  assert.equal(harness.requests.length, 1);
+
+  beginProjectVisit(harness, "project-b");
+  beginProjectVisit(harness, "project-a");
+  const currentProjectASave = createUpdateHarness("project-a", harness);
+  const currentRequestIndex = currentProjectASave.requests.length;
+  const currentProjectASaveRequest = currentProjectASave.update(false);
+  assert.equal(currentProjectASave.requests.length, currentRequestIndex + 1);
+
+  currentProjectASave.requests[currentRequestIndex].resolve({ auto_cross_volume: false });
+  await currentProjectASaveRequest;
+  const currentState = { ...currentProjectASave.state };
+  harness.requests[0].resolve({ auto_cross_volume: true });
+  await oldProjectASave;
+  await flushPromises();
+
+  assert.deepEqual(currentProjectASave.state, currentState,
+    "an earlier A visit must not change the current A checkbox, status, error, or busy state");
+});
+
+test("a late earlier save for the same project cannot overwrite the latest save", async () => {
+  const harness = createUpdateHarness("project-a");
+  const earlierSave = harness.update(true);
+  const laterSave = harness.update(false);
+  assert.equal(harness.requests.length, 2);
+
+  harness.requests[1].resolve({ auto_cross_volume: false });
+  await laterSave;
+  const latestState = { ...harness.state };
+  harness.requests[0].resolve({ auto_cross_volume: true });
+  await earlierSave;
+
+  assert.deepEqual(harness.state, latestState,
+    "the earlier same-project response must not replace the newer save result or status");
+  assert.equal(harness.state.enabled, false);
+  assert.match(harness.state.message, /已关闭/);
+  assert.equal(harness.state.busy, false);
+});
+
+test("the latest successful save updates the setting and releases the busy state", async () => {
+  const harness = createUpdateHarness("project-a");
+  const save = harness.update(true);
+  assert.equal(harness.state.busy, true);
+  harness.requests[0].resolve({ auto_cross_volume: true });
+  await save;
+
+  assert.equal(harness.state.enabled, true);
+  assert.match(harness.state.message, /已开启/);
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.busy, false);
+});
+
+test("the latest failed save reports an error, releases busy, and permits retry", async () => {
+  const harness = createUpdateHarness("project-a");
+  const failedSave = harness.update(true);
+  harness.requests[0].reject(new Error("synthetic failure"));
+  await failedSave;
+
+  assert.equal(harness.state.error, "保存作品设置失败");
+  assert.equal(harness.state.busy, false);
+
+  const retry = harness.update(false);
+  assert.equal(harness.requests.length, 2, "a failed request must not hold the in-flight guard");
+  harness.requests[1].resolve({ auto_cross_volume: false });
+  await retry;
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.enabled, false);
+  assert.equal(harness.state.busy, false);
 });

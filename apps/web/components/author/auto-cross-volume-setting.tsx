@@ -7,6 +7,10 @@ import { ErrorState, SectionCard } from "../ui/primitives";
 
 type BookAutomationSettings = { auto_cross_volume?: boolean };
 function isCurrentBookAutomationRequest(projectId: string, currentProjectId: string, requestId: number, currentRequestId: number) { return projectId === currentProjectId && requestId === currentRequestId; }
+function isCurrentBookAutomationSave(projectId: string, currentProjectId: string, projectRequestId: number, currentProjectRequestId: number, saveRequestId: number, currentSaveRequestId: number) {
+  return isCurrentBookAutomationRequest(projectId, currentProjectId, projectRequestId, currentProjectRequestId)
+    && saveRequestId === currentSaveRequestId;
+}
 
 export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
   const [enabled, setEnabled] = useState(false);
@@ -16,6 +20,7 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
   const [message, setMessage] = useState("");
   const [retry, setRetry] = useState(0);
   const requestSequence = useRef(0);
+  const saveRequestSequence = useRef(0);
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
   const loaded = loadedProjectId === projectId;
@@ -44,6 +49,17 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
 
   async function update(value: boolean) {
     const requestedProjectId = projectId;
+    if (!loaded || projectIdRef.current !== requestedProjectId) return;
+    const projectRequestId = requestSequence.current;
+    const saveRequestId = ++saveRequestSequence.current;
+    const isCurrentSave = () => isCurrentBookAutomationSave(
+      requestedProjectId,
+      projectIdRef.current,
+      projectRequestId,
+      requestSequence.current,
+      saveRequestId,
+      saveRequestSequence.current,
+    );
     setBusy(true);
     setError("");
     setMessage("");
@@ -52,14 +68,14 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
         method: "PATCH",
         body: JSON.stringify({ auto_cross_volume: value }),
       }) as { auto_cross_volume?: boolean };
-      if (projectIdRef.current === requestedProjectId) {
+      if (isCurrentSave()) {
         setEnabled(Boolean(result.auto_cross_volume));
         setMessage(value ? "自动跨卷已开启。当前卷通过检查并保存快照后会继续。" : "自动跨卷已关闭。当前卷完成后会停下来等待作者。" );
       }
     } catch (reason) {
-      if (projectIdRef.current === requestedProjectId) setError(reason instanceof ApiError ? reason.message : "保存作品设置失败");
+      if (isCurrentSave()) setError(reason instanceof ApiError ? reason.message : "保存作品设置失败");
     } finally {
-      if (projectIdRef.current === requestedProjectId) setBusy(false);
+      if (isCurrentSave()) setBusy(false);
     }
   }
 
