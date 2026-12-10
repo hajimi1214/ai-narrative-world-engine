@@ -11,6 +11,7 @@ const declarations = new Map(sourceFile.statements
   .filter((statement) => ts.isFunctionDeclaration(statement) && statement.name)
   .map((statement) => [statement.name.text, statement]));
 const requiredFunctions = [
+  "chapterWindowStatusLabel",
   "hasSupportedWorldResolutionContract",
   "normalizeWorldResolutionCostPreflight",
   "canConfirmBookCompletion",
@@ -166,6 +167,25 @@ test("chapter workbench deep link only accepts positive safe chapter numbers", (
     assert.equal(helper.chapterWorkbenchHref("book", chapterNumber), "/projects/book/chapters");
   }
   assert.match(source, /chapterWorkbenchHref\(params\.id, statusForRun\?\.current_chapter_number\)/);
+});
+
+test("chapter window statuses use author-facing labels with a safe unknown fallback", () => {
+  const expected = {
+    PLANNING: "待规划",
+    ACTIVE: "进行中",
+    EXTENDING: "正在扩展",
+    COMPLETED: "已完成",
+    STALE: "已过期",
+    BLOCKED: "已阻断",
+  };
+  for (const [status, label] of Object.entries(expected)) {
+    assert.equal(helper.chapterWindowStatusLabel(status), label, status);
+  }
+  for (const status of [undefined, null, "FUTURE_STATUS", "active", 1]) {
+    assert.equal(helper.chapterWindowStatusLabel(status), "状态待确认", String(status));
+  }
+  assert.match(source, /chapterWindowStatusLabel\(window\.status\)/);
+  assert.doesNotMatch(source, /第 \$\{window\.start_chapter_number\}-\$\{window\.end_chapter_number\} 章 · \$\{window\.status\}/);
 });
 
 test("operation lock blocks duplicate writes and can only be released by its owner", () => {
