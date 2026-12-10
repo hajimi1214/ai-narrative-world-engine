@@ -132,6 +132,17 @@ test("a current operation failure reports its error and restores controls", asyn
   assert.deepEqual(harness.calls.errors, [undefined, failure.message], "the new action clears stale errors before reporting its own failure");
   assert.equal(harness.calls.actionStates.at(-1), null);
   assert.equal(harness.activeAction.current, null);
+
+  const retry = harness.act("abort");
+  assert.equal(harness.calls.requests.length, 2, "the failed action should release the guard so it can be retried");
+  assert.equal(harness.calls.actionStates.at(-1).kind, "abort");
+  harness.calls.pendingRequests[1].resolve({ ok: true });
+  await retry;
+  assert.equal(harness.calls.actionStates.at(-1), null, "the retry should also clear its pending state when it completes");
+});
+
+test("candidate operation failures use an accessible alert region", () => {
+  assert.match(source, /\{error && <p className="field-error" role="alert">\{error\}<\/p>\}/);
 });
 
 test("old candidate success or failure cannot change a new route operation", async (t) => {
