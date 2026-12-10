@@ -28,8 +28,8 @@ vm.runInNewContext(exportBlockerActionCompiled, {
   React: { createElement: (type, props, ...children) => ({ type: typeof type === "string" ? type : "Link", props: { ...props, children: children.length === 1 ? children[0] : children } }) },
   Link: "Link",
 });
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "parseOfflineChapterDraftJsonFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
-assert.equal(declarations.length, 11, "shared chapter calculations, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "isWorkspaceProjectCurrent", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "parseOfflineChapterDraftJsonFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
+assert.equal(declarations.length, 12, "shared chapter calculations, project ownership, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -200,6 +200,16 @@ function filterChapters(chapters, query = "", missingOnly = false, qualityFilter
   });
   return result.filterChapters;
 }
+
+test("chapter workspace hides stale project data and blocks chapter detail loads until the new project is ready", () => {
+  assert.equal(helper.isWorkspaceProjectCurrent("project-a", "project-a"), true);
+  assert.equal(helper.isWorkspaceProjectCurrent("project-a", "project-b"), false);
+  assert.match(source, /const projectLoaded = isWorkspaceProjectCurrent\(loadedProjectId, params\.id\)/);
+  assert.match(source, /const row = useMemo\(\(\) => projectLoaded \? evaluation\?\.chapters/);
+  assert.match(source, /if \(!projectLoaded \|\| !evaluation\) return; void loadChapterData\(\)/);
+  assert.match(source, /if \(!projectLoaded \|\| \(!evaluation && !error\)\) return <LoadingState \/>/);
+  assert.match(source, /setEvaluation\(evaluationValue\); setNext\(nextValue\); setPlan\(planValue\?\.plan === null \? null : planValue\);\s*setLoadedProjectId\(params\.id\)/);
+});
 
 let downloadEditInitializer;
 const findDownloadEdit = (node) => {

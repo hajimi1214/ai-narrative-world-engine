@@ -36,6 +36,10 @@ function editorLengthProgress(content: string, targetWords: number | null) {
   return { wordCount, percent: lengthProgressPercent(wordCount, targetWords) };
 }
 
+function isWorkspaceProjectCurrent(loadedProjectId: string | null, currentProjectId: string) {
+  return loadedProjectId === currentProjectId;
+}
+
 const MAX_CHAPTER_IMPORT_BYTES = 5 * 1024 * 1024;
 
 function decodeChapterTextFile(fileName: string, size: number, buffer: ArrayBuffer) {
@@ -137,6 +141,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const searchParams = useSearchParams();
   const searchKey = searchParams.toString();
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [plan, setPlan] = useState<any>(null);
   const [next, setNext] = useState<any>(null);
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
@@ -239,11 +244,12 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       if (generation !== workspaceLoad.current || controller.signal.aborted) return;
       setVolumes(Array.isArray(volumeValue) ? volumeValue : []);
       setEvaluation(evaluationValue); setNext(nextValue); setPlan(planValue?.plan === null ? null : planValue);
+      setLoadedProjectId(params.id);
       const fallbackNumber = keepSelection && selectedNumber ? selectedNumber : nextValue?.task?.number || evaluationValue?.chapters?.[0]?.number || null;
       const number = requestedChapterNumber(evaluationValue.chapters, searchParams.get("chapter"), searchParams.get("chapter_number"), fallbackNumber);
       setSelectedNumber(number);
       return evaluationValue;
-    } catch (reason) { if (generation === workspaceLoad.current && !controller.signal.aborted) setError(reason instanceof ApiError ? reason.message : "无法读取章节工作台"); }
+    } catch (reason) { if (generation === workspaceLoad.current && !controller.signal.aborted) { setEvaluation(null); setPlan(null); setNext(null); setSelectedNumber(null); setLoadedProjectId(params.id); setError(reason instanceof ApiError ? reason.message : "无法读取章节工作台"); } }
     finally { if (generation === workspaceLoad.current) setBusy(false); }
   };
 
@@ -255,7 +261,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
     return () => { offlineImportGeneration.current += 1; };
   }, [params.id]);
-  const row = useMemo(() => evaluation?.chapters?.find((item) => item.number === selectedNumber) || null, [evaluation, selectedNumber]);
+  const projectLoaded = isWorkspaceProjectCurrent(loadedProjectId, params.id);
+  const row = useMemo(() => projectLoaded ? evaluation?.chapters?.find((item) => item.number === selectedNumber) || null : null, [evaluation, projectLoaded, selectedNumber]);
   const adjacentChapters = adjacentChapterNumbers(evaluation?.chapters || [], selectedNumber);
   const filteredChapters = useMemo(() => {
     const matchesSearch = filterChapterList(evaluation?.chapters || [], chapterFilter);
@@ -382,7 +389,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     } catch (reason) { if (loadId === chapterLoad.current && !controller.signal.aborted) setError(reason instanceof ApiError ? reason.message : "无法读取章节状态"); }
     finally { if (loadId === chapterLoad.current) setBusy(false); }
   };
-  useEffect(() => { if (!evaluation) return; void loadChapterData(); return () => chapterRequest.current?.abort(); }, [selectedNumber, evaluation]);
+  useEffect(() => { if (!projectLoaded || !evaluation) return; void loadChapterData(); return () => chapterRequest.current?.abort(); }, [selectedNumber, evaluation, projectLoaded]);
   const selectDraft = async (draftId: string) => {
     if (!leaveEditor()) return;
     const loadId = ++draftLoad.current;
@@ -426,7 +433,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   };
   const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setImportingOfflineWriting(false); setOfflineImportPendingSave(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
-    if (!evaluation) return;
+    if (!projectLoaded || !evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
     const requestedNumber = requestedChapterNumber(
       evaluation.chapters,
@@ -442,7 +449,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       return;
     }
     selectChapter(requestedNumber, true);
-  }, [params.id, searchKey, evaluation, next, selectedNumber]);
+  }, [params.id, searchKey, evaluation, next, selectedNumber, projectLoaded]);
 
   const run = async (path: string, options: RequestInit = {}, success?: string) => {
     if (!chapterId) return;
@@ -855,7 +862,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     } finally { setBusy(false); }
   };
 
-  if (!evaluation && !error) return <LoadingState />;
+  if (!projectLoaded || (!evaluation && !error)) return <LoadingState />;
   if (error && !evaluation) return <ErrorState message={error} retry={() => void load()} />;
   if (!evaluation?.enabled) return <main className="stack"><PageHeader title="章节工作台" description="从整本规划开始，逐章完成任务、生成正文并通过质量门禁。" /><SectionCard><EmptyState title="还没有审批规划" description="先填写灵感、故事种子和文风边界，生成并审批整本规划。" action={<Link className="button" href={`/projects/${params.id}/planning`}>进入整本规划 <ArrowRight size={15} /></Link>} /></SectionCard></main>;
 
