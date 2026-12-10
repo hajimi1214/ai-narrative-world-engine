@@ -39,10 +39,52 @@ test("late safety status requests and actions cannot publish across a project sw
   assert.match(source, /setStatus\(null\); setSnapshots\(\[\]\); setSnapshotsExpanded\(false\); setLoadedProjectId\(null\)/);
   assert.match(source, /const requestSequence = useRef\(0\); const actionSequence = useRef\(0\);/);
   assert.match(source, /actionSequence\.current \+= 1;\s*setBusy\(false\);/);
+  assert.match(source, /setActiveAction\(null\);\s*setStatus\(null\)/, "project changes must clear the previous operation label");
   assert.match(source, /const projectId = params\.id; const actionId = \+\+actionSequence\.current; const isCurrentAction = \(\) => isCurrentSafetyRequest\(actionId, actionSequence\.current, projectId, currentProjectId\.current\)/g);
   assert.match(source, /if \(isCurrentAction\(\)\) setMessage\("备份已下载到本机/);
   assert.match(source, /if \(!isCurrentAction\(\)\) return; setMessage\("当前作品状态已记为恢复点/);
   assert.match(source, /if \(!isCurrentAction\(\)\) return; setMessage\("恢复副本已创建/);
   assert.match(source, /if \(isCurrentAction\(\)\) setError\(reason instanceof ApiError \? reason\.message : "导入失败/);
-  assert.match(source, /finally \{ if \(isCurrentAction\(\)\) setBusy\(false\); \}/g);
+  assert.match(source, /finally \{ if \(isCurrentAction\(\)\) \{ setBusy\(false\); setActiveAction\(null\); \} \}/g);
+});
+
+test("backup, checkpoint, and import buttons show operation-specific pending labels and stay disabled", () => {
+  const controls = [
+    { idle: "下载备份", pending: "正在导出…", action: "download" },
+    { idle: "记录当前状态", pending: "正在记录…", action: "checkpoint" },
+    { idle: "选择备份文件", pending: "正在导入…", action: "import" },
+  ];
+
+  for (const control of controls) {
+    const button = source.match(new RegExp(`<button[^>]*disabled=\\{busy\\}[^>]*>[\\s\\S]*?activeAction === "${control.action}" \\? "${control.pending}" : "${control.idle}"[\\s\\S]*?<\\/button>`));
+    assert.ok(button, `${control.idle} must switch to its pending label and remain disabled while busy`);
+  }
+});
+
+test("safety actions expose one accessible status message for the active operation", () => {
+  assert.match(source, /const actionStatusMessage = activeAction === "download" \? "正在导出备份…" : activeAction === "checkpoint" \? "正在记录恢复点…" : activeAction === "import" \? "正在导入备份…" : null/);
+  assert.match(source, /actionStatusMessage && <p className="muted" role="status">\{actionStatusMessage\}<\/p>/);
+});
+
+test("each current safety operation sets and clears its matching pending state", () => {
+  const operationLabels = [
+    { name: "download", kind: "download" },
+    { name: "checkpoint", kind: "checkpoint" },
+    { name: "importBackup", kind: "import" },
+  ];
+
+  for (const operation of operationLabels) {
+    let operationSource;
+    const visit = (node) => {
+      if (ts.isVariableDeclaration(node) && node.name.getText(sourceFile) === operation.name) {
+        operationSource = node.initializer?.getText(sourceFile);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+
+    assert.ok(operationSource, `${operation.name} should remain a testable action handler`);
+    assert.match(operationSource, new RegExp(`setActiveAction\\("${operation.kind}"\\)`), `${operation.name} should identify its active operation`);
+    assert.match(operationSource, /finally \{ if \(isCurrentAction\(\)\) \{ setBusy\(false\); setActiveAction\(null\); \} \}/, `${operation.name} should clear pending feedback only for its current request`);
+  }
 });
