@@ -218,6 +218,7 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     setConnectionTestUsed() {},
     setProviderCapConfirmed() {},
     setMessage() {},
+    setSaving(value) { state.saving = value; },
     setLoading(value) { state.loading = value; },
     setError(value) { state.error = value; },
     setLoadedProjectId(value) { state.loadedProjectId = value; runtime.loadedProjectId = value; },
@@ -240,6 +241,66 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
   runtime.load = runtime.exports.run;
   runtime.unmount = compileModelConfigUnmountEffect(runtime);
   return { runtime, requests, state };
+}
+
+function createGenerationTestState() {
+  return {
+    currentProjectId: { current: "project-a" },
+    loadRequestSequence: { current: 1 },
+    requests: [],
+    connection: "idle",
+    connectionMessage: "",
+    connectionTestUsed: false,
+    error: "",
+    message: "",
+    saving: false,
+  };
+}
+
+function createGenerationTestHandler(shared, projectId, options = {}) {
+  const globals = {
+    params: { id: projectId },
+    config: options.config || {
+      provider: "openai_compatible",
+      base_url: `https://${projectId}.example/v1`,
+      shared_model: "shared-model",
+      writer_model: "writer-model",
+      credentials: { GENERATION: { configured: true } },
+      tidal_echo_workspace: false,
+    },
+    connectionTestUsed: options.connectionTestUsed ?? shared.connectionTestUsed,
+    providerCapConfirmed: true,
+    currentProjectId: shared.currentProjectId,
+    loadRequestSequence: shared.loadRequestSequence,
+    isCurrentModelConfigLoad: compileNamedFunction("isCurrentModelConfigLoad"),
+    generationTestModel: compileNamedFunction("generationTestModel"),
+    generationConnectionFailureMessages: compileNamedFunction("generationConnectionFailureMessages", {
+      modelConnectionFailureDiagnostic: diagnosticExports.modelConnectionFailureDiagnostic,
+    }),
+    setConnectionTestUsed(value) { shared.connectionTestUsed = value; },
+    setSaving(value) { shared.saving = value; },
+    setError(value) { shared.error = value; },
+    setMessage(value) { shared.message = value; },
+    setConnection(value) { shared.connection = value; },
+    setConnectionMessage(value) { shared.connectionMessage = value; },
+    api(path, requestOptions) {
+      const request = deferred();
+      shared.requests.push({ path, options: requestOptions, ...request });
+      return request.promise;
+    },
+  };
+  return compileNamedFunction("testGeneration", globals);
+}
+
+function generationTestSnapshot(shared) {
+  return JSON.parse(JSON.stringify({
+    connection: shared.connection,
+    connectionMessage: shared.connectionMessage,
+    connectionTestUsed: shared.connectionTestUsed,
+    error: shared.error,
+    message: shared.message,
+    saving: shared.saving,
+  }));
 }
 
 function deferred() {
@@ -343,4 +404,99 @@ test("unmount ignores a late model-config failure without changing error or load
   requests[2].resolve({ marker: "late-usage" });
   await flushModelConfigLoad();
   assert.deepEqual(modelConfigLoadSnapshot(state), beforeUnmount);
+});
+
+function successfulGenerationResponse(model) {
+  return {
+    response_matches_expected: true,
+    model_id_status: "MATCHED",
+    reported_model: model,
+    latency_ms: 42,
+    usage: { usage_status: "CONFIRMED", total_tokens: 3 },
+    response: "连接正常",
+  };
+}
+
+function switchGenerationTestToProjectB(shared) {
+  shared.currentProjectId.current = "project-b";
+  shared.loadRequestSequence.current += 1;
+  shared.connection = "idle";
+  shared.connectionMessage = "B 配置尚未测试";
+  shared.connectionTestUsed = false;
+  shared.error = "";
+  shared.message = "";
+  shared.saving = false;
+}
+
+test("late project A generation success cannot overwrite B connection state or saving", async () => {
+  const shared = createGenerationTestState();
+  shared.connectionMessage = "A 配置尚未测试";
+  const testProjectA = createGenerationTestHandler(shared, "project-a");
+  const pendingProjectA = testProjectA();
+  assert.equal(shared.requests.length, 1);
+  assert.equal(shared.requests[0].path, "/projects/project-a/model-config/test-generation");
+  assert.equal(shared.connection, "checking");
+  assert.equal(shared.connectionTestUsed, true, "the one-shot attempt is consumed when the request starts");
+
+  switchGenerationTestToProjectB(shared);
+  const testProjectB = createGenerationTestHandler(shared, "project-b");
+  const pendingProjectB = testProjectB();
+  assert.equal(shared.requests[1].path, "/projects/project-b/model-config/test-generation");
+  assert.equal(shared.saving, true, "B's current request owns the saving state");
+  const projectBPendingState = generationTestSnapshot(shared);
+
+  shared.requests[0].resolve(successfulGenerationResponse("project-a-model"));
+  await pendingProjectA;
+
+  assert.deepEqual(generationTestSnapshot(shared), projectBPendingState,
+    "A's late success must not update B's connection, diagnostics, messages, one-shot lock, or saving state");
+
+  shared.requests[1].resolve(successfulGenerationResponse("project-b-model"));
+  await pendingProjectB;
+  assert.equal(shared.connection, "ready");
+  assert.match(shared.connectionMessage, /project-b-model/);
+  assert.equal(shared.message, "连接成功：连接正常");
+  assert.equal(shared.error, "");
+  assert.equal(shared.saving, false);
+  assert.equal(shared.connectionTestUsed, true);
+});
+
+test("late project A generation failure cannot replace B state or clear B saving", async () => {
+  const shared = createGenerationTestState();
+  const testProjectA = createGenerationTestHandler(shared, "project-a");
+  const pendingProjectA = testProjectA();
+
+  switchGenerationTestToProjectB(shared);
+  const testProjectB = createGenerationTestHandler(shared, "project-b");
+  const pendingProjectB = testProjectB();
+  const projectBPendingState = generationTestSnapshot(shared);
+
+  shared.requests[0].reject({ detail: { code: "A_PRIVATE_FAILURE", provider_error_message: "A private detail" } });
+  await pendingProjectA;
+
+  assert.deepEqual(generationTestSnapshot(shared), projectBPendingState,
+    "A's late failure and finally must not leak its diagnostic or clear B's pending state");
+  assert.doesNotMatch(shared.error, /A_PRIVATE_FAILURE|A private detail/);
+
+  shared.requests[1].reject({ detail: { detail: { code: "MODEL_AUTH_FAILED", upstream_status: 401 } } });
+  await pendingProjectB;
+  assert.equal(shared.connection, "error");
+  assert.equal(shared.error, "生成连接测试失败。");
+  assert.match(shared.connectionMessage, /MODEL_AUTH_FAILED/);
+  assert.equal(shared.saving, false);
+  assert.equal(shared.connectionTestUsed, true);
+});
+
+test("a generation configuration's one-shot attempt cannot be submitted again from a refreshed handler", async () => {
+  const shared = createGenerationTestState();
+  const firstAttempt = createGenerationTestHandler(shared, "project-a");
+  const pending = firstAttempt();
+  assert.equal(shared.requests.length, 1);
+
+  const rerenderedHandler = createGenerationTestHandler(shared, "project-a", { connectionTestUsed: true });
+  await rerenderedHandler();
+  assert.equal(shared.requests.length, 1, "the refreshed handler must retain the one-shot guard");
+
+  shared.requests[0].resolve(successfulGenerationResponse("project-a-model"));
+  await pending;
 });

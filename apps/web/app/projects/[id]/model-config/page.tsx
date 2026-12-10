@@ -73,7 +73,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     loadController.current = controller;
     if (loadedProjectId !== projectId) {
       setConfig(defaults); setGenerationKey(""); setEmbeddingKey(""); setIndexStatus(null); setUsage(null);
-      setConnection("idle"); setConnectionMessage(""); setConnectionTestUsed(false); setProviderCapConfirmed(false); setMessage("");
+      setSaving(false); setConnection("idle"); setConnectionMessage(""); setConnectionTestUsed(false); setProviderCapConfirmed(false); setMessage("");
     }
     setLoading(true);
     setError("");
@@ -183,10 +183,14 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
   }
   async function testGeneration() {
     if (connectionTestUsed) return;
+    const projectId = params.id;
+    const requestId = loadRequestSequence.current;
+    const isCurrentRequest = () => isCurrentModelConfigLoad(requestId, loadRequestSequence.current, projectId, currentProjectId.current);
     setConnectionTestUsed(true);
     setSaving(true); setError(""); setMessage(""); setConnection("checking");
     try {
-      const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: generationTestModel(config), ...(!config.tidal_echo_workspace ? { confirm_provider_account_cap: providerCapConfirmed } : {}) }) }) as any;
+      const result = await api(`/projects/${projectId}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: generationTestModel(config), ...(!config.tidal_echo_workspace ? { confirm_provider_account_cap: providerCapConfirmed } : {}) }) }) as any;
+      if (!isCurrentRequest()) return;
       const usage = result.usage || {};
       const usageSummary = usage.usage_status === "CONFIRMED" ? `用量 ${usage.total_tokens} tokens` : "用量 UNKNOWN";
       if (result.response_matches_expected && result.model_id_status === "MATCHED") {
@@ -200,13 +204,14 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         setError(`连接测试返回：${result.response || "空响应"}`);
       }
     } catch (reason) {
+      if (!isCurrentRequest()) return;
       setConnection("error");
       const detail = reason && typeof reason === "object" && "detail" in reason ? (reason as { detail?: unknown }).detail : undefined;
       const failure = generationConnectionFailureMessages(detail);
       setConnectionMessage(failure.connection);
       setError(failure.error);
     } finally {
-      setSaving(false);
+      if (isCurrentRequest()) setSaving(false);
     }
   }
   async function downloadRealModelReport() {
