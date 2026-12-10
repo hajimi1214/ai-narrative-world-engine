@@ -66,6 +66,19 @@ test("safety actions expose one accessible status message for the active operati
   assert.match(source, /actionStatusMessage && <p className="muted" role="status">\{actionStatusMessage\}<\/p>/);
 });
 
+test("failed safety reads keep recovery point values unknown instead of showing a false empty state", () => {
+  assert.match(source, /<StatusBadge value=\{status \? status\.safe \? "安全" : "需要检查" : "状态未知"\} \/>/);
+  assert.match(source, /\{status\?\.snapshot_count \?\? "—"\}/);
+  assert.match(source, /最近一次：\{status \? dateText\(status\.last_snapshot_at\) : "暂不可用"\}/);
+  assert.match(source, /: status \? <p className="muted safety-empty">还没有恢复点。下载备份时也会保留当前作品内容。<\/p> : <p className="muted safety-empty" role="status">无法读取恢复点列表，请重试刷新状态/);
+});
+
+test("safety status badge keeps known unsafe status distinct from an unreadable status", () => {
+  assert.match(source, /status \? status\.safe \? "安全" : "需要检查" : "状态未知"/);
+  assert.match(source, /status\.safe \? "安全" : "需要检查"/);
+  assert.match(source, /: "状态未知"/);
+});
+
 test("each current safety operation sets and clears its matching pending state", () => {
   const operationLabels = [
     { name: "download", kind: "download" },
