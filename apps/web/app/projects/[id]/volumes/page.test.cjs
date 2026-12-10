@@ -15,6 +15,112 @@ const compiled = ts.transpileModule(`const noVolumes = []; ${declarations.map((d
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+function findJsxElement(root, predicate) {
+  let match = null;
+  const visit = (node) => {
+    if (match) return;
+    if (ts.isJsxElement(node) && predicate(node)) {
+      match = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return match;
+}
+
+function jsxElements(root) {
+  const elements = [];
+  const visit = (node) => {
+    if (ts.isJsxElement(node)) elements.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return elements;
+}
+
+function jsxAttribute(element, name) {
+  return element.openingElement.attributes.properties.find((attribute) =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name);
+}
+
+function confirmationGroup() {
+  const group = findJsxElement(sourceFile, (element) => element.openingElement.tagName.getText(sourceFile) === "div"
+    && jsxAttribute(element, "aria-label")?.getText(sourceFile).includes("封存确认"));
+  assert.ok(group, "the explicit volume seal confirmation group should remain available");
+  return group;
+}
+
+function confirmationButton(label) {
+  const button = jsxElements(confirmationGroup()).find((element) =>
+    element.openingElement.tagName.getText(sourceFile) === "button" && element.getText(sourceFile).includes(label));
+  assert.ok(button, `the seal confirmation group should expose a ${label} button`);
+  return button;
+}
+
+function invokeClick(button, runtime) {
+  const onClick = jsxAttribute(button, "onClick");
+  assert.ok(onClick?.initializer && ts.isJsxExpression(onClick.initializer) && onClick.initializer.expression,
+    "the button should expose a testable click handler");
+  const compiledHandler = ts.transpileModule(`exports.handler = ${onClick.initializer.expression.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const result = {};
+  vm.runInNewContext(compiledHandler, { exports: result, ...runtime });
+  result.handler();
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+function findFunctionDeclaration(name) {
+  let declaration = null;
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) declaration = node;
+    if (!declaration) ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return declaration;
+}
+
+const volumeActionDeclaration = findFunctionDeclaration("action");
+assert.ok(volumeActionDeclaration, "the existing volume action should remain testable");
+const volumeActionCompiled = ts.transpileModule(`exports.action = ${volumeActionDeclaration.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const confirmSealDeclaration = findFunctionDeclaration("confirmSeal");
+assert.ok(confirmSealDeclaration, "explicit seal confirmation should remain testable");
+const confirmSealCompiled = ts.transpileModule(`exports.confirmSeal = ${confirmSealDeclaration.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function createVolumeActionHarness() {
+  const request = deferred();
+  const scope = { projectId: "project-a", generation: 1 };
+  const state = { busy: false, errors: [], messages: [], confirmationVolumeIds: [], refreshes: 0, requests: [] };
+  class TestApiError extends Error {}
+  const runtime = {
+    exports: {},
+    currentProjectScope: { current: scope },
+    setBusy(value) { state.busy = value; },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    setSealConfirmationVolumeId(value) { state.confirmationVolumeIds.push(value); },
+    isCurrentVolumeProjectRequest: helper.isCurrentVolumeProjectRequest,
+    volumeActionSubmittedMessage: helper.volumeActionSubmittedMessage,
+    pollerRef: { current: { refresh() { state.refreshes += 1; } } },
+    ApiError: TestApiError,
+    showActionError(reason, fallback) { state.errors.push(reason instanceof TestApiError ? reason.message : fallback); },
+    api(path, options) { state.requests.push({ path, options }); return request.promise; },
+  };
+  vm.runInNewContext(volumeActionCompiled, runtime);
+  return { state, action: runtime.exports.action, request };
+}
+
 const chapterLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-evidence-links.ts"), "utf8");
 const chapterLinkCompiled = ts.transpileModule(chapterLinkSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -37,7 +143,7 @@ test("volume data is hidden until it belongs to the current project and draft re
   assert.match(source, /if \(editingVolumeId \|\| restoredDraftRef\.current \|\| !projectVolumes\.length\) return;/);
   assert.match(source, /for \(const volume of projectVolumes\)/);
   assert.match(source, /restoredDraftRef\.current = false;/);
-  assert.match(source, /setEditingVolumeId\(null\);\s*setPlanDraft\(\{ goal: "", conflict: "", closingState: "\{\}" \}\)/);
+  assert.match(source, /setEditingVolumeId\(null\);[\s\S]*?setPlanDraft\(\{\s*goal:\s*"",\s*conflict:\s*"",\s*closingState:\s*"\{\}"\s*\}\)/);
   assert.match(source, /if \(loadedProjectId !== params\.id && !\(syncProjectId === params\.id && projectSync\.status === "offline"\)\) return <LoadingState \/>/);
   assert.match(source, /if \(!cancelled\) \{ setSync\(state\); setSyncProjectId\(projectId\); \}/);
   assert.match(source, /const projectSync = syncProjectId === params\.id \? sync : initialSyncState/);
@@ -77,6 +183,93 @@ test("volume action success, error, and cleanup only update the captured project
   assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(volumeActionSubmittedMessage/);
   assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
   assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+});
+
+test("the first eligible seal click only opens confirmation and sends no request", () => {
+  const entryButton = jsxElements(sourceFile).find((element) => element.openingElement.tagName.getText(sourceFile) === "button"
+    && jsxAttribute(element, "onClick")?.getText(sourceFile).includes("setSealConfirmationVolumeId(volume.id)"));
+  assert.ok(entryButton, "an eligible volume should have an explicit seal confirmation entry point");
+  const state = { confirmationVolumeId: null, requests: [] };
+
+  invokeClick(entryButton, {
+    volume: { id: "volume-2", volume_number: 2 },
+    setSealConfirmationVolumeId(value) { state.confirmationVolumeId = value; },
+    action(...args) { state.requests.push(args); },
+  });
+
+  assert.equal(state.confirmationVolumeId, "volume-2");
+  assert.deepEqual(state.requests, [], "the first click must not submit the seal action");
+  assert.match(entryButton.getText(sourceFile), /封存本卷/);
+});
+
+test("cancelling seal confirmation closes it without sending a request", () => {
+  const state = { confirmationVolumeId: "volume-2", requests: [] };
+  invokeClick(confirmationButton("取消"), {
+    setSealConfirmationVolumeId(value) { state.confirmationVolumeId = value; },
+    action(...args) { state.requests.push(args); },
+  });
+
+  assert.equal(state.confirmationVolumeId, null);
+  assert.deepEqual(state.requests, []);
+});
+
+test("only explicit seal confirmation sends one author-confirmed request", () => {
+  const requests = [];
+  const volume = { id: "volume-2", volume_number: 2 };
+  const confirmSealRuntime = { exports: {}, busy: false, sealConfirmationVolumeId: volume.id, action(...args) { requests.push(args); } };
+  vm.runInNewContext(confirmSealCompiled, confirmSealRuntime);
+  invokeClick(confirmationButton("确认封存"), {
+    volume,
+    confirmSeal: confirmSealRuntime.exports.confirmSeal,
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], volume);
+  assert.equal(requests[0][1], "seal");
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0][2])), { author_confirmed: true });
+});
+
+test("seal confirmation controls stay disabled and announce pending snapshot creation", () => {
+  const group = confirmationGroup();
+  const confirm = confirmationButton("确认封存");
+  const cancel = confirmationButton("取消");
+  for (const button of [confirm, cancel]) {
+    const disabled = jsxAttribute(button, "disabled");
+    assert.equal(disabled?.initializer?.getText(sourceFile), "{busy}");
+  }
+  assert.match(confirm.getText(sourceFile), /正在封存…/);
+  assert.match(group.getText(sourceFile), /正在封存本卷并保存连续性快照/);
+  assert.match(group.getText(sourceFile), /role="status"/);
+});
+
+test("successful seal clears confirmation, reports completion, and refreshes volumes", async () => {
+  const harness = createVolumeActionHarness();
+  const actionPromise = harness.action({ id: "volume-2", volume_number: 2 }, "seal", { author_confirmed: true });
+  assert.equal(harness.state.busy, true);
+  assert.equal(harness.state.requests.length, 1);
+  assert.equal(harness.state.requests[0].path, "/projects/project-a/volumes/volume-2/seal");
+  assert.deepEqual(JSON.parse(harness.state.requests[0].options.body), { author_confirmed: true });
+
+  harness.request.resolve({ status: "SEALED" });
+  await actionPromise;
+
+  assert.deepEqual(harness.state.confirmationVolumeIds, [null]);
+  assert.equal(harness.state.messages.at(-1), "第 2 卷已提交封存请求。");
+  assert.equal(harness.state.refreshes, 1);
+  assert.equal(harness.state.busy, false);
+});
+
+test("failed seal stays retryable and reports the action error", async () => {
+  const harness = createVolumeActionHarness();
+  const actionPromise = harness.action({ id: "volume-2", volume_number: 2 }, "seal", { author_confirmed: true });
+  harness.request.reject(new Error("synthetic seal failure"));
+  await actionPromise;
+
+  assert.deepEqual(harness.state.confirmationVolumeIds, [], "failure must leave the confirmation open for retry");
+  assert.equal(harness.state.errors.at(-1), "卷操作失败");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.state.refreshes, 0);
+  assert.match(source, /sealConfirmationVolumeId === volume\.id/);
 });
 
 test("starting the next volume gates success, error, and cleanup by the captured project", () => {

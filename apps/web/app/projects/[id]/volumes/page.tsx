@@ -122,6 +122,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [editingVolumeId, setEditingVolumeId] = useState<string | null>(null);
+  const [sealConfirmationVolumeId, setSealConfirmationVolumeId] = useState<string | null>(null);
   const [planDraft, setPlanDraft] = useState<VolumePlanDraft>({
     goal: "",
     conflict: "",
@@ -144,6 +145,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setLoadedProjectId(null);
     setVolumes([]);
     setEditingVolumeId(null);
+    setSealConfirmationVolumeId(null);
     setPlanDraft({ goal: "", conflict: "", closingState: "{}" });
     setPlanError("");
     setError("");
@@ -233,6 +235,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         body: JSON.stringify(body),
       });
       if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
+      if (path === "seal") setSealConfirmationVolumeId(null);
       setMessage(volumeActionSubmittedMessage(volume.volume_number, path));
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
@@ -240,6 +243,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     } finally {
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
+  }
+  function confirmSeal(volume: Volume) {
+    if (busy || sealConfirmationVolumeId !== volume.id) return;
+    void action(volume, "seal", { author_confirmed: true });
   }
   async function startNextVolume(volume: Volume) {
     const requestScope = currentProjectScope.current;
@@ -692,16 +699,47 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                     volume.auto_cross_volume_checkpoint &&
                     volume.status === "DRAFT"
                   ) && (
-                    <button
-                      className="secondary"
-                      onClick={() =>
-                        void action(volume, "seal", { author_confirmed: true })
-                      }
-                      disabled={busy}
-                    >
-                      <Lock size={15} />
-                      封存本卷
-                    </button>
+                    sealConfirmationVolumeId === volume.id ? (
+                      <div
+                        className="preview-warning field full"
+                        role="group"
+                        aria-label={`第 ${volume.volume_number} 卷封存确认`}
+                      >
+                        <p>
+                          确认封存第 {volume.volume_number} 卷？系统将保存不可变连续性快照，供后续卷承接。
+                        </p>
+                        <div className="row">
+                          <button
+                            onClick={() => confirmSeal(volume)}
+                            disabled={busy}
+                          >
+                            <Lock size={15} />
+                            {busy ? "正在封存…" : "确认封存"}
+                          </button>
+                          <button
+                            className="secondary"
+                            onClick={() => setSealConfirmationVolumeId(null)}
+                            disabled={busy}
+                          >
+                            取消
+                          </button>
+                          {busy && (
+                            <span className="muted" role="status">
+                              正在封存本卷并保存连续性快照…
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        className="secondary"
+                        onClick={() => setSealConfirmationVolumeId(volume.id)}
+                        disabled={busy}
+                      >
+                        <Lock size={15} />
+                        封存本卷
+                      </button>
+                    )
                   )}
                 {volume.status === "SEALED" &&
                   !projectVolumes.some(
