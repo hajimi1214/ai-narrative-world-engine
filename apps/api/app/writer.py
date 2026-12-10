@@ -1077,7 +1077,15 @@ class WriterProjectionService:
             # Some compatible providers add a short preamble or trailing note
             # around the object. Accept exactly one decodable object and keep
             # the strict output contract as the authority on its fields.
-            decoder = json.JSONDecoder()
+            def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                value: dict[str, Any] = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError("MODEL_OUTPUT_INVALID")
+                    value[key] = item
+                return value
+
+            decoder = json.JSONDecoder(object_pairs_hook=reject_duplicate_keys)
             objects: list[dict[str, Any]] = []
             skip_until = 0
             for index, character in enumerate(raw):

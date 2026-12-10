@@ -926,6 +926,17 @@ def test_parser_accepts_single_json_object_with_provider_preamble():
     assert parsed["prose"] == "The hall remains quiet."
 
 
+def test_parser_rejects_duplicate_object_keys():
+    raw = response(scene_ids=["scene"]).replace(
+        '"prose": "The hall remains quiet."',
+        '"prose": "BAD VERSION", "prose": "The hall remains quiet."',
+        1,
+    )
+
+    with pytest.raises(ValueError, match="MODEL_OUTPUT_INVALID"):
+        WriterProjectionService._parse(raw)
+
+
 def test_parser_rejects_unclosed_markdown_wrapper():
     with pytest.raises(ValueError, match="MODEL_OUTPUT_INVALID"):
         WriterProjectionService._parse("```json\n{}")
