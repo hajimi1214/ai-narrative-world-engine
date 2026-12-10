@@ -256,10 +256,16 @@ test("impact application keeps its existing success refresh and failure recovery
   const mutation = applyInitializer.getText(sourceFile);
   assert.match(mutation, /onSuccess/);
   assert.match(mutation, /setConfirmOpen\(false\)/);
-  assert.match(mutation, /\["retcon-plan",planId\]/);
+  assert.match(mutation, /\["retcon-plan",projectId,planId\]/);
   assert.match(mutation, /\["retcon-applications",projectId\]/);
   assert.match(mutation, /onError/);
   assert.match(mutation, /应用失败/);
+});
+
+test("impact plan query cache key includes the project ID", () => {
+  const planViewStart = source.indexOf("export function RetconPlanView");
+  assert.notEqual(planViewStart, -1);
+  assert.match(source.slice(planViewStart), /query=useQuery\(\{queryKey:\["retcon-plan",projectId,planId\]/);
 });
 
 test("rollback success closes and refreshes while failure leaves the confirmation retryable", () => {
@@ -296,6 +302,6 @@ test("failed impact application keeps the dialog available without optimistic da
   assert.doesNotMatch([...callbacks.values()].join(" "), /setQueryData|onMutate/);
   const successHandler = callbacks.get("onSuccess");
   assert.match(successHandler, /setConfirmOpen\(false\)/);
-  assert.match(successHandler, /invalidateQueries\(\{queryKey:\["retcon-plan",planId\]\}\)/);
+  assert.match(successHandler, /invalidateQueries\(\{queryKey:\["retcon-plan",projectId,planId\]\}\)/);
   assert.match(successHandler, /invalidateQueries\(\{queryKey:\["retcon-applications",projectId\]\}\)/);
 });
