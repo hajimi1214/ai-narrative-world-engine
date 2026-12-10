@@ -35,6 +35,27 @@ const projectLoadCompiled = ts.transpileModule(`export ${projectLoadFunction.get
 const projectLoadHelper = {};
 vm.runInNewContext(projectLoadCompiled, { exports: projectLoadHelper });
 
+const pageDraftStorageDeclarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement)
+  && ["readLocalPageDraft", "removeLocalPageDraft"].includes(statement.name?.text || ""));
+assert.equal(pageDraftStorageDeclarations.length, 2, "page draft storage access should stay independently testable");
+const pageDraftStorageCompiled = ts.transpileModule(
+  `${pageDraftStorageDeclarations.map((declaration) => declaration.getText(sourceFile)).join("\n")}\nexports.readLocalPageDraft = readLocalPageDraft; exports.removeLocalPageDraft = removeLocalPageDraft;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const pageDraftStorageHelper = {};
+vm.runInNewContext(pageDraftStorageCompiled, { exports: pageDraftStorageHelper, window: { localStorage: {} } });
+const pageDraftValidator = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isPageDraft");
+assert.ok(pageDraftValidator, "page draft structure validation should remain testable");
+const pageDraftValidatorCompiled = ts.transpileModule(`${pageDraftValidator.getText(sourceFile)}\nexports.isPageDraft = isPageDraft;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const pageDraftValidatorHelper = {};
+vm.runInNewContext(pageDraftValidatorCompiled, { exports: pageDraftValidatorHelper });
+const pageDraftDeniedStorageHelper = {};
+const deniedStorageWindow = {};
+Object.defineProperty(deniedStorageWindow, "localStorage", { get() { throw new Error("storage denied"); } });
+vm.runInNewContext(pageDraftStorageCompiled, { exports: pageDraftDeniedStorageHelper, window: deniedStorageWindow });
+
 let projectLoadEffect;
 let retryHandler;
 const findProjectLoadEffect = (node) => {
@@ -84,6 +105,7 @@ function createProjectLoadHarness(initialProjectId = "project-a") {
       currentProjectId: projectIdRef,
       currentProjectRef,
       isCurrentProjectLoad: projectLoadHelper.isCurrentProjectLoad,
+      readLocalPageDraft(key) { try { return localStorage.getItem(key); } catch { return null; } },
       setCollapsed() {},
       setProjectLoadState(value) { states.push(JSON.parse(JSON.stringify(value))); },
       setProjectRetry(update) { retryCount = typeof update === "function" ? update(retryCount) : update; },
@@ -123,6 +145,21 @@ function createProjectLoadHarness(initialProjectId = "project-a") {
 async function flushPromises() {
   for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
 }
+
+test("page draft recovery falls back safely when browser storage is unavailable", () => {
+  assert.equal(pageDraftStorageHelper.readLocalPageDraft("draft-key", { getItem: () => "local draft" }), "local draft");
+  assert.equal(pageDraftStorageHelper.readLocalPageDraft("draft-key", { getItem() { throw new Error("storage denied"); } }), null);
+  assert.doesNotThrow(() => pageDraftStorageHelper.removeLocalPageDraft("draft-key", { removeItem() { throw new Error("storage denied"); } }));
+  assert.equal(pageDraftDeniedStorageHelper.readLocalPageDraft("draft-key"), null);
+  assert.doesNotThrow(() => pageDraftDeniedStorageHelper.removeLocalPageDraft("draft-key"));
+  assert.match(source, /const localDraft = readLocalPageDraft\(key\)/);
+  assert.match(source, /setCollapsed\(readLocalPageDraft\("nwe-sidebar-collapsed"\) === "true"\)/);
+  assert.match(source, /function toggle\(\) \{ const next = !collapsed; setCollapsed\(next\); try \{ localStorage\.setItem\("nwe-sidebar-collapsed", String\(next\)\); \} catch \{/);
+  assert.match(source, /const serverDraft = project\?\.autonomy_settings\?\.page_drafts\?\.\[pathname\]/);
+  assert.match(source, /const candidates = \[localDraft, serverRaw\]/);
+  assert.match(source, /for \(let index = 0; index < candidates\.length; index \+= 1\)/);
+  assert.match(source, /if \(index === 0\) removeLocalPageDraft\(key\)/);
+});
 
 test("nested routes select only the longest matching sidebar destination", () => {
   const hrefs = ["/projects/book", "/projects/book/director", "/projects/book/director/auto"];
@@ -217,6 +254,91 @@ function pageDraftFunctionSource(name) {
   assert.ok(functionSource && ts.isArrowFunction(functionSource), `${name} should remain directly testable`);
   return functionSource.getText(sourceFile);
 }
+
+let pageDraftRecoveryEffect;
+const findPageDraftRecoveryEffect = (node) => {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+    && node.arguments[1]?.getText(sourceFile) === "[pathname, projectId, project]") {
+    pageDraftRecoveryEffect = node.arguments[0];
+  }
+  ts.forEachChild(node, findPageDraftRecoveryEffect);
+};
+findPageDraftRecoveryEffect(sourceFile);
+assert.ok(pageDraftRecoveryEffect && ts.isArrowFunction(pageDraftRecoveryEffect), "page draft recovery effect should remain testable");
+const pageDraftRecoveryCompiled = ts.transpileModule(`exports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
+  let recoveryTimer;
+  const removedKeys = [];
+  const storage = {
+    getItem() { return localRaw; },
+    removeItem(key) { removedKeys.push(key); },
+  };
+  class HTMLInputElement {}
+  class HTMLTextAreaElement {
+    constructor() {
+      this.tagName = "TEXTAREA";
+      this._value = "initial";
+    }
+    get value() { return this._value; }
+    set value(value) { this._value = value; }
+    dispatchEvent() {
+      if (options.dispatchError) throw new Error("synthetic DOM dispatch failure");
+      return true;
+    }
+  }
+  const field = new HTMLTextAreaElement();
+  const runtime = {};
+  vm.runInNewContext(pageDraftRecoveryCompiled, {
+    exports: runtime,
+    projectId: "project-a",
+    pathname: "/planning",
+    project: { autonomy_settings: { page_drafts: { "/planning": serverDraft } } },
+    draftKey() { return "nwe-page-draft:project-a:/planning"; },
+    readLocalPageDraft(key) { return pageDraftStorageHelper.readLocalPageDraft(key, storage); },
+    removeLocalPageDraft(key) {
+      pageDraftStorageHelper.removeLocalPageDraft(key, storage);
+    },
+    isPageDraft: pageDraftValidatorHelper.isPageDraft,
+    editableFields() { return [field]; },
+    savePageDraft() {},
+    localStorage: storage,
+    window: {
+      setTimeout(callback) { recoveryTimer = callback; return 1; },
+      clearTimeout() {},
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    HTMLInputElement,
+    HTMLTextAreaElement,
+    Event: class Event { constructor(type, init) { this.type = type; this.bubbles = init.bubbles; } },
+  });
+  runtime.recover();
+  assert.equal(typeof recoveryTimer, "function", "recovery should schedule delayed form restoration");
+  recoveryTimer();
+  return { field, removedKeys };
+}
+
+test("invalid local page drafts are removed and recovery continues with the server copy", () => {
+  const invalidLocalDrafts = ["{}", '{"values":null}', '"not a draft object"'];
+  const serverDraft = { version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "server draft" }] };
+
+  for (const localRaw of invalidLocalDrafts) {
+    const harness = createPageDraftRecoveryHarness(localRaw, serverDraft);
+    assert.equal(harness.field.value, "server draft", `server draft should recover after local data ${localRaw}`);
+    assert.deepEqual(harness.removedKeys, ["nwe-page-draft:project-a:/planning"]);
+  }
+});
+
+test("valid local page draft is retained when applying it to the DOM throws", () => {
+  const localDraft = JSON.stringify({ version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "local draft" }] });
+  const serverDraft = { version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "server draft" }] };
+  const harness = createPageDraftRecoveryHarness(localDraft, serverDraft, { dispatchError: true });
+
+  assert.deepEqual(harness.removedKeys, [], "DOM restoration errors must not delete a structurally valid local recovery copy");
+});
 
 function createPageDraftHarness() {
   const requests = [];

@@ -54,6 +54,38 @@ function isCurrentProjectLoad(requestId: number, currentRequestId: number, reque
   return requestId === currentRequestId && requestProjectId === currentProjectId;
 }
 
+function isPageDraft(value: unknown): value is PageDraftSaveState["draft"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const draft = value as { version?: unknown; saved_at?: unknown; values?: unknown };
+  return draft.version === 1
+    && typeof draft.saved_at === "string"
+    && Array.isArray(draft.values)
+    && draft.values.length > 0
+    && draft.values.every((item: unknown) => {
+      if (!item || typeof item !== "object") return false;
+      const field = item as { key?: unknown; value?: unknown; checked?: unknown };
+      return typeof field.key === "string"
+        && typeof field.value === "string"
+        && (field.checked === undefined || typeof field.checked === "boolean");
+    });
+}
+
+export function readLocalPageDraft(key: string, storage?: Pick<Storage, "getItem">): string | null {
+  try {
+    return (storage ?? window.localStorage).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function removeLocalPageDraft(key: string, storage?: Pick<Storage, "removeItem">): void {
+  try {
+    (storage ?? window.localStorage).removeItem(key);
+  } catch {
+    // Local cleanup is best-effort when browser storage is unavailable.
+  }
+}
+
 export function ProjectShell({ projectId, children }: { projectId: string; children: ReactNode }) {
   const pathname = usePathname(); const [collapsed, setCollapsed] = useState(false); const [drawer, setDrawer] = useState(false); const [projectLoadState, setProjectLoadState] = useState<ProjectLoadState>({ projectId: "", status: "loading" }); const [projectRetry, setProjectRetry] = useState(0); const [pageDraftSaveState, setPageDraftSaveState] = useState<PageDraftSaveState | null>(null);
   const menuRef = useRef<HTMLButtonElement>(null);
@@ -74,7 +106,7 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
     const syncSequenceAtLoadStart = pageDraftSyncSequence.current;
     const controller = new AbortController();
     const requestId = ++projectLoadSequence.current;
-    setCollapsed(localStorage.getItem("nwe-sidebar-collapsed") === "true");
+    setCollapsed(readLocalPageDraft("nwe-sidebar-collapsed") === "true");
     setProjectLoadState({ projectId, status: "loading" });
     api(`/projects/${projectId}`, { signal: controller.signal })
       .then((value) => {
@@ -197,31 +229,52 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
   };
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      const raw = localStorage.getItem(draftKey()) || (project?.autonomy_settings?.page_drafts?.[pathname] ? JSON.stringify(project.autonomy_settings.page_drafts[pathname]) : null);
-      if (!raw) return;
-      try {
-        const draft = JSON.parse(raw) as { values?: Array<{ key: string; value: string; checked?: boolean }> };
-        const saved = new Map((draft.values || []).map((item) => [item.key, item]));
-        editableFields().forEach((field, index) => {
-          const item = saved.get(`${index}:${field.tagName}:${field instanceof HTMLInputElement ? field.type : "value"}`);
-          if (!item) return;
-          if (field instanceof HTMLInputElement && ["checkbox", "radio"].includes(field.type)) {
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked")?.set;
-            setter?.call(field, Boolean(item.checked));
-          } else {
-            const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : field instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
-            Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(field, item.value);
-          }
-          field.dispatchEvent(new Event("input", { bubbles: true }));
-          field.dispatchEvent(new Event("change", { bubbles: true }));
-        });
-      } catch { localStorage.removeItem(draftKey()); }
+      const key = draftKey();
+      const localDraft = readLocalPageDraft(key);
+      const serverDraft = project?.autonomy_settings?.page_drafts?.[pathname];
+      const serverRaw = serverDraft ? JSON.stringify(serverDraft) : null;
+      const candidates = [localDraft, serverRaw];
+      for (let index = 0; index < candidates.length; index += 1) {
+        const raw = candidates[index];
+        if (!raw) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          if (index === 0) removeLocalPageDraft(key);
+          continue;
+        }
+        if (!isPageDraft(parsed)) {
+          if (index === 0) removeLocalPageDraft(key);
+          continue;
+        }
+        try {
+          const saved = new Map(parsed.values.map((item) => [item.key, item]));
+          editableFields().forEach((field, fieldIndex) => {
+            const item = saved.get(`${fieldIndex}:${field.tagName}:${field instanceof HTMLInputElement ? field.type : "value"}`);
+            if (!item) return;
+            if (field instanceof HTMLInputElement && ["checkbox", "radio"].includes(field.type)) {
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked")?.set;
+              setter?.call(field, Boolean(item.checked));
+            } else {
+              const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : field instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+              Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(field, item.value);
+            }
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          break;
+        } catch {
+          // A DOM restoration error does not make the saved draft invalid.
+          break;
+        }
+      }
     }, 100);
     const saveBeforeExit = () => savePageDraft();
     window.addEventListener("beforeunload", saveBeforeExit);
     return () => { window.clearTimeout(timer); window.removeEventListener("beforeunload", saveBeforeExit); };
   }, [pathname, projectId, project]);
-  function toggle() { const next = !collapsed; setCollapsed(next); localStorage.setItem("nwe-sidebar-collapsed", String(next)); }
+  function toggle() { const next = !collapsed; setCollapsed(next); try { localStorage.setItem("nwe-sidebar-collapsed", String(next)); } catch { /* The shell remains usable without local storage. */ } }
   const navHrefs = groups.flatMap(({ items }) => items.filter(([, , , disabled]) => !disabled).map(([, route]) => `/projects/${projectId}${route ? `/${route}` : ""}`));
   const activeHref = activeNavigationHref(pathname, navHrefs);
   const nav = <nav className="sidebar-nav" aria-label="项目导航">{groups.map((group) => <div className="nav-group" key={group.label}><span className="nav-label">{group.label}</span>{group.items.map(([name, route, Icon, disabled]) => { const href = `/projects/${projectId}${route ? `/${route}` : ""}`; const active = href === activeHref; return disabled ? <span className="nav-item disabled" title="规划中" key={route}><Icon size={18} /><b>{name}</b></span> : <Link className={`nav-item ${active ? "active" : ""}`} href={href} key={route} aria-label={name} title={name} aria-current={active ? "page" : undefined} onClick={() => { savePageDraft(); setDrawer(false); }}><Icon size={18} aria-hidden="true" /><b>{name}</b></Link>; })}</div>)}</nav>;
