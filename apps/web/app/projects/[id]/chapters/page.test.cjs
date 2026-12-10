@@ -250,6 +250,20 @@ test("a blocker with an existing chapter keeps the chapter action even when it i
   assert.equal(action.props.children, "打开本章");
 });
 
+test("opening an export-blocked chapter preserves the last blocker list", () => {
+  const calls = [];
+  const action = exportBlockerActionHelper.render(true, { chapterNumber: 3, planningIssue: false }, { id: "tidal-echo-project" }, (...args) => calls.push(args), false);
+
+  action.props.onClick();
+
+  assert.deepEqual(calls, [[3, false, true]], "opening one chapter must ask selection to preserve the full blocker list");
+  assert.match(source, /if \(!preserveExportBlockers\) \{ setExportBlockers\(null\); setExportBlockerListLong\(false\); \}/, "ordinary chapter navigation keeps its existing blocker-clearing behavior");
+});
+
+test("the export blocker list is identified as a previous check that may be stale", () => {
+  assert.match(source, /<SectionCard title="全书 ZIP 暂未就绪" description="列表来自上一次全书导出检查；处理下列章节后，再试一次导出。章节修改后这份列表可能已过时。">/);
+});
+
 test("an absent non-planning blocker keeps its informational fallback", () => {
   const action = exportBlockerActionHelper.render(false, { chapterNumber: 8, planningIssue: false }, { id: "tidal-echo-project" }, () => {}, false);
 
@@ -1310,7 +1324,7 @@ test("chapter navigation reuses guarded chapter selection and the full chapter l
   assert.match(source, /adjacentChapterNumbers\(evaluation\?\.chapters \|\| \[\], selectedNumber\)/);
   assert.match(source, /aria-label="上一章" onClick=\{\(\) => \{ if \(adjacentChapters\.previous !== null\) selectChapter\(adjacentChapters\.previous\); \}\} disabled=\{busy \|\| adjacentChapters\.previous === null\}/);
   assert.match(source, /aria-label="下一章" onClick=\{\(\) => \{ if \(adjacentChapters\.next !== null\) selectChapter\(adjacentChapters\.next\); \}\} disabled=\{busy \|\| adjacentChapters\.next === null\}/);
-  assert.match(source, /const selectChapter = \(number: number, alreadyConfirmed = false\) => \{ if \(!alreadyConfirmed && !leaveEditor\(\)\) return;/);
+  assert.match(source, /const selectChapter = \(number: number, alreadyConfirmed = false(?:, preserveExportBlockers = false)?\) => \{ if \(!alreadyConfirmed && !leaveEditor\(\)\) return;/);
   assert.match(source, /router\.replace\(`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{number\}`/);
 });
 
