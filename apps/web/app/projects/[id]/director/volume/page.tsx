@@ -106,6 +106,10 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
   const completionRequestRef = useRef<{ projectId: string; volumeId: string; controller: AbortController; lock: object } | null>(null);
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
   const actionRevision = useRef(0);
+  const operationRequestSequence = useRef(0);
+  const activeOperationRequest = useRef<{ projectId: string; requestId: number; lock: object } | null>(null);
+  const currentProjectId = useRef(params.id);
+  currentProjectId.current = params.id;
   const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 });
   useEffect(() => {
     let cancelled = false;
@@ -159,6 +163,13 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
       if (pollerRef.current === poller) pollerRef.current = null;
     };
   }, [params.id, requestedVolumeId, requestedRunId]);
+  useEffect(() => () => {
+    operationRequestSequence.current += 1;
+    const request = activeOperationRequest.current;
+    if (!request || request.projectId !== params.id) return;
+    activeOperationRequest.current = null;
+    if (releaseOperationLock(request.lock) && currentProjectId.current !== params.id) setBusy(false);
+  }, [params.id]);
   completionTargetRef.current = { projectId: params.id, volumeId: volume?.id };
   useEffect(() => {
     setNote(""); setMessage(""); setActionError(""); setCompletionProposal(null);
@@ -211,35 +222,66 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
     operationLockRef.current = releaseOperationLockToken(currentLock, lock);
     return currentLock === lock;
   }
+  function beginOperationRequest(projectId: string, lock: object) {
+    const request = { projectId, requestId: ++operationRequestSequence.current, lock };
+    activeOperationRequest.current = request;
+    return request;
+  }
+  function isCurrentOperationRequest(request: { projectId: string; requestId: number; lock: object }) {
+    return activeOperationRequest.current === request
+      && request.requestId === operationRequestSequence.current
+      && request.projectId === currentProjectId.current;
+  }
   async function action(path: string, body?: unknown) {
     if (!volume || (requestedRunId && run?.id !== requestedRunId)) return false;
     const lock = acquireOperationLock();
     if (!lock) return false;
+    const projectId = params.id;
+    const request = beginOperationRequest(projectId, lock);
     const runPath = requestedRunId && (path === "continue" || path === "pause");
     const endpoint = runPath
-      ? `/projects/${params.id}/author-guided-volume/runs/${encodeURIComponent(requestedRunId)}/${path}`
-      : `/projects/${params.id}/volumes/${volume.id}/${path}`;
+      ? `/projects/${projectId}/author-guided-volume/runs/${encodeURIComponent(requestedRunId)}/${path}`
+      : `/projects/${projectId}/volumes/${volume.id}/${path}`;
     actionRevision.current += 1;
     setBusy(true); setActionError(""); setError(""); setMessage("");
     try {
       await api(endpoint, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+      if (!isCurrentOperationRequest(request)) return false;
       const raisedBudget = path === "continue" && typeof body === "object" && body !== null && "operational_token_budget" in body;
       setMessage(raisedBudget ? "Token 预算已提高，任务将从保存的检查点继续。" : path === "pause" ? "当前运行已暂停。" : path === "continue" ? "任务将从保存的检查点继续。" : path === "seal" ? "本卷已封存，连续性快照已保存。" : path === "unseal" ? "本卷已解封。" : "操作已保存。");
       return true;
-    } catch (reason) { setOperationFailure(reason, "操作失败"); return false; }
-    finally { if (releaseOperationLock(lock)) { actionRevision.current += 1; pollerRef.current?.refresh(); setBusy(false); } }
+    } catch (reason) { if (isCurrentOperationRequest(request)) setOperationFailure(reason, "操作失败"); return false; }
+    finally {
+      const isCurrent = isCurrentOperationRequest(request);
+      if (activeOperationRequest.current === request) activeOperationRequest.current = null;
+      if (releaseOperationLock(lock)) {
+        if (isCurrent) { actionRevision.current += 1; pollerRef.current?.refresh(); }
+        if (isCurrent || !activeOperationRequest.current) setBusy(false);
+      }
+    }
   }
   async function runAction(path: "retry" | "takeover") {
     if (!run || (requestedRunId && run.id !== requestedRunId)) return;
     const lock = acquireOperationLock();
     if (!lock) return;
+    const projectId = params.id;
+    const request = beginOperationRequest(projectId, lock);
+    const runId = run.id;
     actionRevision.current += 1;
     setBusy(true); setActionError(""); setError(""); setMessage("");
     try {
-      await api(`/projects/${params.id}/author-guided-volume/runs/${run.id}/${path}`, { method: "POST" });
+      await api(`/projects/${projectId}/author-guided-volume/runs/${runId}/${path}`, { method: "POST" });
+      if (!isCurrentOperationRequest(request)) return;
       setMessage(path === "retry" ? "已加入重试队列，任务将从保存的检查点继续。" : "运行已交由作者接管。可去章节工作台编辑已保存的正文。");
-    } catch (reason) { setOperationFailure(reason, "运行操作失败"); }
-    finally { if (releaseOperationLock(lock)) { actionRevision.current += 1; pollerRef.current?.refresh(); setBusy(false); } }
+    } catch (reason) { if (isCurrentOperationRequest(request)) setOperationFailure(reason, "运行操作失败"); }
+    finally {
+      const isCurrent = isCurrentOperationRequest(request);
+      if (activeOperationRequest.current === request) activeOperationRequest.current = null;
+      if (releaseOperationLock(lock)) {
+        if (isCurrent) { actionRevision.current += 1; pollerRef.current?.refresh(); }
+        if (isCurrent || !activeOperationRequest.current) setBusy(false);
+      }
+    }
   }
   async function requestBookCompletionProposal() {
     if (!volume || !canOperate || (requestedRunId && run?.id !== requestedRunId)) return;

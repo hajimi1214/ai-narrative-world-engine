@@ -29,6 +29,115 @@ const compiled = ts.transpileModule(requiredFunctions
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+const operationFunctions = [
+  "acquireOperationLockToken",
+  "releaseOperationLockToken",
+  "acquireOperationLock",
+  "releaseOperationLock",
+  "beginOperationRequest",
+  "isCurrentOperationRequest",
+  "action",
+  "runAction",
+];
+function findFunctionDeclaration(name) {
+  let result;
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) result = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return result;
+}
+const operationFunctionDeclarations = operationFunctions.map((name) => {
+  const declaration = findFunctionDeclaration(name);
+  assert.ok(declaration, `${name} should remain available to the operation request harness`);
+  return `exports.${name} = ${declaration.getText(sourceFile)};`;
+}).join("\n");
+const operationHandlerCompiled = ts.transpileModule(operationFunctionDeclarations, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const projectRequestEffect = sourceFile.statements.length ? (() => {
+  let match;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect") {
+      const callback = node.arguments[0];
+      if (callback && ts.isArrowFunction(callback) && callback.getText(sourceFile).includes("operationRequestSequence.current += 1")) match = callback;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return match;
+})() : undefined;
+assert.ok(projectRequestEffect, "project changes should invalidate the previous operation request");
+const projectRequestEffectCompiled = ts.transpileModule(`exports.createCleanup = ${projectRequestEffect.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function createOperationHarness(initialProjectId = "project-a") {
+  const state = { busy: false, message: "", actionError: "", error: "" };
+  const requests = [];
+  const operationLockRef = { current: null };
+  const activeOperationRequest = { current: null };
+  const operationRequestSequence = { current: 0 };
+  const actionRevision = { current: 0 };
+  const currentProjectId = { current: initialProjectId };
+  const pollerRef = { current: { refreshes: 0, refresh() { this.refreshes += 1; } } };
+  const shared = {
+    state,
+    requests,
+    operationLockRef,
+    activeOperationRequest,
+    operationRequestSequence,
+    actionRevision,
+    currentProjectId,
+    pollerRef,
+    setBusy(value) { state.busy = value; },
+    setMessage(value) { state.message = value; },
+    setActionError(value) { state.actionError = value; },
+    setError(value) { state.error = value; },
+    setOperationFailure(reason, fallback) { state.actionError = reason instanceof Error ? reason.message : fallback; },
+    acquireOperationLockToken: helper.acquireOperationLockToken,
+    releaseOperationLockToken: helper.releaseOperationLockToken,
+    api(endpoint, options) {
+      let resolve;
+      let reject;
+      const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+      requests.push({ endpoint, options, resolve, reject });
+      return promise;
+    },
+  };
+
+  function projectRuntime(projectId, volumeId = `volume-${projectId}`, runId = `run-${projectId}`) {
+    const runtime = {
+      exports: {},
+      ...shared,
+      params: { id: projectId },
+      requestedRunId: undefined,
+      volume: { id: volumeId },
+      run: { id: runId },
+      ApiError: class ApiError extends Error {},
+    };
+    vm.runInNewContext(operationHandlerCompiled, runtime);
+    Object.assign(runtime, runtime.exports);
+    vm.runInNewContext(projectRequestEffectCompiled, runtime);
+    return {
+      ...runtime.exports,
+      params: runtime.params,
+      cleanupProjectEffect: runtime.exports.createCleanup(),
+    };
+  }
+
+  function switchProject(previous, projectId) {
+    currentProjectId.current = projectId;
+    previous.cleanupProjectEffect();
+    const next = projectRuntime(projectId);
+    pollerRef.current = { projectId, refreshes: 0, refresh() { this.refreshes += 1; } };
+    return next;
+  }
+
+  return { state, requests, operationLockRef, activeOperationRequest, operationRequestSequence, currentProjectId, pollerRef, projectRuntime, switchProject };
+}
+
 let completionContinuityCondition;
 let completionContinuityHref;
 const findCompletionContinuityLink = (node) => {
@@ -199,4 +308,107 @@ test("operation lock blocks duplicate writes and can only be released by its own
   assert.equal(helper.releaseOperationLockToken(first, second), first);
   assert.equal(helper.releaseOperationLockToken(second, first), second);
   assert.equal(helper.releaseOperationLockToken(second, second), null);
+});
+
+test("an old successful project action cannot replace or refresh the new project's pending operation", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const oldAction = projectA.action("seal");
+  assert.equal(harness.requests[0].endpoint, "/projects/project-a/volumes/volume-project-a/seal");
+
+  const projectB = harness.switchProject(projectA, "project-b");
+  const newAction = projectB.runAction("retry");
+  const projectBLock = harness.operationLockRef.current;
+  const projectBRequest = harness.activeOperationRequest.current;
+  harness.state.message = "B 请求仍在处理中";
+  harness.state.actionError = "B 当前错误状态";
+
+  harness.requests[0].resolve({ ok: true });
+  await oldAction;
+
+  assert.equal(harness.state.message, "B 请求仍在处理中");
+  assert.equal(harness.state.actionError, "B 当前错误状态");
+  assert.equal(harness.state.busy, true);
+  assert.equal(harness.operationLockRef.current, projectBLock, "A's finally must not release B's lock");
+  assert.equal(harness.activeOperationRequest.current, projectBRequest);
+  assert.equal(harness.pollerRef.current.refreshes, 0, "A must not refresh B's poller");
+
+  harness.requests[1].resolve({ ok: true });
+  await newAction;
+  assert.equal(harness.state.message, "已加入重试队列，任务将从保存的检查点继续。");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.operationLockRef.current, null);
+  assert.equal(harness.pollerRef.current.refreshes, 1);
+});
+
+test("an old failed project action cannot show its error or clear the new project's pending state", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const oldAction = projectA.runAction("takeover");
+  const projectB = harness.switchProject(projectA, "project-b");
+  const newAction = projectB.action("continue");
+  const projectBLock = harness.operationLockRef.current;
+  const projectBRequest = harness.activeOperationRequest.current;
+  harness.state.message = "B 的进行中状态";
+  harness.state.actionError = "";
+
+  harness.requests[0].reject(new Error("A 的迟到失败"));
+  await oldAction;
+
+  assert.equal(harness.state.actionError, "", "the stale failure must not replace B's error state");
+  assert.equal(harness.state.message, "B 的进行中状态");
+  assert.equal(harness.state.busy, true, "the stale finally must not clear B's pending indicator");
+  assert.equal(harness.operationLockRef.current, projectBLock);
+  assert.equal(harness.activeOperationRequest.current, projectBRequest);
+  assert.equal(harness.pollerRef.current.refreshes, 0);
+
+  harness.requests[1].resolve({ ok: true });
+  await newAction;
+  assert.equal(harness.state.message, "任务将从保存的检查点继续。");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.pollerRef.current.refreshes, 1);
+});
+
+test("A→B→A does not make an old A request current or let it release the new A lock", async () => {
+  const harness = createOperationHarness("project-a");
+  const firstA = harness.projectRuntime("project-a");
+  const staleAAction = firstA.action("pause");
+  const projectB = harness.switchProject(firstA, "project-b");
+  const currentA = harness.switchProject(projectB, "project-a");
+  const newAAction = currentA.runAction("retry");
+  const currentALock = harness.operationLockRef.current;
+  const currentARequest = harness.activeOperationRequest.current;
+  harness.state.message = "返回 A 后的新操作仍待完成";
+
+  harness.requests[0].resolve({ ok: true });
+  await staleAAction;
+
+  assert.equal(harness.state.message, "返回 A 后的新操作仍待完成");
+  assert.equal(harness.state.busy, true);
+  assert.equal(harness.operationLockRef.current, currentALock);
+  assert.equal(harness.activeOperationRequest.current, currentARequest);
+  assert.equal(harness.pollerRef.current.projectId, "project-a");
+  assert.equal(harness.pollerRef.current.refreshes, 0);
+
+  harness.requests[1].resolve({ ok: true });
+  await newAAction;
+  assert.equal(harness.state.message, "已加入重试队列，任务将从保存的检查点继续。");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.pollerRef.current.refreshes, 1);
+});
+
+test("a failure from the current project's action remains visible and releases its own pending state", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const action = projectA.action("seal");
+  const ownLock = harness.operationLockRef.current;
+  assert.ok(ownLock);
+
+  harness.requests[0].reject(new Error("current project action failed"));
+  assert.equal(await action, false);
+
+  assert.equal(harness.state.actionError, "current project action failed");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.operationLockRef.current, null, "the current request should release its own lock");
+  assert.equal(harness.pollerRef.current.refreshes, 1);
 });
