@@ -11,8 +11,14 @@ const declaration = sourceFile.statements.find((statement) => ts.isFunctionDecla
 const progressDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "committedSceneSummary");
 const stopReasonDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "worldRunStopReasonMessage");
 let actionDeclaration;
+let createDeclaration;
+let acquireMutationLockInitializer;
 const findActionDeclaration = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "action") actionDeclaration = node;
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "create") createDeclaration = node;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "acquireMutationLock") {
+    acquireMutationLockInitializer = node.initializer;
+  }
   ts.forEachChild(node, findActionDeclaration);
 };
 findActionDeclaration(sourceFile);
@@ -20,22 +26,36 @@ assert.ok(declaration, "advance request payload should stay testable");
 assert.ok(progressDeclaration, "committed-scene progress summary should stay testable");
 assert.ok(stopReasonDeclaration, "world-run stop reasons should stay testable");
 assert.ok(actionDeclaration, "world run actions should stay testable through their real handler");
+assert.ok(createDeclaration, "world run creation should stay testable through its real handler");
+assert.ok(acquireMutationLockInitializer, "run mutations should share the synchronous project-scoped lock helper");
 const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}; exports.worldRunStopReasonMessage = ${stopReasonDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
-const compiledAction = ts.transpileModule(`${declaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.action = action;`, {
+const compiledMutations = ts.transpileModule(`const acquireMutationLock = ${acquireMutationLockInitializer.getText(sourceFile)};\n${createDeclaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.create = create;\nexports.action = action;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
 class TestApiError extends Error {}
 
-function createRejectedActionHarness() {
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function createMutationHarness(projectId = "project-a", requestId = 7) {
   const state = {
-    request: { current: 7 },
-    project: { current: "project-a" },
+    request: { current: requestId },
+    project: { current: projectId },
+    params: { id: projectId },
     run: { id: "run-1", status: "RUNNING", scene_budget: 3, committed_scene_count: 0 },
+    mutationLock: { current: null },
     busy: [],
     activeActions: [],
     runs: [],
@@ -45,15 +65,57 @@ function createRejectedActionHarness() {
     requests: [],
   };
   const exports = {};
-  vm.runInNewContext(compiledAction, {
+  vm.runInNewContext(compiledMutations, {
+    exports,
+    run: state.run,
+    params: state.params,
+    loadRequest: state.request,
+    currentProjectId: state.project,
+    mutationLock: state.mutationLock,
+    setBusy(value) { state.busy.push(value); },
+    setActiveActionKind(value) { state.activeActions.push(value); },
+    setRun(value) { state.runs.push(value); },
+    setRunProjectId() {},
+    setRunStateUnknown(value) { state.unknown.push(value); },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    api(requestPath, options) {
+      const request = { path: requestPath, options, pending: deferred() };
+      state.requests.push(request);
+      return request.pending.promise;
+    },
+    ApiError: TestApiError,
+    advanceRequestPayload: helper.advanceRequestPayload,
+  });
+  return { ...exports, state };
+}
+
+function createRejectedActionHarness() {
+  const state = {
+    request: { current: 7 },
+    project: { current: "project-a" },
+    run: { id: "run-1", status: "RUNNING", scene_budget: 3, committed_scene_count: 0 },
+    mutationLock: { current: null },
+    busy: [],
+    activeActions: [],
+    runs: [],
+    unknown: [],
+    errors: [],
+    messages: [],
+    requests: [],
+  };
+  const exports = {};
+  vm.runInNewContext(compiledMutations, {
     exports,
     run: state.run,
     params: { id: "project-a" },
     loadRequest: state.request,
     currentProjectId: state.project,
+    mutationLock: state.mutationLock,
     setBusy(value) { state.busy.push(value); },
     setActiveActionKind(value) { state.activeActions.push(value); },
     setRun(value) { state.runs.push(value); },
+    setRunProjectId() {},
     setRunStateUnknown(value) { state.unknown.push(value); },
     setError(value) { state.errors.push(value); },
     setMessage(value) { state.messages.push(value); },
@@ -66,6 +128,72 @@ function createRejectedActionHarness() {
   });
   return { action: exports.action, state };
 }
+
+test("same-render duplicate create calls send one POST and release the lock after settling", async () => {
+  const harness = createMutationHarness();
+  const first = harness.create();
+  const duplicate = harness.create();
+
+  assert.equal(harness.state.requests.length, 1, "a duplicate create in the same render must not issue another POST");
+  assert.equal(harness.state.requests[0].path, "/projects/project-a/autonomy/runs");
+  assert.equal(harness.state.requests[0].options.method, "POST");
+  harness.state.requests[0].pending.resolve({ id: "run-created", status: "RUNNING", scene_budget: 3 });
+  await Promise.all([first, duplicate]);
+  assert.equal(harness.state.mutationLock.current, null, "the current create lock should release after its request settles");
+
+  harness.state.run.id = "run-created";
+  const afterSettle = harness.action("advance");
+  assert.equal(harness.state.requests.length, 2, "a later action may proceed after the create lock settles");
+  assert.equal(harness.state.requests[1].path, "/projects/project-a/autonomy/runs/run-created/advance");
+  harness.state.requests[1].pending.resolve({ run: { id: "run-created", status: "RUNNING", scene_budget: 3, committed_scene_count: 1 } });
+  await afterSettle;
+});
+
+test("same-render duplicate advance, pause, and resume calls each send one POST", async () => {
+  for (const kind of ["advance", "pause", "resume"]) {
+    const harness = createMutationHarness();
+    const first = harness.action(kind);
+    const duplicate = harness.action(kind);
+
+    assert.equal(harness.state.requests.length, 1, `${kind} duplicates in the same render must issue one POST`);
+    assert.equal(harness.state.requests[0].path, `/projects/project-a/autonomy/runs/run-1/${kind}`);
+    assert.equal(harness.state.requests[0].options.method, "POST");
+    const result = { id: "run-1", status: kind === "pause" ? "PAUSED" : "RUNNING", scene_budget: 3, committed_scene_count: 1 };
+    harness.state.requests[0].pending.resolve(kind === "advance" ? { run: result } : result);
+    await Promise.all([first, duplicate]);
+    assert.equal(harness.state.mutationLock.current, null, `${kind} should release its lock after settling`);
+  }
+});
+
+test("a stale request finally cannot release a newer project's mutation lock", async () => {
+  const harness = createMutationHarness("project-a", 7);
+  const oldProjectCreate = harness.create();
+
+  harness.state.params.id = "project-b";
+  harness.state.project.current = "project-b";
+  harness.state.request.current = 8;
+  harness.state.run.id = "run-b";
+  const currentProjectAction = harness.action("advance");
+  assert.equal(harness.state.requests.length, 2, "a new project generation may start while the old request is pending");
+  assert.equal(harness.state.requests[1].path, "/projects/project-b/autonomy/runs/run-b/advance", "the new render should issue its action against the new project's run");
+
+  harness.state.requests[0].pending.resolve({ id: "run-a", status: "RUNNING", scene_budget: 3 });
+  await oldProjectCreate;
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.state.mutationLock.current)), { projectId: "project-b", requestId: 8 });
+  assert.deepEqual(harness.state.busy, [true, true], "the old finally must not clear the new project's busy state");
+  assert.deepEqual(harness.state.activeActions, ["create", "advance"], "the old finally must not clear the new project's operation label");
+
+  const duplicateCurrentAction = harness.action("advance");
+  assert.equal(harness.state.requests.length, 2, "the current project's active lock must remain held after old finally completes");
+  harness.state.requests[1].pending.resolve({ run: { id: "run-1", status: "RUNNING", scene_budget: 3, committed_scene_count: 1 } });
+  await Promise.all([currentProjectAction, duplicateCurrentAction]);
+  assert.equal(harness.state.mutationLock.current, null, "the current request releases its own lock on completion");
+
+  const laterCurrentAction = harness.action("pause");
+  assert.equal(harness.state.requests.length, 3, "a later current-project operation may start after its lock settles");
+  harness.state.requests[2].pending.resolve({ id: "run-1", status: "PAUSED", scene_budget: 3, committed_scene_count: 1 });
+  await laterCurrentAction;
+});
 
 test("advance retries keep the run key while committed scenes advance the request offset", () => {
   const first = JSON.parse(JSON.stringify(helper.advanceRequestPayload({ id: "run-1", committed_scene_count: 0 })));
@@ -225,9 +353,9 @@ test("world action pending feedback clears from the current request finally hand
 
   assert.ok(createStart >= 0 && actionStart > createStart, "create and run actions should remain separately identifiable");
   assert.match(createHandler, /setActiveActionKind\("create"\)/);
-  assert.match(createHandler, /finally \{ if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
+  assert.match(createHandler, /finally \{ if \(mutationLock\.current === lock\) mutationLock\.current = null; if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
   assert.match(actionHandler, /setActiveActionKind\(kind\)/);
-  assert.match(actionHandler, /finally \{ if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
+  assert.match(actionHandler, /finally \{ if \(mutationLock\.current === lock\) mutationLock\.current = null; if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
   assert.match(loadHandler, /setBusy\(false\); setActiveActionKind\(null\)/, "refreshing or switching projects clears stale pending feedback");
 });
 
