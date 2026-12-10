@@ -22,9 +22,14 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
   const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
   const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [qualityLoading, setQualityLoading] = useState(false);
+  const [qualityError, setQualityError] = useState("");
+  const [taskLoading, setTaskLoading] = useState(false);
+  const [taskError, setTaskError] = useState("");
   const actionRevision = useRef(0);
   const draftGeneration = useRef(0);
   const chapterDetailGeneration = useRef(0);
+  const chapterDetailController = useRef<AbortController | null>(null);
   useEffect(() => {
     const endpoint = `/projects/${params.id}/auto-director/runs`;
     let followedRunId = requestedRunId;
@@ -81,7 +86,10 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     const chapterId = run?.current_chapter_id;
     const generation = ++chapterDetailGeneration.current;
     const controller = new AbortController();
+    chapterDetailController.current = controller;
     setQuality(undefined); setTask(undefined);
+    setQualityLoading(Boolean(chapterId)); setTaskLoading(Boolean(chapterId));
+    setQualityError(""); setTaskError("");
     if (!chapterId) return () => controller.abort();
     void Promise.allSettled([
       api(`/projects/${params.id}/chapters/${chapterId}/quality`, { signal: controller.signal }),
@@ -89,10 +97,36 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     ]).then(([qualityResult, taskResult]) => {
       if (controller.signal.aborted || generation !== chapterDetailGeneration.current || run?.current_chapter_id !== chapterId) return;
       if (qualityResult.status === "fulfilled") setQuality(qualityResult.value as Record<string, any>);
+      else if (!controller.signal.aborted) setQualityError("质量审核暂时无法读取。请稍后重试。");
       if (taskResult.status === "fulfilled") { const value = taskResult.value as any; setTask(value?.task || value); }
+      else if (!controller.signal.aborted) setTaskError("章节任务暂时无法读取。请稍后重试。");
+      setQualityLoading(false); setTaskLoading(false);
     });
     return () => { controller.abort(); };
   }, [params.id, run?.current_chapter_id, run?.current_stage]);
+  async function retryChapterDetail(kind: "quality" | "task") {
+    const chapterId = run?.current_chapter_id;
+    const generation = chapterDetailGeneration.current;
+    const controller = chapterDetailController.current;
+    if (!chapterId || !controller || controller.signal.aborted) return;
+    const isQuality = kind === "quality";
+    if (isQuality) { setQualityLoading(true); setQualityError(""); }
+    else { setTaskLoading(true); setTaskError(""); }
+    try {
+      const value = await api(`/projects/${params.id}/chapters/${chapterId}/${isQuality ? "quality" : "planning-task"}`, { signal: controller.signal }) as any;
+      if (controller.signal.aborted || generation !== chapterDetailGeneration.current || run?.current_chapter_id !== chapterId) return;
+      if (isQuality) setQuality(value as Record<string, any>);
+      else setTask(value?.task || value);
+    } catch {
+      if (controller.signal.aborted || generation !== chapterDetailGeneration.current || run?.current_chapter_id !== chapterId) return;
+      if (isQuality) setQualityError("质量审核暂时无法读取。请稍后重试。");
+      else setTaskError("章节任务暂时无法读取。请稍后重试。");
+    } finally {
+      if (!controller.signal.aborted && generation === chapterDetailGeneration.current && run?.current_chapter_id === chapterId) {
+        if (isQuality) setQualityLoading(false); else setTaskLoading(false);
+      }
+    }
+  }
   async function action(name: string, body?: unknown) { if (!run || !canOperate) return; actionRevision.current += 1; setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/auto-director/runs/${run.id}/${name}`, { method: "POST", body: body ? JSON.stringify(body) : undefined }) as Run; actionRevision.current += 1; setRun(next); pollerRef.current?.refresh(); if (name === "takeover") window.location.href = `/projects/${params.id}/director`; } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "操作失败"); } finally { setBusy(false); } }
   async function startRun() { setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/auto-director/runs`, { method: "POST", body: JSON.stringify({ ...start, max_repairs: 2, max_retries: 2, require_direction_confirmation: true, idempotency_key: `auto-ui-${params.id}-${Date.now()}` }) }) as Run; router.replace(directorHref(params.id, next)); setRun(next); setShowStarter(false); } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "无法启动自动导演"); } finally { setBusy(false); } }
   const directions = (run?.context?.directions || []) as Array<Record<string, any>>; const selectedDirection = run?.context?.selected_direction as Record<string, any> | undefined;
@@ -121,7 +155,7 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
       <section className="section-card"><p className="eyebrow">STAGE TIMELINE</p><div className="stage-timeline">{stages.map((stage) => { const done = run.steps.some((step) => step.stage === stage && step.status === "COMMITTED"); const active = stage === activeStage; return <div className={`stage-item ${done ? "done" : ""} ${active ? "active" : ""}`} key={stage}><span>{done ? <Check size={13} /> : active ? "●" : "○"}</span><small>{labels[stage]}</small></div>; })}</div></section>
       {run.current_stage === "DIRECTION_SELECTION" && directions.length > 0 && <section className="section-card"><p className="eyebrow">CHOOSE BOOK DIRECTION</p><h2>确认整本方向后，系统会自动继续</h2><div className="direction-options">{directions.map((direction, index) => <article className="direction-detail" key={`${direction.title}-${index}`}><h3>{direction.title || `方向 ${index + 1}`}</h3><p>{direction.selling_point || direction.premise}</p><p><strong>主角目标：</strong>{direction.protagonist?.desire || "未设置"}</p><p><strong>核心冲突：</strong>{direction.core_conflict || "未设置"}</p><p><strong>前十章承诺：</strong>{(direction.first_ten_chapter_promises || []).join("、") || "未设置"}</p><p><strong>预计篇幅：</strong>{run.settings?.target_chapters || "开放长度"} 章</p><p><strong>文风建议：</strong>{direction.style_advice || "未设置"}</p><button onClick={() => action("select-direction", { direction_index: index })} disabled={busy || !canOperate}><Check size={15} />采用此方向</button></article>)}</div></section>}
       {selectedDirection && <section className="section-card"><div className="section-card-header"><div><p className="eyebrow">SELECTED DIRECTION</p><h2>{selectedDirection.title || "已选方向"}</h2></div><span className="status-badge"><Check size={13} />已确认</span></div><p>{selectedDirection.selling_point || selectedDirection.premise}</p><button className="secondary" type="button" onClick={() => setDirectionOpen((value) => !value)}><Eye size={14} />{directionOpen ? "收起方向详情" : "查看方向详情"}</button>{directionOpen && <div className="direction-detail"><p><strong>主角目标：</strong>{selectedDirection.protagonist?.desire || "未设置"}</p><p><strong>核心冲突：</strong>{selectedDirection.core_conflict || "未设置"}</p><p><strong>前十章承诺：</strong>{(selectedDirection.first_ten_chapter_promises || []).join("、") || "未设置"}</p><p><strong>世界边界：</strong>{(selectedDirection.world_boundaries || []).join("、") || "未设置"}</p><p><strong>文风建议：</strong>{selectedDirection.style_advice || "未设置"}</p></div>}</section>}
-      {draftStep && <section className="section-card"><p className="eyebrow">CURRENT CHAPTER</p><h2>第 {displayedChapter} 章</h2><p>草稿引用：{draftStep.output_artifact_id}</p>{typeof draftTargetChapterId === "string" && draftTargetChapterId.trim() && <p><Link className="button secondary" href={`/projects/${params.id}/chapters?chapter=${encodeURIComponent(draftTargetChapterId)}`}>打开章节工作台</Link></p>}{task && <div className="run-metrics"><span>章节任务：{task.objective || "已生成"}</span><span>必须事件：{(task.must_events || []).length} 项</span><span>场景节拍：{(task.scene_beats || []).length} 项</span></div>}{quality?.current_assessment && <div className="quality-summary"><strong>质量审核：{quality.current_assessment.status}</strong><span>得分：{quality.current_assessment.overall_score ?? "待定"}</span><small>{(quality.current_assessment.decision_reason_codes || []).join("、") || "未发现阻塞问题"}</small></div>}{(run.context?.quality_debts as string[] | undefined)?.length ? <p className="muted">质量债务：{(run.context?.quality_debts as string[]).join("、")}</p> : null}{draft?.content && <article className="prose-preview">{draft.content}</article>}{run.status === "COMPLETED" && <p className="success-note">整本自动导演已完成。</p>}</section>}
+      {draftStep && <section className="section-card"><p className="eyebrow">CURRENT CHAPTER</p><h2>第 {displayedChapter} 章</h2><p>草稿引用：{draftStep.output_artifact_id}</p>{typeof draftTargetChapterId === "string" && draftTargetChapterId.trim() && <p><Link className="button secondary" href={`/projects/${params.id}/chapters?chapter=${encodeURIComponent(draftTargetChapterId)}`}>打开章节工作台</Link></p>}{taskLoading && <p className="muted" role="status">正在读取章节任务…</p>}{taskError && <p className="run-recovery" role="alert">{taskError} <button className="secondary" type="button" onClick={() => void retryChapterDetail("task")} disabled={taskLoading}>重试章节任务</button></p>}{task && <div className="run-metrics"><span>章节任务：{task.objective || "已生成"}</span><span>必须事件：{(task.must_events || []).length} 项</span><span>场景节拍：{(task.scene_beats || []).length} 项</span></div>}{qualityLoading && <p className="muted" role="status">正在读取质量审核…</p>}{qualityError && <p className="run-recovery" role="alert">{qualityError} <button className="secondary" type="button" onClick={() => void retryChapterDetail("quality")} disabled={qualityLoading}>重试质量审核</button></p>}{quality?.current_assessment && <div className="quality-summary"><strong>质量审核：{quality.current_assessment.status}</strong><span>得分：{quality.current_assessment.overall_score ?? "待定"}</span><small>{(quality.current_assessment.decision_reason_codes || []).join("、") || "未发现阻塞问题"}</small></div>}{(run.context?.quality_debts as string[] | undefined)?.length ? <p className="muted">质量债务：{(run.context?.quality_debts as string[]).join("、")}</p> : null}{draft?.content && <article className="prose-preview">{draft.content}</article>}{run.status === "COMPLETED" && <p className="success-note">整本自动导演已完成。</p>}</section>}
       {chapters.length > 0 && <section className="section-card"><div className="section-card-header"><div><p className="eyebrow">COMPLETED CHAPTERS</p><h2>{run.status === "COMPLETED" ? "本次自动导演已完成" : "已完成章节"}</h2></div><Link className="button secondary" href={`/projects/${params.id}/chapters`}>查看章节列表</Link></div><div className="run-metrics"><span>章节数预估：{run.settings?.target_chapters || "开放长度"}</span><span>已完成章节：{(run.context?.completed_chapters as unknown[] | undefined)?.length || 0}</span><span>最近章节：第 {run.context?.last_adopted_chapter_number || displayedChapter} 章</span></div><div className="completed-chapters">{chapters.filter((chapter) => (run.context?.completed_chapters as unknown[] | undefined)?.includes(chapter.number)).map((chapter) => <Link key={chapter.id} href={`/projects/${params.id}/chapters?chapter=${chapter.id}`}><strong>第 {chapter.number} 章</strong><span>{chapter.title || "未命名章节"}</span></Link>)}</div></section>}
       {currentStep?.error_summary && <section className="section-card"><h2>需要处理</h2><p>{currentStep.error_summary}</p></section>}
     </>}</main>;
