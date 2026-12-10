@@ -49,7 +49,21 @@ function filterTimelineEvents(items: any[], query: string, chapterBySceneId: Map
 }
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
 export default function ContinuityPage({ params, searchParams }: { params: { id: string }; searchParams?: { scene_id?: string | string[] } }) {
-  const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>(); const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
+  const [volumeList, setVolumeList] = useState<{ projectId: string; values: Volume[] } | null>(null);
+  const volumes = volumeList?.projectId === params.id ? volumeList.values : [];
+  const [errorState, setErrorState] = useState<{ projectId: string; value: string } | null>(null);
+  const error = errorState?.projectId === params.id ? errorState.value : "";
+  const setError = (value: string) => setErrorState({ projectId: params.id, value });
+  const [messageState, setMessageState] = useState<{ projectId: string; value: string } | null>(null);
+  const message = messageState?.projectId === params.id ? messageState.value : "";
+  const setMessage = (value: string) => setMessageState({ projectId: params.id, value });
+  const [exporting, setExporting] = useState(false);
+  const [snapshotState, setSnapshotState] = useState<{ projectId: string; value: Record<string, any> } | null>(null);
+  const snapshot = snapshotState?.projectId === params.id ? snapshotState.value : undefined;
+  const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
+  const currentProjectId = useRef(params.id);
+  currentProjectId.current = params.id;
+  const volumeListRequestSequence = useRef(0);
   const snapshotRequestSequence = useRef(0);
   const sceneFocusRequestSequence = useRef(0);
   const [sceneFocus, setSceneFocus] = useState<{ key: string; events: ContinuitySceneEvent[]; status: "idle" | "loading" | "failed" | "empty" | "ready" }>({ key: "", events: [], status: "idle" });
@@ -61,7 +75,27 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     ? sceneFocus
     : { key: currentSceneFocusKey, events: [], status: requestedSceneId ? "loading" as const : "idle" as const };
   useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
-  useEffect(() => { setLoadingVolumeId(null); void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
+  useEffect(() => {
+    const projectId = params.id;
+    const requestId = ++volumeListRequestSequence.current;
+    setVolumeList(null);
+    setSnapshotState(null);
+    setError(""); setMessage(""); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setLoadingVolumeId(null);
+    void api(`/projects/${projectId}/volumes`)
+      .then((value: unknown) => {
+        if (requestId !== volumeListRequestSequence.current || currentProjectId.current !== projectId) return;
+        if (!Array.isArray(value)) throw new Error("Invalid volume list response");
+        setVolumeList({ projectId, values: value as Volume[] });
+      })
+      .catch((reason: unknown) => {
+        if (requestId === volumeListRequestSequence.current && currentProjectId.current === projectId) {
+          setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性");
+        }
+      });
+    return () => {
+      if (volumeListRequestSequence.current === requestId) volumeListRequestSequence.current += 1;
+    };
+  }, [params.id]);
   useEffect(() => {
     const requestId = ++sceneFocusRequestSequence.current;
     const key = continuitySceneFocusKey(params.id, requestedSceneId, sceneFocusRetry);
@@ -88,16 +122,17 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     };
   }, [params.id, requestedSceneId, sceneFocusRetry]);
   async function read(volume: Volume) {
+    const projectId = params.id;
     const requestId = ++snapshotRequestSequence.current;
     setLoadingVolumeId(volume.id);
-    setError(""); setSnapshot(undefined); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery("");
+    setError(""); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery("");
     try {
-      const nextSnapshot = await api(`/projects/${params.id}/volumes/${volume.id}/continuity`) as Record<string, any>;
-      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setSnapshot(nextSnapshot);
+      const nextSnapshot = await api(`/projects/${projectId}/volumes/${volume.id}/continuity`) as Record<string, any>;
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setSnapshotState({ projectId, value: nextSnapshot });
     } catch (reason: unknown) {
-      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setError(reason instanceof ApiError ? reason.message : "无法读取封存快照");
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setError(reason instanceof ApiError ? reason.message : "无法读取封存快照");
     } finally {
-      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current)) setLoadingVolumeId(null);
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setLoadingVolumeId(null);
     }
   }
   async function downloadNarrativeLedger() {

@@ -28,9 +28,115 @@ test("only the latest volume snapshot request may update result or error state",
   assert.equal(helper.isCurrentSnapshotRequest(firstRequest, latestRequest), false);
   assert.equal(helper.isCurrentSnapshotRequest(latestRequest, latestRequest), true);
   assert.match(source, /const requestId = \+\+snapshotRequestSequence\.current/);
-  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\)\) setSnapshot\(nextSnapshot\)/);
-  assert.match(source, /catch \(reason: unknown\) \{\s*if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\)\) setError/);
+  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) setSnapshotState\(\{ projectId, value: nextSnapshot \}\)/);
+  assert.match(source, /catch \(reason: unknown\) \{\s*if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) setError/);
   assert.match(source, /useEffect\(\(\) => \(\) => \{ snapshotRequestSequence\.current \+= 1; \}, \[params\.id\]\)/);
+});
+
+function volumeListEffectSource() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && ts.isArrowFunction(node.arguments[0])
+      && node.arguments[1]?.getText(sourceFile) === "[params.id]"
+      && node.arguments[0].getText(sourceFile).includes("/volumes`")) {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect, "the project-scoped volume list effect should remain testable");
+  return effect.getText(sourceFile);
+}
+
+function createVolumeListEffectRuntime(projectId = "project-a") {
+  const requests = [];
+  const state = {
+    volumeList: { projectId: "old-project", values: [{ id: "stale" }] },
+    snapshot: { projectId: "old-project", value: { snapshot: { stale: true } } },
+    error: "old error",
+    message: "old message",
+    unresolvedQuery: "old foreshadowing query",
+    timelineQuery: "old timeline query",
+    loadingVolumeId: "old-volume",
+  };
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    volumeListRequestSequence: { current: 0 },
+    setVolumeList(value) { state.volumeList = value; },
+    setSnapshotState(value) { state.snapshot = value; },
+    setError(value) { state.error = value; },
+    setMessage(value) { state.message = value; },
+    setUnresolvedForeshadowingQuery(value) { state.unresolvedQuery = value; },
+    setTimelineEventQuery(value) { state.timelineQuery = value; },
+    setLoadingVolumeId(value) { state.loadingVolumeId = value; },
+    api(path) {
+      let resolve;
+      let reject;
+      const promise = new Promise((complete, fail) => { resolve = complete; reject = fail; });
+      requests.push({ path, resolve, reject });
+      return promise;
+    },
+    ApiError: class ApiError extends Error {},
+  };
+  const compiled = ts.transpileModule(`exports.effect = ${volumeListEffectSource()};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiled, runtime);
+  return { runtime, requests, state };
+}
+
+test("changing projects clears old continuity data before the new volume list loads", () => {
+  const { runtime, requests, state } = createVolumeListEffectRuntime();
+  runtime.exports.effect();
+
+  assert.deepEqual(requests.map((request) => request.path), ["/projects/project-a/volumes"]);
+  assert.equal(state.volumeList, null);
+  assert.equal(state.snapshot, null);
+  assert.equal(state.error, "");
+  assert.equal(state.message, "");
+  assert.equal(state.unresolvedQuery, "");
+  assert.equal(state.timelineQuery, "");
+  assert.equal(state.loadingVolumeId, null);
+});
+
+test("late volume-list success from a prior project cannot replace the current project list", async () => {
+  const { runtime, requests, state } = createVolumeListEffectRuntime();
+  const cleanupFirst = runtime.exports.effect();
+  runtime.currentProjectId.current = "project-b";
+  runtime.params = { id: "project-b" };
+  cleanupFirst();
+  const cleanupSecond = runtime.exports.effect();
+
+  requests[0].resolve([{ id: "stale-project-volume" }]);
+  await Promise.resolve();
+  assert.equal(state.volumeList, null, "the stale response must not repopulate project A data");
+  requests[1].resolve([{ id: "current-project-volume" }]);
+  await Promise.resolve();
+  assert.deepEqual(JSON.parse(JSON.stringify(state.volumeList)), {
+    projectId: "project-b", values: [{ id: "current-project-volume" }],
+  });
+  cleanupSecond();
+});
+
+test("late volume-list failure from a prior project cannot overwrite current error state", async () => {
+  const { runtime, requests, state } = createVolumeListEffectRuntime();
+  const cleanupFirst = runtime.exports.effect();
+  runtime.currentProjectId.current = "project-b";
+  runtime.params = { id: "project-b" };
+  cleanupFirst();
+  const cleanupSecond = runtime.exports.effect();
+
+  requests[0].reject(new Error("stale project failed"));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(state.error, "", "the stale failure must not show on project B");
+  requests[1].resolve([{ id: "current-project-volume" }]);
+  await Promise.resolve();
+  assert.equal(state.error, "");
+  cleanupSecond();
 });
 
 test("adopted chapter entries link valid chapters and preserve fingerprints with a text fallback", () => {
@@ -74,9 +180,10 @@ test("starting another snapshot request keeps its loading state when an older re
   const runtime = {
     exports: {},
     params: { id: "test-project" },
+    currentProjectId: { current: "test-project" },
     snapshotRequestSequence: { current: 0 },
     setLoadingVolumeId(value) { loadingVolumeId = value; },
-    setError() {}, setSnapshot() {}, setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
+    setError() {}, setSnapshotState() {}, setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
     api(path) {
       let resolve;
       const promise = new Promise((complete) => { resolve = complete; });
