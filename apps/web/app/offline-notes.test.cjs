@@ -228,7 +228,12 @@ test("a localStorage retry failure stays unavailable and keeps the read error vi
   assert.match(calls.errors.at(-1), /无法读取本机存储/);
 });
 
-function createImportPageHarness() {
+class NavigationElement {
+  constructor(anchor) { this.anchor = anchor; }
+  closest(selector) { return selector === "a[href]" ? this.anchor : null; }
+}
+
+function createImportPageHarness(options = {}) {
   let stateIndex = 0;
   let refIndex = 0;
   let effectIndex = 0;
@@ -238,6 +243,33 @@ function createImportPageHarness() {
   const writes = [];
   const imports = [];
   const storage = new Map();
+  const listeners = { window: new Map(), document: new Map() };
+  const confirmCalls = [];
+  const historyCalls = [];
+  let confirmResult = options.confirmResult ?? true;
+  const browserLocation = { href: "http://localhost/projects/A/offline-notes", origin: "http://localhost", pathname: "/projects/A/offline-notes", search: "" };
+  const setBrowserLocation = (href) => {
+    const resolved = new URL(href, browserLocation.href);
+    browserLocation.href = resolved.href;
+    browserLocation.origin = resolved.origin;
+    browserLocation.pathname = resolved.pathname;
+    browserLocation.search = resolved.search;
+  };
+  const addListener = (scope, type, listener) => {
+    const callbacks = listeners[scope].get(type) || [];
+    callbacks.push(listener);
+    listeners[scope].set(type, callbacks);
+  };
+  const removeListener = (scope, type, listener) => {
+    const callbacks = listeners[scope].get(type) || [];
+    listeners[scope].set(type, callbacks.filter((callback) => callback !== listener));
+  };
+  const dispatch = (scope, type, event) => {
+    for (const listener of [...(listeners[scope].get(type) || [])]) {
+      listener(event);
+      if (event.immediatePropagationStopped) break;
+    }
+  };
   const jsx = (type, props) => ({ type, props: props || {} });
   const React = {
     useState(initial) {
@@ -294,13 +326,40 @@ function createImportPageHarness() {
       confirm: () => true,
       localStorage: {
         getItem(key) { return storage.get(key) ?? null; },
-        setItem(key, value) { writes.push({ key, value }); storage.set(key, value); },
+        setItem(key, value) {
+          if (options.failWrites) throw new Error("synthetic localStorage write failure");
+          writes.push({ key, value }); storage.set(key, value);
+        },
       },
+      location: browserLocation,
+      history: {
+        state: null,
+        pushState(...args) {
+          historyCalls.push(args);
+          if (typeof args[2] === "string") setBrowserLocation(args[2]);
+          this.state = args[0];
+        },
+        replaceState(...args) {
+          historyCalls.push(args);
+          if (typeof args[2] === "string") setBrowserLocation(args[2]);
+          this.state = args[0];
+        },
+      },
+      addEventListener(type, listener) { addListener("window", type, listener); },
+      removeEventListener(type, listener) { removeListener("window", type, listener); },
+      __dispatch(type, event) { dispatch("window", type, event); },
+      __confirmCalls: confirmCalls,
+      confirm(message) { confirmCalls.push(message); return confirmResult; },
       setTimeout,
     },
     Blob,
     URL,
-    document: {},
+    Element: NavigationElement,
+    document: {
+      addEventListener(type, listener) { addListener("document", type, listener); },
+      removeEventListener(type, listener) { removeListener("document", type, listener); },
+      __dispatch(type, event) { dispatch("document", type, event); },
+    },
   });
   const Page = module.exports.default;
 
@@ -312,7 +371,19 @@ function createImportPageHarness() {
     return tree;
   }
 
-  return { imports, render, writes };
+  return {
+    imports,
+    render,
+    writes,
+    listeners,
+    confirmCalls,
+    historyCalls,
+    setConfirmResult(value) { confirmResult = value; },
+    setLocation(href) { setBrowserLocation(href); },
+    dispatchWindow(type, event) { dispatch("window", type, event); },
+    dispatchDocument(type, event) { dispatch("document", type, event); },
+    addDocumentListener(type, listener) { addListener("document", type, listener); },
+  };
 }
 
 function deferred() {
@@ -329,6 +400,45 @@ async function importFrom(page, tree, name) {
   input.props.onChange({ currentTarget: { value: name, files: [file] } });
   await Promise.resolve();
   return file;
+}
+
+async function makeOfflineNoteDirty(page) {
+  page.render("A");
+  await Promise.resolve();
+  const tree = page.render("A");
+  const body = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  assert.ok(body, "the current project's note editor should be present");
+  body.props.onChange({ target: { value: "未能保存的便笺内容" } });
+  const updatedTree = page.render("A");
+  await Promise.resolve();
+  return updatedTree;
+}
+
+function navigationClick(anchor, options = {}) {
+  const link = {
+    ...anchor,
+    target: anchor.target || "",
+    hasAttribute(name) { return name === "download" && Object.hasOwn(anchor, "download"); },
+  };
+  return {
+    target: new NavigationElement(link),
+    button: options.button ?? 0,
+    metaKey: options.metaKey ?? false,
+    ctrlKey: options.ctrlKey ?? false,
+    shiftKey: options.shiftKey ?? false,
+    altKey: options.altKey ?? false,
+    defaultPrevented: false,
+    immediatePropagationStopped: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() { this.immediatePropagationStopped = true; },
+  };
+}
+
+function popStateEvent() {
+  return {
+    immediatePropagationStopped: false,
+    stopImmediatePropagation() { this.immediatePropagationStopped = true; },
+  };
 }
 
 function findElement(node, predicate) {
@@ -406,4 +516,119 @@ test("a stale A import failure cannot surface in the active A page after A→B�
   assert.equal(page.writes.length, 1, "the current import still completes after the stale failure");
   assert.equal(JSON.parse(page.writes[0].value).title, "当前导入");
   assert.doesNotMatch(visibleText(tree), /正在导入…/);
+});
+
+test("failed local saves mark the note dirty and prevent browser unload", async () => {
+  const page = createImportPageHarness({ failWrites: true });
+  const tree = await makeOfflineNoteDirty(page);
+  assert.match(visibleText(tree), /有未保存修改/);
+
+  const event = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+  page.dispatchWindow("beforeunload", event);
+
+  assert.equal(event.prevented, true, "the browser unload must be cancelled for a dirty note");
+  assert.equal(event.returnValue, "", "the browser must receive the beforeunload confirmation signal");
+});
+
+test("a clean offline note does not block browser unload or ordinary site navigation", async () => {
+  const page = createImportPageHarness();
+  page.render("A");
+  await Promise.resolve();
+  page.render("A");
+  await Promise.resolve();
+
+  const unload = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+  page.dispatchWindow("beforeunload", unload);
+  const click = navigationClick({ href: "http://localhost/projects/A/chapters" });
+  page.dispatchDocument("click", click);
+
+  assert.equal(unload.prevented, false, "a saved note must not trigger the browser unload prompt");
+  assert.equal(unload.returnValue, undefined);
+  assert.equal(page.confirmCalls.length, 0, "a saved note must not prompt before site navigation");
+});
+
+test("cancelling site navigation preserves the unsaved note and stops Next Link navigation", async () => {
+  const page = createImportPageHarness({ failWrites: true, confirmResult: false });
+  const tree = await makeOfflineNoteDirty(page);
+  assert.ok(page.listeners.document.get("click")?.length, "the dirty note must install a site-navigation guard");
+  let nextLinkCalls = 0;
+  page.addDocumentListener("click", () => { nextLinkCalls += 1; });
+
+  const click = navigationClick({ href: "http://localhost/projects/A/chapters" });
+  page.dispatchDocument("click", click);
+  const updatedTree = page.render("A");
+  const body = findElement(updatedTree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+
+  assert.equal(page.confirmCalls.length, 1, "leaving a dirty note asks for confirmation");
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.immediatePropagationStopped, true, "later Next Link handlers must not navigate after cancellation");
+  assert.equal(nextLinkCalls, 0);
+  assert.equal(body.props.value, "未能保存的便笺内容", "cancelling navigation keeps the editor contents");
+  assert.match(visibleText(tree), /有未保存修改/);
+});
+
+test("confirming site navigation lets Next Link continue", async () => {
+  const page = createImportPageHarness({ failWrites: true, confirmResult: true });
+  await makeOfflineNoteDirty(page);
+  let nextLinkCalls = 0;
+  page.addDocumentListener("click", () => { nextLinkCalls += 1; });
+
+  const click = navigationClick({ href: "http://localhost/projects/A/chapters" });
+  page.dispatchDocument("click", click);
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(click.defaultPrevented, false, "confirming must permit the original navigation");
+  assert.equal(click.immediatePropagationStopped, false);
+  assert.equal(nextLinkCalls, 1, "the Next Link listener must receive an accepted navigation");
+});
+
+test("cancelling browser back restores the offline note URL", async () => {
+  const page = createImportPageHarness({ failWrites: true, confirmResult: false });
+  await makeOfflineNoteDirty(page);
+  const historyBeforePop = page.historyCalls.length;
+  page.setLocation("http://localhost/projects/A/chapters");
+
+  page.dispatchWindow("popstate", popStateEvent());
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.ok(page.historyCalls.length > historyBeforePop, "cancelling back must restore a history entry");
+  assert.equal(page.historyCalls.at(-1)[2], "http://localhost/projects/A/offline-notes", "the restored entry must return to the editor");
+});
+
+test("confirming browser back does not restore the current offline note URL", async () => {
+  const page = createImportPageHarness({ failWrites: true, confirmResult: true });
+  await makeOfflineNoteDirty(page);
+  const historyBeforePop = page.historyCalls.length;
+  page.setLocation("http://localhost/projects/A/chapters");
+
+  page.dispatchWindow("popstate", popStateEvent());
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(page.historyCalls.length, historyBeforePop, "accepted back navigation must not push the editor back onto history");
+  assert.equal(page.historyCalls.at(-1)?.[2], undefined);
+});
+
+test("dirty note navigation guard ignores external, new-tab, download, modified, and same-route links", async () => {
+  const page = createImportPageHarness({ failWrites: true, confirmResult: false });
+  await makeOfflineNoteDirty(page);
+  assert.ok(page.listeners.document.get("click")?.length, "the dirty note must install a site-navigation guard");
+  const ignoredLinks = [
+    ["external", { href: "https://outside.example/projects/A/chapters" }, {}],
+    ["new tab", { href: "http://localhost/projects/A/chapters", target: "_blank" }, {}],
+    ["download", { href: "http://localhost/projects/A/chapters", download: "" }, {}],
+    ["control-click", { href: "http://localhost/projects/A/chapters" }, { ctrlKey: true }],
+    ["meta-click", { href: "http://localhost/projects/A/chapters" }, { metaKey: true }],
+    ["shift-click", { href: "http://localhost/projects/A/chapters" }, { shiftKey: true }],
+    ["alt-click", { href: "http://localhost/projects/A/chapters" }, { altKey: true }],
+    ["current route", { href: "http://localhost/projects/A/offline-notes#draft" }, {}],
+  ];
+
+  for (const [label, anchor, modifiers] of ignoredLinks) {
+    const click = navigationClick(anchor, modifiers);
+    page.dispatchDocument("click", click);
+    assert.equal(click.defaultPrevented, false, `${label} must not be blocked`);
+    assert.equal(click.immediatePropagationStopped, false, `${label} must not stop other handlers`);
+  }
+
+  assert.equal(page.confirmCalls.length, 0, "links that do not leave this page must not open the dirty-note prompt");
 });

@@ -73,6 +73,54 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     return () => { importRequestSequence.current += 1; };
   }, [params.id]);
 
+  useEffect(() => {
+    if (!dirty) return;
+
+    let currentLocation = window.location.href;
+    let currentHistoryState = window.history.state;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const guardHistoryNavigation = (event: PopStateEvent) => {
+      if (window.confirm("本机便笺有未保存修改，确定离开并放弃吗？")) {
+        currentLocation = window.location.href;
+        currentHistoryState = window.history.state;
+        return;
+      }
+
+      event.stopImmediatePropagation();
+      window.history.pushState(currentHistoryState, "", currentLocation);
+      currentLocation = window.location.href;
+      currentHistoryState = window.history.state;
+    };
+    const guardInternalNavigation = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
+
+      const destination = new URL(link.href, window.location.href);
+      const currentPathAndSearch = `${window.location.pathname}${window.location.search}`;
+      const destinationLocation = `${destination.pathname}${destination.search}`;
+      if (destination.origin !== window.location.origin || destinationLocation === currentPathAndSearch) return;
+      if (window.confirm("本机便笺有未保存修改，确定离开并放弃吗？")) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+
+    window.addEventListener("beforeunload", beforeUnload);
+    window.addEventListener("popstate", guardHistoryNavigation, true);
+    document.addEventListener("click", guardInternalNavigation, true);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      window.removeEventListener("popstate", guardHistoryNavigation, true);
+      document.removeEventListener("click", guardInternalNavigation, true);
+    };
+  }, [dirty]);
+
   const projectLoaded = loadedProjectId === params.id;
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
 
