@@ -22,6 +22,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   const actionSequence = useRef(0);
   const activeAction = useRef<{ id: number; routeKey: string; kind: string } | null>(null);
   const [actionState, setActionState] = useState<{ id: number; routeKey: string; kind: string } | null>(null);
+  const [aiRepairReconciliationRouteKey, setAiRepairReconciliationRouteKey] = useState<string | null>(null);
   const [loadState, setLoadState] = useState<{ routeKey: string; status: "loading" | "failed" | "ready"; error?: string }>({ routeKey, status: "loading" });
   const load = useCallback(async () => {
     const projectId = params.id; const candidateId = params.candidateId; const requestRouteKey = `${projectId}\u0000${candidateId}`;
@@ -35,6 +36,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
       ]);
       if (requestId !== requestSequence.current || requestRouteKey !== currentRouteKey.current) return;
       setData(candidate); setVersions(history); setLoadState({ routeKey: requestRouteKey, status: "ready" });
+      setAiRepairReconciliationRouteKey(null);
     } catch (reason) {
       if (requestId !== requestSequence.current || requestRouteKey !== currentRouteKey.current) return;
       setLoadState({ routeKey: requestRouteKey, status: "failed", error: reason instanceof Error ? reason.message : "暂时无法读取恢复候选详情。" });
@@ -62,7 +64,12 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
       if (kind === "adopt" && !window.confirm("Adopt 会把当前已验证 Candidate 应用到对应的 rehearsal artifact，但不会直接修改正式 Canon。")) return;
       await api(`/projects/${projectId}/recovery-candidates/${candidateId}/${kind}`, { method: "POST", body: body ? JSON.stringify(body) : undefined });
       if (isCurrentAction()) await load();
-    } catch (reason: unknown) { if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "操作失败。"); }
+    } catch (reason: unknown) {
+      if (isCurrentAction()) {
+        setError(reason instanceof Error ? reason.message : "操作失败。");
+        if (kind === "ai-repair") setAiRepairReconciliationRouteKey(actionRouteKey);
+      }
+    }
     finally {
       if (isCurrentAction()) {
         activeAction.current = null;
@@ -73,13 +80,14 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   const currentAction = actionState?.routeKey === routeKey && activeAction.current?.id === actionState.id ? actionState.kind : null;
   const actionBusy = currentAction !== null;
   const patchesValid = isValidJson(patches);
+  const aiRepairNeedsReconciliation = aiRepairReconciliationRouteKey === routeKey;
   const patchesError = patchesValid ? "" : "JSON 格式无效，请检查括号、引号和逗号。";
   const pendingActionLabels: Record<string, string> = { edit: "正在保存…", "ai-repair": "正在 AI 修复…", adopt: "正在采用…", abort: "正在放弃…" };
   const actionLabel = (kind: string, label: string) => currentAction === kind ? (pendingActionLabels[kind] || "正在处理…") : label;
   const state = loadState.routeKey === routeKey ? loadState : { routeKey, status: "loading" as const };
-  if (state.status === "loading") return <main className="stack"><LoadingState />{currentAction && <p role="status">{pendingActionLabels[currentAction] || "正在处理…"}</p>}</main>;
-  if (state.status === "failed") return <main className="stack"><ErrorState message={state.error || "暂时无法读取恢复候选详情。"} retry={() => void load()} /></main>;
+  if (state.status === "loading") return <main className="stack"><LoadingState />{aiRepairNeedsReconciliation && <p role="status">正在刷新候选与版本历史，核对上次 AI 修复结果…</p>}{currentAction && <p role="status">{pendingActionLabels[currentAction] || "正在处理…"}</p>}</main>;
+  if (state.status === "failed") return <main className="stack">{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick={() => void load()}>刷新核对状态</button></p>}<ErrorState message={state.error || "暂时无法读取恢复候选详情。"} retry={aiRepairNeedsReconciliation ? undefined : () => void load()} /></main>;
   if (!data) return <LoadingState />;
   const { candidate, current_version: currentVersion, available_actions: actions } = data; const worldMissing = actions.includes("EDIT_WORLD");
-  return <main className="stack"><section><h1>{term(candidate.candidate_type)}</h1><p>状态：{term(candidate.status)} · 初始错误：{term(candidate.initial_error_code)}</p><p>当前版本：{candidate.current_version_number} · 来源追踪：{candidate.source_trace_id}</p><p>结构校验：{currentVersion.schema_valid ? "通过" : "未通过"} · 约束校验：{currentVersion.constraint_valid ? "通过" : "未通过"}</p>{candidate.adopted_resource_id && <p>已采用资源：{candidate.adopted_resource_type} / {candidate.adopted_resource_id}</p>}<p className="muted">这里只是在修改候选结果，不会直接修改正式世界。</p></section>{worldMissing && <section className="panel"><p>补充所缺世界事实后，重新执行来源流程。</p><a className="button secondary" href={`/projects/${params.id}/canon`}>补充世界事实</a></section>}<section className="panel"><h2>当前候选</h2><pre>{JSON.stringify(currentVersion.payload, null, 2)}</pre><details className="developer-data"><summary>验证与定位数据</summary><pre>{JSON.stringify({ validation_report:data.validation_report, context_locator:candidate.context_locator }, null, 2)}</pre></details></section>{actions.includes("MANUAL_EDIT") && !worldMissing && <section className="panel"><h2>手动修改</h2><textarea value={patches} onChange={(e) => setPatches(e.target.value)} rows={10} disabled={actionBusy} aria-invalid={!patchesValid} />{patchesError && <p className="field-error" role="alert">{patchesError}</p>}<button onClick={() => act("edit")} disabled={actionBusy || !patchesValid}>{actionLabel("edit", "保存候选修改")}</button></section>}<section className="panel"><h2>版本历史</h2>{versions.map((v) => <details key={v.id}><summary>v{v.version_number} · {term(v.origin)} · 结构={v.schema_valid ? "通过" : "未通过"} · 约束={v.constraint_valid ? "通过" : "未通过"}</summary><p>父版本：{v.parent_version_id || "-"}</p><p>指纹：{v.payload_fingerprint}</p><pre>{JSON.stringify(v.payload, null, 2)}</pre><pre>{JSON.stringify(v.validation_report, null, 2)}</pre></details>)}</section><section className="stack">{actions.includes("AI_REPAIR") && !worldMissing && <button onClick={() => act("ai-repair")} disabled={actionBusy}>{actionLabel("ai-repair", "AI 修复")}</button>}{actions.includes("ADOPT") && !worldMissing && <button onClick={() => act("adopt")} disabled={actionBusy}>{actionLabel("adopt", "采用")}</button>}{actions.includes("ABORT") && <button className="secondary" onClick={() => act("abort")} disabled={actionBusy}>{actionLabel("abort", "放弃")}</button>}</section>{error && <p className="field-error" role="alert">{error}</p>}</main>;
+  return <main className="stack"><section><h1>{term(candidate.candidate_type)}</h1><p>状态：{term(candidate.status)} · 初始错误：{term(candidate.initial_error_code)}</p><p>当前版本：{candidate.current_version_number} · 来源追踪：{candidate.source_trace_id}</p><p>结构校验：{currentVersion.schema_valid ? "通过" : "未通过"} · 约束校验：{currentVersion.constraint_valid ? "通过" : "未通过"}</p>{candidate.adopted_resource_id && <p>已采用资源：{candidate.adopted_resource_type} / {candidate.adopted_resource_id}</p>}<p className="muted">这里只是在修改候选结果，不会直接修改正式世界。</p></section>{worldMissing && <section className="panel"><p>补充所缺世界事实后，重新执行来源流程。</p><a className="button secondary" href={`/projects/${params.id}/canon`}>补充世界事实</a></section>}<section className="panel"><h2>当前候选</h2><pre>{JSON.stringify(currentVersion.payload, null, 2)}</pre><details className="developer-data"><summary>验证与定位数据</summary><pre>{JSON.stringify({ validation_report:data.validation_report, context_locator:candidate.context_locator }, null, 2)}</pre></details></section>{actions.includes("MANUAL_EDIT") && !worldMissing && <section className="panel"><h2>手动修改</h2><textarea value={patches} onChange={(e) => setPatches(e.target.value)} rows={10} disabled={actionBusy} aria-invalid={!patchesValid} />{patchesError && <p className="field-error" role="alert">{patchesError}</p>}<button onClick={() => act("edit")} disabled={actionBusy || !patchesValid}>{actionLabel("edit", "保存候选修改")}</button></section>}<section className="panel"><h2>版本历史</h2>{versions.map((v) => <details key={v.id}><summary>v{v.version_number} · {term(v.origin)} · 结构={v.schema_valid ? "通过" : "未通过"} · 约束={v.constraint_valid ? "通过" : "未通过"}</summary><p>父版本：{v.parent_version_id || "-"}</p><p>指纹：{v.payload_fingerprint}</p><pre>{JSON.stringify(v.payload, null, 2)}</pre><pre>{JSON.stringify(v.validation_report, null, 2)}</pre></details>)}</section>{aiRepairNeedsReconciliation && <p className="preview-warning" role="status">上次 AI 修复请求失败。请先刷新核对候选与版本历史，再按最新可用操作决定是否重试。<button type="button" className="button secondary" onClick={() => void load()} disabled={actionBusy}>刷新核对状态</button></p>}<section className="stack">{actions.includes("AI_REPAIR") && !worldMissing && <button onClick={() => act("ai-repair")} disabled={actionBusy || aiRepairNeedsReconciliation}>{actionLabel("ai-repair", "AI 修复")}</button>}{actions.includes("ADOPT") && !worldMissing && <button onClick={() => act("adopt")} disabled={actionBusy}>{actionLabel("adopt", "采用")}</button>}{actions.includes("ABORT") && <button className="secondary" onClick={() => act("abort")} disabled={actionBusy}>{actionLabel("abort", "放弃")}</button>}</section>{error && <p className="field-error" role="alert">{error}</p>}</main>;
 }
