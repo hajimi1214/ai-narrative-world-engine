@@ -28,6 +28,31 @@ const compiled = ts.transpileModule(requiredFunctions
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+let completionContinuityCondition;
+let completionContinuityHref;
+const findCompletionContinuityLink = (node) => {
+  if (ts.isJsxExpression(node) && node.expression && ts.isBinaryExpression(node.expression)
+    && node.expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    && node.expression.right.getText(sourceFile).includes("打开连续性审查")) {
+    completionContinuityCondition = node.expression.left;
+  }
+  if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "Link"
+    && node.getText(sourceFile).includes("打开连续性审查")) {
+    const href = node.openingElement.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.text === "href");
+    if (href?.initializer && ts.isJsxExpression(href.initializer)) completionContinuityHref = href.initializer.expression;
+  }
+  ts.forEachChild(node, findCompletionContinuityLink);
+};
+findCompletionContinuityLink(sourceFile);
+assert.ok(completionContinuityCondition, "continuity review link should be conditional on completion blockers");
+assert.ok(completionContinuityHref, "continuity review link should have an inspectable project destination");
+const continuityLinkCompiled = ts.transpileModule(
+  `exports.shouldShow = (completionThreads, completionForeshadowings) => (${completionContinuityCondition.getText(sourceFile)});\nexports.href = (params) => (${completionContinuityHref.getText(sourceFile)});`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const continuityLinkHelper = {};
+vm.runInNewContext(continuityLinkCompiled, { exports: continuityLinkHelper });
+
 const ready = {
   version: "world-resolver-cost-preflight-v1",
   eligible: true,
@@ -121,6 +146,17 @@ test("malformed completion result does not claim the book is complete or echo se
     assert.doesNotMatch(message, /已完结/);
     assert.doesNotMatch(message, /PRIVATE_RESPONSE_MUST_NOT_RENDER/);
   }
+});
+
+test("completion proposal links to continuity when either unresolved threads or foreshadowings exist", () => {
+  assert.equal(continuityLinkHelper.shouldShow(["thread"], []), true);
+  assert.equal(continuityLinkHelper.shouldShow([], ["foreshadowing"]), true);
+  assert.equal(continuityLinkHelper.shouldShow(["thread"], ["foreshadowing"]), true);
+  assert.equal(continuityLinkHelper.shouldShow([], []), false);
+});
+
+test("completion continuity link uses the current project route", () => {
+  assert.equal(continuityLinkHelper.href({ id: "synthetic-project" }), "/projects/synthetic-project/continuity");
 });
 
 test("chapter workbench deep link only accepts positive safe chapter numbers", () => {
