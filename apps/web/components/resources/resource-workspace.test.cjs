@@ -9,20 +9,26 @@ const page = fs.readFileSync(path.join(__dirname, "resource-workspace.tsx"), "ut
 const sourceFile = ts.createSourceFile("resource-workspace.tsx", page, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let currentSelectionGuard;
 let currentRenderGuard;
+let currentAdoptionGuard;
 let selectChapterDeclaration;
 let renderDeclaration;
+let adoptDeclaration;
 const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterSelection") currentSelectionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterRender") currentRenderGuard = node;
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterAdoption") currentAdoptionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "selectChapter") selectChapterDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "render") renderDeclaration = node;
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "adopt") adoptDeclaration = node;
   ts.forEachChild(node, visit);
 };
 visit(sourceFile);
 assert.ok(currentSelectionGuard, "chapter selection freshness should stay testable");
 assert.ok(currentRenderGuard, "chapter render freshness should stay testable");
+assert.ok(currentAdoptionGuard, "chapter adoption freshness should stay testable");
 assert.ok(selectChapterDeclaration, "chapter selection should stay testable through its real handler");
 assert.ok(renderDeclaration, "chapter render should stay testable through its real handler");
+assert.ok(adoptDeclaration, "chapter adoption should stay testable through its real handler");
 const compiledGuard = ts.transpileModule(`${currentSelectionGuard.getText(sourceFile)}\nexports.guard = isCurrentChapterSelection;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -30,6 +36,10 @@ const guardExports = {};
 vm.runInNewContext(compiledGuard, { exports: guardExports });
 const compiledRender = ts.transpileModule(
   `${currentSelectionGuard.getText(sourceFile)}\n${currentRenderGuard.getText(sourceFile)}\n${renderDeclaration.getText(sourceFile)}\nexports.render = render;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const compiledAdopt = ts.transpileModule(
+  `${currentSelectionGuard.getText(sourceFile)}\n${currentAdoptionGuard.getText(sourceFile)}\n${adoptDeclaration.getText(sourceFile)}\nexports.adopt = adopt;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const compiled = ts.transpileModule(
@@ -52,6 +62,8 @@ function createHarness(projectId = "project-a") {
     selectionRequest: { current: 0 },
     renderRequest: { current: 0 },
     renderInFlight: { current: new Set() },
+    adoptRequest: { current: 0 },
+    adoptInFlight: { current: new Set() },
     currentProjectId: { current: projectId },
     selectedChapterId: { current: null },
   };
@@ -62,12 +74,15 @@ function createHarness(projectId = "project-a") {
     selectionRequest: state.selectionRequest,
     renderRequest: state.renderRequest,
     renderInFlight: state.renderInFlight,
+    adoptRequest: state.adoptRequest,
+    adoptInFlight: state.adoptInFlight,
     currentProjectId: state.currentProjectId,
     selectedChapterId: state.selectedChapterId,
     setSelected(value) { calls.selected.push(value); },
     setDraft(value) { calls.drafts.push(value); },
     setMessage() {},
     setRenderingChapterId() {},
+    setAdoptingChapterId() {},
     api(requestPath) {
       calls.requests.push(requestPath);
       const request = deferred();
@@ -116,6 +131,47 @@ function createRenderHarness(chapterId = "chapter-a", projectId = "project-a") {
     },
   });
   return { state, render: exports.render };
+}
+
+function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a") {
+  const state = {
+    projectId,
+    selected: { id: chapterId, number: 1 },
+    draft: { id: "draft-a", status: "VALIDATED" },
+    adoptRequest: { current: 0 },
+    adoptInFlight: { current: new Set() },
+    currentProjectId: { current: projectId },
+    selectedChapterId: { current: chapterId },
+    messages: [],
+    pending: [],
+    errors: [],
+    requests: [],
+    refetchCount: 0,
+  };
+  const exports = {};
+  vm.runInNewContext(compiledAdopt, {
+    exports,
+    selected: state.selected,
+    draft: state.draft,
+    projectId: state.projectId,
+    adoptRequest: state.adoptRequest,
+    adoptInFlight: state.adoptInFlight,
+    currentProjectId: state.currentProjectId,
+    selectedChapterId: state.selectedChapterId,
+    chapters: { refetch() { state.refetchCount += 1; } },
+    setMessage(value) { if (value) state.messages.push(value); },
+    setAdoptingChapterId(value) { state.pending.push(value); },
+    toast: { error(value) { state.errors.push(value); } },
+    Error,
+    api(url, options) {
+      let resolve;
+      let reject;
+      const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+      state.requests.push({ url, options, promise, resolve, reject });
+      return promise;
+    },
+  });
+  return { state, adopt: exports.adopt };
 }
 
 const draftListPath = (chapterId) => `/projects/project-a/chapters/${chapterId}/writer/drafts`;
@@ -237,4 +293,86 @@ test("a failed render releases the chapter lock so the author can retry", async 
   await retry;
   assert.deepEqual(harness.state.drafts, [{ id: "rendered-after-retry" }]);
   assert.equal(harness.state.pending.at(-1), null);
+});
+
+test("chapter adoption is single-flight and exposes pending button feedback", async () => {
+  const harness = createAdoptHarness();
+  const first = harness.adopt();
+  const duplicate = harness.adopt();
+
+  assert.equal(harness.state.requests.length, 1, "a rapid second click must not send another adoption request");
+  assert.deepEqual(Array.from(harness.state.adoptInFlight.current), ["chapter-a"]);
+  assert.deepEqual(harness.state.pending, ["chapter-a"]);
+  assert.equal(harness.state.requests[0].url, "/projects/project-a/chapters/chapter-a/writer/drafts/draft-a/adopt");
+  assert.equal(harness.state.requests[0].options.method, "POST");
+  assert.deepEqual(JSON.parse(harness.state.requests[0].options.body), { replace_title: false });
+  assert.match(page, /<button className="secondary" disabled=\{!draft \|\| draft\.status !== "VALIDATED" \|\| adoptingChapterId === String\(selected\.id\)\} onClick=\{adopt\}>[\s\S]*?正在采用…/);
+
+  harness.state.requests[0].resolve({ id: "chapter-a" });
+  await Promise.all([first, duplicate]);
+  assert.deepEqual(harness.state.messages, ["第 1 章草稿已采用为当前章节正文。"]);
+  assert.equal(harness.state.refetchCount, 1);
+  assert.equal(harness.state.pending.at(-1), null, "success releases the pending state");
+  assert.equal(harness.state.adoptInFlight.current.size, 0);
+});
+
+test("chapter adoption ignores late results after selection change, project change, or unmount", async () => {
+  const staleCases = [
+    {
+      name: "selection change",
+      invalidate(state) {
+        state.adoptRequest.current += 1;
+        state.selectedChapterId.current = "chapter-b";
+      },
+    },
+    {
+      name: "project change",
+      invalidate(state) {
+        state.adoptRequest.current += 1;
+        state.currentProjectId.current = "project-b";
+      },
+    },
+    {
+      name: "unmount",
+      invalidate(state) {
+        state.adoptRequest.current += 1;
+        state.selectedChapterId.current = null;
+      },
+    },
+  ];
+
+  for (const staleCase of staleCases) {
+    const harness = createAdoptHarness();
+    const request = harness.adopt();
+    staleCase.invalidate(harness.state);
+    harness.state.requests[0].resolve({ id: "chapter-a" });
+    await request;
+
+    assert.deepEqual(harness.state.messages, [], `${staleCase.name} must not receive adoption success feedback`);
+    assert.deepEqual(harness.state.errors, [], `${staleCase.name} must not receive stale errors`);
+    assert.equal(harness.state.refetchCount, 0, `${staleCase.name} must not refetch as the old selection`);
+    assert.deepEqual(harness.state.pending, ["chapter-a"], `${staleCase.name} must not publish stale cleanup state`);
+    assert.equal(harness.state.adoptInFlight.current.size, 0, `${staleCase.name} must release the in-flight lock`);
+  }
+});
+
+test("a failed chapter adoption releases its lock so the author can retry", async () => {
+  const harness = createAdoptHarness();
+  const failed = harness.adopt();
+  harness.state.requests[0].reject(new Error("synthetic adoption failure"));
+  await failed;
+
+  assert.deepEqual(harness.state.errors, ["synthetic adoption failure"]);
+  assert.deepEqual(harness.state.messages, []);
+  assert.equal(harness.state.pending.at(-1), null);
+  assert.equal(harness.state.adoptInFlight.current.size, 0);
+
+  const retry = harness.adopt();
+  assert.equal(harness.state.requests.length, 2);
+  harness.state.requests[1].resolve({ id: "chapter-a" });
+  await retry;
+
+  assert.deepEqual(harness.state.messages, ["第 1 章草稿已采用为当前章节正文。"]);
+  assert.equal(harness.state.pending.at(-1), null);
+  assert.equal(harness.state.adoptInFlight.current.size, 0);
 });

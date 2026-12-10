@@ -50,19 +50,26 @@ function isCurrentChapterRender(requestId: number, currentRequestId: number, req
   return isCurrentChapterSelection(requestId, currentRequestId, requestProjectId, currentProjectId, chapterId, currentChapterId);
 }
 
+function isCurrentChapterAdoption(requestId: number, currentRequestId: number, requestProjectId: string, currentProjectId: string, chapterId: string, currentChapterId: string | null) {
+  return isCurrentChapterSelection(requestId, currentRequestId, requestProjectId, currentProjectId, chapterId, currentChapterId);
+}
+
 function ChapterWorkspace({ projectId }: { projectId: string }) {
   const chapters = useQuery({ queryKey: ["chapters", projectId], queryFn: () => api(`/projects/${projectId}/chapters`) as Promise<any[]> });
   const [selected, setSelected] = useState<any>(); const [draft, setDraft] = useState<any>(); const [message, setMessage] = useState("");
   const [renderingChapterId, setRenderingChapterId] = useState<string | null>(null);
+  const [adoptingChapterId, setAdoptingChapterId] = useState<string | null>(null);
   const selectionRequest = useRef(0); const currentProjectId = useRef(projectId); currentProjectId.current = projectId; const selectedChapterId = useRef<string | null>(null);
   const renderRequest = useRef(0); const renderInFlight = useRef(new Set<string>());
-  useEffect(() => () => { selectionRequest.current += 1; renderRequest.current += 1; selectedChapterId.current = null; }, []);
+  const adoptRequest = useRef(0); const adoptInFlight = useRef(new Set<string>());
+  useEffect(() => () => { selectionRequest.current += 1; renderRequest.current += 1; adoptRequest.current += 1; selectedChapterId.current = null; }, []);
   async function selectChapter(chapter: any) {
     const requestId = ++selectionRequest.current; const requestProjectId = projectId; const chapterId = String(chapter.id);
     if (selectedChapterId.current === chapterId && renderInFlight.current.has(chapterId)) return;
-    renderRequest.current += 1;
+    renderRequest.current += 1; adoptRequest.current += 1;
     selectedChapterId.current = chapterId; setSelected(chapter); setDraft(undefined); setMessage("");
     setRenderingChapterId(renderInFlight.current.has(chapterId) ? chapterId : null);
+    setAdoptingChapterId(adoptInFlight.current.has(chapterId) ? chapterId : null);
     const isCurrentSelection = () => isCurrentChapterSelection(requestId, selectionRequest.current, requestProjectId, currentProjectId.current, chapterId, selectedChapterId.current);
     const drafts = await api(`/projects/${requestProjectId}/chapters/${chapterId}/writer/drafts`) as any[];
     if (!isCurrentSelection() || !drafts[0]) return;
@@ -89,8 +96,32 @@ function ChapterWorkspace({ projectId }: { projectId: string }) {
       if (currentProjectId.current === requestProjectId && selectedChapterId.current === chapterId) setRenderingChapterId(null);
     }
   }
-  async function adopt() { if (!selected || !draft) return; try { await api(`/projects/${projectId}/chapters/${selected.id}/writer/drafts/${draft.id}/adopt`, { method: "POST", body: JSON.stringify({ replace_title: false }) }); setMessage("草稿已采用为当前章节正文。"); await chapters.refetch(); } catch (error) { toast.error(error instanceof Error ? error.message : "采用失败"); } }
+  async function adopt() {
+    if (!selected || !draft) return;
+    const chapterId = String(selected.id);
+    if (adoptInFlight.current.has(chapterId)) return;
+    const chapterNumber = selected.number;
+    const requestProjectId = projectId;
+    const draftId = draft.id;
+    const requestId = ++adoptRequest.current;
+    adoptInFlight.current.add(chapterId);
+    setAdoptingChapterId(chapterId); setMessage("");
+    const isCurrentAdoption = () => isCurrentChapterAdoption(requestId, adoptRequest.current, requestProjectId, currentProjectId.current, chapterId, selectedChapterId.current);
+    try {
+      await api(`/projects/${requestProjectId}/chapters/${chapterId}/writer/drafts/${draftId}/adopt`, { method: "POST", body: JSON.stringify({ replace_title: false }) });
+      if (!isCurrentAdoption()) return;
+      setMessage(`第 ${chapterNumber} 章草稿已采用为当前章节正文。`);
+      await chapters.refetch();
+    } catch (error) {
+      if (isCurrentAdoption()) toast.error(error instanceof Error ? error.message : "采用失败");
+    } finally {
+      adoptInFlight.current.delete(chapterId);
+      if (requestProjectId === currentProjectId.current && selectedChapterId.current === chapterId) {
+        setAdoptingChapterId(adoptInFlight.current.has(chapterId) ? chapterId : null);
+      }
+    }
+  }
   if (chapters.isLoading) return <LoadingState />; if (chapters.isError) return <ErrorState message="无法读取章节结构。" retry={() => void chapters.refetch()} />;
   const rows = (chapters.data || []).filter((chapter: any) => chapter.active !== false).sort((a: any, b: any) => (a.number || 0) - (b.number || 0));
-  return <main className="chapter-workspace"><PageHeader title="章节工作台" description="正文是正式场景的可追溯投影；渲染和采用不会改写世界真相。" />{message && <div className="success-state"><CheckCircle2 size={17} />{message}</div>}<div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节结构</h2><span className="muted">{rows.length} 章</span></div>{rows.length ? rows.map((chapter: any) => <button type="button" className={`chapter-row ${selected?.id === chapter.id ? "active" : ""}`} key={chapter.id} onClick={() => void selectChapter(chapter)}><span>{String(chapter.number || 0).padStart(2, "0")}</span><div><strong>{chapter.title || `第 ${chapter.number} 章`}</strong><small>{chapter.structure_status === "SEALED" ? "已封存结构" : "开放结构"} · {chapter.source_scene_ids?.length || 0} 场景</small></div><ArrowRight size={15} /></button>) : <EmptyState title="还没有可写章节" description="正式场景逐渐形成后，结构投影会生成章节。" />}</section><section className="chapter-editor-panel">{!selected ? <div className="chapter-placeholder"><BookOpen size={30} /><strong>选择一个章节</strong><p>查看正式场景来源、当前正文投影与质量状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(selected.number || 0).padStart(2, "0")}</p><h2>{selected.title || `第 ${selected.number} 章`}</h2><p>结构状态：{selected.structure_status === "SEALED" ? "已封存" : "开放"}</p></div><StatusBadge value={term(selected.structure_status || selected.status)} /></div><div className="chapter-source-strip"><span><Sparkles size={15} />{selected.source_scene_ids?.length || 0} 个正式场景来源</span><span>{selected.word_count || draft?.word_count || 0} 字</span></div>{draft ? <article className="prose-preview"><h3>{draft.chapter_title || draft.title_candidate || selected.title || `第 ${selected.number} 章`}</h3><p>{draft.prose || draft.content || "草稿未包含可显示正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine /><strong>尚无正文草稿</strong><p>使用 Writer 根据正式场景来源生成投影正文。</p></div>}<div className="chapter-actions"><button onClick={render} disabled={renderingChapterId === String(selected.id)}><Sparkles size={16} />{renderingChapterId === String(selected.id) ? "正在生成…" : "生成正文草稿"}</button><button className="secondary" disabled={!draft || draft.status !== "VALIDATED"} onClick={adopt}><CheckCircle2 size={16} />采用当前草稿</button></div></>}</section></div></main>;
+  return <main className="chapter-workspace"><PageHeader title="章节工作台" description="正文是正式场景的可追溯投影；渲染和采用不会改写世界真相。" />{message && <div className="success-state"><CheckCircle2 size={17} />{message}</div>}<div className="chapter-grid"><section className="chapter-list-panel"><div className="section-heading"><h2>章节结构</h2><span className="muted">{rows.length} 章</span></div>{rows.length ? rows.map((chapter: any) => <button type="button" className={`chapter-row ${selected?.id === chapter.id ? "active" : ""}`} key={chapter.id} onClick={() => void selectChapter(chapter)}><span>{String(chapter.number || 0).padStart(2, "0")}</span><div><strong>{chapter.title || `第 ${chapter.number} 章`}</strong><small>{chapter.structure_status === "SEALED" ? "已封存结构" : "开放结构"} · {chapter.source_scene_ids?.length || 0} 场景</small></div><ArrowRight size={15} /></button>) : <EmptyState title="还没有可写章节" description="正式场景逐渐形成后，结构投影会生成章节。" />}</section><section className="chapter-editor-panel">{!selected ? <div className="chapter-placeholder"><BookOpen size={30} /><strong>选择一个章节</strong><p>查看正式场景来源、当前正文投影与质量状态。</p></div> : <><div className="chapter-editor-header"><div><p className="eyebrow">CHAPTER {String(selected.number || 0).padStart(2, "0")}</p><h2>{selected.title || `第 ${selected.number} 章`}</h2><p>结构状态：{selected.structure_status === "SEALED" ? "已封存" : "开放"}</p></div><StatusBadge value={term(selected.structure_status || selected.status)} /></div><div className="chapter-source-strip"><span><Sparkles size={15} />{selected.source_scene_ids?.length || 0} 个正式场景来源</span><span>{selected.word_count || draft?.word_count || 0} 字</span></div>{draft ? <article className="prose-preview"><h3>{draft.chapter_title || draft.title_candidate || selected.title || `第 ${selected.number} 章`}</h3><p>{draft.prose || draft.content || "草稿未包含正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine /><strong>尚无正文草稿</strong><p>使用 Writer 根据正式场景来源生成投影正文。</p></div>}<div className="chapter-actions"><button onClick={render} disabled={renderingChapterId === String(selected.id)}><Sparkles size={16} />{renderingChapterId === String(selected.id) ? "正在生成…" : "生成正文草稿"}</button><button className="secondary" disabled={!draft || draft.status !== "VALIDATED" || adoptingChapterId === String(selected.id)} onClick={adopt}><CheckCircle2 size={16} />{adoptingChapterId === String(selected.id) ? "正在采用…" : "采用当前草稿"}</button></div></>}</section></div></main>;
 }
