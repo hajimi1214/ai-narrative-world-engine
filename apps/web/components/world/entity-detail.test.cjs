@@ -53,3 +53,9 @@ test("entity details route profiles through the renderer", () => {
   assert.match(source, /presentation\.structured \? <pre/);
   assert.doesNotMatch(source, /Object\.entries\(item\.profile\s*\|\|\s*\{\}\)/);
 });
+
+test("empty entity profiles show an accessible empty state while populated profiles keep their existing paths", () => {
+  assert.match(source, /profile\.description\s*\?\s*<p>\{profile\.description\}<\/p>\s*:\s*profile\.entries\.length\s*\?\s*<div className="key-value-grid">/);
+  assert.match(source, /<p className="muted" role="status">暂无实体资料。<\/p>/);
+  assert.match(source, /profile\.entries\.map\(\(\[key,value\]\)/, "object profile entries should remain rendered");
+});
