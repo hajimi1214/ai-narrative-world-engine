@@ -113,6 +113,44 @@ function createChapterEditorImport(file, overrides = {}) {
   return { events, handler, input, refs };
 }
 
+function createChapterJsonExport(options = {}) {
+  const calls = { blobs: [], urls: [], appended: [], clicked: 0, removed: 0, timers: [], messages: [], errors: [] };
+  const anchor = {
+    href: "", download: "",
+    click() { calls.clicked += 1; },
+    remove() { calls.removed += 1; },
+  };
+  class BlobStub {
+    constructor(parts, blobOptions) { this.parts = parts; this.type = blobOptions.type; calls.blobs.push(this); }
+  }
+  const context = {
+    row: { number: 9, title: "风暴预警" },
+    importingEdit: false,
+    editContent: "编辑框中的未保存内容🌊",
+    chapterCharacterCount: helper.chapterCharacterCount,
+    Blob: BlobStub,
+    URL: {
+      createObjectURL(blob) { calls.urls.push(blob); return "blob:chapter-json"; },
+      revokeObjectURL(url) { calls.revoked = url; },
+    },
+    document: {
+      createElement(tag) { assert.equal(tag, "a"); return anchor; },
+      body: { appendChild(value) { calls.appended.push(value); } },
+    },
+    window: { setTimeout(callback, delay) { calls.timers.push({ callback, delay }); } },
+    setError(value) { calls.errors.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    ...options,
+  };
+  const handler = compileHandler("downloadEditJson", "row, importingEdit, editContent, chapterCharacterCount, Blob, URL, document, window, setError, setMessage");
+  return {
+    calls,
+    handler: () => handler(context.row, context.importingEdit, context.editContent, context.chapterCharacterCount,
+      context.Blob, context.URL, context.document, context.window, context.setError, context.setMessage),
+    anchor,
+  };
+}
+
 let canImportEditInitializer;
 const findCanImportEdit = (node) => {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "canImportEdit") {
@@ -652,6 +690,79 @@ test("editor download is wired to the local handler without an API request", () 
   const handler = source.slice(source.indexOf("const downloadEdit = () => {"), source.indexOf("const downloadManuscript = async () => {"));
   assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
   assert.match(source, /<button className="secondary" onClick=\{downloadEdit\} disabled=\{importingEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
+});
+
+test("formal chapter JSON backup contains the current edit, metadata, and a chapter-numbered filename", () => {
+  const { calls, handler, anchor } = createChapterJsonExport();
+
+  handler();
+
+  assert.equal(calls.blobs.length, 1);
+  assert.equal(calls.blobs[0].type, "application/json;charset=utf-8");
+  assert.equal(anchor.download, "第9章-编辑稿.json");
+  assert.equal(anchor.href, "blob:chapter-json");
+  assert.deepEqual(calls.appended, [anchor]);
+  assert.equal(calls.clicked, 1);
+  assert.equal(calls.removed, 1);
+  const backup = JSON.parse(calls.blobs[0].parts[0]);
+  assert.deepEqual(backup, {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "编辑框中的未保存内容🌊",
+    saved_at: backup.saved_at,
+  });
+  assert.ok(Number.isFinite(Date.parse(backup.saved_at)));
+  assert.match(calls.messages.at(-1), /当前编辑框内容.*尚未保存/);
+  calls.timers[0].callback();
+  assert.equal(calls.revoked, "blob:chapter-json");
+});
+
+test("formal chapter JSON backup stays local and never calls project APIs", () => {
+  const handlerSource = variableInitializer("downloadEditJson").getText(sourceFile);
+
+  assert.doesNotMatch(handlerSource, /\b(?:api|fetch|run)\s*\(/);
+  assert.match(source, /<button[^>]*onClick=\{downloadEditJson\}[^>]*>[^<]*<Download size=\{15\} \/>[^<]*(?:JSON|json)[^<]*(?:当前编辑|含当前)/);
+});
+
+test("oversized formal chapter JSON export is rejected while the TXT download remains available", () => {
+  const longText = "x".repeat(500_001);
+  const jsonExport = createChapterJsonExport({ editContent: longText });
+
+  jsonExport.handler();
+
+  assert.equal(jsonExport.calls.blobs.length, 0, "oversized JSON backup should not create a download");
+  assert.equal(jsonExport.calls.urls.length, 0, "oversized JSON backup should not create an object URL");
+  assert.match(jsonExport.calls.errors.at(-1), /500,000 字符.*TXT/);
+
+  let txtDownloadClicked = false;
+  const txtExports = {};
+  vm.runInNewContext(downloadCompiled, {
+    exports: txtExports,
+    editContent: longText,
+    row: { number: 9 },
+    Blob: class BlobStub { constructor(parts) { this.parts = parts; } },
+    URL: { createObjectURL() { return "blob:long-chapter-txt"; }, revokeObjectURL() {} },
+    document: {
+      createElement() { return { click() { txtDownloadClicked = true; }, remove() {}, set href(_value) {}, set download(_value) {} }; },
+      body: { appendChild() {} },
+    },
+    window: { setTimeout() {} },
+  });
+  txtExports.downloadEdit();
+  assert.equal(txtDownloadClicked, true, "the existing TXT path remains usable over the JSON restore limit");
+});
+
+test("formal chapter JSON export is blocked while a file import is in progress", () => {
+  const { calls, handler } = createChapterJsonExport({ importingEdit: true });
+
+  handler();
+
+  assert.equal(calls.blobs.length, 0);
+  assert.equal(calls.urls.length, 0);
+  assert.deepEqual(calls.errors, []);
+  assert.deepEqual(calls.messages, []);
+  assert.match(source, /onClick=\{downloadEditJson\}[^>]*disabled=\{importingEdit\}/);
 });
 
 test("historical draft comparison downloads a marked UTF-8 diff locally and preserves blank lines", () => {

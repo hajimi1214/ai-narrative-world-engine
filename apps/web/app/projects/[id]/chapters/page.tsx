@@ -634,6 +634,29 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  const downloadEditJson = () => {
+    if (!row || importingEdit) return;
+    if (chapterCharacterCount(editContent) > 500_000) {
+      setError("当前编辑稿超过 500,000 字符，不能导出可恢复的 JSON 备份；仍可下载 TXT。");
+      setMessage("");
+      return;
+    }
+    const backup = {
+      schema_version: "offline-chapter-draft.v1",
+      chapter_number: row.number,
+      title: row.title || `第 ${row.number} 章`,
+      content: editContent,
+      saved_at: new Date().toISOString(),
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `第${row.number}章-编辑稿.json`;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setError("");
+    setMessage("JSON 备份已下载，包含当前编辑框内容（可能尚未保存到服务器）。");
+  };
   const downloadDraftComparison = () => {
     if (!row || !draft || !compareCurrent) return;
     const markers = { same: "  ", removed: "- ", added: "+ " };
@@ -930,7 +953,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
               <div className={styles.lengthProgressHeader}><strong>当前编辑 {editingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{hasUnsavedChanges ? "未保存" : restoringVersion ? "恢复预览，尚未另存" : "与已保存版本一致"}</span></div>
               {editingLength.percent !== null && <div className={styles.lengthProgressTrack} role="progressbar" aria-label="当前编辑稿字数进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={editingLength.percent} aria-valuetext={`当前编辑 ${editingLength.wordCount} 字，目标 ${targetWords} 字`}><span className={`${styles.lengthProgressFill} ${targetWords && editingLength.wordCount > targetWords ? styles.lengthProgressOver : ""}`} style={{ width: `${editingLength.percent}%` }} /></div>}
               <small className={styles.lengthProgressMeta}>已保存版本：{savedWordCount === null ? "字数不可用" : `${savedWordCount.toLocaleString("zh-CN")} 字`}{targetWords ? editingLength.wordCount > targetWords ? `；编辑稿超出目标 ${(editingLength.wordCount - targetWords).toLocaleString("zh-CN")} 字` : `；目标进度 ${editingLength.percent}%` : "；目标字数未设置，暂不计算进度"}</small>
-            </div>{offlinePlanDraftError && <p className="field-error" role="alert">{offlinePlanDraftError}</p>}{offlinePlanDraftImported && <p className="muted" role="status">本机备份仍保留；当前内容尚未保存为作者稿版本。</p>}<div className={styles.editorActions} onFocusCapture={(event) => event.currentTarget.scrollIntoView({ block: "center", inline: "nearest" })}>{offlinePlanDraftAvailable && editBase?.draftId === null && <button type="button" className="secondary" onClick={importOfflinePlanDraft} disabled={busy || importingEdit}><FileCheck2 size={15} />载入本机离线稿</button>}{canImportEdit && <><input ref={editImportInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入本地 TXT 或 JSON 章节备份" onChange={importEdit} hidden /><button type="button" className="secondary" onClick={() => editImportInput.current?.click()} disabled={busy || importingEdit}><FileCheck2 size={15} />{importingEdit ? "正在载入…" : "导入本地 TXT / JSON"}</button></>}<button className="secondary" onClick={downloadEdit} disabled={importingEdit}><Download size={15} />下载编辑稿 TXT</button><button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); setRestoringVersion(false); setSelectedFinding(null); } }} disabled={busy || importingEdit}><X size={15} />取消修改</button><button onClick={() => void saveEdit()} disabled={busy || importingEdit || !editContent.trim() || (!hasUnsavedChanges && !restoringVersion)}><Save size={15} />{restoringVersion ? "另存恢复版本" : "保存工作稿"}</button></div></div> : draft ? <article className="prose-preview"><div className="chapter-source-strip"><span><Sparkles size={15} />v{draft.version || "-"} · {draft.status || "草稿"} · {draft.word_count || 0} 字</span><span>{draft.origin === "AUTHOR_EDIT" ? "作者改稿" : draft.model || "Writer"}</span></div><h3>{draft.chapter_title || row.title}</h3><p>{draft.content || draft.prose || "草稿未包含正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine size={24} /><strong>尚无正文草稿</strong><p>先预览 Writer 上下文，确认任务边界后再生成。</p></div>}
+            </div>{offlinePlanDraftError && <p className="field-error" role="alert">{offlinePlanDraftError}</p>}{offlinePlanDraftImported && <p className="muted" role="status">本机备份仍保留；当前内容尚未保存为作者稿版本。</p>}<div className={styles.editorActions} onFocusCapture={(event) => event.currentTarget.scrollIntoView({ block: "center", inline: "nearest" })}>{offlinePlanDraftAvailable && editBase?.draftId === null && <button type="button" className="secondary" onClick={importOfflinePlanDraft} disabled={busy || importingEdit}><FileCheck2 size={15} />载入本机离线稿</button>}{canImportEdit && <><input ref={editImportInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入本地 TXT 或 JSON 章节备份" onChange={importEdit} hidden /><button type="button" className="secondary" onClick={() => editImportInput.current?.click()} disabled={busy || importingEdit}><FileCheck2 size={15} />{importingEdit ? "正在载入…" : "导入本地 TXT / JSON"}</button></>}<button className="secondary" onClick={downloadEdit} disabled={importingEdit}><Download size={15} />下载编辑稿 TXT</button><button type="button" className="secondary" onClick={downloadEditJson} disabled={importingEdit}><Download size={15} />下载 JSON 备份（含当前编辑）</button><button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); setRestoringVersion(false); setSelectedFinding(null); } }} disabled={busy || importingEdit}><X size={15} />取消修改</button><button onClick={() => void saveEdit()} disabled={busy || importingEdit || !editContent.trim() || (!hasUnsavedChanges && !restoringVersion)}><Save size={15} />{restoringVersion ? "另存恢复版本" : "保存工作稿"}</button></div></div> : draft ? <article className="prose-preview"><div className="chapter-source-strip"><span><Sparkles size={15} />v{draft.version || "-"} · {draft.status || "草稿"} · {draft.word_count || 0} 字</span><span>{draft.origin === "AUTHOR_EDIT" ? "作者改稿" : draft.model || "Writer"}</span></div><h3>{draft.chapter_title || row.title}</h3><p>{draft.content || draft.prose || "草稿未包含正文。"}</p></article> : <div className="chapter-placeholder compact"><PenLine size={24} /><strong>尚无正文草稿</strong><p>先预览 Writer 上下文，确认任务边界后再生成。</p></div>}
           {quality?.current_assessment && <SectionCard title="质量门禁" aside={<StatusBadge value={quality.effective_status || quality.current_assessment.status} />}>
             {qualityAssessmentIsStale ? <div className={styles.qualityStaleNotice} role="status"><p>这份评估已过期，评分和意见不适用于当前稿。</p><ul>{qualityFreshness.map((detail) => <li key={detail}>{detail}</li>)}</ul><p>请对当前工作稿重新审核。</p></div> : <>
               <div className="quality-summary"><div><small>评分</small><strong>{quality.current_assessment.overall_score ?? "-"}</strong></div><div><small>连续性问题</small><strong>{quality.current_assessment.continuity_report?.issues?.length || quality.current_assessment.decision_reason_codes?.length || 0}</strong></div><div><small>反 AI 检查</small><strong>{quality.current_assessment.deterministic_report?.valid === false ? "需修复" : "已运行"}</strong></div></div>
