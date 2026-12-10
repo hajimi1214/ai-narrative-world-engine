@@ -39,11 +39,15 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createPlanningLoader() {
-  const calls = { busy: [], errors: [], plans: [], premises: [], forms: [], messages: [], views: [], saved: [] };
+function createPlanningLoader(options = {}) {
+  const calls = { apiPaths: [], busy: [], discardChecks: [], errors: [], loadErrors: [], loadPending: [], plans: [], premises: [], forms: [], messages: [], views: [], saved: [] };
   const params = { id: "project-a" };
   const currentProjectId = { current: "project-a" };
   const planningLoadRequest = { current: 0 };
+  const state = {
+    form: options.form || { inspiration: "当前未保存灵感" },
+    premise: options.premise || "当前未保存故事种子",
+  };
   const requests = new Map();
   for (const projectId of ["project-a", "project-b"]) {
     requests.set(`${projectId}:plan`, deferred());
@@ -60,12 +64,14 @@ function createPlanningLoader() {
     currentProjectId,
     planningLoadRequest,
     isCurrentPlanningLoad: guardExports.isCurrentPlanningLoad,
-    allowDiscard() { return true; },
+    allowDiscard() { calls.discardChecks.push(true); return options.allowDiscardResult ?? true; },
     setBusy(value) { calls.busy.push(value); },
     setError(value) { calls.errors.push(value); },
+    setLoadError(value) { calls.loadErrors.push(value); },
+    setLoadPending(value) { calls.loadPending.push(value); },
     setPlan(value) { calls.plans.push(value); },
-    setPremise(value) { calls.premises.push(value); },
-    setForm(value) { calls.forms.push(value); },
+    setPremise(value) { calls.premises.push(value); state.premise = value; },
+    setForm(value) { calls.forms.push(value); state.form = value; },
     setChapter() {},
     setVolume() {},
     setArc() {},
@@ -76,16 +82,114 @@ function createPlanningLoader() {
     planningEditorSnapshot(...values) { return JSON.stringify(values); },
     blank: { inspiration: "", genre: "" },
     api(path) {
+      calls.apiPaths.push(path);
       const projectId = path.split("/")[2];
       return requests.get(`${projectId}:${path.endsWith("/planning/plan") ? "plan" : "project"}`).promise;
     },
   });
-  return { calls, load: exports.load, params, currentProjectId, planningLoadRequest, requests };
+  return { calls, load: exports.load, params, currentProjectId, planningLoadRequest, requests, state };
 }
 
 async function flushPromises() {
   await new Promise((resolve) => setImmediate(resolve));
 }
+
+function planningLoadRetryExpression() {
+  let retryExpression;
+  const visit = (node) => {
+    if ((ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node))
+      && node.tagName.getText(sourceFile) === "ErrorState") {
+      const retry = node.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute)
+        && attribute.name.getText(sourceFile) === "retry");
+      const expression = retry?.initializer && ts.isJsxExpression(retry.initializer) ? retry.initializer.expression : undefined;
+      if (expression?.getText(sourceFile).includes("load")) retryExpression = expression.getText(sourceFile);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(retryExpression, "a planning read error should expose an ErrorState retry wired to load");
+  return retryExpression;
+}
+
+function invokePlanningLoadRetry(load) {
+  const compiled = ts.transpileModule(`exports.retry = ${planningLoadRetryExpression()};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {};
+  vm.runInNewContext(compiled, { exports: runtime, load });
+  return runtime.retry();
+}
+
+function resetProjectALoadRequests(harness) {
+  harness.requests.set("project-a:plan", deferred());
+  harness.requests.set("project-a:project", deferred());
+}
+
+async function failInitialPlanningLoad(harness) {
+  harness.load(false);
+  harness.requests.get("project-a:plan").reject(new Error("规划读取失败"));
+  await flushPromises();
+}
+
+test("planning read failure retry calls load, shows loading, and restores the latest plan", async () => {
+  const harness = createPlanningLoader();
+  await failInitialPlanningLoad(harness);
+  assert.match(harness.calls.loadErrors.at(-1) || harness.calls.errors.at(-1), /规划读取失败|无法读取规划/);
+
+  resetProjectALoadRequests(harness);
+  invokePlanningLoadRetry(harness.load);
+
+  assert.deepEqual(harness.calls.apiPaths.slice(-2), ["/projects/project-a/planning/plan", "/projects/project-a"]);
+  assert.equal(harness.calls.busy.at(-1), true, "retry must expose the loading state while both reads are pending");
+
+  const plan = { id: "plan-reloaded", status: "DRAFT", framing: { inspiration: "重读后的灵感" }, chapters: [], volumes: [], arcs: [] };
+  harness.requests.get("project-a:plan").resolve(plan);
+  harness.requests.get("project-a:project").resolve({});
+  await flushPromises();
+
+  assert.equal(harness.calls.plans.at(-1), plan, "successful retry should publish the latest plan response");
+  assert.equal(harness.calls.forms.at(-1).inspiration, "重读后的灵感");
+  assert.equal(harness.calls.busy.at(-1), false);
+  assert.equal(harness.calls.loadErrors.at(-1), "", "successful retry clears the read error");
+});
+
+test("a failed planning read retry preserves the error and keeps a usable retry action", async () => {
+  const harness = createPlanningLoader();
+  await failInitialPlanningLoad(harness);
+  resetProjectALoadRequests(harness);
+  invokePlanningLoadRetry(harness.load);
+
+  harness.requests.get("project-a:plan").resolve({ plan: null });
+  harness.requests.get("project-a:project").reject(new Error("再次读取项目数据失败"));
+  await flushPromises();
+
+  assert.match(harness.calls.loadErrors.at(-1) || harness.calls.errors.at(-1), /再次读取项目数据失败|无法读取规划/);
+  assert.equal(harness.calls.busy.at(-1), false, "failed retry exits loading state");
+  assert.ok(planningLoadRetryExpression(), "the read error keeps an actionable load retry attached");
+});
+
+test("cancelling the read retry confirmation preserves unsaved planning input", () => {
+  const harness = createPlanningLoader({ allowDiscardResult: false });
+  const before = JSON.stringify(harness.state);
+
+  invokePlanningLoadRetry(harness.load);
+
+  assert.deepEqual(harness.calls.discardChecks, [true], "retry must reuse the existing unsaved-change confirmation");
+  assert.deepEqual(harness.calls.apiPaths, [], "cancelling confirmation must not reload or overwrite the form");
+  assert.deepEqual(harness.calls.busy, []);
+  assert.equal(JSON.stringify(harness.state), before);
+});
+
+test("generation and save errors are not wired to planning data reload", () => {
+  for (const name of ["generate", "saveMacro", "saveChapter", "saveNode"]) {
+    const operation = planningFunction(name);
+    const catchIndex = operation.indexOf("catch");
+    assert.ok(catchIndex >= 0, `${name} should keep its operation error handler`);
+    assert.doesNotMatch(operation.slice(catchIndex), /\bload\s*\(/, `${name} errors must not reload and overwrite current planning input`);
+  }
+
+  assert.match(planningLoadRetryExpression(), /load\s*\(/, "the read error retry should call the planning loader");
+});
 
 test("planning volume tree exposes expanded state and controls a stable subtree", () => {
   assert.equal(sourceFile.parseDiagnostics.length, 0, "planning page TSX should parse");
@@ -120,7 +224,7 @@ test("a late successful load from the previous project cannot overwrite the curr
   assert.equal(harness.calls.forms.length, 1);
   assert.equal(harness.calls.forms[0].inspiration, "B 项目的合成故事种子");
   assert.deepEqual(harness.calls.busy, [true, true, false]);
-  assert.deepEqual(harness.calls.errors, []);
+  assert.deepEqual(harness.calls.errors.filter(Boolean), [], "loading clears any prior operation error without surfacing a stale request error");
   const afterCurrentProjectLoad = JSON.stringify(harness.calls);
 
   harness.requests.get("project-a:plan").resolve({ plan: null });
@@ -140,7 +244,7 @@ test("a late failed load from the previous project cannot surface an error or cl
   harness.requests.get("project-a:plan").reject(new Error("旧项目请求失败"));
   await flushPromises();
 
-  assert.deepEqual(harness.calls.errors, [], "stale failure must not surface on the current project");
+  assert.deepEqual(harness.calls.errors.filter(Boolean), [], "stale failure must not surface on the current project");
   assert.deepEqual(harness.calls.busy, [true, true], "stale finally must not clear the current project's loading state");
 
   harness.requests.get("project-b:plan").resolve({ plan: null });
@@ -151,7 +255,7 @@ test("a late failed load from the previous project cannot surface an error or cl
 
   assert.deepEqual(harness.calls.premises, ["B 项目的合成故事种子"]);
   assert.deepEqual(harness.calls.busy, [true, true, false]);
-  assert.deepEqual(harness.calls.errors, []);
+  assert.deepEqual(harness.calls.errors.filter(Boolean), []);
 });
 
 function planningFunction(name) {
