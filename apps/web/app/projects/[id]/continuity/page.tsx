@@ -6,12 +6,13 @@ import { Archive, Clock3, Download, Lock, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../../../lib";
 import { buildContinuityLedgerExport, summarizeActiveTimelineWorldTime, summarizePublishedSceneWorldTime } from "../../../continuity-ledger-export";
 import { buildStoryBibleExport } from "../../../story-bible-export";
-import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
+import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
 import { continuityEvidenceChapterHref } from "../../../continuity-evidence-links";
 import { continuitySceneFocusKey, continuitySceneIdFromSearchParam, continuityTimelineEventsForScene, type ContinuitySceneEvent } from "../../../continuity-scene-links";
 
 type Volume = { id: string; volume_number: number; title?: string; status: string; progress?: Record<string, any>; next_volume_hooks?: unknown[] };
+type VolumeListState = { projectId: string; retry: number; status: "loading" | "failed" | "ready"; error?: string };
 type SnapshotReadError = { projectId: string; volume: Volume; message: string };
 const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
 const mapEntries = (value: unknown): Array<[string, any]> => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, any>) : [];
@@ -52,6 +53,11 @@ function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) {
 export default function ContinuityPage({ params, searchParams }: { params: { id: string }; searchParams?: { scene_id?: string | string[] } }) {
   const [volumeList, setVolumeList] = useState<{ projectId: string; values: Volume[] } | null>(null);
   const volumes = volumeList?.projectId === params.id ? volumeList.values : [];
+  const [storedVolumeListState, setStoredVolumeListState] = useState<VolumeListState>({ projectId: params.id, retry: 0, status: "loading" });
+  const [volumeListRetry, setVolumeListRetry] = useState(0);
+  const volumeListState = storedVolumeListState.projectId === params.id && storedVolumeListState.retry === volumeListRetry
+    ? storedVolumeListState
+    : { projectId: params.id, retry: volumeListRetry, status: "loading" as const };
   const [errorState, setErrorState] = useState<{ projectId: string; value: string } | null>(null);
   const error = errorState?.projectId === params.id ? errorState.value : "";
   const setError = (value: string) => setErrorState({ projectId: params.id, value });
@@ -94,7 +100,9 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   }, [params.id]);
   useEffect(() => {
     const projectId = params.id;
+    const retry = volumeListRetry;
     const requestId = ++volumeListRequestSequence.current;
+    setStoredVolumeListState({ projectId, retry, status: "loading" });
     setVolumeList(null);
     setSnapshotState(null);
     setSnapshotReadError(null);
@@ -104,16 +112,17 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
         if (requestId !== volumeListRequestSequence.current || currentProjectId.current !== projectId) return;
         if (!Array.isArray(value)) throw new Error("Invalid volume list response");
         setVolumeList({ projectId, values: value as Volume[] });
+        setStoredVolumeListState({ projectId, retry, status: "ready" });
       })
-      .catch((reason: unknown) => {
+      .catch(() => {
         if (requestId === volumeListRequestSequence.current && currentProjectId.current === projectId) {
-          setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性");
+          setStoredVolumeListState({ projectId, retry, status: "failed", error: "暂时无法读取卷目录，请重试。" });
         }
       });
     return () => {
       if (volumeListRequestSequence.current === requestId) volumeListRequestSequence.current += 1;
     };
-  }, [params.id]);
+  }, [params.id, volumeListRetry]);
   useEffect(() => {
     const requestId = ++sceneFocusRequestSequence.current;
     const key = continuitySceneFocusKey(params.id, requestedSceneId, sceneFocusRetry);
@@ -286,7 +295,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       {activeWorldTime.status === "ready" && activeWorldTime.summary?.status === "COMPLETE" && <div className="success-state" role="status"><Clock3 size={16} /><span>{activeWorldTime.summary.events_with_world_time}/{activeWorldTime.summary.active_scene_timeline_event_count} 条活动场景时间线事件有有效世界时间（{activeWorldTime.summary.coverage_percent}%）。其他活动账本事件（{activeWorldTime.summary.active_non_scene_event_count}）不计入覆盖率。</span></div>}
       {activeWorldTime.status === "ready" && activeWorldTime.summary?.status === "INCOMPLETE" && <div className="preview-warning" role="status"><Clock3 size={16} /><div><span>{activeWorldTime.summary.events_with_world_time}/{activeWorldTime.summary.active_scene_timeline_event_count} 条活动场景时间线事件有有效世界时间（{activeWorldTime.summary.coverage_percent}%）；缺失或无效 {activeWorldTime.summary.events_missing_world_time} 条。其他活动账本事件（{activeWorldTime.summary.active_non_scene_event_count}）不计入覆盖率。</span><div className="resource-list">{activeWorldTime.summary.missing_events.map((event, index) => <article className="resource-row" key={`${event.scene_id || "scene"}-${event.sequence ?? "unknown"}-${event.ordinal ?? "unknown"}-${index}`}><strong className="resource-title">{event.event_type}</strong><span>场景 {event.scene_id || "未知"} · 序号 {event.sequence ?? "未知"}.{event.ordinal ?? "未知"}</span><small>未设有效世界时间</small></article>)}</div></div></div>}
     </SectionCard>
-    {!volumes.length && !error ? <LoadingState /> : <>
+    {volumeListState.status === "loading" ? <LoadingState /> : volumeListState.status === "failed" ? <ErrorState message={volumeListState.error || "暂时无法读取卷目录，请重试。"} retry={() => setVolumeListRetry((value) => value + 1)} /> : volumes.length === 0 ? <EmptyState title="暂无可进行连续性审查的卷" description="卷目录成功读取后，封存卷快照会显示在这里。" /> : <>
       <div className="library-grid">{volumes.map((volume) => { const loading = loadingVolumeId === volume.id; return <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)} disabled={loading} aria-busy={loading}>
         <div className="world-card-top"><span><Archive size={15} />第 {volume.volume_number} 卷</span><StatusBadge value={volume.status} /></div>
         <h3>{volume.title || "未命名卷"}</h3>

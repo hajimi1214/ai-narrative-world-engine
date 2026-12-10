@@ -38,7 +38,7 @@ function volumeListEffectSource() {
   const visit = (node) => {
     if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
       && ts.isArrowFunction(node.arguments[0])
-      && node.arguments[1]?.getText(sourceFile) === "[params.id]"
+      && node.arguments[1]?.getText(sourceFile).startsWith("[params.id")
       && node.arguments[0].getText(sourceFile).includes("/volumes`")) {
       effect = node.arguments[0];
     }
@@ -53,6 +53,8 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
   const requests = [];
   const state = {
     volumeList: { projectId: "old-project", values: [{ id: "stale" }] },
+    volumeListState: { projectId: "old-project", status: "ready" },
+    volumeListStates: [],
     snapshot: { projectId: "old-project", value: { snapshot: { stale: true } } },
     snapshotReadError: { projectId: "old-project", volume: { id: "old-volume" }, message: "old snapshot error" },
     error: "old error",
@@ -65,8 +67,10 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
     exports: {},
     params: { id: projectId },
     currentProjectId: { current: projectId },
+    volumeListRetry: 0,
     volumeListRequestSequence: { current: 0 },
     setVolumeList(value) { state.volumeList = value; },
+    setStoredVolumeListState(value) { state.volumeListState = value; state.volumeListStates.push(value); },
     setSnapshotState(value) { state.snapshot = value; },
     setSnapshotReadError(value) { state.snapshotReadError = value; },
     setError(value) { state.error = value; },
@@ -96,6 +100,8 @@ test("changing projects clears old continuity data before the new volume list lo
 
   assert.deepEqual(requests.map((request) => request.path), ["/projects/project-a/volumes"]);
   assert.equal(state.volumeList, null);
+  assert.equal(state.volumeListState.status, "loading");
+  assert.equal(state.volumeListState.projectId, "project-a");
   assert.equal(state.snapshot, null);
   assert.equal(state.snapshotReadError, null);
   assert.equal(state.error, "");
@@ -121,6 +127,8 @@ test("late volume-list success from a prior project cannot replace the current p
   assert.deepEqual(JSON.parse(JSON.stringify(state.volumeList)), {
     projectId: "project-b", values: [{ id: "current-project-volume" }],
   });
+  assert.equal(state.volumeListState.projectId, "project-b");
+  assert.equal(state.volumeListState.status, "ready");
   cleanupSecond();
 });
 
@@ -136,10 +144,67 @@ test("late volume-list failure from a prior project cannot overwrite current err
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(state.error, "", "the stale failure must not show on project B");
+  assert.equal(state.volumeListState.projectId, "project-b", "the stale failure must not replace project B's volume-list state");
+  assert.equal(state.volumeListState.status, "loading", "project B should remain loading until its own request settles");
   requests[1].resolve([{ id: "current-project-volume" }]);
   await Promise.resolve();
   assert.equal(state.error, "");
   cleanupSecond();
+});
+
+test("a failed current-project volume list is distinct from a successful empty list", async () => {
+  const { runtime, requests, state } = createVolumeListEffectRuntime();
+  runtime.exports.effect();
+  requests[0].reject(new Error("synthetic volume-list failure"));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(state.volumeList, null, "failed reads must not produce a successful empty volume list");
+  assert.equal(state.volumeListState.projectId, "project-a");
+  assert.equal(state.volumeListState.status, "failed");
+
+  runtime.volumeListRetry += 1;
+  runtime.exports.effect();
+  assert.equal(requests.length, 2, "retry should issue a fresh volume-list GET");
+  assert.equal(requests[1].path, "/projects/project-a/volumes");
+  assert.equal(state.volumeListState.status, "loading", "retry should leave the failed state immediately");
+  requests[1].resolve([{ id: "recovered-volume", volume_number: 1 }]);
+  await Promise.resolve();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(state.volumeList)), {
+    projectId: "project-a", values: [{ id: "recovered-volume", volume_number: 1 }],
+  });
+  assert.equal(state.volumeListState.status, "ready");
+});
+
+test("a successfully loaded empty volume list is marked ready", async () => {
+  const { runtime, requests, state } = createVolumeListEffectRuntime();
+  runtime.exports.effect();
+  requests[0].resolve([]);
+  await Promise.resolve();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(state.volumeList)), { projectId: "project-a", values: [] });
+  assert.equal(state.volumeListState.projectId, "project-a");
+  assert.equal(state.volumeListState.status, "ready");
+});
+
+test("volume-list loading, failed retry, ready cards, and successful empty UI states stay distinct", () => {
+  const start = source.indexOf("{volumeListState.status ===");
+  const gridIndex = source.indexOf('<div className="library-grid">', start);
+  assert.ok(start >= 0 && gridIndex > start, "the volume list should be rendered through an explicit state gate");
+  const stateGate = source.slice(start, gridIndex);
+  assert.match(stateGate, /volumeListState\.status === "loading" \? <LoadingState \/>/,
+    "loading must be distinct from both failure and a successfully empty response");
+  assert.match(stateGate, /: volumeListState\.status === "failed" \? <ErrorState/,
+    "failure must render an accessible error component before any volume list or empty state");
+  assert.match(stateGate, /retry=\{\(\) => setVolumeListRetry\(\(value\) => value \+ 1\)\}/,
+    "a failed volume-list read should expose a retry action");
+  assert.match(stateGate, /: volumes\.length === 0 \? <EmptyState title="暂无可进行连续性审查的卷"/,
+    "only a successfully loaded empty response should show the empty state");
+  assert.match(source, /setVolumeListRetry\(\(value\) => value \+ 1\)/,
+    "retry should advance the effect generation and request the current project again");
+  assert.match(source.slice(gridIndex), /<div className="library-grid">\{volumes\.map\(/,
+    "volume cards should render only after the loading and failed branches");
 });
 
 test("adopted chapter entries link valid chapters and preserve fingerprints with a text fallback", () => {
