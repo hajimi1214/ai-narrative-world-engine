@@ -13,10 +13,12 @@ let currentAdoptionGuard;
 let selectChapterDeclaration;
 let renderDeclaration;
 let adoptDeclaration;
+let resourceCreateLockHelper;
 const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterSelection") currentSelectionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterRender") currentRenderGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterAdoption") currentAdoptionGuard = node;
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "acquireResourceCreateLock") resourceCreateLockHelper = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "selectChapter") selectChapterDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "render") renderDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "adopt") adoptDeclaration = node;
@@ -29,6 +31,7 @@ assert.ok(currentAdoptionGuard, "chapter adoption freshness should stay testable
 assert.ok(selectChapterDeclaration, "chapter selection should stay testable through its real handler");
 assert.ok(renderDeclaration, "chapter render should stay testable through its real handler");
 assert.ok(adoptDeclaration, "chapter adoption should stay testable through its real handler");
+assert.ok(resourceCreateLockHelper, "resource creation should expose its small single-flight lock helper");
 const compiledGuard = ts.transpileModule(`${currentSelectionGuard.getText(sourceFile)}\nexports.guard = isCurrentChapterSelection;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -46,6 +49,12 @@ const compiled = ts.transpileModule(
   `${currentSelectionGuard.getText(sourceFile)}\n${selectChapterDeclaration.getText(sourceFile)}\nexports.isCurrentChapterSelection = isCurrentChapterSelection;\nexports.selectChapter = selectChapter;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
+const compiledCreateLock = ts.transpileModule(
+  `${resourceCreateLockHelper.getText(sourceFile)}\nexports.acquireResourceCreateLock = acquireResourceCreateLock;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const createLockExports = {};
+vm.runInNewContext(compiledCreateLock, { exports: createLockExports });
 
 function deferred() {
   let resolve;
@@ -327,6 +336,36 @@ test("resource search misses are distinct from empty collections and can be clea
   assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
   assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选<\/button>\}/);
   assert.match(page, /<EmptyState title=\{`还没有\$\{spec\.title\}`\}/, "a truly empty collection should keep its create-first guidance");
+});
+
+test("resource creation lock allows one request and can be reused after settlement", () => {
+  const lock = { current: false };
+  assert.equal(createLockExports.acquireResourceCreateLock(lock), true, "the first submit should acquire the lock");
+  assert.equal(createLockExports.acquireResourceCreateLock(lock), false, "a duplicate submit while pending should be rejected");
+  lock.current = false;
+  assert.equal(createLockExports.acquireResourceCreateLock(lock), true, "a settled request should allow a later retry");
+});
+
+test("resource creation locks before mutation, disables the in-flight form, then releases without clearing failed drafts", () => {
+  const createStart = page.indexOf("const create = useMutation({");
+  const createEnd = page.indexOf("\n  });", createStart);
+  assert.ok(createStart >= 0 && createEnd > createStart, "resource creation mutation should stay inspectable");
+  const mutation = page.slice(createStart, createEnd);
+  assert.match(mutation, /onSettled:[\s\S]*?createLockRef\.current\s*=\s*false/);
+  const onError = mutation.slice(mutation.indexOf("onError:"));
+  assert.match(onError, /toast\.error/);
+  assert.doesNotMatch(onError, /setOpen\(false\)|form\.reset\(\)/, "failure should keep the dialog and draft available");
+  assert.match(mutation, /onSuccess:[\s\S]*?setOpen\(false\)[\s\S]*?form\.reset\(\)/, "only success should close and reset the form");
+
+  const form = page.slice(createEnd, page.indexOf("</form>", createEnd));
+  const lockIndex = form.indexOf("acquireResourceCreateLock(createLockRef)");
+  const mutationIndex = form.indexOf("create.mutate");
+  assert.ok(lockIndex >= 0 && mutationIndex > lockIndex, "submit must acquire the single-flight lock before mutation");
+  assert.match(form, /<textarea\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
+  assert.match(form, /<select\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*>/);
+  assert.match(form, /<input\b(?=[^>]*type=\{field\.type\s*\|\|\s*"text"\})(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
+  assert.match(form, /aria-label="关闭" onClick=\{\(\) => setOpen\(false\)\} disabled=\{create\.isPending\}/);
+  assert.match(form, /<button className="secondary" type="button" onClick=\{\(\) => setOpen\(false\)\} disabled=\{create\.isPending\}>取消<\/button>/);
 });
 
 test("the selected chapter render is single-flight and exposes pending button feedback", async () => {
