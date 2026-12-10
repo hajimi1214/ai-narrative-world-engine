@@ -1,15 +1,15 @@
 "use client";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, ApiError } from "../../../../../lib";
+import { api } from "../../../../../lib";
 
 export default function ReplayWorkspace({ params }: { params: { id: string; sessionId: string } }) {
   const client = useQueryClient(); const [confirm, setConfirm] = useState(false); const [stepError, setStepError] = useState("");
-  const query = useQuery({ queryKey: ["replay-session", params.sessionId], queryFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}`) as Promise<any> });
-  const step = useMutation({ mutationFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}/step`, { method: "POST" }), onMutate: () => setStepError(""), onSuccess: () => { setStepError(""); client.invalidateQueries({ queryKey: ["replay-session", params.sessionId] }); }, onError: (reason) => setStepError(reason instanceof Error && reason.message ? reason.message : "执行下一步失败，请重试。") });
-  const commit = useMutation({ mutationFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}/commit`, { method: "POST", body: JSON.stringify({ explicit_confirmation: true }) }), onSuccess: () => { setConfirm(false); client.invalidateQueries({ queryKey: ["replay-session", params.sessionId] }); } });
+  const query = useQuery({ queryKey: ["replay-session", params.id, params.sessionId], queryFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}`) as Promise<any> });
+  const step = useMutation({ mutationFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}/step`, { method: "POST" }), onMutate: () => setStepError(""), onSuccess: () => { setStepError(""); client.invalidateQueries({ queryKey: ["replay-session", params.id, params.sessionId] }); }, onError: (reason) => setStepError(reason instanceof Error && reason.message ? reason.message : "执行下一步失败，请重试。") });
+  const commit = useMutation({ mutationFn: () => api(`/projects/${params.id}/retcon/replay-sessions/${params.sessionId}/commit`, { method: "POST", body: JSON.stringify({ explicit_confirmation: true }) }), onSuccess: () => { setConfirm(false); client.invalidateQueries({ queryKey: ["replay-session", params.id, params.sessionId] }); } });
   if (query.isLoading) return <main className="stack"><p>正在读取历史重演状态……</p></main>;
-  if (query.isError) return <main className="stack"><section className="preview-warning">暂时无法读取历史重演状态。{(query.error as ApiError).message}</section></main>;
+  if (query.isError) return <main className="stack"><section className="preview-warning" role="alert"><span>暂时无法读取历史重演状态。</span><button type="button" className="secondary" onClick={() => void query.refetch()} disabled={query.isFetching}>{query.isFetching ? "正在重试…" : "重试"}</button></section></main>;
   const data = query.data; const total = data.queue?.length || 0; const ready = data.cursor >= total && data.status === "RUNNING";
   return <main className="stack"><header className="page-header"><div><h1>历史重演</h1><p>按照冻结的因果计划逐场验证和重演历史。</p></div><span className="status-badge">{data.status === "BLOCKED" ? "重演已阻断" : `${data.cursor} / ${total}`}</span></header>
     {data.status === "BLOCKED" && <section className="preview-warning"><strong>历史重演已停止</strong><p>{data.failure_report?.code || "需要人工检查"}</p></section>}
