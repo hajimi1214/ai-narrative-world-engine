@@ -114,6 +114,25 @@ test("page import confirms replacing saved notes and remains outside server draf
   assert.doesNotMatch(pageSource, /\bapi\s*\(/);
 });
 
+test("a validated import can restore corrupt local data only after explicit confirmation", () => {
+  const filePicker = pageSource.match(/<input ref=\{importInput\}[\s\S]*?onChange=\{[^\n]*\}\s*\/>/);
+  assert.ok(filePicker, "the local note file picker must remain available in the page");
+  assert.match(pageSource, /loadState\s*===\s*"ready"\s*\|\|\s*loadState\s*===\s*"corrupt"|loadState\s*===\s*"corrupt"\s*\|\|\s*loadState\s*===\s*"ready"|loadState\s*!==\s*"ready"\s*&&\s*loadState\s*!==\s*"corrupt"|\[\s*"ready"\s*,\s*"corrupt"\s*\]\.includes\(loadState\)/, "import controls must allow both ready and corrupt notes while retaining other state gates");
+
+  const handlerStart = pageSource.indexOf("async function importTextFile(");
+  const handlerEnd = pageSource.indexOf("\n  function editTitle", handlerStart);
+  const handler = pageSource.slice(handlerStart, handlerEnd);
+  const parseIndex = handler.indexOf("readOfflineNoteFile(file)");
+  const confirmIndex = handler.indexOf("window.confirm(");
+  const cancelReturnIndex = handler.indexOf("return;", confirmIndex);
+  const persistIndex = handler.indexOf("persist(imported, false)");
+
+  assert.match(handler, /loadState\s*===\s*"corrupt"/, "corrupt data must take the explicit replacement confirmation path");
+  assert.ok(parseIndex >= 0 && confirmIndex > parseIndex, "the selected backup must validate before asking to replace corrupt data");
+  assert.ok(cancelReturnIndex > confirmIndex && persistIndex > cancelReturnIndex, "cancelling replacement must return before localStorage persistence");
+  assert.match(handler, /if\s*\(replacingCorrupt\)\s*\{\s*if\s*\(!window\.confirm\([\s\S]*?\)\)\s*return\s*;/, "a rejected corrupt-data confirmation must return before persistence");
+});
+
 test("switching projects masks the old note and disables controls until the new project is loaded", () => {
   const readiness = pageSource.match(/const\s+(\w+)\s*=\s*loadedProjectId\s*===\s*params\.id/);
   assert.ok(readiness, "current project readiness must compare loadedProjectId with params.id");

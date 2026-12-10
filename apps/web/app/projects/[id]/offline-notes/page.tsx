@@ -143,19 +143,29 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   async function importTextFile(file: File, input: HTMLInputElement) {
     const projectId = params.id;
-    if (!projectLoaded || projectIdChanged() || loadState !== "ready") { input.value = ""; return; }
+    if (!projectLoaded || projectIdChanged() || (loadState !== "ready" && loadState !== "corrupt")) { input.value = ""; return; }
     setImporting(true);
-    setMessage("");
-    setError("");
     try {
       const imported = await readOfflineNoteFile(file);
       if (projectId !== currentProjectId.current || loadedProjectId !== projectId) return;
-      if ((savedAt !== null || title !== "写作便笺" || body.length > 0) && !window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
-      setTitle(imported.title);
-      setBody(imported.body);
-      if (persist(imported, false)) setMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已导入并保存在此浏览器的本机存储中。`);
+      const replacingCorrupt = loadState === "corrupt";
+      if (replacingCorrupt) {
+        if (!window.confirm("本机便笺数据已损坏。请先下载原始备份；继续将用导入的有效便笺替换损坏数据。取消不会更改本机数据。要继续吗？")) return;
+      } else if (savedAt !== null || title !== "写作便笺" || body.length > 0) {
+        if (!window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
+      }
+      if (persist(imported, false)) {
+        setTitle(imported.title);
+        setBody(imported.body);
+        setCorruptRaw(null);
+        setError("");
+        setMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已导入并保存在此浏览器的本机存储中。`);
+      }
     } catch (reason) {
-      if (projectId === currentProjectId.current) setError(reason instanceof Error ? reason.message : "便笺文件导入失败；现有便笺未更改。");
+      if (projectId === currentProjectId.current) {
+        setMessage("");
+        setError(reason instanceof Error ? reason.message : "便笺文件导入失败；现有便笺未更改。");
+      }
     } finally {
       input.value = "";
       if (projectId === currentProjectId.current) setImporting(false);
@@ -214,8 +224,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
         </div>
         <div className="row">
-          <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
-          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
+          <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
+          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
           <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
           <span className="muted" role="status">{!projectLoaded ? "正在读取…" : dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
