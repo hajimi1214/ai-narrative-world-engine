@@ -109,6 +109,55 @@ test("every run mutation button is disabled while a request is busy", () => {
   for (const control of controls) assert.match(control.disabled, /\bbusy\b/, `${control.handler} must be disabled during an in-flight request`);
 });
 
+test("advance, pause, and resume buttons show their matching pending labels and accessible status", () => {
+  const labels = new Map([
+    ["advance", ["正在推进…", "推进一场"]],
+    ["pause", ["正在暂停…", "暂停"]],
+    ["resume", ["正在恢复…", "恢复"]],
+  ]);
+  const controls = new Map();
+  const visit = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") {
+      const onClick = node.openingElement.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onClick");
+      const handler = onClick?.initializer && ts.isJsxExpression(onClick.initializer) ? onClick.initializer.expression?.getText(sourceFile) || "" : "";
+      const kind = handler.match(/action\("(advance|pause|resume)"\)/)?.[1];
+      if (kind) controls.set(kind, node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+
+  assert.deepEqual([...controls.keys()].sort(), [...labels.keys()].sort());
+  for (const [kind, [pendingLabel, idleLabel]] of labels) {
+    const button = controls.get(kind);
+    const labelExpression = button.children.find((child) => ts.isJsxExpression(child))?.expression?.getText(sourceFile);
+    assert.equal(labelExpression, `activeActionKind === "${kind}" ? "${pendingLabel}" : "${idleLabel}"`);
+    const disabled = button.openingElement.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "disabled");
+    assert.match(disabled?.getText(sourceFile) || "", /busy/);
+  }
+
+  assert.match(source, /activeActionKind === "advance"\s*\?\s*"正在推进一场…"/);
+  assert.match(source, /activeActionKind === "pause"\s*\?\s*"正在暂停世界运行…"/);
+  assert.match(source, /activeActionKind === "resume"\s*\?\s*"正在恢复世界运行…"/);
+  assert.match(source, /actionStatusMessage && <p role="status" className="muted">\{actionStatusMessage\}<\/p>/);
+});
+
+test("world action pending feedback clears from the current request finally handlers", () => {
+  const createStart = source.indexOf("async function create() {");
+  const actionStart = source.indexOf("async function action(", createStart);
+  const loadStart = source.indexOf("const load = async () => {");
+  const createHandler = source.slice(createStart, actionStart);
+  const actionHandler = source.slice(actionStart, source.indexOf("\n  if (loadedProjectId", actionStart));
+  const loadHandler = source.slice(loadStart, source.indexOf("\n  useEffect(() => { void load();", loadStart));
+
+  assert.ok(createStart >= 0 && actionStart > createStart, "create and run actions should remain separately identifiable");
+  assert.match(createHandler, /setActiveActionKind\("create"\)/);
+  assert.match(createHandler, /finally \{ if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
+  assert.match(actionHandler, /setActiveActionKind\(kind\)/);
+  assert.match(actionHandler, /finally \{ if \(requestId === loadRequest\.current && projectId === currentProjectId\.current\) \{ setBusy\(false\); setActiveActionKind\(null\); \} \}/);
+  assert.match(loadHandler, /setBusy\(false\); setActiveActionKind\(null\)/, "refreshing or switching projects clears stale pending feedback");
+});
+
 test("a failed refresh removes the old run, shows an error, and exposes retry", () => {
   const loadStart = source.indexOf("const load = async () => {");
   const loadEnd = source.indexOf("\n  useEffect(() => { void load();", loadStart);
