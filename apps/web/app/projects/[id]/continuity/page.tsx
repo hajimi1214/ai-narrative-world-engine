@@ -65,6 +65,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   currentProjectId.current = params.id;
   const volumeListRequestSequence = useRef(0);
   const snapshotRequestSequence = useRef(0);
+  const exportRequestSequence = useRef(0);
   const sceneFocusRequestSequence = useRef(0);
   const [sceneFocus, setSceneFocus] = useState<{ key: string; events: ContinuitySceneEvent[]; status: "idle" | "loading" | "failed" | "empty" | "ready" }>({ key: "", events: [], status: "idle" });
   const [sceneFocusRetry, setSceneFocusRetry] = useState(0);
@@ -75,6 +76,11 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     ? sceneFocus
     : { key: currentSceneFocusKey, events: [], status: requestedSceneId ? "loading" as const : "idle" as const };
   useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
+  useEffect(() => {
+    exportRequestSequence.current += 1;
+    setExporting(false);
+    return () => { exportRequestSequence.current += 1; };
+  }, [params.id]);
   useEffect(() => {
     const projectId = params.id;
     const requestId = ++volumeListRequestSequence.current;
@@ -136,14 +142,18 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     }
   }
   async function downloadNarrativeLedger() {
+    const projectId = params.id;
+    const requestId = ++exportRequestSequence.current;
+    const isCurrentRequest = () => requestId === exportRequestSequence.current && currentProjectId.current === projectId;
     setExporting(true); setError(""); setMessage("");
     try {
       const [events, entries] = await Promise.all([
-        api(`/projects/${params.id}/timeline?active_only=false`),
-        api(`/projects/${params.id}/foreshadowings`),
+        api(`/projects/${projectId}/timeline?active_only=false`),
+        api(`/projects/${projectId}/foreshadowings`),
       ]);
+      if (!isCurrentRequest()) return;
       if (!Array.isArray(events) || !Array.isArray(entries)) throw new Error("Invalid narrative ledger response");
-      const data = buildContinuityLedgerExport(params.id, events, entries);
+      const data = buildContinuityLedgerExport(projectId, events, entries);
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -152,23 +162,27 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("整书时间线与伏笔账本已下载。时间字段摘要只统计活动的场景发生/状态变化事件；RETCON 与 REPLAY 事件单列为不适用。字段覆盖不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
     } catch (reason: unknown) {
-      setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
-    } finally { setExporting(false); }
+      if (isCurrentRequest()) setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
+    } finally { if (isCurrentRequest()) setExporting(false); }
   }
   async function downloadStoryBible() {
+    const projectId = params.id;
+    const requestId = ++exportRequestSequence.current;
+    const isCurrentRequest = () => requestId === exportRequestSequence.current && currentProjectId.current === projectId;
     setExporting(true); setError(""); setMessage("");
     try {
       const [characters, worldEntities, canonFacts, storyThreads] = await Promise.all([
-        api(`/projects/${params.id}/characters`),
-        api(`/projects/${params.id}/world-entities`),
-        api(`/projects/${params.id}/canon`),
-        api(`/projects/${params.id}/story-threads`),
+        api(`/projects/${projectId}/characters`),
+        api(`/projects/${projectId}/world-entities`),
+        api(`/projects/${projectId}/canon`),
+        api(`/projects/${projectId}/story-threads`),
       ]);
+      if (!isCurrentRequest()) return;
       if (
         !Array.isArray(characters) || !Array.isArray(worldEntities)
         || !Array.isArray(canonFacts) || !Array.isArray(storyThreads)
       ) throw new Error("Invalid story bible response");
-      const data = buildStoryBibleExport(params.id, characters, worldEntities, canonFacts, storyThreads);
+      const data = buildStoryBibleExport(projectId, characters, worldEntities, canonFacts, storyThreads);
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
@@ -177,8 +191,8 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("人物与世界设定集已下载，请保存在本地受控位置；其中可能含人物秘密等作者设定。");
     } catch (reason: unknown) {
-      setError(reason instanceof ApiError ? reason.message : "无法导出人物与世界设定集；未生成下载文件。");
-    } finally { setExporting(false); }
+      if (isCurrentRequest()) setError(reason instanceof ApiError ? reason.message : "无法导出人物与世界设定集；未生成下载文件。");
+    } finally { if (isCurrentRequest()) setExporting(false); }
   }
   function downloadSnapshot() {
     if (!snapshot?.snapshot) return;

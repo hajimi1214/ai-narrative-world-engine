@@ -397,3 +397,170 @@ test("optional scene focus reads only matching active timeline events with cance
   assert.match(section, /item\.worldTime/);
   assert.doesNotMatch(section, /item\.(scene_id|source_id|target_id|path|before_value|after_value|event_fingerprint|structured_payload)/, "the focused view should render only projected fields");
 });
+
+function namedFunctionSource(name) {
+  let declaration;
+  const findDeclaration = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) declaration = node;
+    ts.forEachChild(node, findDeclaration);
+  };
+  findDeclaration(sourceFile);
+  if (declaration) return declaration.getText(sourceFile);
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) initializer = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `${name} should remain available for race regression tests`);
+  return initializer.getText(sourceFile);
+}
+
+function exportEffectSource() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && ts.isArrowFunction(node.arguments[0])
+      && node.arguments[1]?.getText(sourceFile) === "[params.id]"
+      && node.arguments[0].getText(sourceFile).includes("exportRequestSequence.current += 1")) {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect, "project changes should invalidate in-flight exports");
+  return effect.getText(sourceFile);
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+function createExportRuntime(name) {
+  const functionCode = ts.transpileModule(`exports.run = ${namedFunctionSource(name)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const effectSource = exportEffectSource();
+  const effectCode = ts.transpileModule(`exports.run = ${effectSource};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const requests = [];
+  const state = { exporting: [], errors: [], messages: [], downloads: [] };
+  const runtime = {
+    exports: {},
+    params: { id: "project-a" },
+    currentProjectId: { current: "project-a" },
+    volumeListRequestSequence: { current: 0 },
+    exportRequestSequence: { current: 0 },
+    setExporting(value) { state.exporting.push(value); },
+    setError(value) { state.errors.push({ projectId: runtime.currentProjectId.current, value }); },
+    setMessage(value) { state.messages.push({ projectId: runtime.currentProjectId.current, value }); },
+    setVolumeList() {}, setSnapshotState() {}, setUnresolvedForeshadowingQuery() {},
+    setTimelineEventQuery() {}, setLoadingVolumeId() {},
+    api(path) {
+      const request = deferred();
+      requests.push({ path, ...request });
+      return request.promise;
+    },
+    ApiError: class ApiError extends Error {},
+    buildContinuityLedgerExport(projectId, events, entries) { return { projectId, events, entries }; },
+    buildStoryBibleExport(projectId, characters, worldEntities, canonFacts, storyThreads) {
+      return { projectId, characters, worldEntities, canonFacts, storyThreads };
+    },
+    Blob: class FakeBlob {
+      constructor(parts, options) { this.parts = parts; this.type = options.type; state.lastBlob = this; }
+    },
+    URL: {
+      createObjectURL(blob) { const url = `blob:export-${state.downloads.length + 1}`; state.createdUrls = [...(state.createdUrls || []), { blob, url }]; return url; },
+      revokeObjectURL(url) { state.revokedUrls = [...(state.revokedUrls || []), url]; },
+    },
+    document: {
+      createElement(name) {
+        assert.equal(name, "a");
+        return {
+          set href(value) { this._href = value; },
+          set download(value) { this._download = value; },
+          click() { state.downloads.push({ href: this._href, filename: this._download }); },
+          remove() {},
+        };
+      },
+      body: { appendChild() {} },
+    },
+    window: { setTimeout(callback) { callback(); } },
+  };
+  const exportFunction = {};
+  vm.runInNewContext(functionCode, { ...runtime, exports: exportFunction });
+  const effectFunction = {};
+  vm.runInNewContext(effectCode, { ...runtime, exports: effectFunction });
+  return { runtime, export: exportFunction.run, switchProjectEffect: effectFunction.run, requests, state };
+}
+
+function requestsFor(requests, projectId, exportName) {
+  const exportPaths = exportName === "downloadNarrativeLedger"
+    ? ["/timeline?active_only=false", "/foreshadowings"]
+    : ["/characters", "/world-entities", "/canon", "/story-threads"];
+  return requests.filter((request) => request.path.startsWith(`/projects/${projectId}/`)
+    && exportPaths.some((suffix) => request.path.endsWith(suffix)));
+}
+
+function resolveExportRequests(requests, projectId, exportName) {
+  const matches = requestsFor(requests, projectId, exportName);
+  assert.ok(matches.length > 0, `${exportName} should issue requests for ${projectId}`);
+  for (const request of matches) request.resolve([]);
+}
+
+async function flushExportHandlers() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+for (const exportName of ["downloadNarrativeLedger", "downloadStoryBible"]) {
+  test(`${exportName} drops late success from the previous project while the current export can finish`, async () => {
+    const harness = createExportRuntime(exportName);
+    const oldExport = harness.export();
+    harness.runtime.params.id = "project-b";
+    harness.runtime.currentProjectId.current = "project-b";
+    harness.switchProjectEffect();
+    const currentExport = harness.export();
+
+    resolveExportRequests(harness.requests, "project-a", exportName);
+    await oldExport;
+    assert.deepEqual(harness.state.downloads, [], "stale success must not create a download");
+    assert.deepEqual(harness.state.messages.filter((item) => item.value), [], "stale success must not show A's success message");
+    assert.deepEqual(harness.state.errors.filter((item) => item.value), [], "stale success must not show A's error");
+    assert.deepEqual(harness.state.exporting, [true, false, true], "stale finally must leave B's export busy");
+
+    resolveExportRequests(harness.requests, "project-b", exportName);
+    await currentExport;
+    assert.equal(harness.state.downloads.length, 1, "only B's current export should download");
+    assert.deepEqual(harness.state.exporting, [true, false, true, false]);
+    assert.deepEqual(harness.state.messages.filter((item) => item.value).map((item) => item.projectId), ["project-b"]);
+    assert.deepEqual(harness.state.errors.filter((item) => item.value), []);
+  });
+
+  test(`${exportName} drops late failure from the previous project without clearing the current export`, async () => {
+    const harness = createExportRuntime(exportName);
+    const oldExport = harness.export();
+    harness.runtime.params.id = "project-b";
+    harness.runtime.currentProjectId.current = "project-b";
+    harness.switchProjectEffect();
+    const currentExport = harness.export();
+
+    const staleRequest = requestsFor(harness.requests, "project-a", exportName)[0];
+    staleRequest.reject(new Error("stale project A export failure"));
+    await oldExport;
+    assert.deepEqual(harness.state.downloads, [], "stale failure must not create a download");
+    assert.deepEqual(harness.state.messages.filter((item) => item.value), [], "stale failure must not show A's message");
+    assert.deepEqual(harness.state.errors.filter((item) => item.value), [], "stale failure must not show A's error on B");
+    assert.deepEqual(harness.state.exporting, [true, false, true], "stale finally must leave B's export busy");
+
+    resolveExportRequests(harness.requests, "project-b", exportName);
+    await currentExport;
+    assert.equal(harness.state.downloads.length, 1, "B's current export should still complete");
+    assert.deepEqual(harness.state.exporting, [true, false, true, false]);
+    assert.deepEqual(harness.state.messages.filter((item) => item.value).map((item) => item.projectId), ["project-b"]);
+    assert.deepEqual(harness.state.errors.filter((item) => item.value), []);
+  });
+}
