@@ -149,8 +149,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   currentChapterId.current = chapterId;
   const isCurrentDraft = Boolean(draft?.id && draft.id === row?.chapter?.current_writer_draft_id);
   const canImportEdit = Boolean(
-    editing && !restoringVersion && isCurrentDraft && editBase?.draftId === draft?.id
-    && editBase?.currentId === row?.chapter?.current_writer_draft_id,
+    editing && !restoringVersion && (
+      (isCurrentDraft && editBase?.draftId === draft?.id && editBase?.currentId === row?.chapter?.current_writer_draft_id)
+      || (canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id)
+        && editBase?.draftId === null && editBase?.currentId === null)
+    ),
   );
   // Findings are only actionable when the assessment and the loaded draft share
   // both identity and content fingerprint. This closes the small cross-tab race

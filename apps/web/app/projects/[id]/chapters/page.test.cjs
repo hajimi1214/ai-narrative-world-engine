@@ -17,6 +17,22 @@ const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper, TextDecoder });
 
+let canImportEditInitializer;
+const findCanImportEdit = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "canImportEdit") {
+    canImportEditInitializer = node.initializer;
+    return;
+  }
+  ts.forEachChild(node, findCanImportEdit);
+};
+findCanImportEdit(sourceFile);
+assert.ok(canImportEditInitializer, "the chapter editor should calculate TXT import eligibility");
+const canImportEditCompiled = ts.transpileModule(`exports.canImportEdit = (state) => { const { editing, restoringVersion, isCurrentDraft, editBase, draft, row, planChapter, chapterId } = state; return ${canImportEditInitializer.getText(sourceFile)}; };`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const canImportEditHelper = {};
+vm.runInNewContext(canImportEditCompiled, { exports: canImportEditHelper, canStartManualChapterEdit: helper.canStartManualChapterEdit });
+
 const chapterFilterSource = fs.readFileSync(path.join(__dirname, "../../../chapter-list-filter.ts"), "utf8");
 const chapterFilterCompiled = ts.transpileModule(chapterFilterSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -104,6 +120,41 @@ test("manual authoring opens only for a planned chapter row without a current dr
   assert.match(source, /base_draft_id: editBase\.draftId, expected_current_draft_id: editBase\.currentId/);
   assert.match(source, /canStartManualChapterEdit\(Boolean\(planChapter\), chapterId, row\?\.chapter\?\.current_writer_draft_id\) && <button className="secondary" onClick=\{beginManualEdit\}[^\n]*>开始手写正文<\/button>/);
   assert.match(source, /editBase\?\.draftId === null \? Boolean\(editContent\.trim\(\)\)/, "a blank new editor starts clean and becomes dirty after prose is entered");
+});
+
+test("chapter TXT import accepts an explicitly empty manual first draft and a current-draft edit only", () => {
+  const manualFirstDraft = {
+    editing: true,
+    restoringVersion: false,
+    isCurrentDraft: false,
+    editBase: { draftId: null, currentId: null, key: "author-1" },
+    draft: null,
+    row: { chapter: { id: "chapter-1", current_writer_draft_id: null } },
+    planChapter: { id: "plan-1" },
+    chapterId: "chapter-1",
+  };
+  const canImport = (overrides = {}) => canImportEditHelper.canImportEdit({ ...manualFirstDraft, ...overrides });
+
+  assert.equal(canImport(), true, "a planned persisted chapter with an explicitly empty first draft can import TXT");
+  assert.equal(canImport({ planChapter: null }), false, "unplanned chapters cannot import into a blank first draft");
+  assert.equal(canImport({ chapterId: null }), false, "a persisted chapter record is required");
+  assert.equal(canImport({ chapterId: undefined, row: { chapter: null } }), false, "a missing chapter record cannot import");
+  assert.equal(canImport({ row: { chapter: { id: "chapter-1", current_writer_draft_id: undefined } } }), false, "unknown current-draft state fails closed");
+  assert.equal(canImport({ row: { chapter: { id: "chapter-1", current_writer_draft_id: "draft-1" } } }), false, "an existing draft cannot use the blank first-draft path");
+  assert.equal(canImport({ editBase: { draftId: undefined, currentId: null } }), false, "an unknown edit base cannot use the blank first-draft path");
+  assert.equal(canImport({ editBase: { draftId: null, currentId: undefined } }), false, "an unknown base current-draft field fails closed");
+  assert.equal(canImport({ editBase: null }), false, "an edit base is required before import");
+  assert.equal(canImport({ editing: false }), false, "TXT import is unavailable outside the editor");
+  assert.equal(canImport({ restoringVersion: true }), false, "historical restoration cannot import TXT");
+
+  const currentDraftEdit = {
+    isCurrentDraft: true,
+    editBase: { draftId: "draft-1", currentId: "draft-1", key: "author-2" },
+    draft: { id: "draft-1" },
+    row: { chapter: { id: "chapter-1", current_writer_draft_id: "draft-1" } },
+  };
+  assert.equal(canImport(currentDraftEdit), true, "an edit based on the current saved draft keeps TXT import available");
+  assert.equal(canImport({ ...currentDraftEdit, restoringVersion: true }), false, "historical restoration cannot use the existing-draft path");
 });
 
 test("delivery package note explains both formats are included regardless of format selection", () => {
@@ -302,7 +353,7 @@ test("chapter TXT selection stages editor text locally and requires explicit sav
 });
 
 test("chapter TXT import is hidden for historical restore drafts", () => {
-  assert.match(source, /const canImportEdit = Boolean\([\s\S]*editing && !restoringVersion && isCurrentDraft/);
+  assert.match(source, /const canImportEdit = Boolean\(/);
   assert.match(source, /\{canImportEdit && <>[\s\S]*type="file" accept="\.txt,text\/plain" onChange=\{importEdit\}/);
   assert.match(source, /!canImportEdit \|\| !editBase/);
 });
