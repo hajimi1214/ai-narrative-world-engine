@@ -53,9 +53,36 @@ test("snapshot type labels distinguish author and system snapshots and fail safe
 test("snapshot section uses an accurate scope and keeps the author baseline action", () => {
   assert.match(source, /<SectionCard title="状态快照" description="快照记录不同操作前后的作品状态；可在这里记录作者恢复点并查看历史快照。">/);
   assert.match(source, /<strong>\{status\?\.snapshot_count \?\? "—"\}<\/strong><span> 个快照<\/span>/);
+  assert.match(source, /当前恢复点：\{status\?\.current_checkpoint === true \? "已有" : status\?\.current_checkpoint === false \? "尚无" : "状态未知"\}/);
   assert.match(source, /snapshotTypeLabel\(snapshot\.snapshot_type\)/);
   assert.match(source, /body: JSON\.stringify\(\{ snapshot_type: "BASELINE" \}\)/);
   assert.match(source, /当前作品状态已记为恢复点/);
+});
+
+test("current recovery point distinguishes present, absent, and unreadable status", () => {
+  let checkpointLabelExpression;
+  const visit = (node) => {
+    if (ts.isJsxExpression(node) && node.expression && ts.isConditionalExpression(node.expression)
+      && node.expression.getText(sourceFile).includes("status?.current_checkpoint === true")
+      && node.expression.getText(sourceFile).includes("status?.current_checkpoint === false")) {
+      checkpointLabelExpression = node.expression;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(checkpointLabelExpression, "the recovery-point display should remain a directly testable conditional");
+  const compiledLabel = ts.transpileModule(
+    `exports.label = (status) => (${checkpointLabelExpression.getText(sourceFile)});`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+  ).outputText;
+  const label = {};
+  vm.runInNewContext(compiledLabel, { exports: label });
+
+  assert.equal(label.label({ current_checkpoint: true }), "已有");
+  assert.equal(label.label({ current_checkpoint: false }), "尚无");
+  for (const status of [null, undefined, {}, { current_checkpoint: null }]) {
+    assert.equal(label.label(status), "状态未知", "unreadable or absent checkpoint status must not be reported as missing");
+  }
 });
 
 test("late safety status requests and actions cannot publish across a project switch or over a newer request", () => {
