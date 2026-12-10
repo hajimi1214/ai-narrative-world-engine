@@ -9,23 +9,47 @@ export type Trace = { id: string; stage?: string; status?: string; model?: strin
 export type AutoRun = RunSummary & { updated_at?: string; steps?: Array<{ id: string; stage?: string; status?: string; error_code?: string; started_at?: string; completed_at?: string; usage_metrics?: { model?: string; latency_ms?: number } }> };
 export type LiveSession = { id: string; label: string; model?: string | null; phase: string; message: string; preview: string; total_chars: number; status: string; started_at: string; updated_at: string; completed_at?: string | null; error_code?: string | null };
 
+type ProjectLiveSnapshot = {
+  projectId: string;
+  execution: Trace[];
+  autoRuns: AutoRun[];
+  liveSessions: LiveSession[];
+  sync: LiveSyncState;
+  streamState: "paused" | "connecting" | "live" | "recovering";
+  lastStreamAt: number | null;
+};
+
+function emptyProjectLiveSnapshot(projectId: string): ProjectLiveSnapshot {
+  return {
+    projectId,
+    execution: [],
+    autoRuns: [],
+    liveSessions: [],
+    sync: { status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 },
+    streamState: "connecting",
+    lastStreamAt: null,
+  };
+}
+
 export function useProjectLive(projectId: string) {
-  const [execution, setExecution] = useState<Trace[]>([]);
-  const [autoRuns, setAutoRuns] = useState<AutoRun[]>([]);
-  const [liveSessions, setLiveSessions] = useState<LiveSession[]>([]);
-  const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 });
-  const [streamState, setStreamState] = useState<"paused" | "connecting" | "live" | "recovering">("connecting");
-  const [lastStreamAt, setLastStreamAt] = useState<number | null>(null);
+  const [snapshot, setSnapshot] = useState(() => emptyProjectLiveSnapshot(projectId));
+  const visibleSnapshot = snapshot.projectId === projectId ? snapshot : emptyProjectLiveSnapshot(projectId);
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
 
   useEffect(() => {
     let alive = true;
     let liveRevision = 0;
     let stream: EventSource | null = null;
-    setExecution([]); setAutoRuns([]); setLiveSessions([]); setLastStreamAt(null);
-    setSync({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 });
+    setSnapshot(emptyProjectLiveSnapshot(projectId));
+    const updateSnapshot = (update: (current: ProjectLiveSnapshot) => ProjectLiveSnapshot) => {
+      if (!alive) return;
+      setSnapshot((current) => {
+        if (!alive) return current;
+        return update(current.projectId === projectId ? current : emptyProjectLiveSnapshot(projectId));
+      });
+    };
     const poller = createLivePoller({
-      onState: (state) => { if (alive) setSync(state); },
+      onState: (state) => updateSnapshot((current) => ({ ...current, sync: state })),
       load: async (signal) => {
         const revisionAtStart = liveRevision;
         const results = await Promise.allSettled([
@@ -34,10 +58,13 @@ export function useProjectLive(projectId: string) {
           api(`/projects/${projectId}/ai-live`, { signal }) as Promise<LiveSession[]>,
         ]);
         if (!alive || signal.aborted) return;
-        if (results[0].status === "fulfilled" && Array.isArray(results[0].value)) setExecution(results[0].value);
-        if (results[1].status === "fulfilled" && Array.isArray(results[1].value)) setAutoRuns(results[1].value);
-        // A newer SSE snapshot must not be replaced by a slower HTTP response.
-        if (results[2].status === "fulfilled" && Array.isArray(results[2].value) && liveRevision === revisionAtStart) setLiveSessions(results[2].value);
+        updateSnapshot((current) => ({
+          ...current,
+          execution: results[0].status === "fulfilled" && Array.isArray(results[0].value) ? results[0].value : current.execution,
+          autoRuns: results[1].status === "fulfilled" && Array.isArray(results[1].value) ? results[1].value : current.autoRuns,
+          // A newer SSE snapshot must not be replaced by a slower HTTP response.
+          liveSessions: results[2].status === "fulfilled" && Array.isArray(results[2].value) && liveRevision === revisionAtStart ? results[2].value : current.liveSessions,
+        }));
         if (results.some((result) => result.status === "rejected" || !Array.isArray(result.value))) throw new Error("LIVE_SYNC_INCOMPLETE");
       },
     });
@@ -45,29 +72,27 @@ export function useProjectLive(projectId: string) {
     const closeStream = () => { stream?.close(); stream = null; };
     const connectStream = () => {
       if (stream || !alive || document.hidden) return;
-      if (typeof EventSource === "undefined") { setStreamState("recovering"); return; }
-      setStreamState("connecting");
+      if (typeof EventSource === "undefined") { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); return; }
+      updateSnapshot((current) => ({ ...current, streamState: "connecting" }));
       let connection: EventSource;
       try { connection = new EventSource(`${apiUrl}/projects/${projectId}/ai-live/stream`); }
-      catch { setStreamState("recovering"); return; }
+      catch { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); return; }
       stream = connection;
-      connection.onopen = () => { if (alive && stream === connection) setStreamState("live"); };
-      connection.onerror = () => { if (alive && stream === connection) setStreamState("recovering"); };
+      connection.onopen = () => { if (alive && stream === connection) updateSnapshot((current) => ({ ...current, streamState: "live" })); };
+      connection.onerror = () => { if (alive && stream === connection) updateSnapshot((current) => ({ ...current, streamState: "recovering" })); };
       connection.addEventListener("snapshot", (event: Event) => {
         if (!alive || document.hidden || stream !== connection) return;
         try {
           const sessions = JSON.parse((event as MessageEvent).data).sessions;
           if (!Array.isArray(sessions)) throw new Error("INVALID_LIVE_SNAPSHOT");
           liveRevision += 1;
-          setLiveSessions(sessions);
-          setLastStreamAt(Date.now());
-          setStreamState("live");
-        } catch { setStreamState("recovering"); }
+          updateSnapshot((current) => ({ ...current, liveSessions: sessions, lastStreamAt: Date.now(), streamState: "live" }));
+        } catch { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); }
       });
     };
     const visibilityChanged = () => {
       poller.setPaused(document.hidden);
-      if (document.hidden) { closeStream(); setStreamState("paused"); }
+      if (document.hidden) { closeStream(); updateSnapshot((current) => ({ ...current, streamState: "paused" })); }
       else connectStream();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -81,5 +106,13 @@ export function useProjectLive(projectId: string) {
     };
   }, [projectId]);
 
-  return { execution, autoRuns, liveSessions, sync, streamState, lastStreamAt, refresh: () => pollerRef.current?.refresh() };
+  return {
+    execution: visibleSnapshot.execution,
+    autoRuns: visibleSnapshot.autoRuns,
+    liveSessions: visibleSnapshot.liveSessions,
+    sync: visibleSnapshot.sync,
+    streamState: visibleSnapshot.streamState,
+    lastStreamAt: visibleSnapshot.lastStreamAt,
+    refresh: () => { if (snapshot.projectId === projectId) pollerRef.current?.refresh(); },
+  };
 }
