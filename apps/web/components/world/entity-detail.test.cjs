@@ -7,11 +7,11 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "entity-detail.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("entity-detail.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const profilePresentationDeclaration = sourceFile.statements.find((statement) =>
-  ts.isFunctionDeclaration(statement) && statement.name?.text === "entityProfilePresentation",
+const helperDeclarations = sourceFile.statements.filter((statement) =>
+  ts.isFunctionDeclaration(statement) && ["entityProfilePresentation", "formatEntityProfileValue"].includes(statement.name?.text || ""),
 );
-assert.ok(profilePresentationDeclaration, "entity profile normalization should stay independently testable");
-const compiled = ts.transpileModule(`${profilePresentationDeclaration.getText(sourceFile)}\nexports.entityProfilePresentation = entityProfilePresentation;`, {
+assert.equal(helperDeclarations.length, 2, "entity profile normalization and values should stay independently testable");
+const compiled = ts.transpileModule(`${helperDeclarations.map((declaration) => declaration.getText(sourceFile)).join("\n")}\nexports.entityProfilePresentation = entityProfilePresentation; exports.formatEntityProfileValue = formatEntityProfileValue;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -34,9 +34,22 @@ test("object profiles keep their key-value rows and empty profiles render safely
   assert.deepEqual(JSON.parse(JSON.stringify(helper.entityProfilePresentation(["not", "a", "profile"]))), { description: "", entries: [] });
 });
 
+test("nested profile values render as readable JSON while scalars, null and missing values stay clear", () => {
+  const nested = { gate: { direction: "东侧", open: true }, routes: ["堤顶", { level: 2 }], note: null };
+  assert.equal(helper.formatEntityProfileValue(nested).structured, true);
+  assert.equal(helper.formatEntityProfileValue(nested).text, JSON.stringify(nested, null, 2));
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.formatEntityProfileValue("东堤"))), { text: "东堤", structured: false });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.formatEntityProfileValue(12))), { text: "12", structured: false });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.formatEntityProfileValue(null))), { text: "空值（null）", structured: false });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.formatEntityProfileValue(undefined))), { text: "未提供", structured: false });
+});
+
 test("entity details route profiles through the renderer", () => {
   assert.match(source, /const profile = entityProfilePresentation\(item\.profile\)/);
   assert.match(source, /profile\.description \? <p>\{profile\.description\}<\/p>/);
   assert.match(source, /profile\.entries\.map\(\(\[key,value\]\)/);
+  assert.match(source, /const presentation = formatEntityProfileValue\(value\)/);
+  assert.match(source, /<pre style=\{\{ margin: 0, maxWidth: "100%", whiteSpace: "pre-wrap", overflowWrap: "anywhere"/);
+  assert.match(source, /presentation\.structured \? <pre/);
   assert.doesNotMatch(source, /Object\.entries\(item\.profile\s*\|\|\s*\{\}\)/);
 });

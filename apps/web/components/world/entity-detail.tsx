@@ -14,11 +14,18 @@ export function entityProfilePresentation(profile: unknown): { description: stri
   return { description: "", entries: [] };
 }
 
+export function formatEntityProfileValue(value: unknown): { text: string; structured: boolean } {
+  if (value === undefined) return { text: "未提供", structured: false };
+  if (value === null) return { text: "空值（null）", structured: false };
+  if (typeof value === "object") return { text: JSON.stringify(value, null, 2) ?? "未提供", structured: true };
+  return { text: String(value), structured: false };
+}
+
 export function EntityDetail({ entityId }: { entityId: string }) {
   const query = useQuery({ queryKey:["entity", entityId], queryFn:() => api(`/world-entities/${entityId}`) as Promise<any> });
   if (query.isLoading) return <LoadingState />;
   if (query.isError) return <ErrorState message="暂时无法读取世界实体。" retry={() => void query.refetch()} />;
   const item = query.data;
   const profile = entityProfilePresentation(item.profile);
-  return <main className="stack"><PageHeader title={item.name} description={`${term(item.entity_type)} · 世界百科`} action={<StatusBadge value={item.active === false ? "已停用" : "可用"} />} /><SectionCard title="实体资料"><div className="entity-profile"><Landmark size={26} />{profile.description ? <p>{profile.description}</p> : <div className="key-value-grid">{profile.entries.map(([key,value]) => <div key={key}><small>{key}</small><span>{typeof value === "object" ? "已记录" : String(value)}</span></div>)}</div>}</div><p className="muted">创建时间：{item.created_at || "未记录"}</p></SectionCard><DeveloperData value={item} label="实体原始数据" /></main>;
+  return <main className="stack"><PageHeader title={item.name} description={`${term(item.entity_type)} · 世界百科`} action={<StatusBadge value={item.active === false ? "已停用" : "可用"} />} /><SectionCard title="实体资料"><div className="entity-profile"><Landmark size={26} />{profile.description ? <p>{profile.description}</p> : <div className="key-value-grid">{profile.entries.map(([key,value]) => { const presentation = formatEntityProfileValue(value); return <div key={key}><small>{key}</small>{presentation.structured ? <pre style={{ margin: 0, maxWidth: "100%", whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "inherit" }}>{presentation.text}</pre> : <span>{presentation.text}</span>}</div>; })}</div>}</div><p className="muted">创建时间：{item.created_at || "未记录"}</p></SectionCard><DeveloperData value={item} label="实体原始数据" /></main>;
 }
