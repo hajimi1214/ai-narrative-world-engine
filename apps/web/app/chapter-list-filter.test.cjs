@@ -31,3 +31,16 @@ test("empty search returns all chapters and no match returns an empty list", () 
   assert.equal(helper.filterChapterList(chapters, "  "), chapters);
   assert.deepEqual(JSON.parse(JSON.stringify(helper.filterChapterList(chapters, "no such chapter"))), []);
 });
+
+test("quality status filter includes only exact PASS rows as passed", () => {
+  const rows = [
+    { number: 1, quality_status: "PASS" },
+    { number: 2, quality_status: "REPAIR_REQUIRED" },
+    { number: 3, quality_status: "NOT_ASSESSED" },
+    { number: 4 },
+  ];
+
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.filterChapterQuality(rows, "passed").map((item) => item.number))), [1]);
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.filterChapterQuality(rows, "not-passed").map((item) => item.number))), [2, 3, 4]);
+  assert.equal(helper.filterChapterQuality(rows, "all"), rows);
+});

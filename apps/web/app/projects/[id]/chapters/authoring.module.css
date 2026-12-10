@@ -26,6 +26,7 @@
 .chapterListFilter { display:grid; gap:6px; margin:0 0 10px; }
 .chapterListFilter label { color:var(--muted); font-size:11px; }
 .chapterListFilter input { width:100%; max-width:none; min-width:0; }
+.chapterListFilter select { width:100%; max-width:none; min-width:0; }
 .chapterListFilter small { color:var(--muted); font-size:11px; line-height:1.5; }
 .actions { flex-wrap:wrap; }
 .historyActions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:9px;padding:9px 2px}.diffLegend{display:flex;align-items:center;gap:9px;margin-bottom:10px;color:#5e7392;font-size:11px}.diffLines{max-height:430px;overflow:auto;border:1px solid var(--border);border-radius:9px;background:#fbfcff}.diffLine{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:7px 12px;border-bottom:1px solid #edf1f7;font-size:12px;line-height:1.75;color:#54647c}.diffLine:last-child{border-bottom:0}.diff_removed{background:#fff1f0;color:#ae514a}.diff_added{background:#eff9f1;color:#3a8053}.diff_same{color:#728099}.historyActions button{min-height:34px;font-size:11px}

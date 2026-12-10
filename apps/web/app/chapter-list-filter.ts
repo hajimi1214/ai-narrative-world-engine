@@ -22,3 +22,10 @@ export function filterChapterList<T extends ChapterListRow>(chapters: T[], query
     return `${chapter.title || ""} ${statuses}`.toLowerCase().includes(normalized);
   });
 }
+
+export function filterChapterQuality<T>(chapters: T[], filter: "all" | "not-passed" | "passed"): T[] {
+  if (filter === "all") return chapters;
+  return chapters.filter((chapter) => filter === "passed"
+    ? (chapter as { quality_status?: unknown }).quality_status === "PASS"
+    : (chapter as { quality_status?: unknown }).quality_status !== "PASS");
+}

@@ -78,13 +78,15 @@ assert.ok(filteredChaptersCallback, "chapter-list filtering should stay testable
 const filteredChaptersCompiled = ts.transpileModule(`exports.filterChapters = (${filteredChaptersCallback.getText(sourceFile)})();`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
-function filterChapters(chapters, query = "", missingOnly = false) {
+function filterChapters(chapters, query = "", missingOnly = false, qualityFilter = "all") {
   const result = {};
   vm.runInNewContext(filteredChaptersCompiled, {
     exports: result,
     filterChapterList: chapterFilterHelper.filterChapterList,
+    filterChapterQuality: chapterFilterHelper.filterChapterQuality,
     evaluation: { chapters },
     chapterFilter: query,
+    chapterQualityFilter: qualityFilter,
     onlyMissingProse: missingOnly,
   });
   return result.filterChapters;
@@ -786,12 +788,31 @@ test("the missing-prose filter combines with chapter search", () => {
 });
 
 test("the chapter list announces active filter counts, empty results, and a hidden selected chapter", () => {
-  assert.match(source, /const chapterListFilterActive = Boolean\(chapterFilter\.trim\(\) \|\| onlyMissingProse\)/);
+  assert.match(source, /const chapterListFilterActive = Boolean\(chapterFilter\.trim\(\) \|\| chapterQualityFilter !== "all" \|\| onlyMissingProse\)/);
   assert.match(source, /\{chapterListFilterActive \? `\$\{filteredChapters\.length\} \/ \$\{evaluation\.chapters\.length\} 章`/);
   assert.match(source, /id="chapter-missing-prose" type="checkbox" checked=\{onlyMissingProse\}/);
   assert.match(source, /selectedNumber !== null && chapterListFilterActive && !filteredChapters\.some\(\(item\) => item\.number === selectedNumber\)/);
   assert.match(source, /没有尚无正文的章节。|没有符合筛选条件的章节。/);
-  assert.match(source, /setChapterFilter\(""\); setOnlyMissingProse\(false\)/, "clear filter should reset both search and missing-prose selection");
+  assert.match(source, /setChapterFilter\(""\); setChapterQualityFilter\("all"\); setOnlyMissingProse\(false\)/, "clear filter should reset search, quality, and missing-prose selections");
+});
+
+test("quality, search, and missing-prose filters intersect on effective chapter status", () => {
+  const rows = [
+    { number: 1, title: "Storm passed", quality_status: "PASS", chapter: { word_count: 0 } },
+    { number: 2, title: "Storm blocked", quality_status: "BLOCKED", chapter: { word_count: 0 } },
+    { number: 3, title: "Storm unassessed", chapter: null },
+    { number: 4, title: "Tide passed", quality_status: "PASS", chapter: { word_count: 30 } },
+  ];
+
+  assert.deepEqual(JSON.parse(JSON.stringify(filterChapters(rows, "storm", true, "not-passed").map((item) => item.number))), [2, 3]);
+  assert.deepEqual(JSON.parse(JSON.stringify(filterChapters(rows, "storm", true, "passed").map((item) => item.number))), [1]);
+});
+
+test("quality filter is labeled, offers all three states, and participates in hidden-selection feedback", () => {
+  assert.match(source, /<label htmlFor="chapter-quality-filter">质量状态<\/label>/);
+  assert.match(source, /<select id="chapter-quality-filter" value=\{chapterQualityFilter\} onChange=\{\(event\) => setChapterQualityFilter\(event\.target\.value as "all" \| "not-passed" \| "passed"\)\}>/);
+  assert.match(source, /<option value="all">全部<\/option><option value="not-passed">尚未通过<\/option><option value="passed">已通过<\/option>/);
+  assert.match(source, /selectedNumber !== null && chapterListFilterActive && !filteredChapters\.some\(\(item\) => item\.number === selectedNumber\)/);
 });
 
 test("page-level retry reloads the current chapter workspace instead of only dismissing the error", () => {
