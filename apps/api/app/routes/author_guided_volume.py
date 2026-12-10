@@ -1179,6 +1179,15 @@ def create_author_guided_run(project_id: str, payload: AuthorGuidedRunCreatePayl
     return _run_payload(db, run)
 
 
+@router.get("/projects/{project_id}/book-contract/automation")
+def get_book_automation_settings(project_id: str, db: Session = Depends(get_db)):
+    project = require_project(db, project_id)
+    contract = db.scalar(select(BookContract).where(BookContract.project_id == project.id))
+    if not contract:
+        raise HTTPException(status_code=404, detail={"code": "BOOK_CONTRACT_NOT_FOUND"})
+    return {"auto_cross_volume": bool((contract.length_policy or {}).get("auto_cross_volume", False))}
+
+
 @router.patch("/projects/{project_id}/book-contract/automation")
 def update_book_automation_settings(project_id: str, payload: BookAutomationSettingsPayload, db: Session = Depends(get_db)):
     project = require_project(db, project_id)

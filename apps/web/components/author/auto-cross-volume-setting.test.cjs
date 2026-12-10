@@ -7,18 +7,18 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "auto-cross-volume-setting.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("auto-cross-volume-setting.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const helperDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentRunPolicyRequest");
-assert.ok(helperDeclaration, "run policy requests should expose a small ownership guard");
-const compiled = ts.transpileModule(`exports.isCurrentRunPolicyRequest = ${helperDeclaration.getText(sourceFile)}`, {
+const helperDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentBookAutomationRequest");
+assert.ok(helperDeclaration, "book automation requests should expose a small ownership guard");
+const compiled = ts.transpileModule(`exports.isCurrentBookAutomationRequest = ${helperDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
 test("late automation settings reads cannot overwrite another project or newer retry", () => {
-  assert.equal(helper.isCurrentRunPolicyRequest("project-a", "project-b", 1, 2), false);
-  assert.equal(helper.isCurrentRunPolicyRequest("project-a", "project-a", 1, 2), false);
-  assert.equal(helper.isCurrentRunPolicyRequest("project-b", "project-b", 2, 2), true);
+  assert.equal(helper.isCurrentBookAutomationRequest("project-a", "project-b", 1, 2), false);
+  assert.equal(helper.isCurrentBookAutomationRequest("project-a", "project-a", 1, 2), false);
+  assert.equal(helper.isCurrentBookAutomationRequest("project-b", "project-b", 2, 2), true);
 });
 
 test("project switches mask the old checkbox and retry reads in place", () => {
@@ -29,6 +29,18 @@ test("project switches mask the old checkbox and retry reads in place", () => {
   assert.doesNotMatch(source, /setError\(reason instanceof ApiError[^\n]+\);\s*setLoadedProjectId\(projectId\)/);
   assert.match(source, /\[projectId, retry\]/);
   assert.match(source, /retry=\{\(\) => setRetry\(\(value\) => value \+ 1\)\}/);
+});
+
+test("initial automation state reads the saved book contract setting without requiring a run", () => {
+  const effectStart = source.indexOf("useEffect(() =>");
+  const updateStart = source.indexOf("async function update");
+  assert.notEqual(effectStart, -1);
+  assert.notEqual(updateStart, -1);
+  const readEffect = source.slice(effectStart, updateStart);
+
+  assert.match(readEffect, /api\(`\/projects\/\$\{projectId\}\/book-contract\/automation`/);
+  assert.doesNotMatch(readEffect, /author-guided-volume\/runs/);
+  assert.match(readEffect, /setEnabled\(Boolean\([^\n]*auto_cross_volume/);
 });
 
 test("late setting saves do not publish old-project status in the new project", () => {

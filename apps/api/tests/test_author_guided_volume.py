@@ -1956,6 +1956,33 @@ def test_book_auto_cross_volume_setting_is_explicit_and_exposed(monkeypatch):
         assert contract.length_policy["continuous_volume_progression"] is False
 
 
+def test_book_auto_cross_volume_setting_can_be_read_without_a_run(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    with Session() as db:
+        db.add(BookContract(
+            project_id=project_id,
+            title="synthetic saved setting",
+            length_policy={"auto_cross_volume": True},
+        ))
+        db.commit()
+
+    response = client.get(f"/projects/{project_id}/book-contract/automation")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"auto_cross_volume": True}
+    with Session() as db:
+        assert db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)) is None
+
+
+def test_book_auto_cross_volume_setting_read_requires_a_book_contract(monkeypatch):
+    client, _Session, project_id = _setup(monkeypatch)
+
+    response = client.get(f"/projects/{project_id}/book-contract/automation")
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "BOOK_CONTRACT_NOT_FOUND"
+
+
 def test_author_guided_run_status_endpoint_returns_only_safe_status_fields(monkeypatch):
     from datetime import datetime, timedelta
 

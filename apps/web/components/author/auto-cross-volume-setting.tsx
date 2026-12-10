@@ -5,8 +5,8 @@ import { ArrowRightLeft, CircleCheck, LoaderCircle } from "lucide-react";
 import { api, ApiError } from "../../app/lib";
 import { ErrorState, SectionCard } from "../ui/primitives";
 
-type RunPolicy = { book_policy?: { auto_cross_volume?: boolean }; settings?: { auto_cross_volume?: boolean } };
-function isCurrentRunPolicyRequest(projectId: string, currentProjectId: string, requestId: number, currentRequestId: number) { return projectId === currentProjectId && requestId === currentRequestId; }
+type BookAutomationSettings = { auto_cross_volume?: boolean };
+function isCurrentBookAutomationRequest(projectId: string, currentProjectId: string, requestId: number, currentRequestId: number) { return projectId === currentProjectId && requestId === currentRequestId; }
 
 export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
   const [enabled, setEnabled] = useState(false);
@@ -28,16 +28,15 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
     setBusy(false);
     setError("");
     setMessage("");
-    void api(`/projects/${projectId}/author-guided-volume/runs`, { signal: controller.signal })
+    void api(`/projects/${projectId}/book-contract/automation`, { signal: controller.signal })
       .then((value: unknown) => {
-        if (controller.signal.aborted || !isCurrentRunPolicyRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
-        const runs = Array.isArray(value) ? value as RunPolicy[] : [];
-        const current = runs[0];
-        setEnabled(Boolean(current?.book_policy?.auto_cross_volume ?? current?.settings?.auto_cross_volume));
+        if (controller.signal.aborted || !isCurrentBookAutomationRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
+        const settings = value as BookAutomationSettings;
+        setEnabled(Boolean(settings?.auto_cross_volume));
         setLoadedProjectId(projectId);
       })
       .catch((reason: unknown) => {
-        if (controller.signal.aborted || !isCurrentRunPolicyRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
+        if (controller.signal.aborted || !isCurrentBookAutomationRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
         setError(reason instanceof ApiError ? reason.message : "无法读取作品自动化设置");
       });
     return () => { controller.abort(); if (requestSequence.current === requestId) requestSequence.current += 1; };
