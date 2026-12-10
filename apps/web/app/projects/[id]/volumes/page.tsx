@@ -27,6 +27,7 @@ import {
   createLivePoller,
   type LiveSyncState,
 } from "../../../../components/live/live-poller";
+import { continuityEvidenceChapterHref } from "../../../continuity-evidence-links";
 
 type Volume = {
   id: string;
@@ -696,12 +697,25 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
               </div>
               {volume.windows?.length ? (
                 <div className="completed-chapters">
-                  {volume.windows.map((window) => (
-                    <span key={window.id}>
-                      窗口 {window.start_chapter_number}-
-                      {window.end_chapter_number} · {window.status}
-                    </span>
-                  ))}
+                  {volume.windows.map((window) => {
+                    const chapterHref = continuityEvidenceChapterHref(
+                      params.id,
+                      window.start_chapter_number,
+                    );
+                    return (
+                      <div className="row" key={window.id}>
+                        <span>
+                          窗口 {window.start_chapter_number}-
+                          {window.end_chapter_number} · {window.status}
+                        </span>
+                        {chapterHref ? (
+                          <Link className="button secondary" href={chapterHref}>
+                            打开首章
+                          </Link>
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
               ) : null}
             </SectionCard>

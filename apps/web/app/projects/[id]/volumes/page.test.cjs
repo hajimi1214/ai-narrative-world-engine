@@ -15,6 +15,13 @@ const compiled = ts.transpileModule(`exports.volumeActionSubmittedMessage = ${de
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+const chapterLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-evidence-links.ts"), "utf8");
+const chapterLinkCompiled = ts.transpileModule(chapterLinkSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const chapterLinkHelper = {};
+vm.runInNewContext(chapterLinkCompiled, { exports: chapterLinkHelper });
+
 test("volume actions report distinct submitted feedback", () => {
   assert.equal(helper.volumeActionSubmittedMessage(2, "start"), "第 2 卷已提交开始请求。");
   assert.equal(helper.volumeActionSubmittedMessage(2, "continue"), "第 2 卷已提交继续请求。");
@@ -33,4 +40,32 @@ test("volume action clears stale feedback and reports success before refreshing"
   assert.ok(action.indexOf("setMessage(volumeActionSubmittedMessage(volume.volume_number, path))") < action.indexOf("pollerRef.current?.refresh()"));
   assert.match(action, /catch \(reason: unknown\):?\s*\{\s*showActionError\(reason, "卷操作失败"\);/);
   assert.doesNotMatch(action, /catch \(reason: unknown\)[\s\S]*?setMessage\(/);
+});
+
+test("a volume window links to its first chapter for a positive safe integer", () => {
+  assert.equal(
+    chapterLinkHelper.continuityEvidenceChapterHref("synthetic-project", 12),
+    "/projects/synthetic-project/chapters?chapter_number=12",
+  );
+  assert.equal(
+    chapterLinkHelper.continuityEvidenceChapterHref("synthetic-project", Number.MAX_SAFE_INTEGER),
+    `/projects/synthetic-project/chapters?chapter_number=${Number.MAX_SAFE_INTEGER}`,
+  );
+  assert.match(source, /continuityEvidenceChapterHref\(\s*params\.id,\s*window\.start_chapter_number,\s*\)/);
+  assert.match(source, /chapterHref \? \(\s*<Link className="button secondary" href=\{chapterHref\}>\s*打开首章/);
+});
+
+test("invalid volume window chapter numbers do not render a chapter link", () => {
+  for (const chapterNumber of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "12", NaN, undefined]) {
+    assert.equal(chapterLinkHelper.continuityEvidenceChapterHref("synthetic-project", chapterNumber), null, String(chapterNumber));
+  }
+  assert.match(source, /\{\s*chapterHref\s*\?\s*\([\s\S]*?打开首章[\s\S]*?<\/Link>\s*\)\s*:\s*null\s*\}/);
+});
+
+test("volume window chapter links remain plain navigation without an action handler", () => {
+  const linkStart = source.indexOf('<Link className="button secondary" href={chapterHref}>');
+  const linkEnd = source.indexOf("</Link>", linkStart);
+  assert.ok(linkStart >= 0 && linkEnd > linkStart, "the chapter link should remain a normal Link element");
+  assert.doesNotMatch(source.slice(linkStart, linkEnd), /onClick=/);
+  assert.match(source.slice(linkStart, linkEnd), /href=\{chapterHref\}/);
 });
