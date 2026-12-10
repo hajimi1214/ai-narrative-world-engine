@@ -287,6 +287,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     quality.current_assessment.content_fingerprint === draft?.content_fingerprint,
   );
   const qualityAssessmentIsStale = quality?.stale === true || quality?.effective_status === "STALE";
+  const qualityFindingsCanLocateDraft = findingsMatchDraft && !qualityAssessmentIsStale;
   const visibleQualityFindings = useMemo(() => qualityFindings.filter((finding) => {
     const severity = ["BLOCKING", "MAJOR", "MINOR"].includes(String(finding.severity))
       ? String(finding.severity)
@@ -603,7 +604,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     setEditing(true);
   };
   const locateFinding = (finding: any) => {
-    if (!draft?.content || !isCurrentDraft || !findingsMatchDraft) return;
+    if (!draft?.content || !isCurrentDraft || !qualityFindingsCanLocateDraft) return;
     const span = mapFindingSpan(draft.content, finding.start_offset, finding.end_offset, finding.excerpt);
     if (!span) return;
     if (!leaveEditor()) return;
@@ -915,7 +916,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             {visibleQualityFindings.length === 0 ? <p className="muted" role="status">没有符合此等级的审阅意见。</p> : <div className={styles.findingsList}>{visibleQualityFindings.map((finding) => {
             const span = mapFindingSpan(draft?.content, finding.start_offset, finding.end_offset, finding.excerpt);
             const severity = String(finding.severity || "INFO");
-            return <article key={finding.id} className={styles.findingCard}><div className={styles.findingTitle}><StatusBadge value={severity === "BLOCKING" ? "必须修改" : severity === "MAJOR" ? "建议修复" : severity === "MINOR" ? "小建议" : "参考"} /><strong>{finding.message}</strong></div>{finding.excerpt ? <blockquote className={styles.findingExcerpt}>{finding.excerpt}</blockquote> : null}<div className={styles.findingFooter}><small>{finding.source === "DETERMINISTIC" ? "规则检查" : "模型审核"} · {finding.rule_code}</small>{span && isCurrentDraft && findingsMatchDraft ? <button className="secondary" onClick={() => locateFinding(finding)} disabled={busy}><MapPin size={13} />跳到正文</button> : span && !findingsMatchDraft ? <small>质量意见对应的稿件版本已变化，请刷新并重新运行质量检查。</small> : span ? <small>当前正在查看历史版本；请先回到工作稿再定位。</small> : !draft && quality?.current_assessment?.writer_draft_id ? <small>正在读取正文并核对审阅版本。</small> : <small>没有可验证的正文原句，需根据意见手动查看。</small>}</div></article>;
+            return <article key={finding.id} className={styles.findingCard}><div className={styles.findingTitle}><StatusBadge value={severity === "BLOCKING" ? "必须修改" : severity === "MAJOR" ? "建议修复" : severity === "MINOR" ? "小建议" : "参考"} /><strong>{finding.message}</strong></div>{finding.excerpt ? <blockquote className={styles.findingExcerpt}>{finding.excerpt}</blockquote> : null}<div className={styles.findingFooter}><small>{finding.source === "DETERMINISTIC" ? "规则检查" : "模型审核"} · {finding.rule_code}</small>{span && qualityAssessmentIsStale ? <small>质量评估已过期，请先对当前稿重新运行质量检查后再定位。</small> : span && isCurrentDraft && qualityFindingsCanLocateDraft ? <button className="secondary" onClick={() => locateFinding(finding)} disabled={busy}><MapPin size={13} />跳到正文</button> : span && !findingsMatchDraft ? <small>质量意见对应的稿件版本已变化，请刷新并重新运行质量检查。</small> : span ? <small>当前正在查看历史版本；请先回到工作稿再定位。</small> : !draft && quality?.current_assessment?.writer_draft_id ? <small>正在读取正文并核对审阅版本。</small> : <small>没有可验证的正文原句，需根据意见手动查看。</small>}</div></article>;
           })}</div>}
           </>}
         </SectionCard>}

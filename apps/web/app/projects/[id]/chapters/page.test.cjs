@@ -1401,6 +1401,16 @@ test("chapter findings distinguish a failed detail read from a successful empty 
   assert.ok(source.indexOf("const latest = drafts?") > source.indexOf("quality\/assessments\/${assessmentId}") , "draft loading should continue after the optional assessment detail request");
 });
 
+test("stale quality assessments cannot locate findings in the current draft", () => {
+  assert.match(source, /const qualityFindingsCanLocateDraft = findingsMatchDraft && !qualityAssessmentIsStale/);
+  const handlerStart = source.indexOf("const locateFinding = (finding: any) => {");
+  const handlerEnd = source.indexOf("\n  const ", handlerStart + 1);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, "finding location should remain a bounded handler");
+  assert.match(source.slice(handlerStart, handlerEnd), /!qualityFindingsCanLocateDraft/);
+  assert.match(source, /span && qualityAssessmentIsStale \? <small>质量评估已过期，请先对当前稿重新运行质量检查后再定位。/);
+  assert.match(source, /span && isCurrentDraft && qualityFindingsCanLocateDraft \? <button/);
+});
+
 test("quality findings expose a labeled severity filter with all five levels and default to all", () => {
   assert.match(source, /const \[qualityFindingSeverity, setQualityFindingSeverity\] = useState<"ALL" \| "BLOCKING" \| "MAJOR" \| "MINOR" \| "INFO">\("ALL"\)/);
   assert.match(source, /<select aria-label="筛选审阅意见严重级别" value=\{qualityFindingSeverity\} onChange=\{\(event\) => setQualityFindingSeverity\(event\.target\.value as typeof qualityFindingSeverity\)\}>/);
