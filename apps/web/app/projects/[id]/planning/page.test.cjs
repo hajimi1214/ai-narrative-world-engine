@@ -15,3 +15,7 @@ test("planning volume tree exposes expanded state and controls a stable subtree"
   assert.match(source, /<div id=\{childrenId\} className="tree-children" style=\{\{ display: isOpen \? undefined : "none" \}\}/);
   assert.match(source, /if \(selectNode\("volume", item\)\) setOpen\(\(current\) => \(\{ \.\.\.current, \[item\.number\]: !current\[item\.number\] \}\)\)/);
 });
+
+test("selected chapter task links to its workbench only in chapter view", () => {
+  assert.match(source, /action=\{view === "chapter" && chapter \? <Link className="button secondary" href=\{`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{chapter\.number\}`\}>打开章节工作台<\/Link> : undefined\}/);
+});
