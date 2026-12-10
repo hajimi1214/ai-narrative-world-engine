@@ -58,6 +58,37 @@ test("TXT import preserves UTF-8 paragraphs and uses the filename as its title",
   assert.deepEqual(JSON.parse(JSON.stringify(imported)), note);
 });
 
+test("JSON backup import preserves its title and paragraphs from the versioned envelope", async () => {
+  const savedAt = "2026-12-10T01:02:03.000Z";
+  const raw = api.serializeOfflineNote(note, savedAt);
+  const bytes = new TextEncoder().encode(raw);
+  const imported = await api.readOfflineNoteFile({
+    name: "tidal-echo.JSON",
+    size: bytes.byteLength,
+    arrayBuffer: async () => bytes.buffer,
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(imported)), note);
+  assert.equal(JSON.parse(raw).schema_version, "offline-note.v1");
+});
+
+test("JSON import rejects malformed, unsupported, and invalid-timestamp backups", async () => {
+  const invalidBackups = [
+    "{",
+    JSON.stringify({ schema_version: "offline-note.unsupported", ...note, saved_at: "2026-12-10T01:02:03.000Z" }),
+    JSON.stringify({ schema_version: "offline-note.v1", ...note, saved_at: "not-a-date" }),
+  ];
+
+  for (const raw of invalidBackups) {
+    const bytes = new TextEncoder().encode(raw);
+    await assert.rejects(api.readOfflineNoteFile({
+      name: "backup.json",
+      size: bytes.byteLength,
+      arrayBuffer: async () => bytes.buffer,
+    }), /不是有效的离线便笺备份/);
+  }
+});
+
 test("TXT import rejects other files, invalid UTF-8, empty content, and oversized files before replacement", async () => {
   let reads = 0;
   const file = (name, size, bytes = new Uint8Array()) => ({ name, size, arrayBuffer: async () => { reads += 1; return bytes.buffer; } });
@@ -73,6 +104,13 @@ test("page import confirms replacing saved notes and remains outside server draf
   assert.match(pageSource, /window\.confirm\("导入将替换当前本机便笺/);
   assert.match(pageSource, /<div data-no-page-draft>/);
   assert.match(pageSource, /readOfflineNoteFile\(file\)/);
+  assert.match(pageSource, /accept="\.txt,\.json,text\/plain,application\/json"/);
+  assert.match(pageSource, /下载 JSON 备份/);
+  assert.match(pageSource, /导入 TXT \/ JSON/);
+  const importIndex = pageSource.indexOf("const imported = await readOfflineNoteFile(file)");
+  const persistIndex = pageSource.indexOf("persist(imported, false)", importIndex);
+  assert.ok(importIndex >= 0 && persistIndex > importIndex, "the file must validate before imported content is persisted");
+  assert.match(pageSource, /未导入|现有便笺未更改/);
   assert.doesNotMatch(pageSource, /\bapi\s*\(/);
 });
 

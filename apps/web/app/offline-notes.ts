@@ -45,16 +45,23 @@ export function offlineNoteText(note: OfflineNote) {
 
 export async function readOfflineNoteFile(file: OfflineTextFile): Promise<OfflineNote> {
   const fileName = file.name.split(/[\\/]/).pop() || "";
-  if (!fileName.toLowerCase().endsWith(".txt")) throw new Error("只能导入 .txt 文件。");
-  if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maxImportBytes) throw new Error("TXT 文件不能超过 1 MiB。");
+  const extension = fileName.toLowerCase().slice(fileName.lastIndexOf("."));
+  if (extension !== ".txt" && extension !== ".json") throw new Error("只能导入 .txt 或 .json 文件。");
+  if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maxImportBytes) throw new Error("导入文件不能超过 1 MiB。");
 
-  let body: string;
+  let raw: string;
   try {
-    body = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+    raw = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
   } catch {
-    throw new Error("TXT 不是有效的 UTF-8 文本，请另存为 UTF-8 后重试。");
+    throw new Error("导入文件不是有效的 UTF-8 文本，请另存为 UTF-8 后重试。");
   }
-  if (!body.trim()) throw new Error("TXT 内容为空，未导入。");
+  if (extension === ".json") {
+    const parsed = parseOfflineNote(raw);
+    if (!parsed) throw new Error("JSON 不是有效的离线便笺备份，未导入。");
+    return { title: parsed.title, body: parsed.body };
+  }
 
-  return { title: fileName.slice(0, -4).trim() || "写作便笺", body };
+  if (!raw.trim()) throw new Error("TXT 内容为空，未导入。");
+
+  return { title: fileName.slice(0, -4).trim() || "写作便笺", body: raw };
 }

@@ -83,6 +83,19 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function downloadJson() {
+    if (!projectLoaded || projectIdChanged()) return;
+    const blob = new Blob([serializeOfflineNote({ title, body }, dirty ? undefined : (savedAt || undefined))], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "offline-writing-note.json";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function downloadCorruptBackup() {
     if (!projectLoaded || projectIdChanged() || corruptRaw === null) return;
     const blob = new Blob([corruptRaw], { type: "application/json;charset=utf-8" });
@@ -140,9 +153,9 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       if ((savedAt !== null || title !== "写作便笺" || body.length > 0) && !window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
       setTitle(imported.title);
       setBody(imported.body);
-      if (persist(imported, false)) setMessage("TXT 已导入并保存在此浏览器的本机存储中。");
+      if (persist(imported, false)) setMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已导入并保存在此浏览器的本机存储中。`);
     } catch (reason) {
-      if (projectId === currentProjectId.current) setError(reason instanceof Error ? reason.message : "TXT 导入失败；现有便笺未更改。");
+      if (projectId === currentProjectId.current) setError(reason instanceof Error ? reason.message : "便笺文件导入失败；现有便笺未更改。");
     } finally {
       input.value = "";
       if (projectId === currentProjectId.current) setImporting(false);
@@ -176,7 +189,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     <PageHeader
       title="离线写作笺"
       description="记录暂存的创作想法；内容只保存在此浏览器，不进入章节正文或服务器规划。"
-      action={<button className="secondary" type="button" onClick={downloadText} disabled={fieldsDisabled}><Download size={15} />下载 TXT</button>}
+      action={<div className="row"><button className="secondary" type="button" onClick={downloadText} disabled={fieldsDisabled}><Download size={15} />下载 TXT</button><button className="secondary" type="button" onClick={downloadJson} disabled={fieldsDisabled}><Download size={15} />下载 JSON 备份</button></div>}
     />
     <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
       {projectLoaded && message && <p className="success-state" role="status">{message}</p>}
@@ -201,8 +214,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
         </div>
         <div className="row">
-          <input ref={importInput} type="file" accept=".txt,text/plain" aria-label="导入 TXT 写作便笺" hidden disabled={!projectLoaded || loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
-          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入 TXT…" : "导入 TXT"}</button>
+          <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
+          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
           <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
           <span className="muted" role="status">{!projectLoaded ? "正在读取…" : dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
