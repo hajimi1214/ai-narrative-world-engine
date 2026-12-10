@@ -158,9 +158,11 @@ def test_version_metadata_export_contains_only_structured_metadata(tmp_path):
     assert records[0]["draft_status"] == WriterDraftStatus.ADOPTED.value
     assert records[0]["is_current_draft"] is True
     assert records[0]["assessment_count"] == 0
-    assert json.loads(exported_json)["records"] == records
+    exported_json_records = json.loads(exported_json)["records"]
+    assert exported_json_records == records
     csv_reader = csv.DictReader(exported_csv.splitlines())
-    assert len(list(csv_reader)) == metadata["record_count"]
+    exported_csv_records = list(csv_reader)
+    assert len(exported_json_records) == len(exported_csv_records) == metadata["record_count"]
     csv_fields = {field.lower() for field in csv_reader.fieldnames or []}
     assert csv_fields.isdisjoint({"content", "prose"})
     assert all("prompt" not in field and "response" not in field for field in csv_fields)
@@ -295,8 +297,59 @@ def test_version_metadata_export_publish_is_no_clobber_under_race(tmp_path, monk
     if extension == "json":
         assert not (output / "tidal-echo-version-metadata.csv").exists()
     else:
-        published_json = json.loads((output / "tidal-echo-version-metadata.json").read_text(encoding="utf-8"))
-        assert published_json["record_count"] == 1
-        assert published_json["content_included"] is False
+        assert not (output / "tidal-echo-version-metadata.json").exists()
     assert not list(output.glob("*.tmp"))
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+def test_version_metadata_export_removes_first_file_when_second_publish_loses_race(tmp_path, monkeypatch):
+    workspace = _synthetic_workspace(tmp_path)
+    output = workspace / "output"
+    json_path = output / "tidal-echo-version-metadata.json"
+    csv_path = output / "tidal-echo-version-metadata.csv"
+    competing_csv_bytes = b"metadata published by another process\n"
+    database_path = workspace / "tidal-echo.sqlite"
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+    original_link = version_metadata_module.os.link
+
+    def competing_writer_before_csv_publish(source, destination):
+        if Path(destination) == csv_path:
+            csv_path.write_bytes(competing_csv_bytes)
+        return original_link(source, destination)
+
+    monkeypatch.setattr(version_metadata_module.os, "link", competing_writer_before_csv_publish)
+
+    with pytest.raises(FileExistsError, match="TIDAL_ECHO_VERSION_EXPORT_EXISTS"):
+        export_version_metadata(workspace)
+
+    assert not json_path.exists()
+    assert csv_path.read_bytes() == competing_csv_bytes
+    assert not list(output.glob("*.tmp"))
+    assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest
+
+
+def test_version_metadata_export_rolls_back_csv_when_temporary_cleanup_fails(tmp_path, monkeypatch):
+    workspace = _synthetic_workspace(tmp_path)
+    output = workspace / "output"
+    json_path = output / "tidal-echo-version-metadata.json"
+    csv_path = output / "tidal-echo-version-metadata.csv"
+    database_path = workspace / "tidal-echo.sqlite"
+    database_digest = hashlib.sha256(database_path.read_bytes()).hexdigest()
+    original_unlink = Path.unlink
+
+    def fail_csv_temporary_cleanup(path, *args, **kwargs):
+        if path.name.startswith(f"{csv_path.name}.") and path.suffix == ".tmp":
+            raise OSError("synthetic temporary cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_csv_temporary_cleanup)
+
+    with pytest.raises(OSError, match="synthetic temporary cleanup failure"):
+        export_version_metadata(workspace)
+
+    assert not json_path.exists()
+    assert not csv_path.exists()
+    temporary_files = list(output.glob("*.tmp"))
+    assert len(temporary_files) == 1
+    assert temporary_files[0].name.startswith(f"{csv_path.name}.")
     assert hashlib.sha256(database_path.read_bytes()).hexdigest() == database_digest

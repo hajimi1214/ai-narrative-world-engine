@@ -36,21 +36,42 @@ def _project_identity(workspace: Path) -> str:
     return project_id
 
 
-def _publish_no_clobber(path: Path, data: str, *, encoding: str) -> None:
+def _publish_no_clobber(path: Path, data: str, *, encoding: str) -> tuple[int, int]:
     descriptor, temporary_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
     temporary_path = Path(temporary_name)
+    published_identity = None
     try:
         with os.fdopen(descriptor, "w", encoding=encoding, newline="") as handle:
             if data:
                 handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+            file_stat = os.fstat(handle.fileno())
         try:
             os.link(temporary_path, path)
         except FileExistsError as exc:
             raise FileExistsError("TIDAL_ECHO_VERSION_EXPORT_EXISTS") from exc
+        published_identity = (file_stat.st_dev, file_stat.st_ino)
+        return published_identity
     finally:
-        temporary_path.unlink(missing_ok=True)
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except BaseException:
+            if published_identity is not None:
+                try:
+                    _remove_published_file(path, published_identity)
+                except BaseException:
+                    pass
+            raise
+
+
+def _remove_published_file(path: Path, file_identity: tuple[int, int]) -> None:
+    try:
+        published_stat = path.lstat()
+    except FileNotFoundError:
+        return
+    if (published_stat.st_dev, published_stat.st_ino) == file_identity:
+        path.unlink(missing_ok=True)
 
 
 def export_version_metadata(workspace: Path) -> tuple[Path, Path, dict[str, Any]]:
@@ -220,8 +241,12 @@ def export_version_metadata(workspace: Path) -> tuple[Path, Path, dict[str, Any]
             for record in records:
                 writer.writerow(record)
         csv_data = handle.getvalue()
-    _publish_no_clobber(json_path, json_data, encoding="utf-8")
-    _publish_no_clobber(csv_path, csv_data, encoding="utf-8-sig")
+    json_identity = _publish_no_clobber(json_path, json_data, encoding="utf-8")
+    try:
+        _publish_no_clobber(csv_path, csv_data, encoding="utf-8-sig")
+    except BaseException:
+        _remove_published_file(json_path, json_identity)
+        raise
     return json_path, csv_path, metadata
 
 

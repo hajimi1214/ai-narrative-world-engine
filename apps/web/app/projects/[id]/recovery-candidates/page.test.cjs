@@ -19,3 +19,9 @@ test("project changes and later responses cannot publish stale recovery candidat
   assert.match(source, /return \(\) => \{ requestSequence\.current \+= 1; \};/);
   assert.match(source, /loadState\.projectId === params\.id \? loadState : \{ projectId: params\.id, status: "loading" as const \}/);
 });
+
+test("the heading exposes a manual refresh that is disabled while loading", () => {
+  assert.match(source, /import \{ RefreshCw \} from "lucide-react"/);
+  assert.match(source, /<button className="secondary" onClick=\{\(\) => void load\(\)\} disabled=\{state\.status === "loading"\}><RefreshCw size=\{15\} \/>刷新<\/button>/);
+  assert.match(source, /state\.status === "failed" \? <ErrorState[^>]+retry=\{\(\) => void load\(\)\} \/>/);
+});
