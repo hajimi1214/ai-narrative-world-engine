@@ -179,6 +179,45 @@ test("pending applications expose replay action and route to its created session
   assert.match(source, /replaySessionHref\(projectId,session\?\.id\);if\(href\)router\.push\(href\)/);
 });
 
+test("applied history read failures show a separate accessible error instead of an empty state", () => {
+  const start = source.indexOf('<SectionCard title="已应用的历史修改">');
+  const end = source.indexOf("{open&&", start);
+  assert.ok(start >= 0 && end > start, "the applied history section should stay identifiable");
+  const section = source.slice(start, end);
+
+  assert.match(section, /applications\.isError/);
+  assert.match(section, /role="alert"/);
+  assert.match(section, /暂时无法读取已应用的历史修改/);
+  assert.ok(section.indexOf("applications.isError") < section.indexOf("applications.data?.length"), "the failed read must be handled before testing for an empty list");
+});
+
+test("applied history load stays distinct from a successfully empty list", () => {
+  const start = source.indexOf('<SectionCard title="已应用的历史修改">');
+  const end = source.indexOf("{open&&", start);
+  const section = source.slice(start, end);
+
+  const loadingIndex = section.indexOf("applications.isLoading");
+  const errorIndex = section.indexOf("applications.isError");
+  const emptyListIndex = section.indexOf("applications.data?.length");
+  const emptyMessageIndex = section.indexOf("还没有已应用的历史修改");
+  assert.ok(loadingIndex >= 0, "the section should have a loading branch");
+  assert.match(section, /role="status"/);
+  assert.match(section, /正在读取已应用的历史修改/);
+  assert.ok(errorIndex > loadingIndex, "loading should be distinguished before the error branch");
+  assert.ok(emptyListIndex > errorIndex, "the empty check should follow loading and error states");
+  assert.ok(emptyMessageIndex > emptyListIndex, "the empty message should only appear after checking the loaded data length");
+});
+
+test("applied history read retry refetches and reports its pending state", () => {
+  const start = source.indexOf('<SectionCard title="已应用的历史修改">');
+  const end = source.indexOf("{open&&", start);
+  const section = source.slice(start, end);
+
+  assert.match(section, /onClick=\{\(\)\s*=>\s*void applications\.refetch\(\)\}/);
+  assert.match(section, /disabled=\{applications\.isFetching\}/);
+  assert.match(section, /applications\.isFetching\s*\?\s*"正在重试…"\s*:\s*"重试"/);
+});
+
 test("creating a request disables both creation buttons and shows progress text", () => {
   assertPendingButton(findButtonContaining("setOpen(true)"), "create", "正在创建…", "新建影响分析");
   assertPendingButton(findButtonContaining("创建请求"), "create", "正在创建…", "创建请求");
