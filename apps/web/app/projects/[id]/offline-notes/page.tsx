@@ -1,0 +1,166 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Download, Save } from "lucide-react";
+import { offlineNoteKey, offlineNoteText, parseOfflineNote, serializeOfflineNote } from "../../../offline-notes";
+import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
+
+type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
+
+export default function OfflineNotesPage({ params }: { params: { id: string } }) {
+  const [title, setTitle] = useState("写作便笺");
+  const [body, setBody] = useState("");
+  const [savedAt, setSavedAt] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<LoadState>("loading");
+  const [corruptRaw, setCorruptRaw] = useState<string | null>(null);
+  const [replaceCorrupt, setReplaceCorrupt] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setTitle("写作便笺");
+    setBody("");
+    setSavedAt(null);
+    setDirty(false);
+    setCorruptRaw(null);
+    setReplaceCorrupt(false);
+    setMessage("");
+    setError("");
+    setLoadState("loading");
+
+    try {
+      const raw = window.localStorage.getItem(offlineNoteKey(params.id));
+      const parsed = parseOfflineNote(raw);
+      if (raw === null) {
+        setLoadState("ready");
+        return;
+      }
+
+      if (!parsed) {
+        setCorruptRaw(raw);
+        setError("本机便笺数据无法解析或字段无效；原始数据已保留。");
+        setLoadState("corrupt");
+        return;
+      }
+
+      setTitle(parsed.title);
+      setBody(parsed.body);
+      setSavedAt(parsed.saved_at);
+      setLoadState("ready");
+    } catch {
+      setError("无法读取本机存储。请检查浏览器存储权限后重试。");
+      setLoadState("unavailable");
+    }
+  }, [params.id]);
+
+  const fieldsDisabled = loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
+
+  function downloadText() {
+    const blob = new Blob([offlineNoteText({ title, body })], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "offline-writing-note.txt";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function downloadCorruptBackup() {
+    if (corruptRaw === null) return;
+    const blob = new Blob([corruptRaw], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "offline-writing-note-original-backup.json";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function startReplacement() {
+    if (!window.confirm("本机便笺无法解析。请先下载原始备份；继续后，只有再次点击保存才会替换这条本机数据。")) return;
+    setTitle("写作便笺");
+    setBody("");
+    setSavedAt(null);
+    setReplaceCorrupt(true);
+    setDirty(true);
+    setMessage("已开始空白便笺；损坏的原始数据仍保留在本机，点击保存后才会替换。");
+    setError("");
+  }
+
+  function persist(note: { title: string; body: string }, explicit: boolean) {
+    const nextSavedAt = new Date().toISOString();
+    try {
+      window.localStorage.setItem(offlineNoteKey(params.id), serializeOfflineNote(note, nextSavedAt));
+      setSavedAt(nextSavedAt);
+      setLoadState("ready");
+      setReplaceCorrupt(false);
+      setDirty(false);
+      setError("");
+      if (explicit) setMessage("便笺已保存在此浏览器的本机存储中。");
+    } catch {
+      setDirty(true);
+      setError("保存失败；当前编辑内容仍保留在页面中。");
+    }
+  }
+
+  function editTitle(value: string) {
+    setTitle(value);
+    setDirty(true);
+    setMessage("");
+    if (loadState === "ready") persist({ title: value, body }, false);
+  }
+
+  function editBody(value: string) {
+    setBody(value);
+    setDirty(true);
+    setMessage("");
+    if (loadState === "ready") persist({ title, body: value }, false);
+  }
+
+  function save() {
+    if (loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)) return;
+    persist({ title, body }, true);
+  }
+
+  return <main className="stack">
+    <PageHeader
+      title="离线写作笺"
+      description="记录暂存的创作想法；内容只保存在此浏览器，不进入章节正文或服务器规划。"
+      action={<button className="secondary" type="button" onClick={downloadText} disabled={loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)}><Download size={15} />下载 TXT</button>}
+    />
+    <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
+      {message && <p className="success-state" role="status">{message}</p>}
+      {error && <p className="field-error" role="alert">{error}</p>}
+      {loadState === "loading" && <p className="muted" role="status">正在读取此浏览器中的便笺…</p>}
+      {loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
+        <p>原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。</p>
+        <div className="row">
+          <button className="secondary" type="button" onClick={downloadCorruptBackup}><Download size={15} />下载原始备份</button>
+          {!replaceCorrupt && <button className="secondary" type="button" onClick={startReplacement}>开始空白便笺</button>}
+        </div>
+      </div>}
+      <div data-no-page-draft>
+        <div className="form-grid">
+          <label className="field full">
+            <span>便笺标题</span>
+            <input aria-label="便笺标题" value={title} onChange={(event) => editTitle(event.target.value)} disabled={fieldsDisabled} maxLength={120} />
+          </label>
+          <label className="field full">
+            <span>想法与写作记录</span>
+            <textarea aria-label="想法与写作记录" value={body} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
+          </label>
+        </div>
+        <div className="row">
+          <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
+          <span className="muted" role="status">{dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
+        </div>
+      </div>
+      <p className="muted" role="note">本页不会把便笺发送给 AI，也不会将其写入正文、项目规划或服务器草稿。</p>
+    </SectionCard>
+  </main>;
+}
