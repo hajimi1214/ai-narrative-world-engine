@@ -6,11 +6,12 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "offline-notes.ts"), "utf8");
+const pageSource = fs.readFileSync(path.join(__dirname, "projects", "[id]", "offline-notes", "page.tsx"), "utf8");
 const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const api = {};
-vm.runInNewContext(code, { exports: api });
+vm.runInNewContext(code, { exports: api, TextDecoder });
 
 const note = { title: "潮汐线索", body: "第一段记录。\n\n第二段想法。" };
 
@@ -44,4 +45,33 @@ test("TXT export keeps the title and separates note paragraphs", () => {
   assert.match(text, /潮汐线索/);
   assert.match(text, /第一段记录。\n\n第二段想法。/);
   assert.ok(text.indexOf(note.title) < text.indexOf("第一段记录。"));
+});
+
+test("TXT import preserves UTF-8 paragraphs and uses the filename as its title", async () => {
+  const bytes = new TextEncoder().encode(note.body);
+  const imported = await api.readOfflineNoteFile({
+    name: "潮汐线索.TXT",
+    size: bytes.byteLength,
+    arrayBuffer: async () => bytes.buffer,
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(imported)), note);
+});
+
+test("TXT import rejects other files, invalid UTF-8, empty content, and oversized files before replacement", async () => {
+  let reads = 0;
+  const file = (name, size, bytes = new Uint8Array()) => ({ name, size, arrayBuffer: async () => { reads += 1; return bytes.buffer; } });
+
+  await assert.rejects(api.readOfflineNoteFile(file("draft.md", 0)), /只能导入/);
+  await assert.rejects(api.readOfflineNoteFile(file("large.txt", 1024 * 1024 + 1)), /不能超过/);
+  assert.equal(reads, 0, "invalid type and excessive size do not read file contents");
+  await assert.rejects(api.readOfflineNoteFile(file("broken.txt", 1, new Uint8Array([0xff]))), /有效的 UTF-8/);
+  await assert.rejects(api.readOfflineNoteFile(file("empty.txt", 0)), /内容为空/);
+});
+
+test("page import confirms replacing saved notes and remains outside server draft and API flows", () => {
+  assert.match(pageSource, /window\.confirm\("导入将替换当前本机便笺/);
+  assert.match(pageSource, /<div data-no-page-draft>/);
+  assert.match(pageSource, /readOfflineNoteFile\(file\)/);
+  assert.doesNotMatch(pageSource, /\bapi\s*\(/);
 });

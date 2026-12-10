@@ -1,7 +1,9 @@
 export type OfflineNote = { title: string; body: string };
 export type ParsedOfflineNote = OfflineNote & { saved_at: string };
+export type OfflineTextFile = { name: string; size: number; arrayBuffer(): Promise<ArrayBuffer> };
 
 const schemaVersion = "offline-note.v1";
+const maxImportBytes = 1024 * 1024;
 
 export function offlineNoteKey(projectId: string) {
   return `nwe-offline-note:v1:${projectId}`;
@@ -39,4 +41,20 @@ export function serializeOfflineNote(note: OfflineNote, savedAt = new Date().toI
 
 export function offlineNoteText(note: OfflineNote) {
   return `${note.title}\n\n${note.body}`;
+}
+
+export async function readOfflineNoteFile(file: OfflineTextFile): Promise<OfflineNote> {
+  const fileName = file.name.split(/[\\/]/).pop() || "";
+  if (!fileName.toLowerCase().endsWith(".txt")) throw new Error("只能导入 .txt 文件。");
+  if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maxImportBytes) throw new Error("TXT 文件不能超过 1 MiB。");
+
+  let body: string;
+  try {
+    body = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+  } catch {
+    throw new Error("TXT 不是有效的 UTF-8 文本，请另存为 UTF-8 后重试。");
+  }
+  if (!body.trim()) throw new Error("TXT 内容为空，未导入。");
+
+  return { title: fileName.slice(0, -4).trim() || "写作便笺", body };
 }

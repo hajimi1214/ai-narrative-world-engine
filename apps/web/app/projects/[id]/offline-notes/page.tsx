@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Download, Save } from "lucide-react";
-import { offlineNoteKey, offlineNoteText, parseOfflineNote, serializeOfflineNote } from "../../../offline-notes";
+import { useEffect, useRef, useState } from "react";
+import { Download, FileUp, Save } from "lucide-react";
+import { offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
 type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
@@ -17,6 +17,10 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [dirty, setDirty] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [importing, setImporting] = useState(false);
+  const importInput = useRef<HTMLInputElement>(null);
+  const currentProjectId = useRef(params.id);
+  currentProjectId.current = params.id;
 
   useEffect(() => {
     setTitle("写作便笺");
@@ -27,6 +31,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setReplaceCorrupt(false);
     setMessage("");
     setError("");
+    setImporting(false);
     setLoadState("loading");
 
     try {
@@ -54,7 +59,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     }
   }, [params.id]);
 
-  const fieldsDisabled = loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
+  const fieldsDisabled = importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
 
   function downloadText() {
     const blob = new Blob([offlineNoteText({ title, body })], { type: "text/plain;charset=utf-8" });
@@ -102,9 +107,32 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       setDirty(false);
       setError("");
       if (explicit) setMessage("便笺已保存在此浏览器的本机存储中。");
+      return true;
     } catch {
       setDirty(true);
       setError("保存失败；当前编辑内容仍保留在页面中。");
+      return false;
+    }
+  }
+
+  async function importTextFile(file: File, input: HTMLInputElement) {
+    const projectId = params.id;
+    if (loadState !== "ready") { input.value = ""; return; }
+    setImporting(true);
+    setMessage("");
+    setError("");
+    try {
+      const imported = await readOfflineNoteFile(file);
+      if (projectId !== currentProjectId.current) return;
+      if ((savedAt !== null || title !== "写作便笺" || body.length > 0) && !window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
+      setTitle(imported.title);
+      setBody(imported.body);
+      if (persist(imported, false)) setMessage("TXT 已导入并保存在此浏览器的本机存储中。");
+    } catch (reason) {
+      if (projectId === currentProjectId.current) setError(reason instanceof Error ? reason.message : "TXT 导入失败；现有便笺未更改。");
+    } finally {
+      input.value = "";
+      if (projectId === currentProjectId.current) setImporting(false);
     }
   }
 
@@ -156,6 +184,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
         </div>
         <div className="row">
+          <input ref={importInput} type="file" accept=".txt,text/plain" aria-label="导入 TXT 写作便笺" hidden disabled={loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
+          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入 TXT…" : "导入 TXT"}</button>
           <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
           <span className="muted" role="status">{dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
