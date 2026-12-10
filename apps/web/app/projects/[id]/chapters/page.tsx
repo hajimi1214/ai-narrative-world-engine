@@ -22,6 +22,7 @@ import { continuitySceneHref } from "../../../continuity-scene-links";
 
 type PlanChapter = Record<string, any> & { id: string; number: number; title: string };
 type Evaluation = { enabled: boolean; status: string; chapters: Array<Record<string, any> & { number: number; title?: string; chapter?: ({ id?: string; current_writer_draft_id?: string | null; status?: string; word_count?: number; [key: string]: any } | null) }>; summary?: Record<string, any>; continuity?: Record<string, any> };
+type ApprovalRequest = { projectId: string; chapterId: string; assessmentId: string; actionId: number };
 
 const display = (value: unknown) => String(value || "未设置");
 const list = (value: unknown) => Array.isArray(value) ? value : [];
@@ -197,6 +198,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const actionGeneration = useRef(0);
   const chapterRequest = useRef<AbortController | null>(null);
   const currentChapterId = useRef<string | undefined>(undefined);
+  const approvalRequest = useRef<ApprovalRequest | null>(null);
   const offlineImportGeneration = useRef(0);
   const offlineHasUnsavedChanges = offlineWriting && (offlineContent !== offlineSavedContent || offlineImportPendingSave);
   const hasUnsavedChanges = (editing && (editBase?.draftId === null ? Boolean(editContent.trim()) : editContent !== (draft?.content || draft?.prose || ""))) || offlineHasUnsavedChanges;
@@ -254,7 +256,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     finally { if (generation === workspaceLoad.current) setBusy(false); }
   };
 
-  useEffect(() => { setApprovalConfirmation(null); void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
+  useEffect(() => { setApprovalConfirmation(null); ++actionGeneration.current; void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
   useEffect(() => {
     offlineImportGeneration.current += 1;
     setImportingOfflineWriting(false);
@@ -497,7 +499,22 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   };
   const confirmApproval = () => {
     if (busy || !approvalConfirmation || !approvalConfirmationIsCurrent) return;
-    void approve(approvalConfirmation.assessmentId).finally(() => setApprovalConfirmation(null));
+    const activeRequest = approvalRequest.current;
+    if (activeRequest?.actionId === actionGeneration.current
+      && activeRequest.projectId === approvalConfirmation.projectId
+      && activeRequest.chapterId === approvalConfirmation.chapterId
+      && activeRequest.assessmentId === approvalConfirmation.assessmentId) return;
+    const request = { ...approvalConfirmation, actionId: actionGeneration.current + 1 };
+    approvalRequest.current = request;
+    void approve(request.assessmentId).finally(() => {
+      if (approvalRequest.current !== request) return;
+      approvalRequest.current = null;
+      if (actionGeneration.current === request.actionId
+        && params.id === request.projectId
+        && currentChapterId.current === request.chapterId) {
+        setApprovalConfirmation(null);
+      }
+    });
   };
   const repair = async () => { const value = quality?.current_assessment?.id && await run(`/projects/${params.id}/chapters/${chapterId}/quality/assessments/${quality.current_assessment.id}/repair`, { method: "POST", body: JSON.stringify({}) }, "修复草稿已生成，请检查后采用。"); if (value?.draft) setDraft(value.draft); };
   const adopt = () => draft?.id && run(`/projects/${params.id}/writer-drafts/${draft.id}/adopt`, { method: "POST", body: JSON.stringify({}) }, "当前草稿已采用。");

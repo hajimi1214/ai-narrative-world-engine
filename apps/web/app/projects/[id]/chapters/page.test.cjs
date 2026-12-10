@@ -1619,6 +1619,7 @@ function compileApprovalFlow(options = {}) {
     chapterId: "chapter-9",
     currentChapterId: { current: "chapter-9" },
     actionGeneration: { current: 0 },
+    approvalRequest: { current: null },
     quality: options.quality || { effective_status: "PASS", current_assessment: { id: "assessment-9" } },
     isCurrentDraft: options.isCurrentDraft ?? true,
     approvalConfirmation: { projectId: "project-a", chapterId: "chapter-9", assessmentId: "assessment-9" },
@@ -1682,6 +1683,22 @@ test("the PASS approval action opens confirmation without sending the approval r
     chapterId: "chapter-9",
     assessmentId: "assessment-9",
   });
+});
+
+test("approval confirmation is unavailable for non-PASS, missing-assessment, stale-draft, or busy states", () => {
+  const cases = [
+    { name: "non-PASS", quality: { effective_status: "STALE", current_assessment: { id: "assessment-9" } } },
+    { name: "missing assessment id", quality: { effective_status: "PASS", current_assessment: {} } },
+    { name: "stale draft", isCurrentDraft: false },
+    { name: "busy action", busy: true },
+  ];
+
+  for (const scenario of cases) {
+    const flow = compileApprovalFlow(scenario);
+    flow.handlers.requestApprovalConfirmation();
+    assert.deepEqual(flow.state.approvalConfirmation, [], `${scenario.name} must not open confirmation`);
+    assert.equal(flow.calls.requests.length, 0, `${scenario.name} must not submit an approval request`);
+  }
 });
 
 test("canceling approval confirmation closes it without sending a request", () => {
