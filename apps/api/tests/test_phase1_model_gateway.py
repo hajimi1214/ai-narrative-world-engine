@@ -14,7 +14,7 @@ from app.db import Base
 from app.ai.fake import FakeModelProvider
 from app.ai.provider import classify_usage
 from app.ai.errors import MODEL_UPSTREAM_ERROR, ModelProviderError
-from app.ai.openai_compatible import OpenAICompatibleProvider, _normalize_ipv6_no_proxy_entries
+from app.ai.openai_compatible import OpenAICompatibleProvider, _normalize_ipv6_no_proxy_entries, chat_completions_url
 import app.api as api_module
 from app.main import app, protect_browser_mutations_and_add_headers
 from app.model_router import ModelRouter
@@ -223,6 +223,65 @@ def test_openai_provider_preserves_missing_usage_and_successful_internal_retry(m
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}], "usage": None}, request=httpx.Request("POST", "https://provider.example/v1/chat/completions")))
     missing = OpenAICompatibleProvider("https://provider.example/v1", "synthetic-key").generate([], "fake-model")
     assert missing.usage == {} and classify_usage(missing.usage, missing.attempts)["usage_status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("https://provider.example/v1", "https://provider.example/v1/chat/completions"),
+        ("https://provider.example/v1/", "https://provider.example/v1/chat/completions"),
+        (
+            "https://provider.example/v1?tenant=alpha",
+            "https://provider.example/v1/chat/completions?tenant=alpha",
+        ),
+        (
+            "https://provider.example/v1/?tenant=alpha#local-only",
+            "https://provider.example/v1/chat/completions?tenant=alpha",
+        ),
+    ],
+)
+def test_chat_completions_url_appends_path_before_query_and_never_sends_fragment(base_url, expected_url):
+    assert chat_completions_url(base_url) == expected_url
+
+
+def test_generate_and_generate_stream_use_the_same_query_safe_chat_completions_url(monkeypatch):
+    base_url = "https://provider.example/v1?tenant=alpha#local-only"
+    expected_url = "https://provider.example/v1/chat/completions?tenant=alpha"
+    requested_urls = []
+
+    def post(url, **kwargs):
+        requested_urls.append(str(url))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 2}},
+            request=httpx.Request("POST", str(url)),
+        )
+
+    class MockStreamResponse:
+        status_code = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_lines(self):
+            yield 'data: ' + json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+            yield "data: [DONE]"
+
+    def stream(method, url, **kwargs):
+        requested_urls.append(str(url))
+        return MockStreamResponse()
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "stream", stream)
+    provider = OpenAICompatibleProvider(base_url, "unit-key", max_retries=0)
+
+    assert provider.generate([], "unit-model").content == "ok"
+    assert provider.generate_stream([], "unit-model", lambda _delta: None).content == "ok"
+    assert requested_urls == [expected_url, expected_url]
 
 
 def test_openai_provider_redacts_api_key_from_success_request_id(monkeypatch):

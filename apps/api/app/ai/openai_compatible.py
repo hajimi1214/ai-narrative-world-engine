@@ -5,9 +5,16 @@ import ipaddress
 import os
 from collections import defaultdict, deque
 from threading import Lock
+from urllib.parse import urlsplit, urlunsplit
 import httpx
 from .errors import ModelProviderError, MODEL_AUTH_FAILED, MODEL_RATE_LIMITED, MODEL_TIMEOUT, MODEL_UPSTREAM_ERROR
 from .provider import ModelResult, reported_usage
+
+
+def chat_completions_url(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    path = f"{parts.path.rstrip('/')}/chat/completions"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
 def _normalize_ipv6_no_proxy_entries() -> None:
@@ -158,7 +165,7 @@ class OpenAICompatibleProvider:
         for attempt in range(self.max_retries + 1):
             try:
                 response = httpx.post(
-                    f"{self.base_url}/chat/completions",
+                    chat_completions_url(self.base_url),
                     headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
                     json=payload,
                     timeout=self.timeout_seconds,
@@ -233,7 +240,7 @@ class OpenAICompatibleProvider:
         self._check_rate_limit(model)
         started = time.perf_counter(); chunks: list[str] = []; usage: dict[str, int] = {}; request_id = None; reported_model = None
         try:
-            with httpx.stream("POST", f"{self.base_url}/chat/completions", headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}, json={"model": model, "messages": messages, "stream": True, **self.generation_options}, timeout=self.timeout_seconds) as response:
+            with httpx.stream("POST", chat_completions_url(self.base_url), headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}, json={"model": model, "messages": messages, "stream": True, **self.generation_options}, timeout=self.timeout_seconds) as response:
                 request_id = _response_request_id(response, self.api_key)
                 retry_after_header = response.headers.get("retry-after")
                 try:
