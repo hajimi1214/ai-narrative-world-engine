@@ -938,7 +938,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
                 {review?.reason ? <p className={styles.eventEvidenceReason}>{review.reason}</p> : null}
                 <div className={styles.eventEvidenceFooter}>
                   <small>{item.event_ref || review?.event_ref || reference}</small>
-                  {evidence.span && isCurrentDraft ? <button className="secondary" onClick={() => locateFinding({ id: reference, start_offset: review?.start_offset, end_offset: review?.end_offset, excerpt: review?.excerpt })} disabled={busy}><MapPin size={13} />跳到正文</button> : evidence.span && !isCurrentDraft ? <small>证据对应历史稿；恢复为工作稿后可定位编辑。</small> : evidence.status === "STALE" ? <small>切换到审核对应的稿件版本以查看原句。</small> : evidence.status === "MISSING_REVIEW" ? <small>此项尚无逐条正文确认，不能作为已完成事实。</small> : null}
+                  {evidence.span && isCurrentDraft && qualityAssessmentIsStale ? <small>质量评估已过期，请先对当前稿重新运行质量检查后再定位。</small> : evidence.span && isCurrentDraft && qualityFindingsCanLocateDraft ? <button className="secondary" onClick={() => locateFinding({ id: reference, start_offset: review?.start_offset, end_offset: review?.end_offset, excerpt: review?.excerpt })} disabled={busy}><MapPin size={13} />跳到正文</button> : evidence.span && isCurrentDraft ? <small>质量意见对应的稿件版本已变化，请刷新并重新运行质量检查。</small> : evidence.span && !isCurrentDraft ? <small>证据对应历史稿；恢复为工作稿后可定位编辑。</small> : evidence.status === "STALE" ? <small>切换到审核对应的稿件版本以查看原句。</small> : evidence.status === "MISSING_REVIEW" ? <small>此项尚无逐条正文确认，不能作为已完成事实。</small> : null}
                 </div>
               </article>;
             })}

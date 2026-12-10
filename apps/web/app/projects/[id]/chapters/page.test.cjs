@@ -1411,6 +1411,18 @@ test("stale quality assessments cannot locate findings in the current draft", ()
   assert.match(source, /span && isCurrentDraft && qualityFindingsCanLocateDraft \? <button/);
 });
 
+test("stale literary evidence cannot offer a current-draft location button", () => {
+  const evidenceStart = source.indexOf("const statusClass = evidence.status");
+  const evidenceEnd = source.indexOf("pendingEventEvidenceOnly", evidenceStart);
+  assert.ok(evidenceStart >= 0 && evidenceEnd > evidenceStart, "literary evidence rows should remain a bounded rendering section");
+  const evidence = source.slice(evidenceStart, evidenceEnd);
+
+  assert.match(evidence, /evidence\.span && isCurrentDraft && qualityAssessmentIsStale \? <small>质量评估已过期，请先对当前稿重新运行质量检查后再定位。/);
+  assert.match(evidence, /evidence\.span && isCurrentDraft && qualityFindingsCanLocateDraft \? <button/);
+  assert.doesNotMatch(evidence, /evidence\.span && isCurrentDraft \? <button/, "a span in the current draft must still pass the freshness gate");
+  assert.match(evidence, /evidence\.span && !isCurrentDraft \? <small>证据对应历史稿；恢复为工作稿后可定位编辑。/);
+});
+
 test("quality findings expose a labeled severity filter with all five levels and default to all", () => {
   assert.match(source, /const \[qualityFindingSeverity, setQualityFindingSeverity\] = useState<"ALL" \| "BLOCKING" \| "MAJOR" \| "MINOR" \| "INFO">\("ALL"\)/);
   assert.match(source, /<select aria-label="筛选审阅意见严重级别" value=\{qualityFindingSeverity\} onChange=\{\(event\) => setQualityFindingSeverity\(event\.target\.value as typeof qualityFindingSeverity\)\}>/);
