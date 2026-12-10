@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject"].includes(statement.name?.text));
-assert.equal(declarations.length, 2, "volume action feedback and project ownership should stay testable");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject", "isCurrentVolumeProjectRequest"].includes(statement.name?.text));
+assert.equal(declarations.length, 3, "volume action feedback and project ownership should stay testable");
 const compiled = ts.transpileModule(`const noVolumes = []; ${declarations.map((declaration) => `exports.${declaration.name.text} = ${declaration.getText(sourceFile)}`).join("; ")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -43,6 +43,68 @@ test("volume data is hidden until it belongs to the current project and draft re
   assert.match(source, /const projectSync = syncProjectId === params\.id \? sync : initialSyncState/);
 });
 
+test("volume action ownership rejects stale projects and earlier generations of the same project", () => {
+  assert.equal(
+    helper.isCurrentVolumeProjectRequest(
+      { projectId: "project-a", generation: 4 },
+      { projectId: "project-a", generation: 4 },
+    ),
+    true,
+  );
+  assert.equal(
+    helper.isCurrentVolumeProjectRequest(
+      { projectId: "project-a", generation: 4 },
+      { projectId: "project-b", generation: 5 },
+    ),
+    false,
+  );
+  assert.equal(
+    helper.isCurrentVolumeProjectRequest(
+      { projectId: "project-a", generation: 4 },
+      { projectId: "project-a", generation: 6 },
+    ),
+    false,
+  );
+});
+
+test("volume action success, error, and cleanup only update the captured project", () => {
+  const start = source.indexOf("async function action(");
+  const end = source.indexOf("async function startNextVolume", start);
+  const action = source.slice(start, end);
+  assert.ok(start >= 0 && end > start, "volume action should remain a bounded function");
+  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /await api\(`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/\$\{path\}`/);
+  assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(volumeActionSubmittedMessage/);
+  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
+  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+});
+
+test("starting the next volume gates success, error, and cleanup by the captured project", () => {
+  const start = source.indexOf("async function startNextVolume");
+  const end = source.indexOf("function editSuccessorPlan", start);
+  const action = source.slice(start, end);
+  assert.ok(start >= 0 && end > start, "start-next-volume action should remain bounded");
+  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/next`/);
+  assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{result\.volume\.id\}\/start`/);
+  assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(/);
+  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
+  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+});
+
+test("resuming an automatic run gates success, error, and cleanup by the captured project", () => {
+  const start = source.indexOf("async function resumeSuccessorRun");
+  const end = source.indexOf("const syncLabel", start);
+  const action = source.slice(start, end);
+  assert.ok(start >= 0 && end > start, "resume-successor action should remain bounded");
+  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/contract`/);
+  assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/author-guided-volume\/runs\/\$\{checkpoint\.run_id\}\/continue`/);
+  assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setEditingVolumeId\(null\)/);
+  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
+  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+});
+
 test("volume action clears stale feedback and reports success before refreshing", () => {
   const start = source.indexOf("async function action(");
   const end = source.indexOf("async function startNextVolume", start);
@@ -52,7 +114,7 @@ test("volume action clears stale feedback and reports success before refreshing"
   assert.ok(action.indexOf('setMessage("")') < action.indexOf("try {"));
   assert.ok(action.indexOf("await api(") < action.indexOf("setMessage(volumeActionSubmittedMessage(volume.volume_number, path))"));
   assert.ok(action.indexOf("setMessage(volumeActionSubmittedMessage(volume.volume_number, path))") < action.indexOf("pollerRef.current?.refresh()"));
-  assert.match(action, /catch \(reason: unknown\):?\s*\{\s*showActionError\(reason, "卷操作失败"\);/);
+  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError\(reason, "卷操作失败"\);/);
   assert.doesNotMatch(action, /catch \(reason: unknown\)[\s\S]*?setMessage\(/);
 });
 

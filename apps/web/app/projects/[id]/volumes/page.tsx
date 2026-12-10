@@ -102,6 +102,12 @@ function volumesForProject(projectId: string, loadedProjectId: string | null, vo
   return loadedProjectId === projectId ? volumes : noVolumes;
 }
 
+type VolumeProjectScope = { projectId: string; generation: number };
+
+function isCurrentVolumeProjectRequest(requestScope: VolumeProjectScope, currentScope: VolumeProjectScope) {
+  return requestScope.projectId === currentScope.projectId && requestScope.generation === currentScope.generation;
+}
+
 const initialSyncState: LiveSyncState = {
   status: "paused",
   lastUpdatedAt: null,
@@ -124,6 +130,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [planError, setPlanError] = useState("");
   const restoredDraftRef = useRef(false);
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
+  const currentProjectScope = useRef<VolumeProjectScope>({ projectId: params.id, generation: 0 });
+  if (currentProjectScope.current.projectId !== params.id) {
+    currentProjectScope.current = { projectId: params.id, generation: currentProjectScope.current.generation + 1 };
+  }
   const [sync, setSync] = useState<LiveSyncState>(initialSyncState);
   const [syncProjectId, setSyncProjectId] = useState<string | null>(null);
   const projectVolumes = volumesForProject(params.id, loadedProjectId, volumes);
@@ -213,42 +223,46 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     path: "start" | "continue" | "extend" | "seal",
     body: Record<string, unknown> = {},
   ) {
+    const requestScope = currentProjectScope.current;
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      await api(`/projects/${params.id}/volumes/${volume.id}/${path}`, {
+      await api(`/projects/${requestScope.projectId}/volumes/${volume.id}/${path}`, {
         method: "POST",
         body: JSON.stringify(body),
       });
+      if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
       setMessage(volumeActionSubmittedMessage(volume.volume_number, path));
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
-      showActionError(reason, "卷操作失败");
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "卷操作失败");
     } finally {
-      setBusy(false);
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }
   async function startNextVolume(volume: Volume) {
+    const requestScope = currentProjectScope.current;
     setBusy(true);
     setError("");
     setMessage("");
     try {
       const result = (await api(
-        `/projects/${params.id}/volumes/${volume.id}/next`,
+        `/projects/${requestScope.projectId}/volumes/${volume.id}/next`,
         { method: "POST" },
       )) as { volume: { id: string; volume_number: number } };
-      await api(`/projects/${params.id}/volumes/${result.volume.id}/start`, {
+      await api(`/projects/${requestScope.projectId}/volumes/${result.volume.id}/start`, {
         method: "POST",
       });
+      if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
       setMessage(
         `第 ${result.volume.volume_number} 卷已开始，继续推进后续章节。`,
       );
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
-      showActionError(reason, "无法开始下一卷");
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "无法开始下一卷");
     } finally {
-      setBusy(false);
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }
   function editSuccessorPlan(volume: Volume) {
@@ -271,6 +285,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setPlanDraft(savedDraft || initialDraft);
   }
   async function resumeSuccessorRun(volume: Volume, savePlan: boolean) {
+    const requestScope = currentProjectScope.current;
     const checkpoint = volume.auto_cross_volume_checkpoint;
     if (!checkpoint) return;
     setBusy(true);
@@ -299,7 +314,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
           setPlanError("结束状态需要填写至少一个可核对的正式世界字段。");
           return;
         }
-        await api(`/projects/${params.id}/volumes/${volume.id}/contract`, {
+        await api(`/projects/${requestScope.projectId}/volumes/${volume.id}/contract`, {
           method: "PATCH",
           body: JSON.stringify({
             volume_goal: planDraft.goal,
@@ -310,22 +325,23 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         });
       }
       await api(
-        `/projects/${params.id}/author-guided-volume/runs/${checkpoint.run_id}/continue`,
+        `/projects/${requestScope.projectId}/author-guided-volume/runs/${checkpoint.run_id}/continue`,
         { method: "POST" },
       );
+      if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
       setEditingVolumeId(null);
       setMessage(
         `第 ${volume.volume_number} 卷规划已${savePlan ? "保存并" : ""}从原运行检查点继续，剩余预算沿用。`,
       );
-      const key = volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint);
+      const key = volumePlanDraftStorageKey(requestScope.projectId, volume.id, volume.auto_cross_volume_checkpoint);
       if (key) {
         try { window.sessionStorage.removeItem(key); } catch { /* Best effort cleanup. */ }
       }
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
-      showActionError(reason, "无法恢复原自动运行");
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "无法恢复原自动运行");
     } finally {
-      setBusy(false);
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }
   const syncLabel =
