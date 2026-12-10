@@ -9,13 +9,61 @@ const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "advanceRequestPayload");
 const progressDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "committedSceneSummary");
+let actionDeclaration;
+const findActionDeclaration = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "action") actionDeclaration = node;
+  ts.forEachChild(node, findActionDeclaration);
+};
+findActionDeclaration(sourceFile);
 assert.ok(declaration, "advance request payload should stay testable");
 assert.ok(progressDeclaration, "committed-scene progress summary should stay testable");
+assert.ok(actionDeclaration, "world run actions should stay testable through their real handler");
 const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
+const compiledAction = ts.transpileModule(`${declaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.action = action;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+class TestApiError extends Error {}
+
+function createRejectedActionHarness() {
+  const state = {
+    request: { current: 7 },
+    project: { current: "project-a" },
+    run: { id: "run-1", status: "RUNNING", scene_budget: 3, committed_scene_count: 0 },
+    busy: [],
+    activeActions: [],
+    runs: [],
+    unknown: [],
+    errors: [],
+    messages: [],
+    requests: [],
+  };
+  const exports = {};
+  vm.runInNewContext(compiledAction, {
+    exports,
+    run: state.run,
+    params: { id: "project-a" },
+    loadRequest: state.request,
+    currentProjectId: state.project,
+    setBusy(value) { state.busy.push(value); },
+    setActiveActionKind(value) { state.activeActions.push(value); },
+    setRun(value) { state.runs.push(value); },
+    setRunStateUnknown(value) { state.unknown.push(value); },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    api(requestPath) {
+      state.requests.push(requestPath);
+      return Promise.reject(new TestApiError("request failed"));
+    },
+    ApiError: TestApiError,
+    advanceRequestPayload: helper.advanceRequestPayload,
+  });
+  return { action: exports.action, state };
+}
 
 test("advance retries keep the run key while committed scenes advance the request offset", () => {
   const first = JSON.parse(JSON.stringify(helper.advanceRequestPayload({ id: "run-1", committed_scene_count: 0 })));
@@ -176,6 +224,28 @@ test("failed run creation requires a fresh status read before creation can be re
   assert.match(create, /setRunStateUnknown\(true\); setError\(/, "a lost or failed POST response must block another create attempt until reconciliation");
   assert.match(source, /\{!run && !runStateUnknown \?/, "the create action must stay hidden while the run state is unknown");
   assert.match(source, /retry=\{\(\) => \{ void load\(\); \}\}/, "the existing retry action should reconcile through the run list");
+});
+
+test("failed advance, pause, and resume clear the stale run and require status reconciliation", async () => {
+  for (const kind of ["advance", "pause", "resume"]) {
+    const { action, state } = createRejectedActionHarness();
+    await action(kind);
+
+    assert.equal(state.requests.length, 1, `${kind} should make one synthetic action request`);
+    assert.ok(state.requests[0].includes(`/autonomy/runs/run-1/${kind}`), `${kind} should target the active run`);
+    assert.deepEqual(state.runs, [undefined], `${kind} failure should remove the possibly stale run`);
+    assert.deepEqual(state.unknown, [true], `${kind} failure should mark the remote state unknown`);
+    assert.equal(state.errors.at(-1), "request failed", `${kind} failure should remain visible`);
+    assert.deepEqual(state.busy, [true, false], `${kind} failure should clear the current pending state`);
+    assert.deepEqual(state.activeActions, [kind, null], `${kind} failure should clear its pending label`);
+  }
+
+  assert.match(source, /\{!run && !runStateUnknown \?/,
+    "the create form must stay hidden while a failed action awaits reconciliation");
+  assert.match(source, /: run \? <><SectionCard title="运行进度"/,
+    "the stale run controls must only render when a current run is available");
+  assert.match(source, /retry=\{\(\) => \{ void load\(\); \}\}/,
+    "the visible retry must reload the authoritative run state");
 });
 
 test("manual status refresh is always available and disabled during loading or mutations", () => {
