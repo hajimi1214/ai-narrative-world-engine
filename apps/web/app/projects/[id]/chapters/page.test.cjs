@@ -28,8 +28,8 @@ vm.runInNewContext(exportBlockerActionCompiled, {
   React: { createElement: (type, props, ...children) => ({ type: typeof type === "string" ? type : "Link", props: { ...props, children: children.length === 1 ? children[0] : children } }) },
   Link: "Link",
 });
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
-assert.equal(declarations.length, 10, "shared chapter calculations, navigation, TXT validation, local-draft helpers, and task-brief formatting should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "parseOfflineChapterDraftJsonFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
+assert.equal(declarations.length, 11, "shared chapter calculations, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -733,6 +733,167 @@ test("chapter TXT import rejects non-TXT, empty, oversized, and invalid UTF-8 fi
   assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 1, new Uint8Array([0xff]).buffer), /有效的 UTF-8/);
 });
 
+test("offline chapter JSON backup parses the versioned envelope for its chapter", () => {
+  const savedAt = "2026-12-10T01:02:03.000Z";
+  const envelope = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "第一段。\n\n第二段🌊",
+    saved_at: savedAt,
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(envelope));
+
+  assert.equal(helper.parseOfflineChapterDraftJsonFile("chapter.json", bytes.byteLength, bytes.buffer, 9), envelope.content);
+});
+
+test("offline chapter JSON backup rejects malformed metadata and a different chapter", () => {
+  const base = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "离线正文",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const invalid = [
+    "{",
+    JSON.stringify({ ...base, schema_version: "offline-chapter-draft.v2" }),
+    JSON.stringify({ ...base, chapter_number: 8 }),
+    JSON.stringify({ ...base, title: null }),
+    JSON.stringify({ ...base, saved_at: "not-a-date" }),
+  ];
+
+  for (const raw of invalid) {
+    const bytes = new TextEncoder().encode(raw);
+    assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.json", bytes.byteLength, bytes.buffer, 9), /本机章节备份|格式无效|不属于当前章节/);
+  }
+});
+
+test("offline chapter JSON backup enforces the byte and character caps", () => {
+  const envelope = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "x".repeat(500_001),
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(envelope));
+  assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.json", 5 * 1024 * 1024 + 1, bytes.buffer, 9), /不能超过 5 MiB/);
+  assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.json", bytes.byteLength, bytes.buffer, 9), /500,000 字符/);
+  assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.txt", bytes.byteLength, bytes.buffer, 9), /只能导入 \.json/);
+});
+
+test("offline chapter JSON import validates before confirming and stages only for the matching chapter", async () => {
+  const events = [];
+  const backup = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "从 JSON 恢复的离线稿",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(backup));
+  let storageWrites = 0;
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-9", number: 9 }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "已有内容", params: { id: "project-2" }, chapterLoad: { current: 4 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-9", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile, parseOfflineChapterDraftJsonFile: helper.parseOfflineChapterDraftJsonFile, chapterCharacterCount: helper.chapterCharacterCount,
+    window: { confirm() { events.push("confirm"); return true; }, localStorage: { setItem() { storageWrites += 1; } } },
+    setImportingOfflineWriting() {}, setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage(value) { events.push(["message", value]); },
+    setOfflineContent(value) { events.push(["content", value]); }, setOfflineImportPendingSave(value) { events.push(["pending", value]); },
+  });
+  const input = { files: [{ name: "chapter-9.json", size: bytes.byteLength, arrayBuffer: async () => { events.push("read"); return bytes.buffer; } }], value: "chapter-9.json" };
+
+  await importFile({ currentTarget: input });
+
+  assert.deepEqual(events.filter((event) => typeof event === "string" || Array.isArray(event) && ["content", "pending"].includes(event[0])).map((event) => Array.isArray(event) ? event[0] : event), ["read", "confirm", "content", "pending"], "JSON must validate, confirm replacement, then stage as unsaved content");
+  assert.ok(events.some((event) => Array.isArray(event) && event[0] === "content" && event[1] === backup.content));
+  assert.ok(events.some((event) => Array.isArray(event) && event[0] === "pending" && event[1] === true));
+  assert.equal(storageWrites, 0, "JSON import must not write localStorage before explicit save");
+  assert.equal(input.value, "", "the selected file input resets after import");
+});
+
+test("offline chapter JSON import rejects a different chapter before asking to replace content", async () => {
+  let confirmations = 0;
+  const errors = [];
+  const bytes = new TextEncoder().encode(JSON.stringify({
+    schema_version: "offline-chapter-draft.v1", chapter_number: 8, title: "其他章节",
+    content: "错误章节正文", saved_at: "2026-12-10T01:02:03.000Z",
+  }));
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-9", number: 9 }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "应保留的当前稿", params: { id: "project-2" }, chapterLoad: { current: 4 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-9", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile, parseOfflineChapterDraftJsonFile: helper.parseOfflineChapterDraftJsonFile, chapterCharacterCount: helper.chapterCharacterCount,
+    window: { confirm() { confirmations += 1; return true; } }, setImportingOfflineWriting() {},
+    setOfflineError(value) { errors.push(value); }, setOfflineMessage() {}, setOfflineContent() { throw new Error("wrong chapter must not stage"); }, setOfflineImportPendingSave() { throw new Error("wrong chapter must not stage"); },
+  });
+
+  await importFile({ currentTarget: { files: [{ name: "chapter-8.json", size: bytes.byteLength, arrayBuffer: async () => bytes.buffer }], value: "chapter-8.json" } });
+
+  assert.equal(confirmations, 0, "chapter mismatch must fail before replacement confirmation");
+  assert.match(errors.at(-1), /未更改/, "a chapter-mismatched backup must show that current content was preserved");
+});
+
+test("canceling offline chapter JSON replacement preserves the current editor and local backup", async () => {
+  let confirmations = 0;
+  let storageWrites = 0;
+  let contentWrites = 0;
+  const envelope = {
+    schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "风暴预警",
+    content: "被取消的替换稿", saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(envelope));
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-9", number: 9 }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "需要保留的现有稿", params: { id: "project-2" }, chapterLoad: { current: 4 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-9", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile, parseOfflineChapterDraftJsonFile: helper.parseOfflineChapterDraftJsonFile, chapterCharacterCount: helper.chapterCharacterCount,
+    window: { confirm() { confirmations += 1; return false; }, localStorage: { setItem() { storageWrites += 1; } } },
+    setImportingOfflineWriting() {}, setOfflineError() {}, setOfflineMessage() {}, setOfflineContent() { contentWrites += 1; }, setOfflineImportPendingSave() { contentWrites += 1; },
+  });
+
+  await importFile({ currentTarget: { files: [{ name: "chapter-9.json", size: bytes.byteLength, arrayBuffer: async () => bytes.buffer }], value: "chapter-9.json" } });
+
+  assert.equal(confirmations, 1, "valid JSON replacement asks once before replacing existing content");
+  assert.equal(contentWrites, 0, "cancel leaves the current editor content and pending-save state untouched");
+  assert.equal(storageWrites, 0, "cancel leaves the existing local backup untouched");
+});
+
+test("offline chapter JSON export includes the current editor content and a stable chapter filename", () => {
+  let exportedBlob;
+  let exportedName = "";
+  const errors = [];
+  const handler = compileHandler("downloadOfflineWritingJson", "planChapter, offlineWriting, importingOfflineWriting, offlineContent, chapterCharacterCount, Blob, URL, document, window, setOfflineError, setOfflineMessage", {
+    planChapter: { number: 9, title: "风暴预警" }, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "编辑框中的未保存内容", chapterCharacterCount: helper.chapterCharacterCount,
+    Blob: class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
+    URL: { createObjectURL(blob) { exportedBlob = blob; return "blob:offline-backup"; }, revokeObjectURL() {} },
+    document: { body: { appendChild() {} }, createElement() { return { click() {}, remove() {}, set download(value) { exportedName = value; }, set href(_value) {} }; } },
+    window: { setTimeout(callback) { callback(); } }, setOfflineError(value) { errors.push(value); }, setOfflineMessage() {},
+  });
+
+  handler(
+    { number: 9, title: "风暴预警" }, true, false, "编辑框中的未保存内容", helper.chapterCharacterCount,
+    class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
+    { createObjectURL(blob) { exportedBlob = blob; return "blob:offline-backup"; }, revokeObjectURL() {} },
+    { body: { appendChild() {} }, createElement() { return { click() {}, remove() {}, set download(value) { exportedName = value; }, set href(_value) {} }; } },
+    { setTimeout(callback) { callback(); } }, (value) => errors.push(value), () => {},
+  );
+
+  assert.deepEqual(errors, [""], "a successful export clears any stale error");
+  const result = JSON.parse(exportedBlob.parts[0]);
+  assert.equal(exportedName, "第9章-本机离线稿.json");
+  assert.equal(exportedBlob.options.type, "application/json;charset=utf-8");
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "风暴预警",
+    content: "编辑框中的未保存内容", saved_at: result.saved_at,
+  });
+  assert.ok(Number.isFinite(Date.parse(result.saved_at)));
+  assert.doesNotMatch(variableInitializer("downloadOfflineWritingJson").getText(sourceFile), /\b(?:api|fetch)\s*\(/, "JSON backup export must stay local");
+});
+
 test("offline writing TXT import validates, confirms replacement, and stages without writing", async () => {
   const events = [];
   const bytes = new TextEncoder().encode("导入的离线修订稿");
@@ -742,7 +903,7 @@ test("offline writing TXT import validates, confirms replacement, and stages wit
     planChapter: { id: "plan-chapter-9" }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
     offlineContent: "已有本机稿", params: { id: "project-2" }, chapterLoad: { current: 4 },
     offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-9", active: true } },
-    decodeChapterTextFile: helper.decodeChapterTextFile,
+    decodeChapterTextFile: helper.decodeChapterTextFile, chapterCharacterCount: helper.chapterCharacterCount,
     window: { confirm() { events.push(["confirm"]); return true; }, localStorage: { setItem() { storageWrites += 1; } } },
     setImportingOfflineWriting(value) { events.push(["importing", value]); },
     setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage(value) { events.push(["message", value]); },

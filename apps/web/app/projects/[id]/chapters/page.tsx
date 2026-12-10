@@ -51,6 +51,36 @@ function decodeChapterTextFile(fileName: string, size: number, buffer: ArrayBuff
   return content;
 }
 
+function parseOfflineChapterDraftJsonFile(fileName: string, size: number, buffer: ArrayBuffer, chapterNumber: number) {
+  if (!fileName.toLowerCase().endsWith(".json")) throw new Error("只能导入 .json 离线稿备份。");
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_CHAPTER_IMPORT_BYTES) throw new Error("JSON 文件不能超过 5 MiB。");
+  let raw: string;
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    throw new Error("文件不是有效的 UTF-8 文本，请另存为 UTF-8 JSON 后重试。");
+  }
+
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error("JSON 不是有效的本机章节备份。");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JSON 不是有效的本机章节备份。");
+  const record = value as Record<string, unknown>;
+  if (record.schema_version !== "offline-chapter-draft.v1"
+    || record.chapter_number !== chapterNumber
+    || typeof record.title !== "string"
+    || typeof record.content !== "string"
+    || typeof record.saved_at !== "string"
+    || !Number.isFinite(Date.parse(record.saved_at))) {
+    throw new Error("JSON 备份格式无效或不属于当前章节，未导入。");
+  }
+  if (chapterCharacterCount(record.content) > 500_000) throw new Error("JSON 离线稿超过 500,000 字符，未导入。");
+  return record.content;
+}
+
 function adjacentChapterNumbers(chapters: Array<{ number: number }>, selectedNumber: number | null) {
   const ordered = chapters.map((chapter) => chapter.number).filter(Number.isSafeInteger).sort((a, b) => a - b);
   const index = selectedNumber === null ? -1 : ordered.indexOf(selectedNumber);
@@ -500,14 +530,18 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     );
     setImportingOfflineWriting(true); setOfflineError(""); setOfflineMessage("");
     try {
-      const content = decodeChapterTextFile(file.name, file.size, await file.arrayBuffer());
+      const buffer = await file.arrayBuffer();
+      const content = file.name.toLowerCase().endsWith(".json")
+        ? parseOfflineChapterDraftJsonFile(file.name, file.size, buffer, planChapter.number)
+        : decodeChapterTextFile(file.name, file.size, buffer);
+      if (chapterCharacterCount(content) > 500_000) throw new Error("本机离线稿超过 500,000 字符，未导入。");
       if (!isCurrentImport()) return;
-      if (offlineContent.trim() && !window.confirm("本机离线稿已有内容。导入 TXT 会替换当前编辑框；取消不会改变编辑内容或本机保存稿。是否继续？")) return;
+      if (offlineContent.trim() && !window.confirm("本机离线稿已有内容。导入文件会替换当前编辑框；取消不会改变编辑内容或本机保存稿。是否继续？")) return;
       if (!isCurrentImport()) return;
       setOfflineContent(content);
       setOfflineImportPendingSave(true);
       setOfflineError("");
-      setOfflineMessage("TXT 已载入；当前内容尚未保存到本机。核对后点击“保存到本机”保存。");
+      setOfflineMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已载入；当前内容尚未保存到本机。核对后点击“保存到本机”保存。`);
     } catch (reason) {
       if (isCurrentImport()) setOfflineError(reason instanceof Error ? reason.message : "无法读取 TXT 文件；当前编辑内容和本机保存稿均未更改。");
     } finally {
@@ -534,6 +568,26 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     anchor.download = `第${planChapter.number}章-本机离线稿.txt`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const downloadOfflineWritingJson = () => {
+    if (!planChapter || !offlineWriting || importingOfflineWriting) return;
+    if (chapterCharacterCount(offlineContent) > 500_000) {
+      setOfflineError("本机离线稿超过 500,000 字符，不能导出可恢复的 JSON 备份。请先下载 TXT 或拆分文本。"); setOfflineMessage(""); return;
+    }
+    const backup = {
+      schema_version: "offline-chapter-draft.v1",
+      chapter_number: planChapter.number,
+      title: planChapter.title || `第 ${planChapter.number} 章`,
+      content: offlineContent,
+      saved_at: new Date().toISOString(),
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `第${planChapter.number}章-本机离线稿.json`;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setOfflineError(""); setOfflineMessage("JSON 备份已下载，包含当前编辑框内容（可能尚未保存到本机）。");
   };
   const closeOfflineWriting = () => {
     if (importingOfflineWriting || !leaveEditor()) return;
@@ -802,7 +856,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         </SectionCard>}
         {!chapterId ? offlineWriting && planChapter ? <section className={styles.editor} data-no-page-draft>
           <label htmlFor="offline-chapter-prose">第 {planChapter.number} 章本机离线稿</label>
-          <p className={styles.hint} role="note">仅保存在此浏览器的本机存储中；不会上传到项目服务器、触发模型生成、创建质量记录或成为正式正文。形成正式章节后，可下载 TXT 并通过章节工作台导入。</p>
+          <p className={styles.hint} role="note">仅保存在此浏览器的本机存储中；不会上传到项目服务器、触发模型生成、创建质量记录或成为正式正文。可导入 TXT 或同章节 JSON 备份；形成正式章节后，可下载 TXT 并通过章节工作台导入。</p>
           <textarea id="offline-chapter-prose" value={offlineContent} onChange={(event) => { setOfflineContent(event.target.value); setOfflineImportPendingSave(false); setOfflineError(""); setOfflineMessage(""); }} disabled={importingOfflineWriting} spellCheck={false} aria-describedby="offline-chapter-length" />
           <div id="offline-chapter-length" className={styles.lengthProgress}>
             <div className={styles.lengthProgressHeader}><strong>{offlineEditingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{offlineHasUnsavedChanges ? "尚未保存到本机" : offlineContent ? "与本机保存内容一致" : "空白本机编辑器"}</span></div>
@@ -811,10 +865,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           </div>
           {offlineMessage && <p className="success-state" role="status">{offlineMessage}</p>}{offlineError && <p className="field-error" role="alert">{offlineError}</p>}
           <div className={styles.editorActions}>
-            <input ref={offlineImportInput} type="file" accept=".txt,text/plain" aria-label="导入本机离线稿 TXT" onChange={(event) => void importOfflineWriting(event)} hidden disabled={importingOfflineWriting} />
-            <button type="button" className="secondary" onClick={() => offlineImportInput.current?.click()} disabled={importingOfflineWriting}><FileCheck2 size={15} />{importingOfflineWriting ? "正在导入 TXT…" : "导入 TXT"}</button>
+            <input ref={offlineImportInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入本机离线稿 TXT 或 JSON" onChange={(event) => void importOfflineWriting(event)} hidden disabled={importingOfflineWriting} />
+            <button type="button" className="secondary" onClick={() => offlineImportInput.current?.click()} disabled={importingOfflineWriting}><FileCheck2 size={15} />{importingOfflineWriting ? "正在导入…" : "导入 TXT / JSON"}</button>
             <button type="button" className="secondary" onClick={saveOfflineWriting} disabled={!offlineHasUnsavedChanges || importingOfflineWriting}><Save size={15} />保存到本机</button>
             <button type="button" className="secondary" onClick={downloadOfflineWriting} disabled={importingOfflineWriting}><Download size={15} />下载 TXT</button>
+            <button type="button" className="secondary" onClick={downloadOfflineWritingJson} disabled={importingOfflineWriting}><Download size={15} />下载 JSON 备份（含当前编辑）</button>
             <button type="button" className="secondary" onClick={closeOfflineWriting} disabled={importingOfflineWriting}><X size={15} />关闭编辑</button>
           </div>
         </section> : <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p>{planChapter && <button type="button" className="secondary" onClick={beginOfflineWriting}><PenLine size={15} />本机离线写作</button>}<Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
