@@ -79,6 +79,40 @@ function compileEventHandler(name, globals = {}) {
   return exports.run;
 }
 
+function createChapterEditorImport(file, overrides = {}) {
+  const events = [];
+  const refs = {
+    chapterLoad: { current: 4 },
+    currentChapterId: { current: "chapter-9" },
+  };
+  const input = { files: [file], value: file.name };
+  const handler = compileEventHandler("importEdit", {
+    MAX_CHAPTER_IMPORT_BYTES: 5 * 1024 * 1024,
+    canImportEdit: true,
+    editBase: { draftId: "draft-9" },
+    chapterId: "chapter-9",
+    hasUnsavedChanges: true,
+    params: { id: "project-2" },
+    row: { number: 9 },
+    ...refs,
+    editing: true,
+    restoringVersion: false,
+    decodeChapterTextFile: helper.decodeChapterTextFile,
+    parseOfflineChapterDraftJsonFile: helper.parseOfflineChapterDraftJsonFile,
+    chapterCharacterCount: helper.chapterCharacterCount,
+    window: { confirm() { events.push(["confirm"]); return true; } },
+    setError(value) { events.push(["error", value]); },
+    setMessage(value) { events.push(["message", value]); },
+    setImportingEdit(value) { events.push(["importing", value]); },
+    setEditContent(value) { events.push(["content", value]); },
+    setSelectedFinding(value) { events.push(["finding", value]); },
+    api() { events.push(["api"]); throw new Error("chapter file import must not call API"); },
+    fetch() { events.push(["fetch"]); throw new Error("chapter file import must not call fetch"); },
+    ...overrides,
+  });
+  return { events, handler, input, refs };
+}
+
 let canImportEditInitializer;
 const findCanImportEdit = (node) => {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "canImportEdit") {
@@ -783,6 +817,114 @@ test("offline chapter JSON backup enforces the byte and character caps", () => {
   assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.txt", bytes.byteLength, bytes.buffer, 9), /只能导入 \.json/);
 });
 
+test("the formal chapter editor imports a matching JSON backup only after validation and confirmation", async () => {
+  const backup = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "从 JSON 备份恢复的多段\n\n章节正文🌊",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(backup));
+  const { events, handler, input } = createChapterEditorImport({
+    name: "chapter-9.json",
+    size: bytes.byteLength,
+    arrayBuffer: async () => { events.push(["read"]); return bytes.buffer; },
+  });
+
+  await handler({ currentTarget: input });
+
+  assert.equal(input.value, "", "the selected file input is reset");
+  assert.deepEqual(events.filter(([kind]) => ["read", "confirm", "content", "api", "fetch"].includes(kind)).map(([kind]) => kind), ["read", "confirm", "content"], "the JSON file must validate before replacement confirmation and staging");
+  assert.deepEqual(events.filter(([kind]) => kind === "content"), [["content", backup.content]], "the matching backup content should be staged unchanged");
+  assert.match(events.filter(([kind]) => kind === "message").at(-1)[1], /JSON.*尚未保存.*保存工作稿/, "the author must be told staging is not a saved draft");
+  assert.equal(events.some(([kind]) => kind === "api" || kind === "fetch"), false, "JSON restore is local until the author saves the draft");
+});
+
+test("chapter editor rejects mismatched and malformed JSON before confirmation or replacing text", async () => {
+  const valid = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "恢复稿",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const invalidBackups = [
+    { name: "wrong chapter", value: { ...valid, chapter_number: 8 } },
+    { name: "unsupported schema", value: { ...valid, schema_version: "offline-chapter-draft.v2" } },
+    { name: "invalid timestamp", value: { ...valid, saved_at: "not-a-date" } },
+    { name: "over character limit", value: { ...valid, content: "x".repeat(500_001) } },
+  ];
+
+  for (const item of invalidBackups) {
+    const bytes = new TextEncoder().encode(JSON.stringify(item.value));
+    const { events, handler } = createChapterEditorImport({
+      name: `${item.name}.json`, size: bytes.byteLength, arrayBuffer: async () => bytes.buffer,
+    });
+    await handler({ currentTarget: { files: [{ name: `${item.name}.json`, size: bytes.byteLength, arrayBuffer: async () => bytes.buffer }], value: `${item.name}.json` } });
+
+    assert.equal(events.some(([kind]) => kind === "confirm"), false, `${item.name} must be rejected before asking to replace the editor text`);
+    assert.equal(events.some(([kind]) => kind === "content"), false, `${item.name} must not replace the current edit`);
+    assert.ok(events.some(([kind]) => kind === "error"), `${item.name} should produce an import error`);
+    assert.equal(events.some(([kind]) => kind === "api" || kind === "fetch"), false, `${item.name} must not call the server`);
+  }
+});
+
+test("canceling a valid JSON replacement keeps the formal chapter editor text unchanged", async () => {
+  const backup = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "不应替换当前编辑的文本",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(backup));
+  const { events, handler } = createChapterEditorImport({
+    name: "chapter-9.json", size: bytes.byteLength, arrayBuffer: async () => bytes.buffer,
+  }, { window: { confirm() { events.push(["confirm"]); return false; } } });
+
+  await handler({ currentTarget: { files: [{ name: "chapter-9.json", size: bytes.byteLength, arrayBuffer: async () => bytes.buffer }], value: "chapter-9.json" } });
+
+  assert.equal(events.filter(([kind]) => kind === "confirm").length, 1, "a valid backup asks once before replacing the unsaved editor text");
+  assert.equal(events.some(([kind]) => kind === "content"), false, "cancel must leave the editor's current text untouched");
+  assert.equal(events.some(([kind]) => kind === "api" || kind === "fetch"), false);
+});
+
+test("a late JSON file read from a previous chapter cannot stage into the new chapter editor", async () => {
+  const backup = {
+    schema_version: "offline-chapter-draft.v1",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "已过期章节的正文",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(backup));
+  let finishRead;
+  const file = {
+    name: "chapter-9.json",
+    size: bytes.byteLength,
+    arrayBuffer: () => new Promise((resolve) => { finishRead = () => resolve(bytes.buffer); }),
+  };
+  const { events, handler, refs } = createChapterEditorImport(file, {
+    window: { confirm() { events.push(["confirm"]); throw new Error("stale imports must not prompt"); } },
+  });
+
+  const pending = handler({ currentTarget: { files: [file], value: file.name } });
+  refs.currentChapterId.current = "chapter-10";
+  refs.chapterLoad.current += 1;
+  finishRead();
+  await pending;
+
+  assert.equal(events.some(([kind]) => kind === "confirm" || kind === "content"), false, "an obsolete chapter import must not prompt or replace new editor text");
+});
+
+test("formal chapter edit file picker accepts JSON and keeps explicit save guidance", () => {
+  assert.match(source, /<input ref=\{editImportInput\} type="file" accept="\.txt,\.json,text\/plain,application\/json"[^>]*onChange=\{importEdit\}/);
+  assert.match(source, /本机 JSON 备份.*尚未保存.*保存工作稿/);
+  assert.match(source, /setEditContent\(content\);[\s\S]*setMessage\(`\$\{isJsonBackup \? "本机 JSON 备份"/);
+  assert.match(source, /currentChapterId\.current !== importChapterId[\s\S]*chapterLoad\.current !== importLoadId/);
+});
+
 test("offline chapter JSON import validates before confirming and stages only for the matching chapter", async () => {
   const events = [];
   const backup = {
@@ -998,17 +1140,17 @@ test("chapter TXT selection stages editor text locally and requires explicit sav
   const end = source.indexOf("const downloadManuscript = async () => {", start);
   assert.ok(start >= 0 && end > start, "the file selection handler should remain a bounded operation");
   const handler = source.slice(start, end);
-  assert.match(handler, /if \(!file \|\| !canImportEdit \|\| !editBase \|\| !chapterId\) return;/);
+  assert.match(handler, /if \(!file \|\| !canImportEdit \|\| !editBase \|\| !chapterId(?: \|\| !row)?\) return;/);
   assert.match(handler, /hasUnsavedChanges && !window\.confirm\(/);
   assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
   assert.ok(handler.indexOf("decodeChapterTextFile(") < handler.indexOf("setEditContent(content)"), "validate the local file before staging it in the editor");
-  assert.match(handler, /setMessage\("本地 TXT 已载入编辑框；内容尚未保存/);
+  assert.match(handler, /setMessage\(`\$\{isJsonBackup \? "本机 JSON 备份" : "本地 TXT"\} 已载入编辑框；内容尚未保存/);
   assert.match(source, /const saveEdit = async \(\) => \{[\s\S]*await run\(`\/projects\/\$\{params\.id\}\/chapters\/\$\{chapterId\}\/writer\/edit`/);
 });
 
 test("chapter TXT import is hidden for historical restore drafts", () => {
   assert.match(source, /const canImportEdit = Boolean\(/);
-  assert.match(source, /\{canImportEdit && <>[\s\S]*type="file" accept="\.txt,text\/plain" onChange=\{importEdit\}/);
+  assert.match(source, /\{canImportEdit && <>[\s\S]*type="file" accept="\.txt,\.json,text\/plain,application\/json"[^>]*onChange=\{importEdit\}/);
   assert.match(source, /!canImportEdit \|\| !editBase/);
 });
 
