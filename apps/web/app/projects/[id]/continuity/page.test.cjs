@@ -814,3 +814,157 @@ for (const exportName of ["downloadNarrativeLedger", "downloadStoryBible"]) {
     assert.deepEqual(harness.state.errors.filter((item) => item.value), []);
   });
 }
+
+function createSnapshotDownloadHarness(snapshotValue) {
+  const functionCode = ts.transpileModule(`exports.run = (snapshot) => { ${namedFunctionSource("downloadSnapshot")} return downloadSnapshot(); };`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const state = { downloads: [], blobs: [], revokedUrls: [], errors: [] };
+  const runtime = {
+    exports: {},
+    setError(value) { state.errors.push(value); },
+    JSON,
+    Date,
+    Number,
+    Blob: class FakeBlob {
+      constructor(parts, options) {
+        this.parts = parts;
+        this.type = options.type;
+        state.blobs.push(this);
+      }
+    },
+    URL: {
+      createObjectURL() { return "blob:continuity-snapshot"; },
+      revokeObjectURL(url) { state.revokedUrls.push(url); },
+    },
+    document: {
+      createElement(tagName) {
+        assert.equal(tagName, "a");
+        return {
+          set href(value) { this._href = value; },
+          set download(value) { this._filename = value; },
+          click() { state.downloads.push({ href: this._href, filename: this._filename }); },
+          remove() {},
+        };
+      },
+      body: { appendChild() {} },
+    },
+    window: { setTimeout(callback) { callback(); } },
+  };
+  vm.runInNewContext(functionCode, runtime);
+  return { run: () => runtime.exports.run(snapshotValue), state };
+}
+
+function continuitySnapshotTitleExpression() {
+  let titleExpression;
+  const visit = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "SectionCard"
+      && node.getText(sourceFile).includes("下载当前连续性快照 JSON")) {
+      const title = node.openingElement.attributes.properties.find((item) =>
+        ts.isJsxAttribute(item) && item.name.getText(sourceFile) === "title");
+      if (title?.initializer && ts.isJsxExpression(title.initializer)) titleExpression = title.initializer.expression;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(titleExpression, "the selected snapshot card should expose a testable title expression");
+  return titleExpression.getText(sourceFile);
+}
+
+function evaluateContinuitySnapshotTitle(snapshotValue) {
+  const compiledTitle = ts.transpileModule(`exports.title = (snapshot) => ${continuitySnapshotTitleExpression()};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = { exports: {}, Number };
+  vm.runInNewContext(compiledTitle, runtime);
+  return runtime.exports.title(snapshotValue);
+}
+
+test("sealed snapshot title and download filename identify a valid snapshot version", () => {
+  const snapshot = {
+    volume: { volume_number: 3, title: "第三卷" },
+    snapshot: { id: "snapshot-3-v7", snapshot_version: 7, summary: "封存摘要" },
+  };
+  const harness = createSnapshotDownloadHarness(snapshot);
+  harness.run();
+
+  assert.match(evaluateContinuitySnapshotTitle(snapshot), /第三卷.*7|7.*第三卷/,
+    "the snapshot card title should expose the valid snapshot version");
+  assert.equal(harness.state.downloads.length, 1);
+  assert.equal(harness.state.downloads[0].filename, "volume-3-continuity-snapshot-v7.json",
+    "the filename should keep the established volume prefix and append its sealed snapshot version");
+});
+
+test("missing or invalid snapshot versions retain the legacy volume filename", () => {
+  const invalidVersions = [undefined, null, "7", 1.5, 0, -1, Number.MAX_SAFE_INTEGER + 1];
+  for (const snapshotVersion of invalidVersions) {
+    const snapshot = {
+      volume: { volume_number: 3, title: "第三卷" },
+      snapshot: { id: "snapshot-3", summary: "封存摘要", ...(snapshotVersion === undefined ? {} : { snapshot_version: snapshotVersion }) },
+    };
+    const harness = createSnapshotDownloadHarness(snapshot);
+    harness.run();
+
+    assert.equal(harness.state.downloads.length, 1, `invalid version ${String(snapshotVersion)} should still allow downloading the valid snapshot`);
+    assert.equal(harness.state.downloads[0].filename, "volume-3-continuity-snapshot.json",
+      `invalid version ${String(snapshotVersion)} should keep the legacy filename`);
+    assert.equal(evaluateContinuitySnapshotTitle(snapshot), "第三卷",
+      `invalid version ${String(snapshotVersion)} should keep the legacy title`);
+  }
+});
+
+test("snapshot version boundaries accept one and the maximum safe integer", () => {
+  for (const snapshotVersion of [1, Number.MAX_SAFE_INTEGER]) {
+    const snapshot = {
+      volume: { volume_number: 3, title: "第三卷" },
+      snapshot: { id: "snapshot-boundary", snapshot_version: snapshotVersion },
+    };
+    const harness = createSnapshotDownloadHarness(snapshot);
+    harness.run();
+
+    assert.match(harness.state.downloads[0].filename, new RegExp(`v${snapshotVersion}\\.json$`));
+    assert.ok(String(evaluateContinuitySnapshotTitle(snapshot)).includes(String(snapshotVersion)),
+      `valid boundary version ${snapshotVersion} should appear in the title`);
+  }
+});
+
+test("snapshot download preserves the existing JSON object and serialization", () => {
+  const snapshot = {
+    volume: { volume_number: 8, title: "第八卷" },
+    snapshot: {
+      id: "snapshot-8-v12",
+      snapshot_version: 12,
+      summary: "封存摘要",
+      timeline_end: { world_time: "风暴前夜", adopted_chapters: [{ chapter_number: 42 }] },
+    },
+  };
+  const harness = createSnapshotDownloadHarness(snapshot);
+  harness.run();
+
+  assert.equal(harness.state.blobs.length, 1);
+  assert.equal(harness.state.blobs[0].type, "application/json;charset=utf-8");
+  assert.equal(harness.state.blobs[0].parts[0], JSON.stringify(snapshot, null, 2),
+    "adding a filename version marker must not alter exported snapshot JSON");
+  assert.deepEqual(harness.state.revokedUrls, ["blob:continuity-snapshot"]);
+});
+
+test("a missing or invalid snapshot object does not trigger a download", () => {
+  for (const snapshot of [null, undefined, {}, { volume: { volume_number: 3 }, snapshot: null }]) {
+    const harness = createSnapshotDownloadHarness(snapshot);
+    harness.run();
+    assert.equal(harness.state.downloads.length, 0, "an absent snapshot must not create an empty download");
+    assert.equal(harness.state.blobs.length, 0, "an absent snapshot must not allocate a blob");
+  }
+});
+
+test("snapshot version metadata without a snapshot id cannot trigger a download", () => {
+  const harness = createSnapshotDownloadHarness({
+    volume: { volume_number: 3, title: "第三卷" },
+    snapshot: { snapshot_version: 7 },
+  });
+  harness.run();
+
+  assert.equal(harness.state.downloads.length, 0, "a version marker without a snapshot id is not a valid snapshot");
+  assert.equal(harness.state.blobs.length, 0, "invalid snapshot metadata must not allocate a blob");
+  assert.deepEqual(harness.state.errors, [], "invalid snapshot metadata should not produce misleading download feedback");
+});

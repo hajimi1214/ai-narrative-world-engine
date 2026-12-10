@@ -50,6 +50,11 @@ function filterTimelineEvents(items: any[], query: string, chapterBySceneId: Map
   ].some((value) => value !== null && value !== undefined && String(value).toLocaleLowerCase().includes(normalizedQuery)));
 }
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
+function isValidContinuitySnapshot(value: unknown): value is Record<string, any> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value)
+    && typeof (value as Record<string, unknown>).id === "string"
+    && (value as Record<string, unknown>).id);
+}
 export default function ContinuityPage({ params, searchParams }: { params: { id: string }; searchParams?: { scene_id?: string | string[] } }) {
   const [volumeList, setVolumeList] = useState<{ projectId: string; values: Volume[] } | null>(null);
   const volumes = volumeList?.projectId === params.id ? volumeList.values : [];
@@ -69,6 +74,11 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const snapshot = snapshotState?.projectId === params.id ? snapshotState.value : undefined;
   const [snapshotReadError, setSnapshotReadError] = useState<SnapshotReadError | null>(null);
   const visibleSnapshotReadError = snapshotReadError?.projectId === params.id ? snapshotReadError : null;
+  const continuitySnapshot = isValidContinuitySnapshot(snapshot?.snapshot) ? snapshot.snapshot : null;
+  const snapshotVersionValue = continuitySnapshot?.snapshot_version;
+  const snapshotVersion = Number.isSafeInteger(snapshotVersionValue) && (snapshotVersionValue as number) > 0
+    ? snapshotVersionValue as number
+    : null;
   const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
   const currentProjectId = useRef(params.id);
   currentProjectId.current = params.id;
@@ -243,11 +253,22 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     } finally { if (isCurrentRequest()) setExporting(false); }
   }
   function downloadSnapshot() {
-    if (!snapshot?.snapshot) return;
+    const snapshotValue = snapshot?.snapshot;
+    if (!snapshot || !snapshotValue || typeof snapshotValue !== "object" || Array.isArray(snapshotValue)
+      || typeof (snapshotValue as Record<string, unknown>).id !== "string"
+      || !(snapshotValue as Record<string, unknown>).id) return;
     const volumeNumber = snapshot.volume?.volume_number;
-    const filename = Number.isSafeInteger(volumeNumber) && volumeNumber > 0
-      ? `volume-${volumeNumber}-continuity-snapshot.json`
-      : "continuity-snapshot.json";
+    const snapshotVersionValue = snapshotValue.snapshot_version;
+    const snapshotVersion = Number.isSafeInteger(snapshotVersionValue) && snapshotVersionValue > 0
+      ? snapshotVersionValue as number
+      : null;
+    const filename = snapshotVersion
+      ? Number.isSafeInteger(volumeNumber) && volumeNumber > 0
+        ? `volume-${volumeNumber}-continuity-snapshot-v${snapshotVersion}.json`
+        : `continuity-snapshot-v${snapshotVersion}.json`
+      : Number.isSafeInteger(volumeNumber) && volumeNumber > 0
+        ? `volume-${volumeNumber}-continuity-snapshot.json`
+        : "continuity-snapshot.json";
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -301,7 +322,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
         <h3>{volume.title || "未命名卷"}</h3>
         <p>{loading ? "正在读取封存快照…" : volume.status === "SEALED" ? "可读取封存快照" : "当前卷仍在变化，暂无不可变快照"}</p>
       </button>; })}</div>
-      {snapshot && <SectionCard title={snapshot.volume?.title || "连续性快照"} action={snapshot.snapshot ? <button type="button" className="secondary" onClick={downloadSnapshot} aria-label="下载当前连续性快照 JSON"><Download size={15} />下载快照 JSON</button> : undefined}>
+      {snapshot && <SectionCard title={Number.isSafeInteger(snapshot?.snapshot?.snapshot_version) && snapshot?.snapshot?.snapshot_version > 0 ? `${snapshot?.volume?.title || "连续性快照"} · 快照 v${snapshot?.snapshot?.snapshot_version}` : snapshot?.volume?.title || "连续性快照"} action={continuitySnapshot ? <button type="button" className="secondary" onClick={downloadSnapshot} aria-label="下载当前连续性快照 JSON"><Download size={15} />下载快照 JSON</button> : undefined}>
         <div className="task-summary">
           <div><small>摘要</small><p>{snapshot.snapshot?.summary || "暂无"}</p></div>
           <div><small>采用章节</small><p>{adoptedChapters.length ? adoptedChapters.map((item, index) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <span key={`${item.chapter_number ?? "chapter"}-${item.content_fingerprint || index}`}>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number} 章`} · {item.content_fingerprint}{index < adoptedChapters.length - 1 ? "、" : ""}</span>; }) : "无"}</p></div>
