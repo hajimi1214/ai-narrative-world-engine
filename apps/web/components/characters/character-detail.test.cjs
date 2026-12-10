@@ -12,3 +12,8 @@ test("voice editor exposes unsaved state and avoids redundant saves", () => {
   assert.match(source, /disabled=\{voiceSaving \|\| voiceProfileSnapshot\(voiceDraft\) === voiceSavedSnapshot\}/);
   assert.match(source, /voiceProfileSnapshot\(voiceDraft\) === voiceSavedSnapshot \? "已保存" : "保存表达声线"/);
 });
+
+test("voice editor freezes the draft while saving and records the sent profile", () => {
+  assert.match(source, /setVoiceSavedSnapshot\(JSON\.stringify\(profile\)\)/);
+  assert.equal((source.match(/disabled=\{voiceSaving\}/g) || []).length, 9);
+});

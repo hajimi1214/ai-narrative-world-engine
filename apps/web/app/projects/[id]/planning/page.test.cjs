@@ -147,3 +147,256 @@ test("a late failed load from the previous project cannot surface an error or cl
   assert.deepEqual(harness.calls.busy, [true, true, false]);
   assert.deepEqual(harness.calls.errors, []);
 });
+
+function planningFunction(name) {
+  let found;
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(found, `${name} should remain testable`);
+  return found.getText(sourceFile);
+}
+
+function planningAutosaveEffect() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && node.arguments[0]?.getText(sourceFile).includes("queueSetupDraftSave")) effect = node.arguments[0];
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect && ts.isArrowFunction(effect), "setup draft autosave should remain testable");
+  return effect.getText(sourceFile);
+}
+
+function planningSnapshot(form, premise) {
+  return JSON.stringify({ view: "setup", form, premise });
+}
+
+function createPlanningAutosaveHarness(form = { inspiration: "initial" }, premise = "initial premise") {
+  const calls = { statuses: [], errors: [], saved: [] };
+  const requests = [];
+  const timers = [];
+  const params = { id: "project-a" };
+  const formRef = { current: form };
+  const premiseRef = { current: premise };
+  const savedSnapshot = { current: planningSnapshot(form, premise) };
+  const runtime = {
+    exports: {},
+    params,
+    form,
+    premise,
+    plan: null,
+    busy: false,
+    formRef,
+    premiseRef,
+    currentProjectId: { current: params.id },
+    autosaveRevision: { current: 1 },
+    autosavePendingSaves: { current: new Map() },
+    autosaveNeedsReconcile: { current: new Set() },
+    autosaveQueue: { current: Promise.resolve() },
+    planRef: { current: null },
+    savedSnapshot,
+    Promise,
+    Date,
+    window: {
+      setTimeout(callback) { timers.push(callback); return timers.length; },
+      clearTimeout() {},
+    },
+    planningEditorSnapshot(_view, values) { return planningSnapshot(values.form, values.premise); },
+    setDraftSaveStatus(value) { calls.statuses.push(value); },
+    setDraftSaveError(value) { calls.errors.push(value); },
+    markSaved(value) { calls.saved.push(value); savedSnapshot.current = value; },
+    api(path, options) {
+      const request = deferred();
+      requests.push({ path, options, ...request });
+      return request.promise;
+    },
+  };
+  const compiled = ts.transpileModule(
+    `const queueSetupDraftSave = ${planningFunction("queueSetupDraftSave")}; const retrySetupDraftSave = ${planningFunction("retrySetupDraftSave")}; exports.queueSetupDraftSave = queueSetupDraftSave; exports.retrySetupDraftSave = retrySetupDraftSave; exports.autosaveEffect = ${planningAutosaveEffect()};`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+  ).outputText;
+  vm.runInNewContext(compiled, runtime);
+  runtime.queueSave = runtime.exports.queueSetupDraftSave;
+  runtime.retrySave = runtime.exports.retrySetupDraftSave;
+  runtime.queueSetupDraftSave = runtime.exports.queueSetupDraftSave;
+  runtime.runAutosaveEffect = runtime.exports.autosaveEffect;
+  return { calls, requests, runtime, savedSnapshot, timers };
+}
+
+async function flushPlanningAutosave() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("initial setup draft autosave reports saving then saved only after the PATCH succeeds", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "合成灵感" }, "合成故事种子");
+  const { runtime, requests, calls } = harness;
+  const form = runtime.formRef.current;
+  const premise = runtime.premiseRef.current;
+  runtime.queueSave("project-a", 1, planningSnapshot(form, premise), form, premise);
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "saving");
+  assert.equal(requests[0].path, "/projects/project-a");
+  requests[0].resolve({ autonomy_settings: { existing: true } });
+  await flushPlanningAutosave();
+
+  assert.equal(requests[1].options.method, "PATCH");
+  assert.deepEqual(JSON.parse(requests[1].options.body).autonomy_settings.planning_draft.form, { inspiration: "合成灵感" });
+  assert.equal(JSON.parse(requests[1].options.body).autonomy_settings.planning_draft.premise, "合成故事种子");
+  requests[1].resolve({});
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "saved");
+  assert.deepEqual(calls.saved, [planningSnapshot(form, premise)]);
+});
+
+test("project read failure exposes a safe local error and leaves the setup draft dirty", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "保留灵感" }, "保留种子");
+  const { runtime, requests, calls, savedSnapshot } = harness;
+  savedSnapshot.current = planningSnapshot({ inspiration: "之前保存的灵感" }, "之前保存的种子");
+  const currentSnapshot = planningSnapshot(runtime.formRef.current, runtime.premiseRef.current);
+  runtime.queueSave("project-a", 1, currentSnapshot, runtime.formRef.current, runtime.premiseRef.current);
+  await flushPlanningAutosave();
+  requests[0].reject(new Error("synthetic private provider detail"));
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "failed");
+  assert.match(calls.errors.at(-1), /自动保存失败/);
+  assert.doesNotMatch(calls.errors.at(-1), /synthetic private provider detail/);
+  assert.deepEqual(calls.saved, []);
+  assert.notEqual(currentSnapshot, savedSnapshot.current, "failed edits must remain dirty against the last saved snapshot");
+  assert.deepEqual(runtime.formRef.current, { inspiration: "保留灵感" });
+  assert.equal(runtime.premiseRef.current, "保留种子");
+});
+
+test("draft PATCH failure remains visible without replacing the current edit", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "当前灵感" }, "当前种子");
+  const { runtime, requests, calls, savedSnapshot } = harness;
+  savedSnapshot.current = planningSnapshot({ inspiration: "之前保存的灵感" }, "之前保存的种子");
+  const currentSnapshot = planningSnapshot(runtime.formRef.current, runtime.premiseRef.current);
+  runtime.queueSave("project-a", 1, currentSnapshot, runtime.formRef.current, runtime.premiseRef.current);
+  await flushPlanningAutosave();
+  requests[0].resolve({ autonomy_settings: {} });
+  await flushPlanningAutosave();
+  requests[1].reject(new Error("synthetic private database detail"));
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "failed");
+  assert.match(calls.errors.at(-1), /自动保存失败/);
+  assert.doesNotMatch(calls.errors.at(-1), /synthetic private database detail/);
+  assert.deepEqual(calls.saved, []);
+  assert.notEqual(currentSnapshot, savedSnapshot.current);
+  assert.deepEqual(runtime.formRef.current, { inspiration: "当前灵感" });
+  assert.equal(runtime.premiseRef.current, "当前种子");
+});
+
+test("retry writes the latest form and premise after an earlier autosave fails", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "旧灵感" }, "旧种子");
+  const { runtime, requests, calls } = harness;
+  const oldForm = runtime.formRef.current;
+  runtime.queueSave("project-a", 1, planningSnapshot(oldForm, runtime.premiseRef.current), oldForm, runtime.premiseRef.current);
+  await flushPlanningAutosave();
+  requests[0].reject(new Error("temporary project read failure"));
+  await flushPlanningAutosave();
+
+  runtime.formRef.current = { inspiration: "最新灵感", genre: "合成题材" };
+  runtime.premiseRef.current = "最新故事种子";
+  runtime.retrySave();
+  await flushPlanningAutosave();
+  const retryRead = requests.at(-1);
+  assert.equal(retryRead.path, "/projects/project-a");
+  retryRead.resolve({ autonomy_settings: {} });
+  await flushPlanningAutosave();
+  const retryPatch = requests.at(-1);
+  const savedDraft = JSON.parse(retryPatch.options.body).autonomy_settings.planning_draft;
+  assert.deepEqual(JSON.parse(JSON.stringify(savedDraft.form)), { inspiration: "最新灵感", genre: "合成题材" });
+  assert.equal(savedDraft.premise, "最新故事种子");
+  retryPatch.resolve({});
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "saved");
+  assert.equal(calls.errors.at(-1), "");
+  assert.deepEqual(calls.saved, [planningSnapshot(runtime.formRef.current, runtime.premiseRef.current)]);
+});
+
+test("a successful stale save cannot mark edits made while its PATCH was pending as saved", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "旧灵感" }, "旧种子");
+  const { runtime, requests, calls, savedSnapshot } = harness;
+  const oldForm = runtime.formRef.current;
+  const oldSnapshot = planningSnapshot(oldForm, runtime.premiseRef.current);
+  runtime.queueSave("project-a", 1, oldSnapshot, oldForm, runtime.premiseRef.current);
+  await flushPlanningAutosave();
+  requests[0].resolve({ autonomy_settings: {} });
+  await flushPlanningAutosave();
+
+  runtime.formRef.current = { inspiration: "新灵感" };
+  runtime.premiseRef.current = "新种子";
+  runtime.autosaveRevision.current = 2;
+  calls.statuses.push("waiting");
+  requests[1].resolve({});
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "waiting");
+  assert.deepEqual(calls.saved, []);
+  assert.equal(savedSnapshot.current, oldSnapshot, "the old successful request must not advance the saved snapshot");
+  assert.notEqual(planningSnapshot(runtime.formRef.current, runtime.premiseRef.current), savedSnapshot.current);
+});
+
+test("planning page renders automatic setup draft progress and retry feedback", () => {
+  assert.match(source, /draftSaveStatus === "waiting"/);
+  assert.match(source, /draftSaveStatus === "saving"/);
+  assert.match(source, /初始设定草稿已保存/);
+  assert.match(source, /draftSaveStatus === "failed"/);
+  assert.match(source, /retrySetupDraftSave/);
+  assert.match(source, /draftSaveError/);
+  assert.match(source, /role="status"/);
+});
+
+test("a clean saved setup snapshot with no in-flight save does not schedule a PATCH", () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "已保存灵感" }, "已保存种子");
+  harness.runtime.runAutosaveEffect();
+
+  assert.equal(harness.timers.length, 0);
+  assert.equal(harness.requests.length, 0);
+});
+
+test("reverting to the saved snapshot during an in-flight PATCH queues a compensating save", async () => {
+  const harness = createPlanningAutosaveHarness({ inspiration: "已保存灵感" }, "已保存种子");
+  const { runtime, timers, requests, calls } = harness;
+  runtime.form = { inspiration: "临时编辑" };
+  runtime.formRef.current = runtime.form;
+  runtime.premise = "临时故事种子";
+  runtime.premiseRef.current = runtime.premise;
+  runtime.runAutosaveEffect();
+  timers.shift()();
+  await flushPlanningAutosave();
+  requests[0].resolve({ autonomy_settings: {} });
+  await flushPlanningAutosave();
+  assert.equal(requests[1].options.method, "PATCH");
+
+  runtime.form = { inspiration: "已保存灵感" };
+  runtime.formRef.current = runtime.form;
+  runtime.premise = "已保存种子";
+  runtime.premiseRef.current = runtime.premise;
+  runtime.runAutosaveEffect();
+  timers.shift()();
+  requests[1].resolve({});
+  await flushPlanningAutosave();
+
+  assert.equal(requests[2].path, "/projects/project-a", "the queued compensation should read the project after the old PATCH ends");
+  requests[2].resolve({ autonomy_settings: {} });
+  await flushPlanningAutosave();
+  assert.equal(requests[3].options.method, "PATCH");
+  const compensatedDraft = JSON.parse(requests[3].options.body).autonomy_settings.planning_draft;
+  assert.deepEqual(JSON.parse(JSON.stringify(compensatedDraft.form)), { inspiration: "已保存灵感" });
+  assert.equal(compensatedDraft.premise, "已保存种子");
+  requests[3].resolve({});
+  await flushPlanningAutosave();
+
+  assert.equal(calls.statuses.at(-1), "saved");
+  assert.deepEqual(calls.saved, [planningSnapshot(runtime.formRef.current, runtime.premiseRef.current)]);
+});
