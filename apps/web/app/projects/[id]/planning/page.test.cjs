@@ -26,6 +26,12 @@ const guardCompiled = ts.transpileModule(`${currentLoadGuard.getText(sourceFile)
 }).outputText;
 vm.runInNewContext(guardCompiled, { exports: guardExports });
 
+test("planning request guards reject older work after returning to the same project", () => {
+  assert.equal(guardExports.isCurrentPlanningLoad(4, 4, "project-a", "project-a"), true);
+  assert.equal(guardExports.isCurrentPlanningLoad(3, 4, "project-a", "project-a"), false, "an earlier A request stays stale after an A→B→A switch");
+  assert.equal(guardExports.isCurrentPlanningLoad(4, 4, "project-a", "project-b"), false);
+});
+
 function deferred() {
   let resolve;
   let reject;
@@ -158,6 +164,70 @@ function planningFunction(name) {
   assert.ok(found, `${name} should remain testable`);
   return found.getText(sourceFile);
 }
+
+test("planning mutations capture project request ownership before updating page state", () => {
+  for (const name of ["generate", "saveMacro", "saveChapter", "saveNode", "regenerate", "approve"]) {
+    const operation = planningFunction(name);
+    assert.match(operation, /const projectId = params\.id/);
+    assert.match(operation, /const requestId = \+\+planningLoadRequest\.current/);
+    assert.match(operation, /isCurrentPlanningLoad\(requestId, planningLoadRequest\.current, projectId, currentProjectId\.current\)/);
+    assert.match(operation, /if \(!isCurrentRequest\(\)\) return/);
+    assert.match(operation, /catch \(reason\)\s*\{\s*if \(isCurrentRequest\(\)\)/);
+    assert.match(operation, /finally\s*\{\s*if \(isCurrentRequest\(\)\) setBusy\(false\)/);
+  }
+});
+
+function createChapterSaveHarness() {
+  const calls = { busy: [], errors: [], chapters: [], plans: [], saved: [], messages: [], paths: [] };
+  const request = deferred();
+  const params = { id: "project-a" };
+  const plan = { id: "plan-a", chapters: [{ id: "chapter-a", number: 1 }] };
+  const chapter = { id: "chapter-a", number: 1, locked: false };
+  const planningLoadRequest = { current: 0 };
+  const currentProjectId = { current: "project-a" };
+  const compiled = ts.transpileModule(`exports.saveChapter = ${planningFunction("saveChapter")};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const operationExports = {};
+  vm.runInNewContext(compiled, {
+    exports: operationExports,
+    params,
+    plan,
+    chapter,
+    planningLoadRequest,
+    currentProjectId,
+    isCurrentPlanningLoad: guardExports.isCurrentPlanningLoad,
+    setBusy(value) { calls.busy.push(value); },
+    setError(value) { calls.errors.push(value); },
+    setChapter(value) { calls.chapters.push(value); },
+    setPlan(value) { calls.plans.push(value); },
+    markSaved(value) { calls.saved.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    planningEditorSnapshot(...values) { return JSON.stringify(values); },
+    api(path) { calls.paths.push(path); return request.promise; },
+  });
+  return { calls, saveChapter: operationExports.saveChapter, planningLoadRequest, currentProjectId, request };
+}
+
+test("a late chapter save from project A cannot overwrite A after switching A→B→A", async () => {
+  const harness = createChapterSaveHarness();
+  const saving = harness.saveChapter(false);
+  assert.deepEqual(harness.calls.paths, ["/projects/project-a/planning/plans/plan-a/chapters/chapter-a"]);
+
+  harness.currentProjectId.current = "project-b";
+  harness.planningLoadRequest.current += 1;
+  harness.currentProjectId.current = "project-a";
+  harness.planningLoadRequest.current += 1;
+  harness.request.resolve({ id: "chapter-a", number: 1, locked: false, summary: "late response" });
+  await saving;
+
+  assert.deepEqual(harness.calls.chapters, []);
+  assert.deepEqual(harness.calls.plans, []);
+  assert.deepEqual(harness.calls.saved, []);
+  assert.deepEqual(harness.calls.messages, []);
+  assert.deepEqual(harness.calls.errors, [""], "the request clears old feedback before it starts and must not publish stale errors afterward");
+  assert.deepEqual(harness.calls.busy, [true], "a stale action must not clear the current project's busy state");
+});
 
 function planningAutosaveEffect() {
   let effect;

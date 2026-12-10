@@ -149,12 +149,106 @@ export default function PlanningPage({ params }: { params: { id: string } }) {
     document.addEventListener("click", guardInternalNavigation, true);
     return () => { window.removeEventListener("beforeunload", beforeUnload); window.removeEventListener("popstate", guardHistoryNavigation, true); document.removeEventListener("click", guardInternalNavigation, true); };
   }, [dirty, busy]);
-  async function generate() { setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/planning/generate`, { method: "POST", body: JSON.stringify({ framing: { ...form, target_chapters: Number(form.target_chapters), target_words_per_chapter: Number(form.target_words_per_chapter), style_samples: paragraphs(form.style_samples), forbidden_content: paragraphs(form.forbidden_content) }, premise: premise || null, style_guide: { tone: form.tone }, anti_ai_rules: { forbidden_patterns: ["首先其次最后", "不禁", "仿佛", "命运的齿轮"] } }) }) as Plan; setPlan(next); savedMacroPlan.current = next.macro_plan || {}; setChapter(next.chapters?.[0] || null); setVolume(next.volumes?.[0] || null); setArc(next.arcs?.[0] || null); setView("macro"); markSaved(planningEditorSnapshot("macro", { plan: next })); setMessage(`第 ${next.version} 版整本规划已生成。`); } catch (reason) { setError(reason instanceof Error ? reason.message : "生成失败"); } finally { setBusy(false); } }
-  async function saveMacro() { if (!plan || plan.status === "APPROVED") return; setBusy(true); setError(""); try { await api(`/projects/${params.id}/planning/plans/${plan.id}`, { method: "PATCH", body: JSON.stringify({ macro_plan: plan.macro_plan }) }); savedMacroPlan.current = plan.macro_plan; markSaved(planningEditorSnapshot("macro", { plan })); setMessage("整本故事规划已保存。"); } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。"); } finally { setBusy(false); } }
-  async function saveChapter(lock = false) { if (!plan || !chapter || chapter.locked) return; setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/planning/plans/${plan.id}/chapters/${chapter.id}`, { method: "PATCH", body: JSON.stringify(lock ? { ...chapter, locked: true, status: "LOCKED" } : chapter) }) as Chapter; setChapter(next); setPlan({ ...plan, chapters: plan.chapters.map((item) => item.id === next.id ? next : item) }); markSaved(planningEditorSnapshot("chapter", { chapter: next })); setMessage(`第 ${next.number} 章任务单已${lock ? "保存并锁定" : "保存"}。`); } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。"); } finally { setBusy(false); } }
-  async function saveNode(kind: "volume" | "arc") { if (!plan || plan.status === "APPROVED") return; const node: any = kind === "volume" ? volume : arc; if (!node) return; setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/planning/plans/${plan.id}/${kind === "volume" ? "volumes" : "arcs"}/${node.number}`, { method: "PATCH", body: JSON.stringify(node) }) as Plan; setPlan(next); savedMacroPlan.current = next.macro_plan || {}; const savedNode = kind === "volume" ? next.volumes.find((item) => item.id === node.id) : next.arcs.find((item) => item.id === node.id); if (kind === "volume") setVolume(savedNode || node); else setArc(savedNode || node); markSaved(planningEditorSnapshot(kind, kind === "volume" ? { volume: savedNode || node } : { arc: savedNode || node })); setMessage(`${kind === "volume" ? "卷" : "故事弧"}规划已保存。`); } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。"); } finally { setBusy(false); } }
-  async function regenerate(scope: "volume" | "chapter") { if (!plan) return; if (!allowDiscard()) return; const path = scope === "volume" && volume ? `/projects/${params.id}/planning/plans/${plan.id}/volumes/${volume.number}/regenerate` : chapter ? `/projects/${params.id}/planning/plans/${plan.id}/chapters/${chapter.id}/regenerate` : ""; if (!path) return; setBusy(true); setError(""); try { const result = await api(path, { method: "POST", body: JSON.stringify({}) }) as any; setPlan(result.plan); savedMacroPlan.current = result.plan.macro_plan || {}; const nextChapter = result.plan.chapters?.find((item: Chapter) => item.number === chapter?.number) || result.plan.chapters?.[0] || null; setChapter(nextChapter); if (scope === "volume") { const nextVolume = result.plan.volumes?.find((item: Volume) => item.id === volume?.id) || result.plan.volumes?.[0] || null; setVolume(nextVolume); setView("volume"); markSaved(planningEditorSnapshot("volume", { volume: nextVolume })); } else { setView("chapter"); markSaved(planningEditorSnapshot("chapter", { chapter: nextChapter })); } setMessage(`已生成第 ${result.plan.version} 版局部规划，影响 ${result.impact.affected_chapters.length} 个章节。`); } catch (reason) { setError(reason instanceof Error ? reason.message : "局部重做失败"); } finally { setBusy(false); } }
-  async function approve() { if (!plan) return; if (dirty) { setError("当前规划有未保存修改；请先保存或放弃修改，再审批。"); return; } setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/planning/plans/${plan.id}/approve`, { method: "POST" }) as Plan; setPlan(next); savedMacroPlan.current = next.macro_plan || {}; markSaved(planningEditorSnapshot("macro", { plan: next })); setMessage("规划已审批，可以进入章节写作阶段。"); } catch (reason) { setError(reason instanceof Error ? reason.message : "审批失败"); } finally { setBusy(false); } }
+  async function generate() {
+    const projectId = params.id;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      const next = await api(`/projects/${projectId}/planning/generate`, { method: "POST", body: JSON.stringify({ framing: { ...form, target_chapters: Number(form.target_chapters), target_words_per_chapter: Number(form.target_words_per_chapter), style_samples: paragraphs(form.style_samples), forbidden_content: paragraphs(form.forbidden_content) }, premise: premise || null, style_guide: { tone: form.tone }, anti_ai_rules: { forbidden_patterns: ["首先其次最后", "不禁", "仿佛", "命运的齿轮"] } }) }) as Plan;
+      if (!isCurrentRequest()) return;
+      setPlan(next); savedMacroPlan.current = next.macro_plan || {}; setChapter(next.chapters?.[0] || null); setVolume(next.volumes?.[0] || null); setArc(next.arcs?.[0] || null); setView("macro"); markSaved(planningEditorSnapshot("macro", { plan: next })); setMessage(`第 ${next.version} 版整本规划已生成。`);
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "生成失败");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function saveMacro() {
+    if (!plan || plan.status === "APPROVED") return;
+    const projectId = params.id;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      await api(`/projects/${projectId}/planning/plans/${plan.id}`, { method: "PATCH", body: JSON.stringify({ macro_plan: plan.macro_plan }) });
+      if (!isCurrentRequest()) return;
+      savedMacroPlan.current = plan.macro_plan; markSaved(planningEditorSnapshot("macro", { plan })); setMessage("整本故事规划已保存。");
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function saveChapter(lock = false) {
+    if (!plan || !chapter || chapter.locked) return;
+    const projectId = params.id;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      const next = await api(`/projects/${projectId}/planning/plans/${plan.id}/chapters/${chapter.id}`, { method: "PATCH", body: JSON.stringify(lock ? { ...chapter, locked: true, status: "LOCKED" } : chapter) }) as Chapter;
+      if (!isCurrentRequest()) return;
+      setChapter(next); setPlan({ ...plan, chapters: plan.chapters.map((item) => item.id === next.id ? next : item) }); markSaved(planningEditorSnapshot("chapter", { chapter: next })); setMessage(`第 ${next.number} 章任务单已${lock ? "保存并锁定" : "保存"}。`);
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function saveNode(kind: "volume" | "arc") {
+    if (!plan || plan.status === "APPROVED") return;
+    const node: any = kind === "volume" ? volume : arc;
+    if (!node) return;
+    const projectId = params.id;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      const next = await api(`/projects/${projectId}/planning/plans/${plan.id}/${kind === "volume" ? "volumes" : "arcs"}/${node.number}`, { method: "PATCH", body: JSON.stringify(node) }) as Plan;
+      if (!isCurrentRequest()) return;
+      setPlan(next); savedMacroPlan.current = next.macro_plan || {}; const savedNode = kind === "volume" ? next.volumes.find((item) => item.id === node.id) : next.arcs.find((item) => item.id === node.id); if (kind === "volume") setVolume(savedNode || node); else setArc(savedNode || node); markSaved(planningEditorSnapshot(kind, kind === "volume" ? { volume: savedNode || node } : { arc: savedNode || node })); setMessage(`${kind === "volume" ? "卷" : "故事弧"}规划已保存。`);
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "保存失败；修改仍保留。");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function regenerate(scope: "volume" | "chapter") {
+    if (!plan || !allowDiscard()) return;
+    const projectId = params.id;
+    const path = scope === "volume" && volume ? `/projects/${projectId}/planning/plans/${plan.id}/volumes/${volume.number}/regenerate` : chapter ? `/projects/${projectId}/planning/plans/${plan.id}/chapters/${chapter.id}/regenerate` : "";
+    if (!path) return;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      const result = await api(path, { method: "POST", body: JSON.stringify({}) }) as any;
+      if (!isCurrentRequest()) return;
+      setPlan(result.plan); savedMacroPlan.current = result.plan.macro_plan || {}; const nextChapter = result.plan.chapters?.find((item: Chapter) => item.number === chapter?.number) || result.plan.chapters?.[0] || null; setChapter(nextChapter); if (scope === "volume") { const nextVolume = result.plan.volumes?.find((item: Volume) => item.id === volume?.id) || result.plan.volumes?.[0] || null; setVolume(nextVolume); setView("volume"); markSaved(planningEditorSnapshot("volume", { volume: nextVolume })); } else { setView("chapter"); markSaved(planningEditorSnapshot("chapter", { chapter: nextChapter })); } setMessage(`已生成第 ${result.plan.version} 版局部规划，影响 ${result.impact.affected_chapters.length} 个章节。`);
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "局部重做失败");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function approve() {
+    if (!plan) return;
+    if (dirty) { setError("当前规划有未保存修改；请先保存或放弃修改，再审批。"); return; }
+    const projectId = params.id;
+    const requestId = ++planningLoadRequest.current;
+    const isCurrentRequest = () => isCurrentPlanningLoad(requestId, planningLoadRequest.current, projectId, currentProjectId.current);
+    setBusy(true); setError("");
+    try {
+      const next = await api(`/projects/${projectId}/planning/plans/${plan.id}/approve`, { method: "POST" }) as Plan;
+      if (!isCurrentRequest()) return;
+      setPlan(next); savedMacroPlan.current = next.macro_plan || {}; markSaved(planningEditorSnapshot("macro", { plan: next })); setMessage("规划已审批，可以进入章节写作阶段。");
+    } catch (reason) {
+      if (isCurrentRequest()) setError(reason instanceof Error ? reason.message : "审批失败");
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
   function selectNode(nextView: "macro" | "volume" | "arc" | "chapter", node?: Volume | Arc | Chapter) {
     if (busy) return false;
     const sameNode = nextView === view && (nextView === "macro" || (node && (nextView === "volume" ? volume?.id : nextView === "arc" ? arc?.id : chapter?.id) === node.id));
