@@ -8,8 +8,10 @@ const ts = require("typescript");
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "advanceRequestPayload");
+const progressDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "committedSceneSummary");
 assert.ok(declaration, "advance request payload should stay testable");
-const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}`, {
+assert.ok(progressDeclaration, "committed-scene progress summary should stay testable");
+const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -25,6 +27,18 @@ test("advance retries keep the run key while committed scenes advance the reques
   assert.deepEqual(next, { max_scenes: 1, idempotency_key: "ui-run-1", request_offset: 1 });
   assert.deepEqual(JSON.parse(JSON.stringify(helper.advanceRequestPayload({ id: "run-1" }))), first);
   assert.match(source, /body: JSON\.stringify\(advanceRequestPayload\(run\)\)/);
+});
+
+test("run progress summary distinguishes an untouched run from committed scenes", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.committedSceneSummary())), {
+    title: "等待推进",
+    description: "推进后会在这里显示已提交场景；可从导演台先推演候选方案。",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.committedSceneSummary(3))), {
+    title: "已提交 3 场",
+    description: "场景已写入正式世界。可以继续推进下一场，或先从导演台推演后续候选方案。",
+  });
+  assert.match(source, /committedSceneSummary\(run\?\.committed_scene_count \?\? 0\)/);
 });
 
 test("a failed run lookup is shown as an error instead of an empty run list", () => {
