@@ -80,3 +80,7 @@ test("a running live session keeps the activity aggregate active independently",
   assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "RUNNING" }]), true);
   assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "COMPLETED" }]), false);
 });
+
+test("offline sync feedback includes consecutive failures without dropping retry guidance", () => {
+  assert.match(source, /sync\.status === "offline" && <div className="ai-live-connection-note" role="status">暂时无法更新全部记录，已保留上次数据；已连续失败 \{sync\.failures\} 次。\{sync\.retryAt \? `将在 \$\{timeText\(sync\.retryAt\)\} 自动重试，也可点击刷新。` : "可点击刷新重试。"\}<\/div>/);
+});
