@@ -675,6 +675,100 @@ def test_generation_connection_test_is_read_only(session, monkeypatch):
     assert session.query(ProjectModelConfig).count() == 0
 
 
+def test_generation_connection_test_and_writer_share_project_route(session, monkeypatch):
+    from app.writer import WriterProjectionService
+
+    monkeypatch.setenv("AI_CREDENTIAL_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("TIDAL_ECHO_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("LITERARY_EXPERIMENT_ROOT", raising=False)
+    settings = Settings(
+        _env_file=None,
+        ai_provider="disabled",
+        ai_api_key="synthetic-project-key",
+    )
+    project = Project(name="Synthetic model route parity")
+    session.add(project)
+    session.flush()
+    config = ProjectModelConfig(
+        project_id=project.id,
+        provider="openai_compatible",
+        base_url="https://synthetic-provider.example/v7",
+        single_model_mode=False,
+        writer_model="synthetic-writer-v7",
+        request_timeout_seconds=73,
+        max_retries=2,
+        rate_limit_per_minute=17,
+    )
+    session.add(config)
+    session.commit()
+
+    factory_calls = []
+    generated_models = []
+    fake = FakeModelProvider("连接成功。")
+    original_generate = fake.generate
+
+    def capture_generate(messages, model):
+        generated_models.append(model)
+        return original_generate(messages, model)
+
+    fake.generate = capture_generate
+
+    def factory(*args, **kwargs):
+        factory_calls.append((args, kwargs))
+        return fake
+
+    monkeypatch.setattr(api_module, "SessionLocal", sessionmaker(bind=session.bind, expire_on_commit=False))
+    monkeypatch.setattr(api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(api_module, "get_model_provider", factory)
+
+    response = TestClient(app).post(
+        f"/projects/{project.id}/model-config/test-generation",
+        json={
+            "provider": config.provider,
+            "base_url": config.base_url,
+            "model": config.writer_model,
+            "api_key": "synthetic-project-key",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["model"] == config.writer_model
+    assert generated_models == [config.writer_model]
+    assert factory_calls[0][1] == {
+        "timeout_seconds": config.request_timeout_seconds,
+        "max_retries": 0,
+        "rate_limit_per_minute": config.rate_limit_per_minute,
+        "include_sampling": False,
+        "max_tokens": 64,
+        "record_tidal_echo": False,
+    }
+
+    from app import writer as writer_module
+
+    monkeypatch.setattr(writer_module, "get_model_provider", factory)
+    writer_provider, writer_model = WriterProjectionService()._provider(
+        session, project.id, None, None, settings,
+    )
+    assert writer_provider is fake
+    assert writer_model == config.writer_model
+    assert factory_calls[1][1] == {
+        "timeout_seconds": config.request_timeout_seconds,
+        "max_retries": config.max_retries,
+        "rate_limit_per_minute": config.rate_limit_per_minute,
+    }
+
+    connection_args, _ = factory_calls[0]
+    writer_args, _ = factory_calls[1]
+    connection_route = (connection_args[1], connection_args[2], generated_models[0])
+    writer_route = (writer_args[1], writer_args[2], writer_model)
+    assert connection_route == writer_route == (
+        config.provider,
+        config.base_url,
+        config.writer_model,
+    )
+    assert connection_args[3] == writer_args[3] == "synthetic-project-key"
+
+
 def test_phase07_connection_test_is_single_use_and_writes_only_safe_ledger(tmp_path, session, monkeypatch):
     from pathlib import Path
     from app.literary_evaluation import experiment_design_fingerprint
