@@ -76,6 +76,17 @@ test("next chapter and missing-plan actions keep their intended destinations", (
   });
 });
 
+test("an unavailable next-task read routes to chapter progress instead of auto generation", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", null, false))), {
+    label: "查看章节进度",
+    href: "/projects/book/chapters",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", { status: "READY", task: { number: 4 } }, false))), {
+    label: "查看章节进度",
+    href: "/projects/book/chapters",
+  });
+});
+
 test("blocked unlocked tasks return to planning before other blockers", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(helper.nextWorkflowAction("book", {
     status: "BLOCKED",

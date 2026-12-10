@@ -20,7 +20,8 @@ export function qualityProgress(chapters: unknown): { label: string; complete: b
   return { label: "尚未检查", complete: false };
 }
 
-export function nextWorkflowAction(projectId: string, next: { status?: unknown; blocked_reasons?: unknown; task?: { number?: unknown; title?: unknown } } | null | undefined): { label: string; href: string } {
+export function nextWorkflowAction(projectId: string, next: { status?: unknown; blocked_reasons?: unknown; task?: { number?: unknown; title?: unknown } } | null | undefined, available = true): { label: string; href: string } {
+  if (!available) return { label: "查看章节进度", href: `/projects/${projectId}/chapters` };
   const chapterNumber = next?.task?.number;
   const hasChapterNumber = typeof chapterNumber === "number" && Number.isSafeInteger(chapterNumber) && chapterNumber > 0;
   if (next?.status === "BLOCKED") {
