@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
@@ -23,7 +23,7 @@ const specs: Record<string, Spec> = {
 function parseValue(key: string, value: string) { if (["profile","goals","data","rules"].includes(key)) return value.trim() ? { description:value } : {}; if (key === "writing_principles") return value.trim() ? value.split("\n").filter(Boolean) : []; if (key === "active" || key === "locked") return value === "true"; if (key === "version" || key === "weight") return Number(value); return value; }
 
 export function ResourceWorkspace({ projectId, resource }: { projectId: string; resource: string }) {
-  if (resource === "chapters") return <ChapterWorkspace projectId={projectId} />;
+  if (resource === "chapters") return <ChapterWorkspace projectId={projectId} key={projectId} />;
   const spec = specs[resource];
   if (!spec) return <EmptyState title="页面尚未开放" description="该资源尚未提供普通工作台界面。" />;
   const queryClient = useQueryClient(); const [open, setOpen] = useState(false); const [search, setSearch] = useState(""); const [filter, setFilter] = useState("全部");
@@ -42,10 +42,24 @@ export function ResourceWorkspace({ projectId, resource }: { projectId: string; 
   return <><PageHeader title={spec.title} description={spec.description} action={<button onClick={() => setOpen(true)}><Plus size={16} /> 新建</button>} /><SectionCard><div className="resource-toolbar"><div className="search-box"><Search size={16} /><input className="search-input" value={search} onChange={event => setSearch(event.target.value)} placeholder={`搜索${spec.title}`} aria-label={`搜索${spec.title}`} /></div><span className="muted">共 {items.length} 条</span></div>{types.length > 0 && <div className="filter-chips">{types.map(type => <button key={type} className={filter === type ? "active" : "secondary"} onClick={() => setFilter(type)}>{type}</button>)}</div>}{items.length === 0 ? <EmptyState title={`还没有${spec.title}`} description={resource === "story-threads" ? "剧情线程用于记录世界中尚未解决的问题、冲突和目标。" : "创建第一条信息，让世界拥有可被裁定的基础。"} /> : <div className="resource-list">{items.map((item:any) => <article className="resource-row" key={item.id}><div><div className="resource-title">{detailHref(item) ? <Link href={detailHref(item)!}>{spec.itemTitle(item)}</Link> : spec.itemTitle(item)}</div><small>{spec.itemMeta(item)[1] || ""}</small></div><span>{spec.itemMeta(item)[0]}</span><StatusBadge value={term(item.status || (item.active === false ? "PAUSED" : item.locked ? "LOCKED" : "ACTIVE"))} /><div className="actions">{detailHref(item) ? <Link className="button secondary" href={detailHref(item)!}>查看详情</Link> : <details><summary>开发者数据</summary><DeveloperData value={item} /></details>}</div></article>)}</div>}</SectionCard>{open && <div className="dialog-backdrop"><form className="dialog" onSubmit={form.handleSubmit(values => create.mutate(values))}><header><h2>新建{spec.title}</h2><button className="secondary" type="button" aria-label="关闭" onClick={() => setOpen(false)}><X size={16} /></button></header><div className="form-grid">{spec.fields.map(field => <label className={`field ${field.type === "textarea" ? "full" : ""}`} key={field.key}><span>{field.label}</span>{field.type === "textarea" ? <textarea {...form.register(field.key)} /> : field.type === "select" ? <select {...form.register(field.key)}>{field.options?.map(option => <option key={option} value={option}>{option === "true" ? "是" : option === "false" ? "否" : term(option)}</option>)}</select> : <input type={field.type || "text"} {...form.register(field.key)} />}{form.formState.errors[field.key] && <small className="field-error">{String(form.formState.errors[field.key]?.message)}</small>}</label>)}</div><footer><button className="secondary" type="button" onClick={() => setOpen(false)}>取消</button><button disabled={create.isPending}>{create.isPending ? "正在保存…" : "创建"}</button></footer></form></div>}</>;
 }
 
+function isCurrentChapterSelection(requestId: number, currentRequestId: number, requestProjectId: string, currentProjectId: string, chapterId: string, currentChapterId: string | null) {
+  return requestId === currentRequestId && requestProjectId === currentProjectId && chapterId === currentChapterId;
+}
+
 function ChapterWorkspace({ projectId }: { projectId: string }) {
   const chapters = useQuery({ queryKey: ["chapters", projectId], queryFn: () => api(`/projects/${projectId}/chapters`) as Promise<any[]> });
   const [selected, setSelected] = useState<any>(); const [draft, setDraft] = useState<any>(); const [message, setMessage] = useState("");
-  async function selectChapter(chapter: any) { setSelected(chapter); setDraft(undefined); const drafts = await api(`/projects/${projectId}/chapters/${chapter.id}/writer/drafts`) as any[]; if (drafts[0]) setDraft(await api(`/projects/${projectId}/chapters/${chapter.id}/writer/drafts/${drafts[0].id}`)); }
+  const selectionRequest = useRef(0); const currentProjectId = useRef(projectId); currentProjectId.current = projectId; const selectedChapterId = useRef<string | null>(null);
+  useEffect(() => () => { selectionRequest.current += 1; selectedChapterId.current = null; }, []);
+  async function selectChapter(chapter: any) {
+    const requestId = ++selectionRequest.current; const requestProjectId = projectId; const chapterId = String(chapter.id);
+    selectedChapterId.current = chapterId; setSelected(chapter); setDraft(undefined);
+    const isCurrentSelection = () => isCurrentChapterSelection(requestId, selectionRequest.current, requestProjectId, currentProjectId.current, chapterId, selectedChapterId.current);
+    const drafts = await api(`/projects/${requestProjectId}/chapters/${chapterId}/writer/drafts`) as any[];
+    if (!isCurrentSelection() || !drafts[0]) return;
+    const nextDraft = await api(`/projects/${requestProjectId}/chapters/${chapterId}/writer/drafts/${drafts[0].id}`) as any;
+    if (isCurrentSelection()) setDraft(nextDraft);
+  }
   async function render() { if (!selected) return; try { setDraft(await api(`/projects/${projectId}/chapters/${selected.id}/writer/render`, { method: "POST", body: JSON.stringify({ client_request_id: `ui-${Date.now()}` }) })); setMessage("正文草稿已生成。采用前，它仍只是可追溯的章节投影。"); } catch (error) { toast.error(error instanceof Error ? error.message : "生成失败"); } }
   async function adopt() { if (!selected || !draft) return; try { await api(`/projects/${projectId}/chapters/${selected.id}/writer/drafts/${draft.id}/adopt`, { method: "POST", body: JSON.stringify({ replace_title: false }) }); setMessage("草稿已采用为当前章节正文。"); await chapters.refetch(); } catch (error) { toast.error(error instanceof Error ? error.message : "采用失败"); } }
   if (chapters.isLoading) return <LoadingState />; if (chapters.isError) return <ErrorState message="无法读取章节结构。" retry={() => void chapters.refetch()} />;
