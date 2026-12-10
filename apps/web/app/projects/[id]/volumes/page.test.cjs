@@ -98,6 +98,58 @@ const confirmSealCompiled = ts.transpileModule(`exports.confirmSeal = ${confirmS
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
+let planDraftPersistenceCallback;
+const findPlanDraftPersistenceCallback = (node) => {
+  if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+    && node.arguments[0] && ts.isArrowFunction(node.arguments[0])
+    && node.arguments[0].getText(sourceFile).includes("sessionStorage.setItem")) {
+    planDraftPersistenceCallback = node.arguments[0];
+  }
+  ts.forEachChild(node, findPlanDraftPersistenceCallback);
+};
+findPlanDraftPersistenceCallback(sourceFile);
+assert.ok(planDraftPersistenceCallback, "the volume plan draft persistence effect should stay testable");
+const planDraftPersistenceCompiled = ts.transpileModule(
+  `exports.persist = ${planDraftPersistenceCallback.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+function createPlanDraftPersistenceHarness({ fail = false, previous = "stored-before-edit" } = {}) {
+  const storageScope = "project-a\u0000volume-a\u00003";
+  const state = {
+    storage: previous,
+    storageError: { scope: storageScope, message: "stale warning" },
+    errors: [],
+    writes: [],
+  };
+  const runtime = {
+    exports: {},
+    params: { id: "project-a" },
+    editingVolumeId: "volume-a",
+    projectVolumes: [{ id: "volume-a", auto_cross_volume_checkpoint: null }],
+    planDraft: { goal: "new goal", conflict: "new conflict", closingState: "{}" },
+    planDraftStorageScope: { current: { generation: 3 } },
+    activePlanDraftStorageScope: storageScope,
+    setPlanDraftStorageError(value) {
+      state.storageError = typeof value === "function" ? value(state.storageError) : value;
+      state.errors.push(state.storageError);
+    },
+    volumePlanDraftStorageKey(projectId, volumeId) { return `${projectId}:${volumeId}`; },
+    JSON,
+    window: {
+      sessionStorage: {
+        setItem(key, value) {
+          if (fail) throw new Error("storage unavailable");
+          state.writes.push({ key, value });
+          state.storage = value;
+        },
+      },
+    },
+  };
+  vm.runInNewContext(planDraftPersistenceCompiled, runtime);
+  return { state, persist: runtime.exports.persist };
+}
+
 function createVolumeActionHarness() {
   const request = deferred();
   const scope = { projectId: "project-a", generation: 1 };
@@ -147,6 +199,39 @@ test("volume data is hidden until it belongs to the current project and draft re
   assert.match(source, /if \(loadedProjectId !== params\.id && !\(syncProjectId === params\.id && projectSync\.status === "offline"\)\) return <LoadingState \/>/);
   assert.match(source, /if \(!cancelled\) \{ setSync\(state\); setSyncProjectId\(projectId\); \}/);
   assert.match(source, /const projectSync = syncProjectId === params\.id \? sync : initialSyncState/);
+});
+
+test("plan draft storage failure keeps the edited content and exposes an accessible warning", () => {
+  const harness = createPlanDraftPersistenceHarness({ fail: true });
+  harness.persist();
+
+  assert.equal(harness.state.storage, "stored-before-edit", "a failed write must not replace the previous storage value");
+  assert.deepEqual(harness.state.writes, []);
+  assert.equal(harness.state.errors.at(-1)?.message, "本机临时存储不可用；当前规划仍保留在页面中，请暂时不要离开此页面。");
+  assert.match(source, /value=\{planDraft\.goal\}/);
+  assert.match(source, /value=\{planDraft\.conflict\}/);
+  assert.match(source, /value=\{planDraft\.closingState\}/);
+  assert.match(source, /\{visiblePlanDraftStorageError && \(\s*<p className="field-error" role="alert">/);
+});
+
+test("a later successful plan draft write clears the prior warning", () => {
+  const harness = createPlanDraftPersistenceHarness();
+  harness.persist();
+
+  assert.equal(harness.state.writes.length, 1);
+  assert.equal(harness.state.storage, JSON.stringify({ goal: "new goal", conflict: "new conflict", closingState: "{}" }));
+  assert.equal(harness.state.storageError, null);
+  assert.match(source, /window\.sessionStorage\.setItem\(key, JSON\.stringify\(planDraft\)\);\s*setPlanDraftStorageError\(\(current\) => current\?\.scope === storageScope \? null : current\);/);
+});
+
+test("plan draft storage warnings are scoped to the current project and edited volume", () => {
+  assert.match(source, /const planDraftStorageScope = useRef\(\{ projectId: params\.id, volumeId: editingVolumeId, generation: 0 \}\)/);
+  assert.match(source, /planDraftStorageScope\.current\.projectId !== params\.id \|\| planDraftStorageScope\.current\.volumeId !== editingVolumeId/);
+  assert.match(source, /generation: planDraftStorageScope\.current\.generation \+ 1/);
+  assert.match(source, /const activePlanDraftStorageScope = `\$\{params\.id\}\\u0000\$\{editingVolumeId\}\\u0000\$\{planDraftStorageScope\.current\.generation\}`/);
+  assert.match(source, /planDraftStorageError\?\.scope === activePlanDraftStorageScope/);
+  assert.match(source, /setPlanDraftStorageError\(null\);\s*setError\(""\)/);
+  assert.match(source, /function editSuccessorPlan\(volume: Volume\) \{\s*setPlanDraftStorageError\(null\)/);
 });
 
 test("volume action ownership rejects stale projects and earlier generations of the same project", () => {

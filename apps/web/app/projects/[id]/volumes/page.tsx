@@ -129,7 +129,16 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     closingState: "{}",
   });
   const [planError, setPlanError] = useState("");
+  const [planDraftStorageError, setPlanDraftStorageError] = useState<{ scope: string; message: string } | null>(null);
   const restoredDraftRef = useRef(false);
+  const planDraftStorageScope = useRef({ projectId: params.id, volumeId: editingVolumeId, generation: 0 });
+  if (planDraftStorageScope.current.projectId !== params.id || planDraftStorageScope.current.volumeId !== editingVolumeId) {
+    planDraftStorageScope.current = {
+      projectId: params.id,
+      volumeId: editingVolumeId,
+      generation: planDraftStorageScope.current.generation + 1,
+    };
+  }
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
   const currentProjectScope = useRef<VolumeProjectScope>({ projectId: params.id, generation: 0 });
   if (currentProjectScope.current.projectId !== params.id) {
@@ -139,6 +148,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [syncProjectId, setSyncProjectId] = useState<string | null>(null);
   const projectVolumes = volumesForProject(params.id, loadedProjectId, volumes);
   const projectSync = syncProjectId === params.id ? sync : initialSyncState;
+  const activePlanDraftStorageScope = `${params.id}\u0000${editingVolumeId}\u0000${planDraftStorageScope.current.generation}`;
+  const visiblePlanDraftStorageError = planDraftStorageError?.scope === activePlanDraftStorageScope
+    ? planDraftStorageError.message
+    : null;
   useEffect(() => {
     let cancelled = false;
     const projectId = params.id;
@@ -148,6 +161,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setSealConfirmationVolumeId(null);
     setPlanDraft({ goal: "", conflict: "", closingState: "{}" });
     setPlanError("");
+    setPlanDraftStorageError(null);
     setError("");
     setMessage("");
     setBusy(false);
@@ -211,10 +225,15 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       ? volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint)
       : null;
     if (!key) return;
+    const storageScope = activePlanDraftStorageScope;
     try {
       window.sessionStorage.setItem(key, JSON.stringify(planDraft));
+      setPlanDraftStorageError((current) => current?.scope === storageScope ? null : current);
     } catch {
-      // Session storage can be disabled or full; the form remains usable.
+      setPlanDraftStorageError({
+        scope: storageScope,
+        message: "本机临时存储不可用；当前规划仍保留在页面中，请暂时不要离开此页面。",
+      });
     }
   }, [editingVolumeId, params.id, planDraft, projectVolumes]);
   function showActionError(reason: unknown, fallback: string) {
@@ -273,6 +292,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     }
   }
   function editSuccessorPlan(volume: Volume) {
+    setPlanDraftStorageError(null);
     setEditingVolumeId(volume.id);
     setPlanError("");
     const initialDraft = {
@@ -336,6 +356,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         { method: "POST" },
       );
       if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
+      setPlanDraftStorageError(null);
       setEditingVolumeId(null);
       setMessage(
         `第 ${volume.volume_number} 卷规划已${savePlan ? "保存并" : ""}从原运行检查点继续，剩余预算沿用。`,
@@ -607,6 +628,11 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                   {planError}
                                 </p>
                               )}
+                              {visiblePlanDraftStorageError && (
+                                <p className="field-error" role="alert">
+                                  {visiblePlanDraftStorageError}
+                                </p>
+                              )}
                               <div className="row field full">
                                 <button
                                   onClick={() =>
@@ -624,6 +650,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                     if (key) {
                                       try { window.sessionStorage.removeItem(key); } catch { /* Best effort cleanup. */ }
                                     }
+                                    setPlanDraftStorageError(null);
                                     setEditingVolumeId(null);
                                   }}
                                   disabled={busy}
