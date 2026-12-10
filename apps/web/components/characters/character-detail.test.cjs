@@ -17,3 +17,8 @@ test("voice editor freezes the draft while saving and records the sent profile",
   assert.match(source, /setVoiceSavedSnapshot\(JSON\.stringify\(profile\)\)/);
   assert.equal((source.match(/disabled=\{voiceSaving\}/g) || []).length, 9);
 });
+
+test("voice profile save errors retry the save with the retained draft", () => {
+  assert.match(source, /voiceError && <div className="error-state" role="alert"><span>\{voiceError\}<\/span><button type="button" className="button secondary" onClick=\{\(\) => void saveVoiceProfile\(\)\}>重试保存<\/button><\/div>/);
+  assert.doesNotMatch(source, /voiceError && <ErrorState[^>]*retry=\{\(\) => setVoiceError\(""\)\}/);
+});
