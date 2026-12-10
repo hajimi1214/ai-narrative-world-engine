@@ -355,7 +355,7 @@ test("resource creation locks before mutation, disables the in-flight form, then
   const onError = mutation.slice(mutation.indexOf("onError:"));
   assert.match(onError, /toast\.error/);
   assert.doesNotMatch(onError, /setOpen\(false\)|form\.reset\(\)/, "failure should keep the dialog and draft available");
-  assert.match(mutation, /onSuccess:[\s\S]*?setOpen\(false\)[\s\S]*?form\.reset\(\)/, "only success should close and reset the form");
+  assert.match(mutation, /onSuccess:[\s\S]*?closeCreateDialog\(\)[\s\S]*?form\.reset\(\)/, "only success should close and reset the form");
 
   const form = page.slice(createEnd, page.indexOf("</form>", createEnd));
   const lockIndex = form.indexOf("acquireResourceCreateLock(createLockRef)");
@@ -364,9 +364,148 @@ test("resource creation locks before mutation, disables the in-flight form, then
   assert.match(form, /<textarea\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
   assert.match(form, /<select\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*>/);
   assert.match(form, /<input\b(?=[^>]*type=\{field\.type\s*\|\|\s*"text"\})(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
-  assert.match(form, /aria-label="关闭" onClick=\{\(\) => setOpen\(false\)\} disabled=\{create\.isPending\}/);
-  assert.match(form, /<button className="secondary" type="button" onClick=\{\(\) => setOpen\(false\)\} disabled=\{create\.isPending\}>取消<\/button>/);
+  assert.match(form, /aria-label="关闭" onClick=\{closeCreateDialog\} disabled=\{create\.isPending\}/);
+  assert.match(form, /<button className="secondary" type="button" onClick=\{closeCreateDialog\} disabled=\{create\.isPending\}>取消<\/button>/);
 });
+
+test("the resource creation dialog is accessible and its shared close control restores trigger focus", () => {
+  const nodes = [];
+  const visitNodes = (node) => { nodes.push(node); ts.forEachChild(node, visitNodes); };
+  visitNodes(sourceFile);
+  const dialog = nodes.find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "form"
+    && node.openingElement.attributes.getText(sourceFile).includes('className="dialog"'));
+  assert.ok(dialog, "the creation form should remain inside the accessible dialog");
+  const attribute = (element, name) => element.openingElement.attributes.properties.find((item) =>
+    ts.isJsxAttribute(item) && item.name.getText(sourceFile) === name,
+  );
+  assert.equal(attribute(dialog, "role")?.initializer?.getText(sourceFile), '"dialog"');
+  assert.equal(attribute(dialog, "aria-modal")?.initializer?.getText(sourceFile), '"true"');
+  const labelledBy = attribute(dialog, "aria-labelledby")?.initializer;
+  assert.ok(labelledBy && ts.isStringLiteral(labelledBy), "the dialog must identify its visible title");
+  const titleId = labelledBy.text;
+  const heading = nodes.find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "h2"
+    && node.getText(sourceFile).includes("新建"));
+  assert.ok(heading, "the new-resource dialog should retain its heading");
+  assert.equal(attribute(heading, "id")?.initializer?.getText(sourceFile), JSON.stringify(titleId));
+
+  const trigger = nodes.find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "button"
+    && node.getText(sourceFile).includes("新建")
+    && !node.getText(sourceFile).includes("新建{spec.title}"));
+  assert.ok(trigger, "the dialog trigger should remain available for focus restoration");
+  const triggerRef = attribute(trigger, "ref")?.initializer;
+  assert.ok(triggerRef && ts.isJsxExpression(triggerRef) && triggerRef.expression, "the trigger should have a focusable ref");
+  const refName = triggerRef.expression.getText(sourceFile);
+  assert.match(page, new RegExp(`${refName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.current\\??\\.focus\\(\\)`), "closing the dialog should return focus to the new button");
+
+  const dialogButtons = [];
+  const visitDialogButtons = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") dialogButtons.push(node);
+    ts.forEachChild(node, visitDialogButtons);
+  };
+  visitDialogButtons(dialog);
+  const closeButton = dialogButtons.find((button) => attribute(button, "aria-label")?.initializer?.getText(sourceFile) === '"关闭"');
+  const cancelButton = dialogButtons.find((button) => button.getText(sourceFile).includes("取消"));
+  assert.ok(closeButton && cancelButton, "both close and cancel controls should remain available");
+  const closeAction = attribute(closeButton, "onClick")?.initializer?.getText(sourceFile);
+  const cancelAction = attribute(cancelButton, "onClick")?.initializer?.getText(sourceFile);
+  assert.ok(closeAction, "the close button should use a shared close action");
+  assert.match(closeAction, /closeCreateDialog/, "the dialog controls should call the common close handler");
+  assert.equal(cancelAction, closeAction, "close and cancel must share one close handler");
+});
+
+test("Escape closes the resource dialog except while its create mutation is pending", () => {
+  const effect = nodesFrom(sourceFile).find((node) => ts.isCallExpression(node)
+    && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+    && node.arguments[0]?.getText(sourceFile).includes("Escape")
+    && node.arguments[0]?.getText(sourceFile).includes("create.isPending"));
+  assert.ok(effect, "an effect should handle Escape while the dialog is open");
+  const callback = effect.arguments[0];
+  const runtimeFor = (isPending) => {
+    const listeners = new Map();
+    const calls = { closed: 0, removed: 0 };
+    const target = {
+      addEventListener(name, handler) { listeners.set(name, handler); },
+      removeEventListener(name, handler) { if (listeners.get(name) === handler) calls.removed += 1; listeners.delete(name); },
+    };
+    const runtime = { open: true, create: { isPending }, closeCreateDialog() { calls.closed += 1; }, window: target, document: target };
+    const compiledEffect = ts.transpileModule(`(${callback.getText(sourceFile)})`, {
+      compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    const runEffect = vm.runInNewContext(compiledEffect, runtime);
+    return { calls, listeners, cleanup: runEffect() };
+  };
+
+  const idle = runtimeFor(false);
+  const keydown = idle.listeners.get("keydown");
+  assert.equal(typeof keydown, "function", "the open dialog should listen for keydown");
+  keydown({ key: "Enter", preventDefault() {} });
+  assert.equal(idle.calls.closed, 0, "other keys must not close the dialog");
+  let prevented = false;
+  keydown({ key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(idle.calls.closed, 1, "Escape should close an idle dialog");
+  assert.equal(prevented, true, "Escape should not trigger the browser's default action");
+  idle.cleanup?.();
+  assert.equal(idle.listeners.size, 0, "the keydown listener should be removed on cleanup");
+
+  const pending = runtimeFor(true);
+  let pendingPrevented = false;
+  pending.listeners.get("keydown")({ key: "Escape", preventDefault() { pendingPrevented = true; } });
+  assert.equal(pending.calls.closed, 0, "Escape must not close while creation is pending");
+  assert.equal(pendingPrevented, false, "pending creation should leave Escape unhandled");
+});
+
+test("trigger focus restoration waits for the dialog to close and creation to settle", () => {
+  const focusEffect = nodesFrom(sourceFile).find((node) => ts.isCallExpression(node)
+    && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+    && node.arguments[0]?.getText(sourceFile).includes("restoreCreateTriggerFocusRef.current")
+    && node.arguments[0]?.getText(sourceFile).includes("create.isPending")
+    && node.arguments[0]?.getText(sourceFile).includes("createTriggerRef.current?.focus()"));
+  assert.ok(focusEffect, "focus should be restored by an effect after render state settles");
+  const callback = focusEffect.arguments[0];
+  const focusEffectSource = callback.getText(sourceFile);
+  assert.match(focusEffectSource, /if\s*\(\s*open\s*\|\|\s*create\.isPending\s*\|\|\s*!restoreCreateTriggerFocusRef\.current\s*\)\s*return/);
+  assert.ok(focusEffectSource.indexOf("restoreCreateTriggerFocusRef.current = false") < focusEffectSource.indexOf("createTriggerRef.current?.focus()"), "clear the pending marker when restoring focus");
+  const compiledEffect = ts.transpileModule(`(${callback.getText(sourceFile)})`, {
+    compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const restoreRef = { current: true };
+  const focusCalls = [];
+  const runtime = {
+    open: false,
+    create: { isPending: true },
+    restoreCreateTriggerFocusRef: restoreRef,
+    createTriggerRef: { current: { focus() { focusCalls.push("focused"); } } },
+  };
+  const runEffect = vm.runInNewContext(compiledEffect, runtime);
+
+  runEffect();
+  assert.deepEqual(focusCalls, [], "pending creation must defer focus restoration");
+  assert.equal(restoreRef.current, true, "the pending restoration marker must remain set");
+
+  runtime.create.isPending = false;
+  runtime.open = true;
+  runEffect();
+  assert.deepEqual(focusCalls, [], "focus must wait until the dialog is actually closed");
+  assert.equal(restoreRef.current, true, "the marker must remain until both conditions are satisfied");
+
+  runtime.open = false;
+  runEffect();
+  assert.deepEqual(focusCalls, ["focused"], "settling after close should restore focus once");
+  assert.equal(restoreRef.current, false, "successful focus restoration should clear its marker");
+
+  runEffect();
+  assert.deepEqual(focusCalls, ["focused"], "a cleared marker must prevent repeated focus changes");
+});
+
+function nodesFrom(root) {
+  const nodes = [];
+  const visit = (node) => { nodes.push(node); ts.forEachChild(node, visit); };
+  visit(root);
+  return nodes;
+}
 
 test("the selected chapter render is single-flight and exposes pending button feedback", async () => {
   const harness = createRenderHarness();
