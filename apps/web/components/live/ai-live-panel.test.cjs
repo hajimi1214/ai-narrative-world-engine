@@ -44,7 +44,7 @@ const findActive = (node) => {
 };
 findActive(sourceFile);
 assert.ok(activeInitializer, "the active-work aggregate should remain testable");
-const activeCompiled = ts.transpileModule(`exports.isActive = (traces, liveSessions) => (${activeInitializer.getText(sourceFile)});`, {
+const activeCompiled = ts.transpileModule(`exports.isActive = (traces, liveSessions, autoRuns) => (${activeInitializer.getText(sourceFile)});`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const activeHelper = {};
@@ -77,8 +77,26 @@ test("a completed parent cannot leave a started step active", () => {
 });
 
 test("a running live session keeps the activity aggregate active independently", () => {
-  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "RUNNING" }]), true);
-  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "COMPLETED" }]), false);
+  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "RUNNING" }], []), true);
+  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "COMPLETED" }], []), false);
+});
+
+test("a running auto director keeps the activity aggregate active without a live step", () => {
+  assert.equal(activeHelper.isActive([], [], [{ status: "RUNNING" }]), true);
+});
+
+test("inactive auto director runs do not create activity on their own", () => {
+  for (const status of ["PAUSED", "FAILED", "COMPLETED"]) {
+    assert.equal(
+      activeHelper.isActive([], [], [{ status }]),
+      false,
+      `${status} auto director runs should not show active without another running source`,
+    );
+  }
+});
+
+test("a running trace still keeps the activity aggregate active", () => {
+  assert.equal(activeHelper.isActive([{ status: "STARTED" }], [], []), true);
 });
 
 test("offline sync feedback includes consecutive failures without dropping retry guidance", () => {

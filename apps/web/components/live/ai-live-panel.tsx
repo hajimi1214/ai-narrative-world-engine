@@ -55,7 +55,7 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
     })));
     return [...execution, ...autoTraces].sort((a, b) => (timestamp(b.created_at) || 0) - (timestamp(a.created_at) || 0)).slice(0, 24);
   }, [execution, autoRuns]);
-  const active = traces.some((trace) => trace.status === "STARTED") || liveSessions.some((session) => session.status === "RUNNING");
+  const active = traces.some((trace) => trace.status === "STARTED") || liveSessions.some((session) => session.status === "RUNNING") || autoRuns.some((run) => run.status === "RUNNING");
   const lastUpdatedAt = Math.max(sync.lastUpdatedAt || 0, lastStreamAt || 0) || null;
   const syncLabel = sync.status === "paused" ? "后台已暂停" : sync.status === "offline" ? "连接暂断" : sync.status === "syncing" ? "同步中" : "已同步";
 
