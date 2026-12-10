@@ -602,6 +602,49 @@ test("copy chapter task brief uses the planned task, is a non-submit button, and
   ], "clipboard failure should clear stale feedback, explain the failure, and clear busy state");
 });
 
+test("chapter task brief downloads the current plan task as UTF-8 text and revokes its object URL", () => {
+  assert.match(source, /<button type="button"[^>]*onClick=\{downloadChapterTaskBrief\}[^>]*>[^\n]*下载 TXT/);
+  assert.match(source, /planChapter\s*&&\s*<SectionCard[^\n]*下载 TXT[^\n]*复制任务提纲/);
+
+  const downloadInitializer = variableInitializer("downloadChapterTaskBrief");
+  const downloadHandlerCompiled = ts.transpileModule(`exports.download = (planChapter, formatChapterTaskBrief, Blob, URL, document, window) => (${downloadInitializer.getText(sourceFile)})();`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const operations = [];
+  class TestBlob {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; operations.push(["blob", parts, options]); }
+  }
+  const anchor = {
+    click() { operations.push(["click", this.href, this.download]); },
+    remove() { operations.push(["remove"]); },
+  };
+  const exports = {};
+  vm.runInNewContext(downloadHandlerCompiled, { exports });
+
+  exports.download({ number: 9, title: "北向信号", objective: "核对原始来源" }, helper.formatChapterTaskBrief,
+    TestBlob,
+    {
+      createObjectURL(blob) { operations.push(["create-url", blob]); return "blob:task-brief"; },
+      revokeObjectURL(url) { operations.push(["revoke-url", url]); },
+    },
+    { body: { appendChild(value) { operations.push(["append", value]); } }, createElement(tag) { operations.push(["create-element", tag]); return anchor; } },
+    { setTimeout(callback, delay) { operations.push(["timeout", delay]); callback(); } });
+
+  const blobCall = operations.find(([name]) => name === "blob");
+  assert.deepEqual(JSON.parse(JSON.stringify(blobCall[1])), [helper.formatChapterTaskBrief({ number: 9, title: "北向信号", objective: "核对原始来源" })]);
+  assert.equal(blobCall[2].type, "text/plain;charset=utf-8");
+  assert.ok(operations.some(([name, tag]) => name === "create-element" && tag === "a"));
+  assert.ok(operations.some(([name, href, filename]) => name === "click" && href === "blob:task-brief" && filename === "chapter-9-task-brief.txt"));
+  assert.ok(operations.some(([name, url]) => name === "revoke-url" && url === "blob:task-brief"));
+  assert.ok(operations.some(([name, delay]) => name === "timeout" && delay === 1000));
+
+  operations.length = 0;
+  exports.download(null, helper.formatChapterTaskBrief, TestBlob,
+    { createObjectURL() { operations.push(["create-url"]); return "blob:unexpected"; }, revokeObjectURL() {} },
+    { body: { appendChild() {} }, createElement() { return anchor; } }, { setTimeout() {} });
+  assert.deepEqual(operations, [], "a missing chapter task must not create or download a file");
+});
+
 test("chapter TXT import accepts an explicitly empty manual first draft and a current-draft edit only", () => {
   const manualFirstDraft = {
     editing: true,

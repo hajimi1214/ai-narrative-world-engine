@@ -412,6 +412,18 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       setTaskBriefError("复制失败，请检查剪贴板权限后重试。");
     } finally { setCopyingTaskBrief(false); }
   };
+  const downloadChapterTaskBrief = () => {
+    if (!planChapter) return;
+    const blob = new Blob([formatChapterTaskBrief(planChapter)], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `chapter-${planChapter.number}-task-brief.txt`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setImportingOfflineWriting(false); setOfflineImportPendingSave(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!evaluation) return;
@@ -884,7 +896,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             <small className={styles.lengthProgressMeta}>{savedDraftAvailable ? `${isCurrentDraft ? "当前工作稿" : "当前查看的历史稿"}${draft.version ? ` v${draft.version}` : ""}` : busy ? "正在读取草稿信息" : "尚无已保存正文"}{editing && hasUnsavedChanges ? "；未保存修改不会计入" : ""}</small>
           </div> : <p className={styles.lengthProgressUnavailable} role="note">本章任务未提供有效的目标字数，无法计算篇幅进度。</p>}
         </SectionCard>
-        {planChapter && <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。" action={<button type="button" className="secondary" onClick={() => void copyChapterTaskBrief()} disabled={copyingTaskBrief}><Copy size={15} />{copyingTaskBrief ? "正在复制…" : "复制任务提纲"}</button>}>
+        {planChapter && <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。" action={<div className="row"><button type="button" className="secondary" onClick={downloadChapterTaskBrief}><Download size={15} />下载 TXT</button><button type="button" className="secondary" onClick={() => void copyChapterTaskBrief()} disabled={copyingTaskBrief}><Copy size={15} />{copyingTaskBrief ? "正在复制…" : "复制任务提纲"}</button></div>}>
           <div className="task-summary"><div><small>章节目标</small><p>{display(taskSummary?.objective)}</p></div><div><small>核心冲突</small><p>{display(taskSummary?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{stableTaskJson(taskSummary?.start_state || {})} → {stableTaskJson(taskSummary?.end_state || {})}</p></div><div><small>必须事件</small><p>{formatTaskItems(taskSummary?.must_events)}</p></div><div><small>禁止事件</small><p>{formatTaskItems(taskSummary?.forbidden_events)}</p></div><div><small>禁止揭示</small><p>{formatTaskItems(taskSummary?.forbidden_reveals)}</p></div><div><small>允许揭示</small><p>{formatTaskItems(taskSummary?.allowed_reveals)}</p></div><div><small>伏笔创建</small><p>{formatTaskItems(taskSummary?.foreshadow_create)}</p></div><div><small>伏笔回收</small><p>{formatTaskItems(taskSummary?.foreshadow_payoff)}</p></div><div><small>目标字数</small><p>{Number.isSafeInteger(taskSummary?.target_words) ? `${taskSummary.target_words} 字` : "未设置"}</p></div></div>
           {taskBriefStatus && <p className="muted" role="status">{taskBriefStatus}</p>}{taskBriefError && <p className="field-error" role="alert">{taskBriefError}</p>}
         </SectionCard>}
