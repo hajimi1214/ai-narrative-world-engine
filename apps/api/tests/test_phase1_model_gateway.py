@@ -537,12 +537,13 @@ def test_openai_provider_connection_limit_makes_only_one_request_on_rate_limit(m
     assert requests[0]["json"]["max_tokens"] == 64
 
 
-def test_openai_provider_auth_failure_keeps_safe_diagnostics_and_one_call(monkeypatch):
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_openai_provider_auth_failure_keeps_safe_diagnostics_and_one_call(monkeypatch, status_code):
     api_key = "synthetic-secret-key-value"
     request = httpx.Request("POST", "https://provider.example/v1/chat/completions")
     response = httpx.Response(
-        401,
-        headers={"x-request-id": "request-safe-401"},
+        status_code,
+        headers={"x-request-id": f"request-safe-{status_code}"},
         json={
             "error": {
                 "code": "invalid_api_key",
@@ -566,10 +567,10 @@ def test_openai_provider_auth_failure_keeps_safe_diagnostics_and_one_call(monkey
 
     error = failure.value
     assert error.code == "MODEL_AUTH_FAILED"
-    assert error.upstream_status == 401
+    assert error.upstream_status == status_code
     assert error.accounted_calls == 1
     assert error.latency_ms is not None
-    assert error.request_id == "request-safe-401"
+    assert error.request_id == f"request-safe-{status_code}"
     assert error.provider_error_code == "invalid_api_key"
     assert error.provider_error_type == "authentication_error"
     assert error.provider_error_message == "Rejected [REDACTED]; Authorization: Bearer [REDACTED]"
