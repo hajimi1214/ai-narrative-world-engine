@@ -20,6 +20,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
   const importInput = useRef<HTMLInputElement>(null);
+  const importRequestSequence = useRef(0);
   const currentProjectId = useRef(params.id);
   currentProjectId.current = params.id;
 
@@ -69,6 +70,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   useEffect(() => {
     const projectId = params.id;
     loadLocalNote(projectId);
+    return () => { importRequestSequence.current += 1; };
   }, [params.id]);
 
   const projectLoaded = loadedProjectId === params.id;
@@ -148,16 +150,19 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   async function importTextFile(file: File, input: HTMLInputElement) {
     const projectId = params.id;
     if (!projectLoaded || projectIdChanged() || (loadState !== "ready" && loadState !== "corrupt")) { input.value = ""; return; }
+    const requestId = ++importRequestSequence.current;
+    const isCurrentImport = () => requestId === importRequestSequence.current && projectId === currentProjectId.current;
     setImporting(true);
     try {
       const imported = await readOfflineNoteFile(file);
-      if (projectId !== currentProjectId.current || loadedProjectId !== projectId) return;
+      if (!isCurrentImport() || loadedProjectId !== projectId) return;
       const replacingCorrupt = loadState === "corrupt";
       if (replacingCorrupt) {
         if (!window.confirm("本机便笺数据已损坏。请先下载原始备份；继续将用导入的有效便笺替换损坏数据。取消不会更改本机数据。要继续吗？")) return;
       } else if (savedAt !== null || title !== "写作便笺" || body.length > 0) {
         if (!window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
       }
+      if (!isCurrentImport() || loadedProjectId !== projectId) return;
       if (persist(imported, false)) {
         setTitle(imported.title);
         setBody(imported.body);
@@ -166,13 +171,15 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         setMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已导入并保存在此浏览器的本机存储中。`);
       }
     } catch (reason) {
-      if (projectId === currentProjectId.current) {
+      if (isCurrentImport() && loadedProjectId === projectId) {
         setMessage("");
         setError(reason instanceof Error ? reason.message : "便笺文件导入失败；现有便笺未更改。");
       }
     } finally {
-      input.value = "";
-      if (projectId === currentProjectId.current) setImporting(false);
+      if (isCurrentImport()) {
+        input.value = "";
+        setImporting(false);
+      }
     }
   }
 

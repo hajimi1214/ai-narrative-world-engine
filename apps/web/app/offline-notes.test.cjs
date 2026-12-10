@@ -227,3 +227,183 @@ test("a localStorage retry failure stays unavailable and keeps the read error vi
   assert.equal(calls.loadedProjectIds.at(-1), "project-1");
   assert.match(calls.errors.at(-1), /无法读取本机存储/);
 });
+
+function createImportPageHarness() {
+  let stateIndex = 0;
+  let refIndex = 0;
+  let effectIndex = 0;
+  const states = [];
+  const refs = [];
+  const effects = [];
+  const writes = [];
+  const imports = [];
+  const storage = new Map();
+  const jsx = (type, props) => ({ type, props: props || {} });
+  const React = {
+    useState(initial) {
+      const index = stateIndex++;
+      if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial;
+      return [states[index], (value) => { states[index] = typeof value === "function" ? value(states[index]) : value; }];
+    },
+    useRef(initial) {
+      const index = refIndex++;
+      if (!(index in refs)) refs[index] = { current: initial };
+      return refs[index];
+    },
+    useEffect(callback, deps) {
+      const index = effectIndex++;
+      const previous = effects[index];
+      if (!previous || deps.some((value, item) => value !== previous.deps[item])) {
+        previous?.cleanup?.();
+        effects[index] = { deps, callback, cleanup: null };
+        queueMicrotask(() => {
+          const cleanup = callback();
+          effects[index].cleanup = typeof cleanup === "function" ? cleanup : null;
+        });
+      }
+    },
+  };
+  const mockRequire = (specifier) => {
+    if (specifier === "react") return React;
+    if (specifier === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol("Fragment") };
+    if (specifier === "lucide-react") return { Download: "Download", FileUp: "FileUp", RefreshCw: "RefreshCw", Save: "Save" };
+    if (specifier === "../../../offline-notes") return {
+      offlineNoteCharacterCount: api.offlineNoteCharacterCount,
+      offlineNoteKey: api.offlineNoteKey,
+      offlineNoteText: api.offlineNoteText,
+      parseOfflineNote: api.parseOfflineNote,
+      readOfflineNoteFile(file) {
+        const request = deferred();
+        imports.push({ file, request });
+        return request.promise;
+      },
+      serializeOfflineNote: api.serializeOfflineNote,
+    };
+    if (specifier === "../../../../components/ui/primitives") return { PageHeader: "PageHeader", SectionCard: "SectionCard" };
+    throw new Error(`unexpected page import: ${specifier}`);
+  };
+  const compiled = ts.transpileModule(pageSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const module = { exports: {} };
+  vm.runInNewContext(compiled, {
+    exports: module.exports,
+    module,
+    require: mockRequire,
+    window: {
+      confirm: () => true,
+      localStorage: {
+        getItem(key) { return storage.get(key) ?? null; },
+        setItem(key, value) { writes.push({ key, value }); storage.set(key, value); },
+      },
+      setTimeout,
+    },
+    Blob,
+    URL,
+    document: {},
+  });
+  const Page = module.exports.default;
+
+  function render(projectId) {
+    stateIndex = 0;
+    refIndex = 0;
+    effectIndex = 0;
+    const tree = Page({ params: { id: projectId } });
+    return tree;
+  }
+
+  return { imports, render, writes };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+async function importFrom(page, tree, name) {
+  const input = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "导入 TXT 或 JSON 写作便笺");
+  assert.ok(input, "the import input should be present");
+  const file = { name, size: 1 };
+  input.props.onChange({ currentTarget: { value: name, files: [file] } });
+  await Promise.resolve();
+  return file;
+}
+
+function findElement(node, predicate) {
+  if (Array.isArray(node)) {
+    for (const child of node) { const found = findElement(child, predicate); if (found) return found; }
+    return null;
+  }
+  if (!node || typeof node !== "object") return null;
+  if (predicate(node)) return node;
+  return findElement(node.props?.children, predicate);
+}
+
+function visibleText(node) {
+  if (Array.isArray(node)) return node.map(visibleText).join("");
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  return visibleText(node.props?.children);
+}
+
+test("an A import cannot overwrite notes after switching A→B→A while reading", async () => {
+  const page = createImportPageHarness();
+  const oldFile = { name: "old.txt", size: 1 };
+  const importedOld = { title: "旧项目文件", body: "不得写入" };
+
+  page.render("A");
+  await Promise.resolve();
+  let tree = page.render("A");
+  await importFrom(page, tree, oldFile.name);
+  assert.equal(page.imports.length, 1);
+
+  page.render("B");
+  await Promise.resolve();
+  page.render("B");
+  page.render("A");
+  await Promise.resolve();
+  tree = page.render("A");
+  page.imports[0].request.resolve(importedOld);
+  await Promise.resolve();
+  await Promise.resolve();
+  tree = page.render("A");
+
+  assert.equal(page.writes.length, 0, "the superseded file must not write to the active project's localStorage");
+  assert.doesNotMatch(visibleText(tree), /旧项目文件|已导入并保存在此浏览器的本机存储中/);
+});
+
+test("a stale A import failure cannot surface in the active A page after A→B→A", async () => {
+  const page = createImportPageHarness();
+
+  page.render("A");
+  await Promise.resolve();
+  let tree = page.render("A");
+  await importFrom(page, tree, "old.txt");
+
+  page.render("B");
+  await Promise.resolve();
+  page.render("B");
+  page.render("A");
+  await Promise.resolve();
+  tree = page.render("A");
+  await importFrom(page, tree, "fresh.txt");
+
+  page.imports[0].request.reject(new Error("旧文件读取失败"));
+  await Promise.resolve();
+  await Promise.resolve();
+  tree = page.render("A");
+
+  assert.match(visibleText(tree), /正在导入…/, "the stale failure must not clear the newer import's pending state");
+  assert.doesNotMatch(visibleText(tree), /旧文件读取失败/);
+  assert.equal(page.writes.length, 0);
+
+  page.imports[1].request.resolve({ title: "当前导入", body: "应保留" });
+  await Promise.resolve();
+  await Promise.resolve();
+  tree = page.render("A");
+  assert.equal(page.writes.length, 1, "the current import still completes after the stale failure");
+  assert.equal(JSON.parse(page.writes[0].value).title, "当前导入");
+  assert.doesNotMatch(visibleText(tree), /正在导入…/);
+});
