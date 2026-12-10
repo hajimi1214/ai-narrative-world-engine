@@ -28,6 +28,10 @@ function buildModelConfigWritePayload(config: Config, generationKey: string, emb
   return payload;
 }
 
+function generationTestModel(config: Config) {
+  return config.single_model_mode ? config.shared_model || config.writer_model : config.writer_model;
+}
+
 const defaults: Config = {
   provider: "openai_compatible", base_url: "https://tokenrhythm.studio/v1", character_model: "deepseek-v4-pro", world_model: "deepseek-v4-pro", director_model: "deepseek-v4-pro", writer_model: "deepseek-v4-pro", critic_model: "deepseek-v4-pro", repair_model: "deepseek-v4-pro",
   single_model_mode: true, shared_model: "deepseek-v4-pro", auto_failover: false, max_repair_attempts: 1, request_timeout_seconds: 120, max_retries: 1, rate_limit_per_minute: 0,
@@ -79,7 +83,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         setConnectionTestUsed(!canTestCurrent);
         if (tidalEchoTest.status === "SUCCEEDED" && tidalEchoTest.model_id_status === "MATCHED") {
           setConnection("ready");
-          setConnectionMessage(`真实模型连接正常 · ${tidalEchoTest.model || next.shared_model} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。`);
+          setConnectionMessage(`真实模型连接正常 · ${tidalEchoTest.model || generationTestModel(next)} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。`);
         } else {
           setConnection("error");
           const nextAction = canTestCurrent ? "保存新凭据或选择可用模型后可重新测试当前配置。" : "该配置已测试过，请更换凭据或模型后再测试。";
@@ -111,7 +115,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       }
 
       setConnectionTestUsed(false);
-      if (next.provider === "disabled" || !next.base_url || !(next.shared_model || next.writer_model) || !next.credentials?.GENERATION?.configured) {
+      if (next.provider === "disabled" || !next.base_url || !generationTestModel(next) || !next.credentials?.GENERATION?.configured) {
         setConnection("missing");
         setConnectionMessage("先配置 OpenAI 兼容服务地址、模型 ID，并在本机保存新生成密钥。保存成功后再手动测试。");
         return;
@@ -156,7 +160,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     setConnectionTestUsed(true);
     setSaving(true); setError(""); setMessage(""); setConnection("checking");
     try {
-      const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: config.shared_model || config.writer_model, ...(!config.tidal_echo_workspace ? { confirm_provider_account_cap: providerCapConfirmed } : {}) }) }) as any;
+      const result = await api(`/projects/${params.id}/model-config/test-generation`, { method: "POST", body: JSON.stringify({ provider: config.provider, base_url: config.base_url, model: generationTestModel(config), ...(!config.tidal_echo_workspace ? { confirm_provider_account_cap: providerCapConfirmed } : {}) }) }) as any;
       const usage = result.usage || {};
       const usageSummary = usage.usage_status === "CONFIRMED" ? `用量 ${usage.total_tokens} tokens` : "用量 UNKNOWN";
       if (result.response_matches_expected && result.model_id_status === "MATCHED") {

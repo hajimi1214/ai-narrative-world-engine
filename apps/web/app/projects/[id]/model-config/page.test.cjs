@@ -154,3 +154,18 @@ test("generation testing requires one explicit guarded button action", () => {
   assert.match(source, /const \[providerCapConfirmed, setProviderCapConfirmed\] = useState\(false\)/,
     "provider spending-cap confirmation must default to unchecked");
 });
+
+test("generation connection test follows the shared model in single-model mode", () => {
+  const selectModel = compileNamedFunction("generationTestModel");
+
+  assert.equal(selectModel({ single_model_mode: true, shared_model: "shared-model", writer_model: "writer-model" }), "shared-model");
+  assert.equal(selectModel({ single_model_mode: true, shared_model: "", writer_model: "writer-model" }), "writer-model");
+  assert.match(functionSource("testGeneration"), /model: generationTestModel\(config\)/,
+    "the explicit connection request must use the same model selection rule");
+});
+
+test("generation connection test follows the Writer model in per-role mode", () => {
+  const selectModel = compileNamedFunction("generationTestModel");
+
+  assert.equal(selectModel({ single_model_mode: false, shared_model: "stale-shared-model", writer_model: "writer-model" }), "writer-model");
+});
