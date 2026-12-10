@@ -19,25 +19,28 @@ function committedSceneSummary(count = 0) {
 
 export default function WorldRunPage({ params }: { params: { id: string } }) {
   const [storedRun, setRun] = useState<AutonomyRun>(); const [runProjectId, setRunProjectId] = useState<string>(); const [busy, setBusy] = useState(false); const [loading, setLoading] = useState(true); const [loadedProjectId, setLoadedProjectId] = useState<string>(); const [runStateUnknown, setRunStateUnknown] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState("");
-  const loadRequest = useRef(0); const currentProjectId = useRef(params.id);
+  const loadRequest = useRef(0); const loadController = useRef<AbortController | null>(null); const currentProjectId = useRef(params.id);
   const run = runProjectId === params.id ? storedRun : undefined;
   const load = async () => {
     const projectId = params.id;
     currentProjectId.current = projectId;
     const requestId = ++loadRequest.current;
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     setLoading(true); setBusy(false); setRunStateUnknown(false); setError(""); setMessage(""); setRun(undefined); setRunProjectId(projectId);
     try {
-      const items = await api(`/projects/${projectId}/autonomy/runs`);
+      const items = await api(`/projects/${projectId}/autonomy/runs`, { signal: controller.signal });
       if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;
       setRun((items as AutonomyRun[]).find((item) => item.active || ["RUNNING", "PAUSED"].includes(item.status)));
     } catch (reason: unknown) {
-      if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;
+      if (controller.signal.aborted || requestId !== loadRequest.current || projectId !== currentProjectId.current) return;
       setRun(undefined); setRunStateUnknown(true); setError(reason instanceof ApiError ? reason.message : "无法读取世界运行状态。");
     } finally {
-      if (requestId === loadRequest.current && projectId === currentProjectId.current) { setLoadedProjectId(projectId); setLoading(false); }
+      if (requestId === loadRequest.current && projectId === currentProjectId.current) { setLoadedProjectId(projectId); setLoading(false); if (loadController.current === controller) loadController.current = null; }
     }
   };
-  useEffect(() => { void load(); return () => { loadRequest.current += 1; }; }, [params.id]);
+  useEffect(() => { void load(); return () => { loadRequest.current += 1; loadController.current?.abort(); loadController.current = null; }; }, [params.id]);
   async function create() { const projectId = params.id; const requestId = loadRequest.current; setBusy(true); setError(""); try { const next = await api(`/projects/${projectId}/autonomy/runs`, { method: "POST", body: JSON.stringify({ scene_budget: 3, max_turns_per_scene: 6, performance_mode: "HEURISTIC", resolver_mode: "HEURISTIC", idempotency_key: `ui-${Date.now()}` }) }) as AutonomyRun; if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return; setRun(next); setRunProjectId(projectId); setMessage("世界运行已创建，可以开始推进第一场。 "); } catch (reason) { if (requestId === loadRequest.current && projectId === currentProjectId.current) { setRunStateUnknown(true); setError(reason instanceof ApiError ? reason.message : "无法确认世界运行是否已创建，请刷新状态。"); } } finally { if (requestId === loadRequest.current && projectId === currentProjectId.current) setBusy(false); } }
   async function action(kind: "advance" | "pause" | "resume") { if (!run) return; const projectId = params.id; const requestId = loadRequest.current; setBusy(true); setError(""); try { const next = kind === "advance" ? (await api(`/projects/${projectId}/autonomy/runs/${run.id}/advance`, { method: "POST", body: JSON.stringify(advanceRequestPayload(run)) }) as { run: AutonomyRun }).run : await api(`/projects/${projectId}/autonomy/runs/${run.id}/${kind}`, { method: "POST", body: kind === "pause" ? JSON.stringify({ reason: "USER_PAUSED" }) : undefined }) as AutonomyRun; if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return; setRun(next); setRunProjectId(projectId); setMessage(kind === "advance" ? "已推进一场并更新正式世界。" : kind === "pause" ? "世界运行已暂停。" : "世界运行已恢复。"); } catch (reason) { if (requestId === loadRequest.current && projectId === currentProjectId.current) setError(reason instanceof ApiError ? reason.message : "运行操作失败。 "); } finally { if (requestId === loadRequest.current && projectId === currentProjectId.current) setBusy(false); } }
   if (loadedProjectId !== params.id || loading && !run) return <LoadingState />;

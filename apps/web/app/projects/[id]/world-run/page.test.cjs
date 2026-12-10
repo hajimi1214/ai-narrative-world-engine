@@ -65,7 +65,7 @@ test("project changes and refreshes invalidate the visible run before awaiting t
   const load = source.slice(loadStart, loadEnd);
   assert.ok(load.indexOf("setRun(undefined)") < load.indexOf("await api(") , "refresh must clear the old run synchronously before the GET settles");
   assert.match(source, /const run = runProjectId === params\.id \? storedRun : undefined/, "a run owned by a prior project must not render after the route changes");
-  assert.match(source, /useEffect\(\(\) => \{ void load\(\); return \(\) => \{ loadRequest\.current \+= 1; \}; \}, \[params\.id\]\)/, "project changes and unmount invalidate the prior request generation");
+  assert.match(source, /useEffect\(\(\) => \{ void load\(\); return \(\) => \{ loadRequest\.current \+= 1; loadController\.current\?\.abort\(\); loadController\.current = null; \}; \}, \[params\.id\]\)/, "project changes and unmount invalidate the prior request generation and abort its lookup");
 });
 
 test("late lookup success, failure, and finally handlers cannot overwrite the current project", () => {
@@ -75,12 +75,20 @@ test("late lookup success, failure, and finally handlers cannot overwrite the cu
   const successGuard = load.indexOf("if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;");
   const resultWrite = load.indexOf("setRun((items as AutonomyRun[]).find(");
   const catchStart = load.indexOf("} catch (reason: unknown) {");
-  const catchGuard = load.indexOf("if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;", catchStart);
+  const catchGuard = load.indexOf("if (controller.signal.aborted || requestId !== loadRequest.current || projectId !== currentProjectId.current) return;", catchStart);
   const catchWrite = load.indexOf("setRun(undefined); setRunStateUnknown(true)", catchStart);
   const finallyGuard = load.indexOf("if (requestId === loadRequest.current && projectId === currentProjectId.current)", load.indexOf("} finally {"));
   assert.ok(successGuard >= 0 && successGuard < resultWrite, "stale successful responses must be dropped before setting a run");
   assert.ok(catchStart >= 0 && catchGuard > catchStart && catchGuard < catchWrite, "stale failures must not clear or mark the current project state");
   assert.ok(finallyGuard >= 0, "stale requests must not clear the current project's loading state");
+});
+
+test("refreshes and unmounts abort superseded world-run lookups", () => {
+  assert.match(source, /const loadController = useRef<AbortController \| null>\(null\)/);
+  assert.match(source, /loadController\.current\?\.abort\(\);\s*const controller = new AbortController\(\)/);
+  assert.match(source, /api\(`\/projects\/\$\{projectId\}\/autonomy\/runs`, \{ signal: controller\.signal \}\)/);
+  assert.match(source, /return \(\) => \{ loadRequest\.current \+= 1; loadController\.current\?\.abort\(\); loadController\.current = null; \}/);
+  assert.match(source, /if \(controller\.signal\.aborted \|\| requestId !== loadRequest\.current \|\| projectId !== currentProjectId\.current\) return/);
 });
 
 test("every run mutation button is disabled while a request is busy", () => {

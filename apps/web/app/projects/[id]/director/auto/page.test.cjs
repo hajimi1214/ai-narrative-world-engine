@@ -133,6 +133,24 @@ test("retrying one chapter detail does not clear or request the other detail", (
   }
 });
 
+test("chapter detail errors remain visible before a draft step exists", () => {
+  assert.match(page, /\{\(run\.current_chapter_id \|\| draftStep\) && <section/);
+  assert.match(page, /\{draftStep && <p>草稿引用：\{draftStep\.output_artifact_id\}<\/p>\}/);
+});
+
+test("each retry requests and updates only its own chapter detail", () => {
+  const retry = findNodes(sourceFile, (node) =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "retryChapterDetail",
+  )[0];
+  assert.ok(retry, "the targeted retry handler should remain identifiable");
+  const retryText = retry.getText(sourceFile);
+  assert.match(retryText, /chapters\/\$\{chapterId\}\/\$\{isQuality \? "quality" : "planning-task"\}/);
+  assert.match(retryText, /if \(isQuality\) setQuality\(/);
+  assert.match(retryText, /else setTask\(/);
+  assert.match(retryText, /if \(isQuality\) \{ setQualityLoading\(true\); setQualityError\(""\); \}/);
+  assert.match(retryText, /else \{ setTaskLoading\(true\); setTaskError\(""\); \}/);
+});
+
 test("chapter changes and unmounts invalidate old detail responses", () => {
   assert.ok(chapterDetailEffect, "chapter detail loading effect should remain identifiable");
   const effectText = chapterDetailEffect.getText(sourceFile);
