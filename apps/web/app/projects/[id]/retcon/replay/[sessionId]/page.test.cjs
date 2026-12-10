@@ -34,15 +34,24 @@ const keyExports = {};
 vm.runInNewContext(keyCode, { exports: keyExports });
 
 let stepMutation;
+let commitMutation;
 let stepActionButton;
+let commitConfirmationDialog;
 const visit = (node) => {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "step") stepMutation = node.initializer;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "commit") commitMutation = node.initializer;
   if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button" && node.getText(sourceFile).includes("step.mutate()")) stepActionButton = node;
+  if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "div"
+    && node.openingElement.attributes.properties.some((property) => ts.isJsxAttribute(property)
+      && property.name.text === "className" && property.initializer?.getText(sourceFile) === '"dialog"')
+    && node.getText(sourceFile).includes("确认采用新的历史")) commitConfirmationDialog = node;
   ts.forEachChild(node, visit);
 };
 visit(component);
 assert.ok(stepMutation && ts.isCallExpression(stepMutation), "step mutation should be declared through useMutation");
+assert.ok(commitMutation && ts.isCallExpression(commitMutation), "commit mutation should be declared through useMutation");
 assert.ok(stepActionButton, "the replay step action button should remain identifiable");
+assert.ok(commitConfirmationDialog, "the adopt-history confirmation dialog should remain identifiable");
 const mutationOptions = stepMutation.arguments[0];
 assert.ok(mutationOptions && ts.isObjectLiteralExpression(mutationOptions), "step mutation callbacks should stay inspectable");
 const callbacks = Object.fromEntries(mutationOptions.properties
@@ -50,6 +59,16 @@ const callbacks = Object.fromEntries(mutationOptions.properties
   .map((property) => [property.name.getText(sourceFile), property.initializer.getText(sourceFile)]));
 assert.ok(callbacks.onMutate && callbacks.onSuccess && callbacks.onError, "step mutation should clear, report, and recover through lifecycle callbacks");
 const callbackCode = ts.transpileModule(`exports.callbacks = { onMutate: ${callbacks.onMutate}, onSuccess: ${callbacks.onSuccess}, onError: ${callbacks.onError} };`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+const commitOptions = commitMutation.arguments[0];
+assert.ok(commitOptions && ts.isObjectLiteralExpression(commitOptions), "commit mutation callbacks should stay inspectable");
+const commitCallbacks = Object.fromEntries(commitOptions.properties
+  .filter((property) => ts.isPropertyAssignment(property) && ["onMutate", "onSuccess", "onError"].includes(property.name.getText(sourceFile)))
+  .map((property) => [property.name.getText(sourceFile), property.initializer.getText(sourceFile)]));
+assert.ok(commitCallbacks.onMutate && commitCallbacks.onSuccess && commitCallbacks.onError, "commit mutation should clear, report, and recover through lifecycle callbacks");
+const commitCallbackCode = ts.transpileModule(`exports.callbacks = { onMutate: ${commitCallbacks.onMutate}, onSuccess: ${commitCallbacks.onSuccess}, onError: ${commitCallbacks.onError} };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
@@ -64,6 +83,29 @@ function createCallbacks() {
     params: { id: "synthetic-project", sessionId: "synthetic-session" },
   });
   return { events, ...exports.callbacks };
+}
+
+function createCommitCallbacks() {
+  const events = { errors: [], confirmations: [], invalidations: [] };
+  const exports = {};
+  vm.runInNewContext(commitCallbackCode, {
+    exports,
+    setCommitError(value) { events.errors.push(value); },
+    setConfirm(value) { events.confirmations.push(value); },
+    client: { invalidateQueries(value) { events.invalidations.push(value); } },
+    params: { id: "synthetic-project", sessionId: "synthetic-session" },
+  });
+  return { events, ...exports.callbacks };
+}
+
+function dialogButtons(dialog) {
+  const buttons = [];
+  const visit = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") buttons.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(dialog);
+  return buttons;
 }
 
 function stepButtonExpression() {
@@ -155,4 +197,46 @@ test("successful replay steps invalidate the same project-scoped cache entry", (
     JSON.parse(JSON.stringify(mutation.events.invalidations[0].queryKey)),
     JSON.parse(JSON.stringify(keyExports.key({ id: "synthetic-project", sessionId: "synthetic-session" }))),
   );
+});
+
+test("pending adopt-history confirmation stays open, disables controls, and announces progress", () => {
+  const attributes = commitConfirmationDialog.openingElement.attributes.properties;
+  const ariaBusy = attributes.find((property) => ts.isJsxAttribute(property) && property.name.text === "aria-busy");
+  assert.equal(ariaBusy?.initializer?.getText(sourceFile), "{commit.isPending}");
+
+  const buttons = dialogButtons(commitConfirmationDialog);
+  assert.equal(buttons.length, 2, "the dialog should retain cancel and confirm controls while pending");
+  for (const button of buttons) {
+    const disabled = button.openingElement.attributes.properties.find((property) => ts.isJsxAttribute(property) && property.name.text === "disabled");
+    assert.equal(disabled?.initializer?.getText(sourceFile), "{commit.isPending}", "cancel and confirm must both be disabled during the commit");
+  }
+  assert.ok(buttons.some((button) => button.getText(sourceFile).includes("取消")));
+  assert.match(commitConfirmationDialog.getText(sourceFile), /<p role="status">正在采用新的历史，请稍候。<\/p>/);
+  assert.match(commitConfirmationDialog.getText(sourceFile), /commit\.isPending \? "正在采用…" : "确认采用"/);
+});
+
+test("failed adopt-history commit leaves the dialog retryable without optimistic cache updates", () => {
+  const mutation = createCommitCallbacks();
+  mutation.onMutate();
+  mutation.onError(new Error("synthetic commit failure"));
+
+  assert.deepEqual(mutation.events.errors, ["", "采用新的历史失败，请重试。"]);
+  assert.deepEqual(mutation.events.confirmations, [], "failure must not close the confirmation dialog");
+  assert.deepEqual(mutation.events.invalidations, [], "failure must not pretend local replay data changed");
+  assert.doesNotMatch(commitCallbacks.onError, /setConfirm\(false\)|invalidateQueries|setQueryData/);
+  assert.doesNotMatch(commitCallbacks.onMutate, /setConfirm\(false\)|invalidateQueries|setQueryData/);
+  assert.match(commitConfirmationDialog.getText(sourceFile), /commitError && <p className="field-error" role="alert">\{commitError\}<\/p>/);
+  assert.match(commitConfirmationDialog.getText(sourceFile), /disabled=\{commit\.isPending\}>\{commit\.isPending \? "正在采用…" : "确认采用"\}/,
+    "the confirm action should become available again after the failed request settles");
+});
+
+test("successful adopt-history commit closes the dialog and invalidates the current replay session", () => {
+  const mutation = createCommitCallbacks();
+  mutation.onSuccess();
+
+  assert.deepEqual(mutation.events.confirmations, [false]);
+  assert.deepEqual(mutation.events.invalidations.map((value) => JSON.parse(JSON.stringify(value))), [
+    { queryKey: JSON.parse(JSON.stringify(keyExports.key({ id: "synthetic-project", sessionId: "synthetic-session" }))) },
+  ]);
+  assert.deepEqual(mutation.events.errors, []);
 });
