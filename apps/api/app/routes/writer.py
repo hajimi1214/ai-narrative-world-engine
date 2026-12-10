@@ -17,7 +17,7 @@ router = APIRouter(tags=["writer"])
 class AuthorEditPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: str = Field(min_length=1, max_length=500_000)
-    base_draft_id: str = Field(min_length=1, max_length=36)
+    base_draft_id: str | None = Field(..., max_length=36)
     expected_current_draft_id: str | None = Field(..., max_length=36)
     client_request_id: str = Field(min_length=1, max_length=200)
 
@@ -69,7 +69,8 @@ def writer_author_edit(project_id: str, chapter_id: str, payload: AuthorEditPayl
     from ..authoring import AuthorDraftService
 
     _chapter_or_404(db, project_id, chapter_id)
-    _draft_or_404(db, project_id, payload.base_draft_id, chapter_id)
+    if payload.base_draft_id is not None:
+        _draft_or_404(db, project_id, payload.base_draft_id, chapter_id)
     try:
         draft = AuthorDraftService().save(db, chapter_id, payload.model_dump())
         db.commit()

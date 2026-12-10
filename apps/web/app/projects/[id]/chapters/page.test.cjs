@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "decodeChapterTextFile"].includes(statement.name?.text));
-assert.equal(declarations.length, 4, "shared chapter calculations, navigation, and TXT validation should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile"].includes(statement.name?.text));
+assert.equal(declarations.length, 5, "shared chapter calculations, navigation, and TXT validation should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -88,6 +88,22 @@ test("editing counts match Writer CJK characters and contiguous alphanumeric run
   assert.equal(result.wordCount, 9);
   assert.equal(result.percent, 45);
   assert.equal(helper.editorLengthProgress(" \n，。🌊", 20).wordCount, 0);
+});
+
+test("manual authoring opens only for a planned chapter row without a current draft", () => {
+  assert.equal(helper.canStartManualChapterEdit(true, "chapter-1", null), true);
+  assert.equal(helper.canStartManualChapterEdit(false, "chapter-1", null), false, "unplanned rows stay unavailable");
+  assert.equal(helper.canStartManualChapterEdit(true, null, null), false, "a persisted chapter row is required");
+  assert.equal(helper.canStartManualChapterEdit(true, "chapter-1", undefined), false, "an unknown current-draft field fails closed");
+  assert.equal(helper.canStartManualChapterEdit(true, "chapter-1", "draft-1"), false, "existing current drafts use the existing edit action");
+
+  const manualEdit = source.slice(source.indexOf("const beginManualEdit = () => {"), source.indexOf("const restoreVersion = () => {"));
+  assert.match(manualEdit, /canStartManualChapterEdit\(Boolean\(planChapter\), chapterId, row\?\.chapter\?\.current_writer_draft_id\)/);
+  assert.match(manualEdit, /setEditContent\(""\)/);
+  assert.match(manualEdit, /setEditBase\(\{ draftId: null, currentId: null/);
+  assert.match(source, /base_draft_id: editBase\.draftId, expected_current_draft_id: editBase\.currentId/);
+  assert.match(source, /canStartManualChapterEdit\(Boolean\(planChapter\), chapterId, row\?\.chapter\?\.current_writer_draft_id\) && <button className="secondary" onClick=\{beginManualEdit\}[^\n]*>开始手写正文<\/button>/);
+  assert.match(source, /editBase\?\.draftId === null \? Boolean\(editContent\.trim\(\)\)/, "a blank new editor starts clean and becomes dirty after prose is entered");
 });
 
 test("delivery package note explains both formats are included regardless of format selection", () => {

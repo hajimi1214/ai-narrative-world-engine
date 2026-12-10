@@ -81,15 +81,21 @@ class AuthorDraftService:
         ).limit(1))
         if running:
             raise WriterDomainError("AUTHOR_EDIT_REQUIRES_PAUSE")
-        parent = db.get(ChapterWriterDraft, request["base_draft_id"])
-        if not parent or parent.chapter_id != chapter.id or parent.project_id != chapter.project_id:
+        base_draft_id = request.get("base_draft_id")
+        if base_draft_id is None and expected is not None:
+            raise WriterDomainError("AUTHOR_EDIT_CONFLICT")
+        parent = db.get(ChapterWriterDraft, base_draft_id) if base_draft_id else None
+        if base_draft_id and (not parent or parent.chapter_id != chapter.id or parent.project_id != chapter.project_id):
             raise WriterDomainError("WRITER_DRAFT_NOT_FOUND")
-        if not parent.content or _value(parent.status) in {"GENERATING", "FAILED", "REJECTED", "STALE"}:
+        if parent and (not parent.content or _value(parent.status) in {"GENERATING", "FAILED", "REJECTED", "STALE"}):
             raise WriterDomainError("WRITER_DRAFT_NOT_VALIDATED")
 
         source = WriterChapterSourceBuilder().build(db, chapter.id)
-        config = dict((parent.source_manifest or {}).get("rendering_config") or {})
-        render_request = {"pov_mode": config.get("pov_mode", _value(parent.pov_mode)), "pov_character_id": config.get("pov_character_id", parent.pov_character_id)}
+        config = dict(((parent.source_manifest if parent else {}) or {}).get("rendering_config") or {})
+        render_request = (
+            {"pov_mode": config.get("pov_mode", _value(parent.pov_mode)), "pov_character_id": config.get("pov_character_id", parent.pov_character_id)}
+            if parent else {}
+        )
         for field in ("target_words", "min_words", "max_words"):
             if config.get("explicit", {}).get(field):
                 render_request[field] = config.get(field)
@@ -100,7 +106,7 @@ class AuthorDraftService:
             "requires_quality_assessment": True,
             # These are inherited scene/task claims, never a new semantic
             # approval. The edited text must receive its own quality report.
-            "task_coverage": (parent.validation_report or {}).get("task_coverage", []),
+            "task_coverage": (parent.validation_report or {}).get("task_coverage", []) if parent else [],
             "task_forbidden_hits": [],
         }
         version = (db.scalar(select(func.max(ChapterWriterDraft.version)).where(ChapterWriterDraft.chapter_id == chapter.id)) or 0) + 1
@@ -123,11 +129,11 @@ class AuthorDraftService:
             writing_bible_version=context["writing_bible"].version if context.get("writing_bible") else None,
             writing_bible_fingerprint=context["fingerprints"]["writing_bible"],
             pov_mode=context["pov_mode"], pov_character_id=context["pov_character_id"],
-            provider="author", title_candidate=chapter.title or parent.title_candidate,
+            provider="author", title_candidate=chapter.title or (parent.title_candidate if parent else None),
             content=content, content_fingerprint=_fp(content, "writer-content-v1"),
             word_count=WriterWordCounter().count(content),
             scene_coverage=source["source_scene_ids"], source_refs=[],
-            validation_report=report, parent_draft_id=parent.id, completed_at=now,
+            validation_report=report, parent_draft_id=parent.id if parent else None, completed_at=now,
         )
         db.add(draft)
         db.flush()

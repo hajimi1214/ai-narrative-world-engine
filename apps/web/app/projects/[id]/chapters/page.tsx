@@ -58,6 +58,10 @@ function adjacentChapterNumbers(chapters: Array<{ number: number }>, selectedNum
   };
 }
 
+function canStartManualChapterEdit(isPlanned: boolean, chapterId: string | null | undefined, currentDraftId: string | null | undefined) {
+  return isPlanned && Boolean(chapterId) && currentDraftId === null;
+}
+
 export default function ChaptersPage({ params }: { params: { id: string } }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -82,7 +86,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
   const [importingEdit, setImportingEdit] = useState(false);
-  const [editBase, setEditBase] = useState<{ draftId: string; currentId: string | null; key: string } | null>(null);
+  const [editBase, setEditBase] = useState<{ draftId: string | null; currentId: string | null; key: string } | null>(null);
   const [restoringVersion, setRestoringVersion] = useState(false);
   const [selectedFinding, setSelectedFinding] = useState<any>(null);
   const [compareCurrent, setCompareCurrent] = useState<any>(null);
@@ -101,7 +105,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const actionGeneration = useRef(0);
   const chapterRequest = useRef<AbortController | null>(null);
   const currentChapterId = useRef<string | undefined>(undefined);
-  const hasUnsavedChanges = editing && editContent !== (draft?.content || draft?.prose || "");
+  const hasUnsavedChanges = editing && (editBase?.draftId === null ? Boolean(editContent.trim()) : editContent !== (draft?.content || draft?.prose || ""));
   const leaveEditor = () => !importingEdit && (!hasUnsavedChanges || window.confirm("当前修改尚未保存，确定放弃吗？"));
   useEffect(() => {
     const protect = (event: BeforeUnloadEvent) => { if (hasUnsavedChanges) { event.preventDefault(); event.returnValue = ""; } };
@@ -317,6 +321,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const adopt = () => draft?.id && run(`/projects/${params.id}/writer-drafts/${draft.id}/adopt`, { method: "POST", body: JSON.stringify({}) }, "当前草稿已采用。");
   const adoptRepair = () => draft?.id && run(`/projects/${params.id}/chapters/${chapterId}/quality/repairs/${draft.id}/adopt`, { method: "POST" }, "修复稿已采用，请重新运行质量检查。");
   const beginEdit = () => { setError(""); setMessage(""); setRestoringVersion(false); setEditContent(draft?.content || draft?.prose || ""); setEditBase({ draftId: draft.id, currentId: row?.chapter?.current_writer_draft_id || null, key: `author-${crypto.randomUUID()}` }); setEditing(true); };
+  const beginManualEdit = () => {
+    if (!canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id)) return;
+    setError(""); setMessage(""); setRestoringVersion(false); setSelectedFinding(null); setShowDiff(false); setCompareCurrent(null);
+    setEditContent(""); setEditBase({ draftId: null, currentId: null, key: `author-${crypto.randomUUID()}` }); setEditing(true);
+  };
   const restoreVersion = () => {
     if (!draft?.id || !row?.chapter?.current_writer_draft_id || draft.id === row.chapter.current_writer_draft_id || !leaveEditor()) return;
     setError(""); setMessage(""); setShowDiff(false); setRestoringVersion(true);
@@ -625,7 +634,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             </>}
           </SectionCard>}
           {!isCurrentDraft && draft && <div className="preview-warning"><FileCheck2 size={17} /><span>此版本尚未作为当前工作稿。质量检查针对当前工作稿；可将此版本编辑保存为新稿。</span></div>}
-          {!editing && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? <button onClick={approve} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
+          {!editing && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id) && <button className="secondary" onClick={beginManualEdit} disabled={busy}><PenLine size={15} />开始手写正文</button>}{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? <button onClick={approve} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
         </>}</>}</section></div>
     {evaluation.continuity?.timeline_errors?.length ? <div className="preview-warning"><AlertTriangle size={17} /><span>正式历史时间线存在 {evaluation.continuity.timeline_errors.length} 个错误，建议先处理连续性问题再继续生成。</span></div> : null}
     {timelineWarnings.length > 0 && <div className="preview-warning" role="status"><AlertTriangle size={17} /><div><span>正式历史有 {timelineWarnings.length} 个已发生场景未记录世界时间。此项为连续性提醒，不单独改变章节质量状态。</span><details><summary>定位缺失时间场景</summary><div className="resource-list">{timelineWarnings.slice(0, 50).map((item, index) => <article className="resource-row" key={item.scene_id || `${item.sequence}-${index}`}><strong className="resource-title">{item.chapter_number ? <Link href={`/projects/${params.id}/chapters?chapter_number=${item.chapter_number}`}>第 {item.chapter_number} 章</Link> : "未关联章节"} · 正式场景序号 {item.sequence ?? "未知"}</strong><small>场景 ID {item.scene_id || "未提供"}</small></article>)}</div>{timelineWarnings.length > 50 && <small className="muted">另有 {timelineWarnings.length - 50} 个场景未展开。</small>}</details><small>世界时间字段缺失不会单独改变章节质量状态，也不代表完整的时间顺序验收。</small></div></div>}

@@ -128,6 +128,52 @@ def test_manual_edit_http_scope_and_validation(writer_project, session, monkeypa
     assert client.post(path.replace(chapter.project_id, "foreign-project"), json=edit_request(parent)).status_code == 404
 
 
+def test_manual_author_edit_creates_first_draft_only_for_empty_projection(writer_project, session, monkeypatch):
+    project, actor, _, chapter = writer_project
+    assert chapter.current_writer_draft_id is None and chapter.content is None
+    plan = persist_plan(session, project, {
+        "framing": {"target_chapters": 1},
+        "chapters": [{"number": 1, "pov_character_ref": actor.id}],
+    })
+    plan.status = StoryPlanStatus.APPROVED
+    session.flush()
+    client = client_for(session, monkeypatch)
+    path = f"/projects/{project.id}/chapters/{chapter.id}/writer/edit"
+    payload = {
+        "content": "林遥把没有回执的申请单夹进本子。纸边擦过指腹，她没有把‘已收’写成‘已核’。",
+        "base_draft_id": None,
+        "expected_current_draft_id": None,
+        "client_request_id": "first-manual-draft",
+    }
+
+    run = AutoDirectorRun(project_id=project.id, idempotency_key="manual-empty-chapter", status="RUNNING")
+    session.add(run)
+    session.commit()
+    blocked = client.post(path, json=payload)
+    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "AUTHOR_EDIT_REQUIRES_PAUSE"
+    session.refresh(chapter)
+    assert chapter.current_writer_draft_id is None and chapter.content is None
+    run.status = "PAUSED"
+    session.commit()
+
+    created = client.post(path, json=payload)
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["origin"] == "AUTHOR_EDIT" and body["status"] == "ADOPTED"
+    assert body["version"] == 1 and body["parent_draft_id"] is None
+    assert body["content"] == payload["content"]
+    assert body["writer_context_fingerprint"] and body["chapter_source_fingerprint"]
+    assert body["validation_report"]["requires_quality_assessment"] is True
+
+    repeated = client.post(path, json=payload)
+    assert repeated.status_code == 201 and repeated.json()["id"] == body["id"]
+    stale = client.post(path, json={**payload, "client_request_id": "second-first-draft"})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "AUTHOR_EDIT_CONFLICT"
+    assert client.post(path, json={key: value for key, value in payload.items() if key != "base_draft_id"}).status_code == 422
+    session.refresh(chapter)
+    assert chapter.current_writer_draft_id == body["id"] and chapter.content == payload["content"]
+
+
 def test_manuscript_exports_saved_chapters_in_order_with_volume_scope(writer_project, session, monkeypatch):
     chapter, parent = adopted(session, writer_project)
     project = writer_project[0]
