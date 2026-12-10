@@ -894,3 +894,13 @@ test("formal timeline errors expand safe details and link to this project's cont
   assert.match(source, /href=\{`\/projects\/\$\{params\.id\}\/continuity`\}>查看连续性检查<\/Link>/);
   assert.doesNotMatch(source.slice(source.indexOf("timelineErrors.total > 0"), source.indexOf("timelineWarnings.length > 0")), /item\.code|error\.code/);
 });
+
+test("formal timeline-error rows offer a scene link only after validating the scene id", () => {
+  const start = source.indexOf("timelineErrors.items.map((item, index) => {");
+  const end = source.indexOf("</div>{timelineErrors.remaining", start);
+  assert.ok(start >= 0 && end > start, "timeline-error rows should remain a bounded, testable rendering section");
+  const section = source.slice(start, end);
+  assert.match(section, /const sceneHref = continuitySceneHref\(params\.id, item\.sceneId\)/);
+  assert.ok(section.includes("{sceneHref ? <> · <Link href={sceneHref}>定位场景事件</Link></> : null}"));
+  assert.doesNotMatch(section, /href=.*item\.sceneId/, "raw scene ids should not be interpolated into a URL");
+});

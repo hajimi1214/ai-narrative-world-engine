@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
+const sceneLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-scene-links.ts"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentSnapshotRequest");
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
@@ -214,4 +215,56 @@ test("timeline-event results expose the filtered-to-total match count", () => {
   assert.match(source, /时间线事件（\{timelineEvents\.length\}）/);
   assert.match(source, /匹配 \{visibleTimelineEvents\.length\} \/ \{timelineEvents\.length\} 条/);
   assert.match(source, /filterTimelineEvents\(timelineEvents, timelineEventQuery, chapterBySceneId\)/);
+});
+
+test("scene focus loads active timeline events with bounded states, retry, and a return link", () => {
+  assert.match(source, /api\(`\/projects\/\$\{params\.id\}\/timeline\?active_only=true`, \{ signal: controller\.signal \}\)/);
+  assert.match(source, /continuityTimelineEventsForScene\(value, requestedSceneId\)/);
+  for (const status of ["loading", "failed", "empty", "ready"]) {
+    assert.match(source, new RegExp(`visibleSceneFocus\\.status === "${status}"`));
+  }
+  assert.match(source, /setSceneFocusRetry\(\(value\) => value \+ 1\)/);
+  assert.match(source, /href=\{`\/projects\/\$\{params\.id\}\/continuity`\}>返回连续性总览/);
+});
+
+test("scene focus aborts obsolete reads and never renders another project or scene's result", () => {
+  assert.match(source, /const currentSceneFocusKey = continuitySceneFocusKey\(params\.id, requestedSceneId, sceneFocusRetry\)/);
+  assert.match(source, /const visibleSceneFocus = sceneFocus\.key === currentSceneFocusKey/);
+  assert.match(source, /const requestId = \+\+sceneFocusRequestSequence\.current/);
+  assert.match(source, /controller\.signal\.aborted \|\| requestId !== sceneFocusRequestSequence\.current/);
+  assert.match(source, /controller\.abort\(\)/);
+  assert.match(source, /sceneFocusRequestSequence\.current === requestId\) sceneFocusRequestSequence\.current \+= 1/);
+  assert.match(source, /\}, \[params\.id, requestedSceneId, sceneFocusRetry\]\)/);
+
+  const sceneHelpers = {};
+  const compiled = ts.transpileModule(`${sceneLinkSource}\nexports.continuitySceneFocusKey = continuitySceneFocusKey;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiled, { exports: sceneHelpers });
+  const prior = sceneHelpers.continuitySceneFocusKey("project-a", "scene-1", 0);
+  assert.notEqual(prior, sceneHelpers.continuitySceneFocusKey("project-b", "scene-1", 0));
+  assert.notEqual(prior, sceneHelpers.continuitySceneFocusKey("project-a", "scene-2", 0));
+  assert.notEqual(prior, sceneHelpers.continuitySceneFocusKey("project-a", "scene-1", 1));
+});
+
+test("optional scene focus reads only matching active timeline events with cancellation and generic recovery", () => {
+  assert.match(source, /searchParams\?: \{ scene_id\?: string \| string\[\] \}/, "the scene query should remain optional");
+  assert.match(source, /const requestedSceneId = continuitySceneIdFromSearchParam\(searchParams\?\.scene_id\)/);
+  assert.match(source, /if \(!requestedSceneId\) \{\s*setSceneFocus\(\{ key, events: \[\], status: "idle" \}\);\s*return;/, "no valid query should skip the timeline request");
+  assert.match(source, /const controller = new AbortController\(\)/);
+  assert.match(source, /api\(`\/projects\/\$\{params\.id\}\/timeline\?active_only=true`, \{ signal: controller\.signal \}\)/, "a valid scene query should read the active timeline with an abort signal");
+  assert.match(source, /continuityTimelineEventsForScene\(value, requestedSceneId\)/, "the page should filter by exact scene id through the safe projection helper");
+  assert.match(source, /\.catch\(\(\) => \{\s*if \(!controller\.signal\.aborted && requestId === sceneFocusRequestSequence\.current\) setSceneFocus\(\{ key, events: \[\], status: "failed" \}\);\s*\}\)/, "failed reads should show generic failure state and ignore aborted or stale requests");
+
+  const start = source.indexOf("{sceneQueryProvided && <SectionCard title=\"场景事件定位\"");
+  const end = source.indexOf("</SectionCard>}", start);
+  assert.ok(start >= 0 && end > start, "scene focus should remain a bounded page section");
+  const section = source.slice(start, end);
+  assert.match(section, /读取该场景的时间线事件失败/);
+  assert.match(section, /onClick=\{\(\) => setSceneFocusRetry\(\(value\) => value \+ 1\)\}/, "failure should offer a retry");
+  assert.match(section, /item\.eventType/);
+  assert.match(section, /item\.sequence/);
+  assert.match(section, /item\.ordinal/);
+  assert.match(section, /item\.worldTime/);
+  assert.doesNotMatch(section, /item\.(scene_id|source_id|target_id|path|before_value|after_value|event_fingerprint|structured_payload)/, "the focused view should render only projected fields");
 });

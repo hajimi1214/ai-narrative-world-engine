@@ -9,6 +9,7 @@ import { buildStoryBibleExport } from "../../../story-bible-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
 import { continuityEvidenceChapterHref } from "../../../continuity-evidence-links";
+import { continuitySceneFocusKey, continuitySceneIdFromSearchParam, continuityTimelineEventsForScene, type ContinuitySceneEvent } from "../../../continuity-scene-links";
 
 type Volume = { id: string; volume_number: number; title?: string; status: string; progress?: Record<string, any>; next_volume_hooks?: unknown[] };
 const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
@@ -47,11 +48,45 @@ function filterTimelineEvents(items: any[], query: string, chapterBySceneId: Map
   ].some((value) => value !== null && value !== undefined && String(value).toLocaleLowerCase().includes(normalizedQuery)));
 }
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
-export default function ContinuityPage({ params }: { params: { id: string } }) {
+export default function ContinuityPage({ params, searchParams }: { params: { id: string }; searchParams?: { scene_id?: string | string[] } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]); const [error, setError] = useState(""); const [message, setMessage] = useState(""); const [exporting, setExporting] = useState(false); const [snapshot, setSnapshot] = useState<Record<string, any>>(); const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
   const snapshotRequestSequence = useRef(0);
+  const sceneFocusRequestSequence = useRef(0);
+  const [sceneFocus, setSceneFocus] = useState<{ key: string; events: ContinuitySceneEvent[]; status: "idle" | "loading" | "failed" | "empty" | "ready" }>({ key: "", events: [], status: "idle" });
+  const [sceneFocusRetry, setSceneFocusRetry] = useState(0);
+  const requestedSceneId = continuitySceneIdFromSearchParam(searchParams?.scene_id);
+  const sceneQueryProvided = searchParams?.scene_id !== undefined;
+  const currentSceneFocusKey = continuitySceneFocusKey(params.id, requestedSceneId, sceneFocusRetry);
+  const visibleSceneFocus = sceneFocus.key === currentSceneFocusKey
+    ? sceneFocus
+    : { key: currentSceneFocusKey, events: [], status: requestedSceneId ? "loading" as const : "idle" as const };
   useEffect(() => () => { snapshotRequestSequence.current += 1; }, [params.id]);
   useEffect(() => { setLoadingVolumeId(null); void api(`/projects/${params.id}/volumes`).then((value: unknown) => setVolumes(value as Volume[])).catch((reason: unknown) => setError(reason instanceof ApiError ? reason.message : "无法读取跨卷连续性")); }, [params.id]);
+  useEffect(() => {
+    const requestId = ++sceneFocusRequestSequence.current;
+    const key = continuitySceneFocusKey(params.id, requestedSceneId, sceneFocusRetry);
+    if (!requestedSceneId) {
+      setSceneFocus({ key, events: [], status: "idle" });
+      return;
+    }
+
+    const controller = new AbortController();
+    setSceneFocus({ key, events: [], status: "loading" });
+    void api(`/projects/${params.id}/timeline?active_only=true`, { signal: controller.signal })
+      .then((value: unknown) => {
+        if (controller.signal.aborted || requestId !== sceneFocusRequestSequence.current) return;
+        if (!Array.isArray(value)) throw new Error("Invalid timeline response");
+        const matching = continuityTimelineEventsForScene(value, requestedSceneId);
+        setSceneFocus({ key, events: matching, status: matching.length ? "ready" : "empty" });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && requestId === sceneFocusRequestSequence.current) setSceneFocus({ key, events: [], status: "failed" });
+      });
+    return () => {
+      controller.abort();
+      if (sceneFocusRequestSequence.current === requestId) sceneFocusRequestSequence.current += 1;
+    };
+  }, [params.id, requestedSceneId, sceneFocusRetry]);
   async function read(volume: Volume) {
     const requestId = ++snapshotRequestSequence.current;
     setLoadingVolumeId(volume.id);
@@ -145,6 +180,12 @@ export default function ContinuityPage({ params }: { params: { id: string } }) {
     <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
     {error && <ErrorState message={error} />}
     {message && <div className="success-state" role="status">{message}</div>}
+    {sceneQueryProvided && <SectionCard title="场景事件定位" description={requestedSceneId ? `仅显示正式时间线中场景 ${requestedSceneId} 的匹配事件。` : "场景定位链接无效，请从章节工作台重新打开。"} action={<Link className="button secondary" href={`/projects/${params.id}/continuity`}>返回连续性总览</Link>}>
+      {requestedSceneId && visibleSceneFocus.status === "loading" && <p className="muted" role="status" aria-live="polite">正在读取该场景的正式时间线事件…</p>}
+      {requestedSceneId && visibleSceneFocus.status === "failed" && <div className="error-state" role="alert"><span>读取该场景的时间线事件失败。</span><button type="button" className="button secondary" onClick={() => setSceneFocusRetry((value) => value + 1)}>重试</button></div>}
+      {requestedSceneId && visibleSceneFocus.status === "empty" && <p className="muted" role="status">没有找到该场景的活动时间线事件；记录可能已被替换或停用。</p>}
+      {requestedSceneId && visibleSceneFocus.status === "ready" && <div className="resource-list">{visibleSceneFocus.events.map((item, index) => <article className="resource-row" key={`${item.sequence ?? "unknown"}-${item.ordinal ?? "unknown"}-${index}`}><strong className="resource-title">{item.eventType}</strong><span>正式场景序号 {item.sequence ?? "未知"}.{item.ordinal ?? "未知"}</span><small>世界时间 {item.worldTime || "未记录"}</small></article>)}</div>}
+    </SectionCard>}
     <AutoCrossVolumeSetting projectId={params.id} />
     {!volumes.length && !error ? <LoadingState /> : <>
       <div className="library-grid">{volumes.map((volume) => { const loading = loadingVolumeId === volume.id; return <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)} disabled={loading} aria-busy={loading}>
