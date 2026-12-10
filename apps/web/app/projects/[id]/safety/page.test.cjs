@@ -90,6 +90,26 @@ test("backup, checkpoint, and import buttons show operation-specific pending lab
   }
 });
 
+test("backup download keeps its object URL alive until after the browser handles the click", () => {
+  const downloadStart = source.indexOf("const download = async");
+  const checkpointStart = source.indexOf("const checkpoint = async", downloadStart);
+  assert.ok(downloadStart >= 0 && checkpointStart > downloadStart, "the download handler should remain identifiable");
+  const downloadHandler = source.slice(downloadStart, checkpointStart);
+  const steps = [
+    downloadHandler.indexOf("URL.createObjectURL(blob)"),
+    downloadHandler.indexOf("anchor.href = url"),
+    downloadHandler.indexOf("anchor.download = `小说备份-"),
+    downloadHandler.indexOf("document.body.appendChild(anchor)"),
+    downloadHandler.indexOf("anchor.click()"),
+    downloadHandler.indexOf("anchor.remove()"),
+    downloadHandler.indexOf("window.setTimeout(() => URL.revokeObjectURL(url), 1000)"),
+  ];
+
+  assert.ok(steps.every((step) => step >= 0), "download should attach, click, remove, then defer object URL cleanup");
+  assert.ok(steps.every((step, index) => index === 0 || steps[index - 1] < step), "download steps should happen in browser-safe order");
+  assert.doesNotMatch(downloadHandler, /URL\.revokeObjectURL\(url\)\s*;/, "the object URL must not be revoked synchronously");
+});
+
 test("safety actions expose one accessible status message for the active operation", () => {
   assert.match(source, /const actionStatusMessage = activeAction === "download" \? "正在导出备份…" : activeAction === "checkpoint" \? "正在记录恢复点…" : activeAction === "import" \? "正在导入备份…" : null/);
   assert.match(source, /actionStatusMessage && <p className="muted" role="status">\{actionStatusMessage\}<\/p>/);
