@@ -118,3 +118,9 @@ test("a late chapter A draft list does not request detail or change chapter B st
   assert.equal(harness.calls.selected.at(-1).id, "chapter-b");
   assert.deepEqual(harness.calls.drafts.map((draft) => draft?.id ?? null), [null, null, "draft-b"]);
 });
+
+test("resource search misses are distinct from empty collections and can be cleared", () => {
+  assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
+  assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选<\/button>\}/);
+  assert.match(page, /<EmptyState title=\{`还没有\$\{spec\.title\}`\}/, "a truly empty collection should keep its create-first guidance");
+});
