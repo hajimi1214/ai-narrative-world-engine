@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Brain, BriefcaseBusiness, HeartHandshake, MessageCircle, Package, Save, Sparkles, UserRound } from "lucide-react";
 import { api } from "../../app/lib";
@@ -27,13 +27,19 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState("");
   const [voiceError, setVoiceError] = useState("");
+  const currentCharacterId = useRef(characterId);
+  currentCharacterId.current = characterId;
+  const voiceSaveRequest = useRef(0);
   const queryClient = useQueryClient();
   const character = useQuery({ queryKey:["character", characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
   const knowledge = useQuery({ queryKey:["knowledge", characterId], queryFn:() => api(`/characters/${characterId}/knowledge`) as Promise<any[]> });
   const memories = useQuery({ queryKey:["memories", characterId], queryFn:() => api(`/characters/${characterId}/memories`) as Promise<any[]> });
   const data = character.data;
   useEffect(() => {
+    voiceSaveRequest.current += 1;
+    setVoiceSaving(false);
     setVoiceMessage(""); setVoiceError("");
+    return () => { voiceSaveRequest.current += 1; };
   }, [characterId]);
   useEffect(() => {
     if (!data) return;
@@ -64,16 +70,22 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
   if (character.isLoading) return <LoadingState />;
   if (character.isError) return <ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} />;
   async function saveVoiceProfile() {
+    const requestCharacterId = characterId;
+    const requestId = ++voiceSaveRequest.current;
+    const isCurrentRequest = () => requestId === voiceSaveRequest.current && requestCharacterId === currentCharacterId.current;
     setVoiceSaving(true); setVoiceMessage(""); setVoiceError("");
     const profile = voiceProfileValue(voiceDraft);
     try {
-      await api(`/characters/${characterId}`, { method: "PATCH", body: JSON.stringify({ voice_profile: profile }) });
-      await queryClient.invalidateQueries({ queryKey: ["character", characterId] });
+      await api(`/characters/${requestCharacterId}`, { method: "PATCH", body: JSON.stringify({ voice_profile: profile }) });
+      await queryClient.invalidateQueries({ queryKey: ["character", requestCharacterId] });
+      if (!isCurrentRequest()) return;
       setVoiceSavedSnapshot(JSON.stringify(profile));
       setVoiceMessage("表达声线已保存。之后写作将把这些设定作为对白风格参考。");
     } catch (reason) {
-      setVoiceError(reason instanceof Error ? reason.message : "保存表达声线失败。");
-    } finally { setVoiceSaving(false); }
+      if (isCurrentRequest()) setVoiceError(reason instanceof Error ? reason.message : "保存表达声线失败。");
+    } finally {
+      if (isCurrentRequest()) setVoiceSaving(false);
+    }
   }
   const facts = [["当前位置", data.current_state?.location_id], ["当前目标", data.goals?.current], ["当前情绪", data.emotional_state?.current || data.emotional_state?.mood], ["身体状态", data.physical_state?.status]];
   const renderList = (title:string, records:unknown, empty:string) => <SectionCard title={title}>{Array.isArray(records) && records.length ? <div className="detail-list">{records.map((item:any, index) => <div className="detail-line" key={item.id || index}><strong>{item.name || item.title || item.description || String(item)}</strong>{typeof item === "object" && <span>{present(item.status || item.cost || item.quantity)}</span>}</div>)}</div> : <EmptyState title={empty} description="随着世界演出和角色发展，这里会逐步出现记录。" />}</SectionCard>;
