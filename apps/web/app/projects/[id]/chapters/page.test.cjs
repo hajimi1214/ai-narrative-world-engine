@@ -880,3 +880,17 @@ test("whole-book literary evidence export requires and maps current assessment f
   assert.ok(handler.indexOf("!Array.isArray(detail.findings)") < handler.indexOf("assessment_findings: detail.findings"), "validate the details before adding them to the export map");
   assert.ok(handler.indexOf("assessment_findings: detail.findings") < handler.indexOf("buildLiteraryQualityReport(params.id, evaluation!, qualityByChapter)"), "the report builder must receive validated assessment details");
 });
+
+test("formal timeline errors expand safe details and link to this project's continuity review", () => {
+  assert.match(source, /const timelineErrors = summarizeTimelineErrors\(evaluation\?\.continuity\?\.timeline_errors\)/);
+  assert.match(source, /timelineErrors\.total > 0 && <div className="preview-warning" role="alert">/);
+  assert.match(source, /正式历史时间线存在 \{timelineErrors\.total\} 个错误/);
+  assert.match(source, /<details><summary>查看时间线错误<\/summary>/);
+  assert.match(source, /timelineErrors\.items\.map\(\(item, index\) =>/);
+  assert.match(source, /item\.label/);
+  assert.match(source, /item\.sceneId \|\| "未提供"/);
+  assert.match(source, /item\.sequence \?\? "未知"/);
+  assert.match(source, /timelineErrors\.remaining > 0/);
+  assert.match(source, /href=\{`\/projects\/\$\{params\.id\}\/continuity`\}>查看连续性检查<\/Link>/);
+  assert.doesNotMatch(source.slice(source.indexOf("timelineErrors.total > 0"), source.indexOf("timelineWarnings.length > 0")), /item\.code|error\.code/);
+});
