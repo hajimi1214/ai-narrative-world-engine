@@ -29,6 +29,82 @@ function findButtonContaining(text) {
   return found;
 }
 
+function findDialogContaining(text) {
+  let found;
+  const visit = (node) => {
+    if (found) return;
+    if (ts.isJsxElement(node)
+      && node.openingElement.tagName.getText(sourceFile) === "div"
+      && node.openingElement.attributes.properties.some((property) =>
+        ts.isJsxAttribute(property)
+        && property.name.text === "className"
+        && property.initializer?.getText(sourceFile) === '"dialog"',
+      )
+      && node.getText(sourceFile).includes(text)) {
+      found = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+function descendantButtons(node) {
+  const buttons = [];
+  const visit = (child) => {
+    if (ts.isJsxElement(child) && child.openingElement.tagName.getText(sourceFile) === "button") buttons.push(child);
+    ts.forEachChild(child, visit);
+  };
+  visit(node);
+  return buttons;
+}
+
+function assertPendingDialog(dialog, mutation, heading) {
+  assert.ok(dialog, `${heading} confirmation dialog should remain identifiable`);
+  const busy = dialog.openingElement.attributes.properties.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === "aria-busy",
+  );
+  assert.equal(busy?.initializer?.getText(sourceFile), `{${mutation}.isPending}`, `${heading} dialog should expose its pending state`);
+
+  const buttons = descendantButtons(dialog);
+  assert.ok(buttons.some((button) => button.getText(sourceFile).includes("取消") || button.getText(sourceFile).includes("关闭")), `${heading} dialog should retain an identifiable close/cancel affordance`);
+  for (const button of buttons) {
+    const disabled = button.openingElement.attributes.properties.find((property) =>
+      ts.isJsxAttribute(property) && property.name.text === "disabled",
+    );
+    assert.ok(disabled, `all ${heading} dialog buttons should be disabled while the mutation is pending`);
+    assert.match(disabled.getText(sourceFile), new RegExp(`${mutation}\\.isPending`), `the button must stay disabled for the pending ${mutation} request`);
+  }
+
+  let status;
+  const visit = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "p"
+      && node.openingElement.attributes.properties.some((property) =>
+        ts.isJsxAttribute(property) && property.name.text === "role" && property.initializer?.getText(sourceFile) === '"status"',
+      )) status = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(dialog);
+  assert.ok(status, `${heading} dialog should provide an accessible pending status`);
+  assert.ok(status.getText(sourceFile).includes(mutation === "apply" ? "正在应用" : "正在回滚"));
+}
+
+function mutationCallbacks(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) initializer = node.initializer;
+    if (!initializer) ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer && ts.isCallExpression(initializer), `${name} mutation should remain declared`);
+  const options = initializer.arguments[0];
+  assert.ok(options && ts.isObjectLiteralExpression(options), `${name} mutation options should stay inspectable`);
+  return new Map(options.properties
+    .filter(ts.isPropertyAssignment)
+    .map((property) => [property.name.getText(sourceFile), property.initializer.getText(sourceFile)]));
+}
+
 function assertPendingButton(button, mutation, pendingLabel, idleLabel) {
   assert.ok(button, `the button for ${idleLabel} should remain identifiable`);
   const disabled = button.openingElement.attributes.properties.find((property) =>
@@ -184,4 +260,42 @@ test("impact application keeps its existing success refresh and failure recovery
   assert.match(mutation, /\["retcon-applications",projectId\]/);
   assert.match(mutation, /onError/);
   assert.match(mutation, /应用失败/);
+});
+
+test("rollback success closes and refreshes while failure leaves the confirmation retryable", () => {
+  const callbacks = mutationCallbacks("rollback");
+  const onSuccess = callbacks.get("onSuccess");
+  const onError = callbacks.get("onError");
+
+  assert.ok(onSuccess, "a successful rollback should have a completion callback");
+  assert.match(onSuccess, /setRollbackId\(null\)/, "success should close the confirmation dialog");
+  assert.match(onSuccess, /\["retcon-applications",projectId\]/, "success should refresh applied rollback status");
+  assert.match(onSuccess, /\["retcon-requests",projectId\]/, "success should refresh the request status");
+
+  assert.ok(onError, "rollback failures should be reported");
+  assert.match(onError, /toast\.error\(`回滚失败：/);
+  assert.doesNotMatch(onError, /setRollbackId\(null\)/, "failure should leave the dialog available for retry");
+  assert.match(source, /onClick=\{\(\)=>rollback\.mutate\(rollbackId\)\} disabled=\{rollback\.isPending\}/,
+    "the retry action should be enabled again when the failed mutation settles");
+});
+
+test("pending impact application keeps every dialog control disabled and announces progress", () => {
+  assertPendingDialog(findDialogContaining("确认应用历史修改"), "apply", "impact application");
+});
+
+test("pending rollback keeps every dialog control disabled and announces progress", () => {
+  assertPendingDialog(findDialogContaining("回滚本次历史修改"), "rollback", "rollback");
+});
+
+test("failed impact application keeps the dialog available without optimistic data changes", () => {
+  const callbacks = mutationCallbacks("apply");
+  const failureHandler = callbacks.get("onError");
+  assert.ok(failureHandler);
+  assert.match(failureHandler, /应用失败/);
+  assert.doesNotMatch(failureHandler, /setConfirmOpen\(false\)/);
+  assert.doesNotMatch([...callbacks.values()].join(" "), /setQueryData|onMutate/);
+  const successHandler = callbacks.get("onSuccess");
+  assert.match(successHandler, /setConfirmOpen\(false\)/);
+  assert.match(successHandler, /invalidateQueries\(\{queryKey:\["retcon-plan",planId\]\}\)/);
+  assert.match(successHandler, /invalidateQueries\(\{queryKey:\["retcon-applications",projectId\]\}\)/);
 });
