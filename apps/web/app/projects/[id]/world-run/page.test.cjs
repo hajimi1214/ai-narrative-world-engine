@@ -96,3 +96,33 @@ test("a failed refresh removes the old run, shows an error, and exposes retry", 
   assert.match(source, /\{!run && !loadFailed \?/);
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
 });
+
+test("manual status refresh is always available and disabled during loading or mutations", () => {
+  const buttons = [];
+  const visit = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") {
+      const text = node.children.map((child) => child.getText(sourceFile)).join("");
+      if (text.includes("刷新状态")) buttons.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+
+  assert.equal(buttons.length, 1, "the page should expose one manual status refresh button");
+  const button = buttons[0];
+  const attributes = button.openingElement.attributes.properties;
+  const onClick = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onClick");
+  const handler = onClick?.initializer && ts.isJsxExpression(onClick.initializer) ? onClick.initializer.expression?.getText(sourceFile) || "" : "";
+  const disabled = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "disabled");
+  const disabledExpression = disabled?.initializer && ts.isJsxExpression(disabled.initializer) ? disabled.initializer.expression?.getText(sourceFile) || "" : "";
+
+  assert.match(handler, /load\(\)/, "manual refresh should reuse the existing status loader");
+  assert.match(disabledExpression, /\bloading\b/, "manual refresh must be disabled while loading");
+  assert.match(disabledExpression, /\bbusy\b/, "manual refresh must be disabled during a mutation");
+
+  let ancestor = button.parent;
+  while (ancestor && ancestor !== sourceFile) {
+    assert.equal(ts.isConditionalExpression(ancestor), false, "manual refresh must not disappear when there is no current run");
+    ancestor = ancestor.parent;
+  }
+});
