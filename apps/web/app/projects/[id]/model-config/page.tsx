@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { Activity, Check, CheckCircle2, CircleAlert, Database, Download, LoaderCircle, RotateCcw, Save, Zap, WandSparkles } from "lucide-react";
 import { api } from "../../../lib";
+import { modelConnectionFailureDiagnostic } from "../../../model-connection-error";
 import { buildRealModelExecutionReport } from "../../../real-model-report";
 import { buildEngineeringRoadmapExport } from "../../../engineering-roadmap-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard } from "../../../../components/ui/primitives";
@@ -164,7 +165,8 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       }
     } catch (reason) {
       setConnection("error");
-      setConnectionMessage(reason instanceof Error ? reason.message : "生成连接测试失败");
+      const errorMessage = reason instanceof Error ? reason.message : "生成连接测试失败";
+      setConnectionMessage(`${errorMessage} · ${modelConnectionFailureDiagnostic((reason as { detail?: unknown } | null)?.detail)}`);
       setError(reason instanceof Error ? reason.message : "生成连接测试失败。");
     } finally {
       setSaving(false);
