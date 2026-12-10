@@ -22,6 +22,57 @@ test("replay session navigation accepts a returned session id", () => {
   assert.equal(helper.replaySessionHref("book", 42), null);
 });
 
+test("impact analysis downloads the loaded plan and items as a versioned local JSON backup", () => {
+  const downloadDeclaration = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "downloadRetconImpactPlan",
+  );
+  assert.ok(downloadDeclaration, "impact plan download should be exposed through a testable helper");
+  const downloadCompiled = ts.transpileModule(`${downloadDeclaration.getText(sourceFile)}\nexports.downloadRetconImpactPlan = downloadRetconImpactPlan;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const downloadHelper = {};
+  const downloads = { blobParts: null, blobType: null, filename: null, appended: 0, clicked: 0, removed: 0, createdUrl: null, revokedUrl: null };
+  class FakeBlob {
+    constructor(parts, options) { downloads.blobParts = parts; downloads.blobType = options.type; }
+  }
+  const downloadUrl = "blob:retcon-impact-plan";
+  vm.runInNewContext(downloadCompiled, {
+    exports: downloadHelper,
+    Blob: FakeBlob,
+    URL: {
+      createObjectURL(blob) { assert.equal(blob instanceof FakeBlob, true); downloads.createdUrl = downloadUrl; return downloadUrl; },
+      revokeObjectURL(url) { downloads.revokedUrl = url; },
+    },
+    document: {
+      createElement(name) { assert.equal(name, "a"); return {
+        set download(value) { downloads.filename = value; },
+        set href(value) { downloads.href = value; },
+        click() { downloads.clicked += 1; },
+        remove() { downloads.removed += 1; },
+      }; },
+      body: { appendChild(anchor) { downloads.appended += 1; } },
+    },
+    window: { setTimeout(callback, delay) { assert.equal(delay, 1000); callback(); } },
+  });
+
+  const plan = { id: "private-plan-id", version: 7, impact_summary: { replay_scene_count: 2 } };
+  const items = [{ id: "private-item-id", classification: "REPLAY_REQUIRED" }];
+  downloadHelper.downloadRetconImpactPlan(plan, items);
+
+  assert.equal(downloads.blobType, "application/json;charset=utf-8");
+  assert.deepEqual(JSON.parse(downloads.blobParts[0]), { plan, items });
+  assert.equal(downloads.href, downloadUrl);
+  assert.equal(downloads.filename, "retcon-impact-plan-v7.json");
+  assert.equal(downloads.appended, 1);
+  assert.equal(downloads.clicked, 1);
+  assert.equal(downloads.removed, 1);
+  assert.equal(downloads.createdUrl, downloadUrl);
+  assert.equal(downloads.revokedUrl, downloadUrl);
+  assert.match(source, /onClick=\{\(\)=>downloadRetconImpactPlan\(plan,items\)\}/, "the button must export the currently loaded plan and items");
+  assert.match(source, /下载影响分析 JSON/);
+  assert.doesNotMatch(downloadDeclaration.getText(sourceFile), /\bapi\s*\(|\bfetch\s*\(|localStorage/, "the export helper must stay local and read-only");
+});
+
 test("pending applications expose replay action and route to its created session", () => {
   assert.match(source, /item\.status==="APPLIED_PENDING_REPLAY"&&<button onClick=\{\(\)=>replay\.mutate\(item\.id\)\} disabled=\{replay\.isPending\}/);
   assert.match(source, /replaySessionHref\(projectId,session\?\.id\);if\(href\)router\.push\(href\)/);
