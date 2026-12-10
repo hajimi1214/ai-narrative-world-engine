@@ -232,6 +232,16 @@ test("unresolved-foreshadowing filtering matches case-insensitive Latin and Chin
   assert.deepEqual(helper.filterUnresolvedForeshadowings(records, "潮汐"), [records[1]]);
 });
 
+test("unresolved-foreshadowing filtering searches evidence excerpts in Chinese and case-insensitive English", () => {
+  const records = [
+    { title: "第一条记录", foreshadow_ref: "record-one", evidence_status: "OPEN", chapter_number: 2, evidence: { excerpt: "门后传来潮汐回声。" } },
+    { title: "第二条记录", foreshadow_ref: "record-two", evidence_status: "OPEN", chapter_number: 3, evidence: { excerpt: "The archive sealed itself before dawn." } },
+  ];
+
+  assert.deepEqual(helper.filterUnresolvedForeshadowings(records, "潮汐回声"), [records[0]]);
+  assert.deepEqual(helper.filterUnresolvedForeshadowings(records, "ARCHIVE"), [records[1]]);
+});
+
 test("unresolved-foreshadowing filtering searches reference, evidence status, and chapter number", () => {
   const records = [
     { title: "旧警报", foreshadow_ref: "alarm-origin", evidence_status: "OPEN", chapter_number: 2 },

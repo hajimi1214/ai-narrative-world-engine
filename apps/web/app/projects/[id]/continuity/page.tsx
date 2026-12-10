@@ -20,7 +20,7 @@ function filterUnresolvedForeshadowings(items: any[], query: string) {
   if (!normalizedQuery) return items;
   return items.filter((item) => {
     const chapterNumber = item.chapter_number ?? item.evidence?.chapter_number;
-    return [item.title, item.foreshadow_ref, item.missing_ref, item.status, item.evidence_status, chapterNumber]
+    return [item.title, item.foreshadow_ref, item.missing_ref, item.status, item.evidence_status, chapterNumber, item.evidence?.excerpt]
       .filter((value) => value !== null && value !== undefined)
       .some((value) => String(value).toLocaleLowerCase().includes(normalizedQuery));
   });
