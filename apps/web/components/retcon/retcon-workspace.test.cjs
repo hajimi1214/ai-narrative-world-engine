@@ -15,6 +15,31 @@ const compiled = ts.transpileModule(`exports.replaySessionHref = ${declaration.g
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+function findButtonContaining(text) {
+  let found;
+  const visit = (node) => {
+    if (found) return;
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button" && node.getText(sourceFile).includes(text)) {
+      found = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+function assertPendingButton(button, mutation, pendingLabel, idleLabel) {
+  assert.ok(button, `the button for ${idleLabel} should remain identifiable`);
+  const disabled = button.openingElement.attributes.properties.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === "disabled",
+  );
+  assert.ok(disabled, `the ${idleLabel} button should expose a disabled condition`);
+  assert.match(disabled.getText(sourceFile), mutation === "create" ? /create\.isPending/ : new RegExp(`pending${mutation === "analyze" ? "Analyzes" : "Aborts"}\\.includes\\(item\\.id\\)`));
+  assert.match(button.getText(sourceFile), new RegExp(pendingLabel));
+  assert.match(button.getText(sourceFile), new RegExp(idleLabel));
+}
+
 test("replay session navigation accepts a returned session id", () => {
   assert.equal(helper.replaySessionHref("book", "session-1"), "/projects/book/retcon/replay/session-1");
   assert.equal(helper.replaySessionHref("book", "  "), null);
@@ -76,6 +101,40 @@ test("impact analysis downloads the loaded plan and items as a versioned local J
 test("pending applications expose replay action and route to its created session", () => {
   assert.match(source, /item\.status==="APPLIED_PENDING_REPLAY"&&<button onClick=\{\(\)=>replay\.mutate\(item\.id\)\} disabled=\{replay\.isPending\}/);
   assert.match(source, /replaySessionHref\(projectId,session\?\.id\);if\(href\)router\.push\(href\)/);
+});
+
+test("creating a request disables both creation buttons and shows progress text", () => {
+  assertPendingButton(findButtonContaining("setOpen(true)"), "create", "正在创建…", "新建影响分析");
+  assertPendingButton(findButtonContaining("创建请求"), "create", "正在创建…", "创建请求");
+});
+
+test("starting impact analysis disables its action and shows progress text", () => {
+  assertPendingButton(findButtonContaining("开始分析"), "analyze", "正在分析…", "开始分析");
+});
+
+test("reanalyzing impact disables its action and shows progress text", () => {
+  assertPendingButton(findButtonContaining("重新分析"), "analyze", "正在重新分析…", "重新分析");
+});
+
+test("abandoning a request disables its action and shows progress text", () => {
+  assertPendingButton(findButtonContaining("放弃修改"), "abort", "正在放弃…", "放弃修改");
+});
+
+test("analysis and abandon pending states are scoped to their request rows", () => {
+  assert.match(source, /mutationKey:\["retcon-analyze",projectId\]/);
+  assert.match(source, /mutationKey:\["retcon-abort",projectId\]/);
+  assert.match(source, /const pendingAnalyzes=useMutationState\([\s\S]*?mutationKey:\["retcon-analyze",projectId\][\s\S]*?\) as string\[\]/);
+  assert.match(source, /const pendingAborts=useMutationState\([\s\S]*?mutationKey:\["retcon-abort",projectId\][\s\S]*?\) as string\[\]/);
+  assert.doesNotMatch(source, /disabled=\{analyze\.isPending\}|disabled=\{abort\.isPending\}/);
+});
+
+test("abandon failure displays the API error so the request can be retried", () => {
+  const start = source.indexOf("const abort=useMutation(");
+  const end = source.indexOf("const replay=", start);
+  const mutation = source.slice(start, end);
+
+  assert.match(mutation, /onError/);
+  assert.match(mutation, /toast\.error\(`放弃失败：\$\{\(e as ApiError\)\.message\|\|e\.message\}`\)/);
 });
 
 test("impact application confirmation is disabled and labels the pending request", () => {
