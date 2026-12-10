@@ -10,18 +10,38 @@ type Snapshot = { id: string; snapshot_type: string; state_fingerprint: string; 
 
 const dateText = (value?: string | null) => value ? new Date(value).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "尚未建立";
 function visibleSnapshots(snapshots: Snapshot[], expanded: boolean): Snapshot[] { return expanded ? snapshots : snapshots.slice(0, 8); }
+function isCurrentSafetyRequest(requestId: number, currentRequestId: number, projectId: string, currentProjectId: string) { return requestId === currentRequestId && projectId === currentProjectId; }
 
 export default function SafetyPage({ params }: { params: { id: string } }) {
   const [status, setStatus] = useState<SafetyStatus | null>(null); const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [snapshotsExpanded, setSnapshotsExpanded] = useState(false);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [message, setMessage] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
-  const load = async () => { setError(""); try { const [safety, history] = await Promise.all([api(`/projects/${params.id}/backup/status`) as Promise<SafetyStatus>, api(`/projects/${params.id}/snapshots`) as Promise<Snapshot[]>]); setStatus(safety); setSnapshots(history || []); } catch (reason) { setError(reason instanceof ApiError ? reason.message : "无法读取作品安全状态"); } };
-  useEffect(() => { void load(); }, [params.id]);
+  const requestSequence = useRef(0); const currentProjectId = useRef(params.id);
+  currentProjectId.current = params.id;
+  const load = async () => {
+    const projectId = params.id;
+    const requestId = ++requestSequence.current;
+    setError("");
+    try {
+      const [safety, history] = await Promise.all([api(`/projects/${projectId}/backup/status`) as Promise<SafetyStatus>, api(`/projects/${projectId}/snapshots`) as Promise<Snapshot[]>]);
+      if (!isCurrentSafetyRequest(requestId, requestSequence.current, projectId, currentProjectId.current)) return;
+      setStatus(safety); setSnapshots(history || []); setLoadedProjectId(projectId);
+    } catch (reason) {
+      if (!isCurrentSafetyRequest(requestId, requestSequence.current, projectId, currentProjectId.current)) return;
+      setStatus(null); setSnapshots([]); setError(reason instanceof ApiError ? reason.message : "无法读取作品安全状态"); setLoadedProjectId(projectId);
+    }
+  };
+  useEffect(() => {
+    setStatus(null); setSnapshots([]); setSnapshotsExpanded(false); setLoadedProjectId(null); setMessage("");
+    void load();
+    return () => { requestSequence.current += 1; };
+  }, [params.id]);
   const download = async () => { setBusy(true); setError(""); setMessage(""); try { const response = await fetch(`${apiUrl}/projects/${params.id}/backup/export`); if (!response.ok) throw new Error("备份导出失败"); const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说备份-${new Date().toISOString().slice(0, 10)}.json`; anchor.click(); URL.revokeObjectURL(url); setMessage("备份已下载到本机。建议保存在云盘或移动硬盘中。"); } catch (reason) { setError(reason instanceof Error ? reason.message : "备份导出失败"); } finally { setBusy(false); } };
   const checkpoint = async () => { setBusy(true); setError(""); setMessage(""); try { await api(`/projects/${params.id}/snapshots`, { method: "POST", body: JSON.stringify({ snapshot_type: "BASELINE" }) }); setMessage("当前作品状态已记为恢复点。" ); await load(); } catch (reason) { setError(reason instanceof ApiError ? reason.message : "无法创建恢复点"); } finally { setBusy(false); } };
   const importBackup = async (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; event.target.value = ""; if (!file) return; if (!window.confirm("导入会创建一份新的小说副本，不会覆盖当前作品。要继续吗？")) return; setBusy(true); setError(""); setMessage(""); try { const archive = JSON.parse(await file.text()); const result = await api("/projects/import", { method: "POST", body: JSON.stringify({ archive, name: `${archive.project_name || "导入的小说"}（恢复副本）` }) }) as any; setMessage("恢复副本已创建，正在打开它。" ); window.location.href = `/projects/${result.project.id}`; } catch (reason) { setError(reason instanceof ApiError ? reason.message : "导入失败，请确认选择的是平台备份文件"); } finally { setBusy(false); } };
-  if (!status && !error) return <LoadingState />;
+  if (loadedProjectId !== params.id || (!status && !error)) return <LoadingState />;
   return <main className="stack safety-page"><PageHeader title="小说安全" description="把作品保存成可带走的副本，导入时也不会覆盖当前小说。" action={<button className="secondary" onClick={() => void load()} disabled={busy}><RotateCcw size={15} />刷新状态</button>} />
     {error && <ErrorState message={error} retry={() => void load()} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
     <section className="safety-hero"><div className="safety-hero-icon"><ShieldCheck size={25} /></div><div><p className="eyebrow">LOCAL & PRIVATE</p><h2>你的小说留在本机</h2><p>{status?.message || "导出的备份不包含模型密钥。"}</p></div><StatusBadge value={status?.safe ? "安全" : "需要检查"} /></section>
