@@ -36,6 +36,24 @@ const defaults: Config = {
   memory_vector_search_mode: "EXACT", memory_ann_ef_search: 200, memory_ann_candidate_multiplier: 8,
 };
 
+function persistedConnectionFailureDiagnostic(value: unknown) {
+  const result = value && typeof value === "object" && !Array.isArray(value) ? value as Config : {};
+  return modelConnectionFailureDiagnostic({ detail: {
+    code: result.error_code,
+    upstream_status: result.upstream_status,
+    provider_error_code: result.provider_error_code,
+    request_id: result.request_id,
+    latency_ms: result.elapsed_ms,
+  } });
+}
+
+function generationConnectionFailureMessages(detail: unknown) {
+  return {
+    connection: `生成连接测试失败。${modelConnectionFailureDiagnostic(detail)}`,
+    error: "生成连接测试失败。",
+  };
+}
+
 export default function ModelConfigPage({ params }: { params: { id: string } }) {
   const [config, setConfig] = useState<Config>(defaults); const [generationKey, setGenerationKey] = useState(""); const [embeddingKey, setEmbeddingKey] = useState("");
   const [indexStatus, setIndexStatus] = useState<Config | null>(null); const [usage, setUsage] = useState<Config | null>(null);
@@ -64,11 +82,8 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
           setConnectionMessage(`真实模型连接正常 · ${tidalEchoTest.model || next.shared_model} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。`);
         } else {
           setConnection("error");
-          const upstream = tidalEchoTest.upstream_status ? `HTTP ${tidalEchoTest.upstream_status}` : tidalEchoTest.status;
-          const providerCode = tidalEchoTest.provider_error_code ? ` · ${tidalEchoTest.provider_error_code}` : "";
-          const providerMessage = tidalEchoTest.provider_error_message ? ` · ${tidalEchoTest.provider_error_message}` : "";
           const nextAction = canTestCurrent ? "保存新凭据或选择可用模型后可重新测试当前配置。" : "该配置已测试过，请更换凭据或模型后再测试。";
-          setConnectionMessage(`上次连接测试：${upstream}${providerCode}${providerMessage} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。${nextAction}`);
+          setConnectionMessage(`上次连接测试失败：${persistedConnectionFailureDiagnostic(tidalEchoTest)} · 用量 ${tidalEchoTest.usage_status || "UNKNOWN"}。${nextAction}`);
         }
         return;
       }
@@ -89,17 +104,8 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
           setConnectionMessage(`本次唯一连接测试已完成 · 用量 ${usageLabel} · 供应商费用 ${costLabel}。`);
         } else {
           setConnection("error");
-          const upstream = priorTest.upstream_status
-            ? `HTTP ${priorTest.upstream_status}`
-            : priorTest.status === "IN_FLIGHT"
-              ? "请求状态仍在确认"
-              : "结果账本不可用";
-          const providerCode = priorTest.provider_error_code ? ` · 供应商代码 ${priorTest.provider_error_code}` : "";
-          const providerMessage = priorTest.provider_error_message ? ` · ${priorTest.provider_error_message}` : "";
-          const code = priorTest.error_code ? ` · ${priorTest.error_code}` : "";
-          const latency = priorTest.elapsed_ms != null && Number.isFinite(Number(priorTest.elapsed_ms)) ? ` · ${priorTest.elapsed_ms}ms` : "";
-          const requestId = priorTest.request_id ? ` · Request ID ${priorTest.request_id}` : "";
-          setConnectionMessage(`本次唯一连接测试已用完：${upstream}${code}${providerCode}${providerMessage}${latency}${requestId} · 用量 ${usageLabel} · 供应商费用 ${costLabel}。当前实验不会再次发送测试请求。`);
+          const statusMessage = priorTest.status === "IN_FLIGHT" ? "请求状态仍在确认" : priorTest.status === "LEDGER_UNAVAILABLE" ? "结果账本不可用" : "连接测试失败";
+          setConnectionMessage(`本次唯一连接测试已用完：${statusMessage} · ${persistedConnectionFailureDiagnostic(priorTest)} · 用量 ${usageLabel} · 供应商费用 ${costLabel}。当前实验不会再次发送测试请求。`);
         }
         return;
       }
@@ -165,9 +171,10 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       }
     } catch (reason) {
       setConnection("error");
-      const errorMessage = reason instanceof Error ? reason.message : "生成连接测试失败";
-      setConnectionMessage(`${errorMessage} · ${modelConnectionFailureDiagnostic((reason as { detail?: unknown } | null)?.detail)}`);
-      setError(reason instanceof Error ? reason.message : "生成连接测试失败。");
+      const detail = reason && typeof reason === "object" && "detail" in reason ? (reason as { detail?: unknown }).detail : undefined;
+      const failure = generationConnectionFailureMessages(detail);
+      setConnectionMessage(failure.connection);
+      setError(failure.error);
     } finally {
       setSaving(false);
     }

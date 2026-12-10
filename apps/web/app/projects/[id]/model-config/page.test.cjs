@@ -2,10 +2,17 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const diagnosticSource = fs.readFileSync(path.join(__dirname, "../../../model-connection-error.ts"), "utf8");
+const diagnosticCompiled = ts.transpileModule(diagnosticSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const diagnosticExports = {};
+vm.runInNewContext(diagnosticCompiled, { exports: diagnosticExports });
 
 function functionSource(name) {
   let declaration;
@@ -43,6 +50,70 @@ function generationTestButtons() {
   visit(sourceFile);
   return buttons;
 }
+
+function compileNamedFunction(name, globals = {}) {
+  const compiled = ts.transpileModule(`exports.run = ${functionSource(name)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, { exports, modelConnectionFailureDiagnostic: diagnosticExports.modelConnectionFailureDiagnostic, ...globals });
+  return exports.run;
+}
+
+test("generation connection failures expose only generic error text and safe diagnostics", () => {
+  const messages = [];
+  const errors = [];
+  const format = compileNamedFunction("generationConnectionFailureMessages");
+  const result = format({
+    detail: {
+      code: "MODEL_AUTH_FAILED",
+      upstream_status: 401,
+      provider_error_code: "invalid_api_key",
+      request_id: "req-safe-connection",
+      latency_ms: 88,
+      provider_error_message: "PRIVATE_PROVIDER_BODY api_key=do-not-show",
+      response: "PRIVATE_RESPONSE_BODY",
+    },
+  });
+  messages.push(result.connection);
+  errors.push(result.error);
+
+  assert.match(messages[0], /检查本机保存的密钥/);
+  assert.match(messages[0], /MODEL_AUTH_FAILED/);
+  assert.match(messages[0], /HTTP 401/);
+  assert.match(messages[0], /供应商代码 invalid_api_key/);
+  assert.match(messages[0], /Request ID req-safe-connection/);
+  assert.match(messages[0], /88ms/);
+  assert.doesNotMatch(messages[0], /PRIVATE_PROVIDER_BODY|do-not-show|PRIVATE_RESPONSE_BODY/);
+  assert.deepEqual(errors, ["生成连接测试失败。"]);
+});
+
+test("malformed generation connection failures use generic guidance without throwing", () => {
+  const format = compileNamedFunction("generationConnectionFailureMessages");
+  for (const detail of [null, undefined, "network failure", { detail: null }, { detail: { code: { secret: true } } }]) {
+    assert.deepEqual(JSON.parse(JSON.stringify(format(detail))), {
+      connection: "生成连接测试失败。请核对模型服务配置，并依据以下安全诊断排查。",
+      error: "生成连接测试失败。",
+    });
+  }
+});
+
+test("persisted connection failures do not expose provider error messages", () => {
+  const format = compileNamedFunction("persistedConnectionFailureDiagnostic");
+  const result = format({
+    error_code: "MODEL_UPSTREAM_ERROR",
+    upstream_status: 502,
+    provider_error_code: "upstream_failure",
+    request_id: "req-persisted",
+    elapsed_ms: 91,
+    provider_error_message: "PRIVATE_PERSISTED_BODY secret=do-not-show",
+  });
+
+  assert.match(result, /MODEL_UPSTREAM_ERROR|HTTP 502|供应商代码 upstream_failure|Request ID req-persisted|91ms/);
+  assert.doesNotMatch(result, /PRIVATE_PERSISTED_BODY|do-not-show/);
+  assert.match(source, /persistedConnectionFailureDiagnostic\(tidalEchoTest\)/);
+  assert.match(source, /persistedConnectionFailureDiagnostic\(priorTest\)/);
+});
 
 test("opening the model configuration page only loads state and never starts generation testing", () => {
   const load = functionSource("load");
