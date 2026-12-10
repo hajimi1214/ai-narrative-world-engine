@@ -9,6 +9,7 @@ const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "advanceRequestPayload");
 const progressDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "committedSceneSummary");
+const stopReasonDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "worldRunStopReasonMessage");
 let actionDeclaration;
 const findActionDeclaration = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "action") actionDeclaration = node;
@@ -17,8 +18,9 @@ const findActionDeclaration = (node) => {
 findActionDeclaration(sourceFile);
 assert.ok(declaration, "advance request payload should stay testable");
 assert.ok(progressDeclaration, "committed-scene progress summary should stay testable");
+assert.ok(stopReasonDeclaration, "world-run stop reasons should stay testable");
 assert.ok(actionDeclaration, "world run actions should stay testable through their real handler");
-const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}`, {
+const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}; exports.worldRunStopReasonMessage = ${stopReasonDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -87,6 +89,29 @@ test("run progress summary distinguishes an untouched run from committed scenes"
     description: "场景已写入正式世界。可以继续推进下一场，或先从导演台推演后续候选方案。",
   });
   assert.match(source, /committedSceneSummary\(run\?\.committed_scene_count \?\? 0\)/);
+});
+
+test("known stop reasons explain the author-facing next step", () => {
+  const message = helper.worldRunStopReasonMessage("AUTONOMY_BASELINE_CHANGED");
+
+  assert.match(message, /正式世界状态已变化/);
+  assert.match(message, /创建新的运行/);
+  assert.doesNotMatch(message, /AUTONOMY_BASELINE_CHANGED/);
+  assert.match(source, /worldRunStopReasonMessage\(run\.stop_reason\)/);
+});
+
+test("a missing stop reason retains the existing run-boundary explanation", () => {
+  assert.equal(helper.worldRunStopReasonMessage(undefined), "运行边界由章节任务和连续性验证控制。");
+  assert.equal(helper.worldRunStopReasonMessage(""), "运行边界由章节任务和连续性验证控制。");
+});
+
+test("an unknown stop reason uses a safe fallback without exposing the internal code", () => {
+  const internalCode = "INTERNAL_PROVIDER_FAILURE_987";
+  const message = helper.worldRunStopReasonMessage(internalCode);
+
+  assert.match(message, /运行已暂停或停止/);
+  assert.match(message, /刷新状态并查看运行记录/);
+  assert.doesNotMatch(message, new RegExp(internalCode));
 });
 
 test("a failed run lookup is shown as an error instead of an empty run list", () => {
