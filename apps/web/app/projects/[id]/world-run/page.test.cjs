@@ -29,9 +29,9 @@ test("advance retries keep the run key while committed scenes advance the reques
 
 test("a failed run lookup is shown as an error instead of an empty run list", () => {
   assert.match(source, /const \[loading, setLoading\] = useState\(true\)/);
-  assert.match(source, /setLoadFailed\(true\); setError\(/);
+  assert.match(source, /setRunStateUnknown\(true\); setError\(/);
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
-  assert.match(source, /\{!run && !loadFailed \?/);
+  assert.match(source, /\{!run && !runStateUnknown \?/);
 });
 
 test("run reloads discard stale project responses and clear the previous run before retrying", () => {
@@ -40,7 +40,7 @@ test("run reloads discard stale project responses and clear the previous run bef
   assert.match(source, /const requestId = \+\+loadRequest\.current/);
   assert.match(source, /requestId !== loadRequest\.current \|\| projectId !== currentProjectId\.current/);
   assert.match(source, /setMessage\(""\); setRun\(undefined\); setRunProjectId\(projectId\)/);
-  assert.match(source, /setRun\(undefined\); setLoadFailed\(true\); setError\(/);
+  assert.match(source, /setRun\(undefined\); setRunStateUnknown\(true\); setError\(/);
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
 });
 
@@ -62,7 +62,7 @@ test("late lookup success, failure, and finally handlers cannot overwrite the cu
   const resultWrite = load.indexOf("setRun((items as AutonomyRun[]).find(");
   const catchStart = load.indexOf("} catch (reason: unknown) {");
   const catchGuard = load.indexOf("if (requestId !== loadRequest.current || projectId !== currentProjectId.current) return;", catchStart);
-  const catchWrite = load.indexOf("setRun(undefined); setLoadFailed(true)", catchStart);
+  const catchWrite = load.indexOf("setRun(undefined); setRunStateUnknown(true)", catchStart);
   const finallyGuard = load.indexOf("if (requestId === loadRequest.current && projectId === currentProjectId.current)", load.indexOf("} finally {"));
   assert.ok(successGuard >= 0 && successGuard < resultWrite, "stale successful responses must be dropped before setting a run");
   assert.ok(catchStart >= 0 && catchGuard > catchStart && catchGuard < catchWrite, "stale failures must not clear or mark the current project state");
@@ -91,10 +91,20 @@ test("a failed refresh removes the old run, shows an error, and exposes retry", 
   const loadStart = source.indexOf("const load = async () => {");
   const loadEnd = source.indexOf("\n  useEffect(() => { void load();", loadStart);
   const load = source.slice(loadStart, loadEnd);
-  assert.match(load, /setRun\(undefined\); setLoadFailed\(true\); setError\(/);
+  assert.match(load, /setRun\(undefined\); setRunStateUnknown\(true\); setError\(/);
   assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ void load\(\); \}\} \/>\}/);
-  assert.match(source, /\{!run && !loadFailed \?/);
+  assert.match(source, /\{!run && !runStateUnknown \?/);
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
+});
+
+test("failed run creation requires a fresh status read before creation can be retried", () => {
+  const createStart = source.indexOf("async function create() {");
+  const createEnd = source.indexOf("\n  async function action", createStart);
+  assert.ok(createStart >= 0 && createEnd > createStart, "run creation should remain a bounded handler");
+  const create = source.slice(createStart, createEnd);
+  assert.match(create, /setRunStateUnknown\(true\); setError\(/, "a lost or failed POST response must block another create attempt until reconciliation");
+  assert.match(source, /\{!run && !runStateUnknown \?/, "the create action must stay hidden while the run state is unknown");
+  assert.match(source, /retry=\{\(\) => \{ void load\(\); \}\}/, "the existing retry action should reconcile through the run list");
 });
 
 test("manual status refresh is always available and disabled during loading or mutations", () => {
