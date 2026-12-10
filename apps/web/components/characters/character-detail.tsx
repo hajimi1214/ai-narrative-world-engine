@@ -29,6 +29,7 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
   const [voiceError, setVoiceError] = useState("");
   const currentCharacterId = useRef(characterId);
   currentCharacterId.current = characterId;
+  const voiceDraftCharacterId = useRef(characterId);
   const voiceSaveRequest = useRef(0);
   const queryClient = useQueryClient();
   const character = useQuery({ queryKey:["character", characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
@@ -43,6 +44,7 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
   }, [characterId]);
   useEffect(() => {
     if (!data) return;
+    voiceDraftCharacterId.current = characterId;
     const profile = data.voice_profile || {};
     setVoiceDraft({
       register: String(profile.register || ""),
@@ -66,7 +68,56 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
       verbal_tics: lines(profile.verbal_tics),
       avoid: lines(profile.avoid),
     }));
-  }, [data]);
+  }, [characterId, data]);
+  const voiceDirty = voiceDraftCharacterId.current === characterId
+    && voiceProfileSnapshot(voiceDraft) !== voiceSavedSnapshot;
+  useEffect(() => {
+    if (!voiceDirty) return;
+
+    let currentLocation = window.location.href;
+    let currentHistoryState = window.history.state;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const guardHistoryNavigation = (event: PopStateEvent) => {
+      if (window.confirm("表达声线有未保存修改，确定离开并放弃吗？")) {
+        currentLocation = window.location.href;
+        currentHistoryState = window.history.state;
+        return;
+      }
+
+      event.stopImmediatePropagation();
+      window.history.pushState(currentHistoryState, "", currentLocation);
+      currentLocation = window.location.href;
+      currentHistoryState = window.history.state;
+    };
+    const guardInternalNavigation = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || link.hasAttribute("download") || (link.target && link.target.toLowerCase() !== "_self")) return;
+
+      const destination = new URL(link.href, window.location.href);
+      const currentPathAndSearch = `${window.location.pathname}${window.location.search}`;
+      const destinationPathAndSearch = `${destination.pathname}${destination.search}`;
+      if (destination.origin !== window.location.origin || destinationPathAndSearch === currentPathAndSearch) return;
+      if (window.confirm("表达声线有未保存修改，确定离开并放弃吗？")) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+
+    window.addEventListener("beforeunload", beforeUnload);
+    window.addEventListener("popstate", guardHistoryNavigation, true);
+    document.addEventListener("click", guardInternalNavigation, true);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      window.removeEventListener("popstate", guardHistoryNavigation, true);
+      document.removeEventListener("click", guardInternalNavigation, true);
+    };
+  }, [voiceDirty]);
   if (character.isLoading) return <LoadingState />;
   if (character.isError) return <ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} />;
   async function saveVoiceProfile() {

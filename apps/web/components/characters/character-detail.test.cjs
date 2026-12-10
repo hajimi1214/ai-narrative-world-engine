@@ -104,6 +104,129 @@ function switchVoiceSaveHarnessToCharacterB(shared) {
   shared.savedSnapshot = "character-b-saved-profile";
 }
 
+function findVoiceLeaveGuardEffect() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+      && node.arguments[0] && node.arguments[0].getText(sourceFile).includes("beforeunload")) {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect, "voice edits should expose a testable beforeunload guard effect");
+  return ts.transpileModule(`exports.guard = ${effect.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+}
+
+function createVoiceLeaveGuardHarness(options = {}) {
+  const draft = options.draft || {
+    register: "克制直接",
+    diction: "具体名词",
+    sentence_length: "短句",
+    rhythm: "先停顿再结论",
+    directness: "直接",
+    metaphor_style: "",
+    dialogue_habits: "",
+    verbal_tics: "",
+    avoid: "",
+  };
+  const savedSnapshot = options.savedSnapshot ?? JSON.stringify(voiceHelpers.voiceProfileValue(draft));
+  const listeners = { window: new Map(), document: new Map() };
+  const confirmCalls = [];
+  const historyCalls = [];
+  const browserLocation = {
+    href: "http://localhost/projects/book/characters/character-a?tab=voice",
+    origin: "http://localhost",
+    pathname: "/projects/book/characters/character-a",
+    search: "?tab=voice",
+  };
+  const setLocation = (href) => {
+    const resolved = new URL(href, browserLocation.href);
+    browserLocation.href = resolved.href;
+    browserLocation.origin = resolved.origin;
+    browserLocation.pathname = resolved.pathname;
+    browserLocation.search = resolved.search;
+  };
+  const addListener = (scope, type, listener) => {
+    const callbacks = listeners[scope].get(type) || [];
+    callbacks.push(listener);
+    listeners[scope].set(type, callbacks);
+  };
+  const removeListener = (scope, type, listener) => {
+    const callbacks = listeners[scope].get(type) || [];
+    listeners[scope].set(type, callbacks.filter((callback) => callback !== listener));
+  };
+  const dispatch = (scope, type, event) => {
+    for (const listener of [...(listeners[scope].get(type) || [])]) {
+      listener(event);
+      if (event.immediatePropagationStopped) break;
+    }
+  };
+  class MockElement {
+    constructor(anchor) { this.anchor = anchor; }
+    closest() { return this.anchor; }
+  }
+  const windowObject = {
+    location: browserLocation,
+    history: {
+      state: { entry: "voice" },
+      pushState(...args) {
+        historyCalls.push(args);
+        if (typeof args[2] === "string") setLocation(args[2]);
+        this.state = args[0];
+      },
+      replaceState(...args) {
+        historyCalls.push(args);
+        if (typeof args[2] === "string") setLocation(args[2]);
+        this.state = args[0];
+      },
+    },
+    confirm(message) { confirmCalls.push(message); return options.confirmResult ?? false; },
+    addEventListener(type, listener) { addListener("window", type, listener); },
+    removeEventListener(type, listener) { removeListener("window", type, listener); },
+  };
+  const documentObject = {
+    addEventListener(type, listener) { addListener("document", type, listener); },
+    removeEventListener(type, listener) { removeListener("document", type, listener); },
+  };
+  const runtime = {};
+  vm.runInNewContext(findVoiceLeaveGuardEffect(), {
+    exports: runtime,
+    window: windowObject,
+    document: documentObject,
+    Element: MockElement,
+    URL,
+    voiceDraft: draft,
+    voiceSavedSnapshot: savedSnapshot,
+    voiceProfileSnapshot: (value) => JSON.stringify(voiceHelpers.voiceProfileValue(value)),
+    voiceDirty: JSON.stringify(voiceHelpers.voiceProfileValue(draft)) !== savedSnapshot,
+  });
+  return {
+    runtime,
+    listeners,
+    confirmCalls,
+    historyCalls,
+    window: windowObject,
+    document: documentObject,
+    dispatchWindow(type, event) { dispatch("window", type, event); },
+    dispatchDocument(type, event) { dispatch("document", type, event); },
+    setLocation,
+    clickEvent(href, overrides = {}) {
+      return {
+        target: new MockElement({ href, target: "", hasAttribute(name) { return name === "download" && Boolean(overrides.download); } }),
+        button: 0,
+        defaultPrevented: false,
+        immediatePropagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopImmediatePropagation() { this.immediatePropagationStopped = true; },
+        ...overrides,
+      };
+    },
+  };
+}
+
 test("voice editor exposes unsaved state and avoids redundant saves", () => {
   assert.match(source, /const voiceProfileValue = \(draft: VoiceDraft\)/);
   assert.match(source, /const voiceProfileSnapshot = \(draft: VoiceDraft\) => JSON\.stringify\(voiceProfileValue\(draft\)\)/);
@@ -191,4 +314,97 @@ test("a late character A save failure cannot replace character B voice state", a
   assert.equal(shared.error, "");
   assert.equal(shared.saving, false);
   assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "character-b"] }]));
+});
+
+test("unsaved voice changes block browser unload", () => {
+  const draft = { register: "克制直接", diction: "具体名词", sentence_length: "短句", rhythm: "先停顿再结论", directness: "直接", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
+  const page = createVoiceLeaveGuardHarness({ draft, savedSnapshot: "older-profile-snapshot" });
+  page.runtime.guard();
+  const event = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+
+  page.dispatchWindow("beforeunload", event);
+
+  assert.equal(event.prevented, true, "a dirty voice profile must request the browser's unload confirmation");
+  assert.equal(event.returnValue, "");
+});
+
+test("clean voice profile does not block browser unload or same-origin navigation", () => {
+  const page = createVoiceLeaveGuardHarness();
+  page.runtime.guard();
+  const unload = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+
+  page.dispatchWindow("beforeunload", unload);
+  const click = page.clickEvent("http://localhost/projects/book/chapters");
+  page.dispatchDocument("click", click);
+
+  assert.equal(unload.prevented, false);
+  assert.equal(unload.returnValue, undefined);
+  assert.equal(page.confirmCalls.length, 0, "a clean voice profile must not prompt before navigation");
+});
+
+test("cancelling same-origin navigation stops Next navigation and retains the dirty voice guard", () => {
+  const page = createVoiceLeaveGuardHarness({ savedSnapshot: "older-profile-snapshot", confirmResult: false });
+  page.runtime.guard();
+  let nextNavigationCalls = 0;
+  page.document.addEventListener("click", () => { nextNavigationCalls += 1; });
+  const click = page.clickEvent("http://localhost/projects/book/chapters");
+
+  page.dispatchDocument("click", click);
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.immediatePropagationStopped, true, "cancel must stop later Next navigation handlers");
+  assert.equal(nextNavigationCalls, 0);
+});
+
+test("confirming same-origin navigation allows the original route change", () => {
+  const page = createVoiceLeaveGuardHarness({ savedSnapshot: "older-profile-snapshot", confirmResult: true });
+  page.runtime.guard();
+  let nextNavigationCalls = 0;
+  page.document.addEventListener("click", () => { nextNavigationCalls += 1; });
+  const click = page.clickEvent("http://localhost/projects/book/chapters");
+
+  page.dispatchDocument("click", click);
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(click.defaultPrevented, false);
+  assert.equal(click.immediatePropagationStopped, false);
+  assert.equal(nextNavigationCalls, 1);
+});
+
+test("cancelling browser back restores the character voice page location", () => {
+  const page = createVoiceLeaveGuardHarness({ savedSnapshot: "older-profile-snapshot", confirmResult: false });
+  page.runtime.guard();
+  page.setLocation("http://localhost/projects/book/chapters");
+  const event = { immediatePropagationStopped: false, stopImmediatePropagation() { this.immediatePropagationStopped = true; } };
+
+  page.dispatchWindow("popstate", event);
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(event.immediatePropagationStopped, true);
+  assert.equal(page.historyCalls.at(-1)[2], "http://localhost/projects/book/characters/character-a?tab=voice");
+});
+
+test("successful voice save releases the unload guard", async () => {
+  const draft = { register: "更新后的语域", diction: "具体名词", sentence_length: "短句", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
+  const initialSavedSnapshot = "older-profile-snapshot";
+  const dirtyPage = createVoiceLeaveGuardHarness({ draft, savedSnapshot: initialSavedSnapshot });
+  const cleanup = dirtyPage.runtime.guard();
+  const shared = createVoiceSaveState();
+  shared.savedSnapshot = initialSavedSnapshot;
+  const saving = createVoiceSaveHarness(shared, "character-a", draft)();
+  assert.equal(shared.requests.length, 1);
+
+  shared.requests[0].resolve({ ok: true });
+  await saving;
+  cleanup();
+
+  const savedPage = createVoiceLeaveGuardHarness({ draft, savedSnapshot: shared.savedSnapshot });
+  savedPage.runtime.guard();
+  const unload = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+  savedPage.dispatchWindow("beforeunload", unload);
+
+  assert.equal(shared.savedSnapshot, JSON.stringify(voiceHelpers.voiceProfileValue(draft)), "successful save records the exact current profile snapshot");
+  assert.equal(unload.prevented, false, "the guard must be removed after the saved snapshot matches the draft");
+  assert.equal(savedPage.confirmCalls.length, 0);
 });
