@@ -871,6 +871,45 @@ test("chapter findings distinguish a failed detail read from a successful empty 
   assert.ok(source.indexOf("const latest = drafts?") > source.indexOf("quality\/assessments\/${assessmentId}") , "draft loading should continue after the optional assessment detail request");
 });
 
+test("quality findings expose a labeled severity filter with all five levels and default to all", () => {
+  assert.match(source, /const \[qualityFindingSeverity, setQualityFindingSeverity\] = useState<"ALL" \| "BLOCKING" \| "MAJOR" \| "MINOR" \| "INFO">\("ALL"\)/);
+  assert.match(source, /<select aria-label="筛选审阅意见严重级别" value=\{qualityFindingSeverity\} onChange=\{\(event\) => setQualityFindingSeverity\(event\.target\.value as typeof qualityFindingSeverity\)\}>/);
+  assert.match(source, /<option value="ALL">全部<\/option><option value="BLOCKING">必须修改<\/option><option value="MAJOR">建议修复<\/option><option value="MINOR">小建议<\/option><option value="INFO">参考<\/option>/);
+});
+
+test("severity filtering is local, displays only matching findings, and explains an empty result", () => {
+  const filterStart = source.indexOf("const visibleQualityFindings = useMemo(() => qualityFindings.filter(");
+  const filterEnd = source.indexOf("const qualityFreshness", filterStart);
+  assert.ok(filterStart >= 0 && filterEnd > filterStart, "severity filtering should stay a local memoized projection");
+  const filter = source.slice(filterStart, filterEnd);
+  assert.match(filter, /qualityFindings\.filter\(\(finding\)/);
+  assert.match(filter, /qualityFindingSeverity === "ALL" \|\| severity === qualityFindingSeverity/);
+  assert.doesNotMatch(filter, /\bapi\s*\(/, "changing severity should not request assessment data");
+  assert.match(source, /visibleQualityFindings\.length === 0 \? <p className="muted" role="status">没有符合此等级的审阅意见。/);
+  assert.match(source, /visibleQualityFindings\.map\(\(finding\)/, "visible cards should render from the filtered findings");
+});
+
+test("selecting another chapter resets the findings severity filter without adding a request", () => {
+  const start = source.indexOf("const selectChapter = (");
+  const end = source.indexOf("\n  useEffect", start);
+  assert.ok(start >= 0 && end > start, "chapter selection should remain a bounded handler");
+  const select = source.slice(start, end);
+  assert.match(select, /setQualityFindingSeverity\("ALL"\)/);
+  assert.doesNotMatch(select, /\bapi\s*\(/, "resetting the local filter should not add a request");
+});
+
+test("loading chapter context resets severity before handling absent chapters or requesting details", () => {
+  const start = source.indexOf("const loadChapterData = async (selectedRow = row) => {");
+  const end = source.indexOf("\n  const previewWriter", start);
+  assert.ok(start >= 0 && end > start, "chapter-context loading should remain a bounded operation");
+  const loadChapterData = source.slice(start, end);
+  const reset = loadChapterData.indexOf('setQualityFindingSeverity("ALL")');
+  const emptyChapter = loadChapterData.indexOf("if (!selectedChapterId)");
+  const requests = loadChapterData.indexOf("await Promise.all(");
+  assert.ok(reset >= 0 && emptyChapter > reset && requests > reset,
+    "every new chapter/project loading context should clear the prior severity before early return or reads");
+});
+
 test("whole-book literary evidence export requires and maps current assessment findings details", () => {
   const handler = source.slice(source.indexOf("const downloadLiteraryQualityReport = async () => {"), source.indexOf("if (!evaluation && !error) return <LoadingState />;"));
   assert.match(handler, /if \(!currentAssessment\) return \[item\.number, \{ \.\.\.quality, assessment_findings_status: "NO_ASSESSMENT" \}\] as const/);
