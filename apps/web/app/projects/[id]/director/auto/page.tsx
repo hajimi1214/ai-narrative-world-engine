@@ -11,7 +11,14 @@ import { RunRecoveryPanel, runStageLabel } from "../../../../../components/live/
 
 type UsageMetrics = { calls?: number; prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; unknown_usage_calls?: number; reserved_tokens?: number; usage_status?: string; latency_ms?: number; estimated_cost?: number | null; cost_status?: string; provider?: string; model?: string };
 type Step = { id: string; stage: string; status: string; attempt: number; output_artifact_id?: string; output_payload?: Record<string, any>; error_code?: string; error_summary?: string; token_usage?: Record<string, any>; usage_metrics?: UsageMetrics };
-type Run = RunSummary & { status: string; current_stage: string; current_chapter_id?: string; updated_at?: string; settings?: Record<string, any>; token_usage?: Record<string, any>; usage_metrics?: UsageMetrics; context?: Record<string, any>; steps: Step[] };
+type Run = RunSummary & { status: string; current_stage: string; current_chapter_id?: string; updated_at?: string; idempotency_key?: string; settings?: Record<string, any>; token_usage?: Record<string, any>; usage_metrics?: UsageMetrics; context?: Record<string, any>; steps: Step[] };
+
+function selectRecoverableFullAutoRun(runs: unknown, requestIdempotencyKey: string | null | undefined): Run | undefined {
+  if (!Array.isArray(runs) || !requestIdempotencyKey) return undefined;
+  return runs
+    .filter((run): run is Run => run !== null && typeof run === "object" && typeof run.id === "string" && run.run_mode === "FULL_AUTO" && run.idempotency_key === requestIdempotencyKey)
+    .sort((left, right) => String(right.updated_at || "").localeCompare(String(left.updated_at || "")) || right.id.localeCompare(left.id))[0];
+}
 
 const stages = ["IDEA", "FRAMING", "CAST_PREPARATION", "WORLD_BUILDING", "STORY_MACRO", "VOLUME_PLANNING", "CHAPTER_PLANNING", "CHAPTER_DETAIL", "CHAPTER_EXECUTION", "QUALITY_REVIEW", "QUALITY_REPAIR", "AUTHOR_ADOPTION", "NEXT_CHAPTER", "COMPLETED"];
 const labels: Record<string, string> = { IDEA: "灵感", FRAMING: "方向评分", CAST_PREPARATION: "角色准备", WORLD_BUILDING: "世界边界", STORY_MACRO: "故事主线", VOLUME_PLANNING: "卷纲", CHAPTER_PLANNING: "章节任务", CHAPTER_DETAIL: "章节详情", CHAPTER_EXECUTION: "章节正文", QUALITY_REVIEW: "质量审核", QUALITY_REPAIR: "自动修复", AUTHOR_ADOPTION: "自动采用", NEXT_CHAPTER: "下一章", COMPLETED: "整本完成", PAUSED: "已暂停", FAILED: "失败", BLOCKED: "已阻塞" };
@@ -19,7 +26,7 @@ const labels: Record<string, string> = { IDEA: "灵感", FRAMING: "方向评分"
 export default function AutoDirectorPage({ params, searchParams }: { params: { id: string }; searchParams?: { run_id?: string | string[] } }) {
   const router = useRouter();
   const requestedRunId = typeof searchParams?.run_id === "string" ? searchParams.run_id : searchParams?.run_id?.[0];
-  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
+  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [startOutcomeUnknown, setStartOutcomeUnknown] = useState(false); const [reconcilingStart, setReconcilingStart] = useState(false); const [unknownStartKey, setUnknownStartKey] = useState<string | null>(null); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const currentProjectId = useRef(params.id); currentProjectId.current = params.id; const startRequestSequence = useRef(0); const reconcileRequestSequence = useRef(0); const reconcileController = useRef<AbortController | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
   const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [qualityLoading, setQualityLoading] = useState(false);
@@ -33,12 +40,19 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
   useEffect(() => {
     const endpoint = `/projects/${params.id}/auto-director/runs`;
     let followedRunId = requestedRunId;
+    startRequestSequence.current += 1;
+    reconcileRequestSequence.current += 1;
+    reconcileController.current?.abort();
+    reconcileController.current = null;
     setRun(undefined);
     setChapters([]);
     setLoadError("");
     setLoaded(false);
     setError("");
     setShowStarter(false);
+    setStartOutcomeUnknown(false);
+    setReconcilingStart(false);
+    setUnknownStartKey(null);
     setSync({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 });
     const poller = createLivePoller({
       intervalMs: 2000,
@@ -64,7 +78,7 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     pollerRef.current = poller;
     const visibility = () => poller.setPaused(document.hidden);
     visibility(); document.addEventListener("visibilitychange", visibility);
-    return () => { poller.dispose(); if (pollerRef.current === poller) pollerRef.current = null; document.removeEventListener("visibilitychange", visibility); };
+    return () => { poller.dispose(); if (pollerRef.current === poller) pollerRef.current = null; document.removeEventListener("visibilitychange", visibility); reconcileController.current?.abort(); reconcileController.current = null; };
   }, [params.id, requestedRunId]);
   useEffect(() => { void api(`/projects/${params.id}`).then((project: any) => setStart((current) => ({ ...current, inspiration: project.story_seed || current.inspiration, target_words_per_chapter: project.target_chapter_words || current.target_words_per_chapter }))).catch(() => undefined); }, [params.id]);
   useEffect(() => { if (run?.pause_reason === "TOKEN_BUDGET_EXCEEDED") setTokenBudgetIncrease(""); }, [run?.id, run?.pause_reason]);
@@ -128,7 +142,53 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     }
   }
   async function action(name: string, body?: unknown) { if (!run || !canOperate) return; actionRevision.current += 1; setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/auto-director/runs/${run.id}/${name}`, { method: "POST", body: body ? JSON.stringify(body) : undefined }) as Run; actionRevision.current += 1; setRun(next); pollerRef.current?.refresh(); if (name === "takeover") window.location.href = `/projects/${params.id}/director`; } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "操作失败"); } finally { setBusy(false); } }
-  async function startRun() { setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/auto-director/runs`, { method: "POST", body: JSON.stringify({ ...start, max_repairs: 2, max_retries: 2, require_direction_confirmation: true, idempotency_key: `auto-ui-${params.id}-${Date.now()}` }) }) as Run; router.replace(directorHref(params.id, next)); setRun(next); setShowStarter(false); } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "无法启动自动导演"); } finally { setBusy(false); } }
+  async function startRun() {
+    if (startOutcomeUnknown || reconcilingStart) return;
+    const projectId = params.id;
+    const requestId = ++startRequestSequence.current;
+    const idempotencyKey = `auto-ui-${projectId}-${Date.now()}`;
+    const isCurrentRequest = () => requestId === startRequestSequence.current && currentProjectId.current === projectId;
+    setBusy(true); setError("");
+    try {
+      const next = await api(`/projects/${projectId}/auto-director/runs`, { method: "POST", body: JSON.stringify({ ...start, max_repairs: 2, max_retries: 2, require_direction_confirmation: true, idempotency_key: idempotencyKey }) }) as Run;
+      if (!isCurrentRequest()) return;
+      setUnknownStartKey(null); setStartOutcomeUnknown(false); setRun(next); setShowStarter(false); router.replace(directorHref(projectId, next));
+    } catch (reason: unknown) {
+      if (isCurrentRequest()) {
+        setUnknownStartKey(idempotencyKey);
+        setStartOutcomeUnknown(true);
+        setError(`${reason instanceof ApiError ? reason.message : "无法启动自动导演"} 请先核对运行状态，再决定是否重试。`);
+      }
+    } finally {
+      if (isCurrentRequest()) setBusy(false);
+    }
+  }
+  async function reconcileStartOutcome() {
+    const projectId = params.id;
+    const idempotencyKey = unknownStartKey;
+    if (!startOutcomeUnknown || !idempotencyKey || reconcilingStart) return;
+    const requestId = ++reconcileRequestSequence.current;
+    reconcileController.current?.abort();
+    const controller = new AbortController();
+    reconcileController.current = controller;
+    const isCurrentRequest = () => requestId === reconcileRequestSequence.current && currentProjectId.current === projectId && !controller.signal.aborted;
+    setReconcilingStart(true); setError("");
+    try {
+      const value = await api(`/projects/${projectId}/auto-director/runs`, { signal: controller.signal }) as unknown;
+      if (!isCurrentRequest()) return;
+      if (!Array.isArray(value)) throw new Error("运行列表响应格式无效");
+      const match = selectRecoverableFullAutoRun(value, idempotencyKey);
+      if (match) {
+        setRun(match); setShowStarter(false); setStartOutcomeUnknown(false); setUnknownStartKey(null); router.replace(directorHref(projectId, match)); pollerRef.current?.refresh();
+      } else {
+        setStartOutcomeUnknown(false); setUnknownStartKey(null);
+      }
+    } catch (reason: unknown) {
+      if (isCurrentRequest()) setError(`${reason instanceof ApiError ? reason.message : "无法核对自动导演运行状态"} 请重试核对，确认前不要重新启动。`);
+    } finally {
+      if (isCurrentRequest()) { setReconcilingStart(false); if (reconcileController.current === controller) reconcileController.current = null; }
+    }
+  }
   const directions = (run?.context?.directions || []) as Array<Record<string, any>>; const selectedDirection = run?.context?.selected_direction as Record<string, any> | undefined;
   const activeStage = run?.context?.worker_stage && ["FAILED", "BLOCKED"].includes(run.current_stage)
     ? run.context.worker_stage
@@ -139,19 +199,20 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     || run?.steps?.find((step) => step.stage === activeStage);
   const draftStep = latestDraftStep;
   const state = run && recoveryState(run);
-  const canOperate = sync.status !== "offline" && !loadError && (!requestedRunId || run?.id === requestedRunId);
+  const canOperate = sync.status !== "offline" && !loadError && (!requestedRunId || run?.id === requestedRunId) && !startOutcomeUnknown && !reconcilingStart;
   const canPause = canOperate && (state === "RUNNING" || state === "WAITING_RETRY" || state === "QUEUED");
   const canResume = canOperate && state === "PAUSED" && Boolean(run && !isBudgetPause(run) && !isCostBudgetPause(run));
   const canRetry = canOperate && state === "NEEDS_AUTHOR" && run?.current_stage !== "DIRECTION_SELECTION" && run?.pause_reason !== "MAX_RETRIES_REACHED";
   const canTakeover = canOperate && Boolean(run) && state !== "COMPLETED";
   const tokenBudgetMinimum = run ? Math.max(Number(run.settings?.max_tokens || 0), Number(run.usage_metrics?.total_tokens || run.token_usage?.total_tokens || 0) + Number(run.recovery?.reserved_tokens || 0)) + 1 : 1;
   const syncLabel = sync.status === "syncing" ? "同步中" : sync.status === "offline" ? "API 连接暂断" : sync.status === "paused" ? "已暂停同步" : "已同步";
-  return <main className="stack"><header className="page-header"><div><p className="eyebrow">AUTO DIRECTOR · LOCAL</p><h1>自动导演</h1><p>从整本方向到指定数量的正文、审核与修复，进度会持续自动刷新。</p></div><div className="row"><span className={`ai-live-sync ai-live-sync-${sync.status}`} role="status" aria-live="polite">{sync.status === "syncing" ? <LoaderCircle size={13} className="ai-live-spin" /> : <CircleDot size={13} />}{syncLabel}{sync.lastUpdatedAt ? ` · ${new Date(sync.lastUpdatedAt).toLocaleTimeString("zh-CN")}` : ""}</span><button className="ai-live-refresh" onClick={() => pollerRef.current?.refresh()} disabled={sync.status === "paused" || sync.status === "syncing"} aria-label="刷新自动导演状态"><RefreshCw size={13} />刷新</button><button className="secondary" onClick={() => setShowStarter((value) => !value)} disabled={busy}>{showStarter ? "返回当前运行" : "新建自动运行"}</button><button className="secondary" onClick={() => action("pause")} disabled={busy || !canPause}><Pause size={15} />暂停</button><button onClick={() => action("resume")} disabled={busy || !canResume}><Play size={15} />继续</button></div></header>
-    {error && <section className="section-card run-recovery" role="alert"><CircleAlert size={16} />{error}</section>}
+  return <main className="stack"><header className="page-header"><div><p className="eyebrow">AUTO DIRECTOR · LOCAL</p><h1>自动导演</h1><p>从整本方向到指定数量的正文、审核与修复，进度会持续自动刷新。</p></div><div className="row"><span className={`ai-live-sync ai-live-sync-${sync.status}`} role="status" aria-live="polite">{sync.status === "syncing" ? <LoaderCircle size={13} className="ai-live-spin" /> : <CircleDot size={13} />}{syncLabel}{sync.lastUpdatedAt ? ` · ${new Date(sync.lastUpdatedAt).toLocaleTimeString("zh-CN")}` : ""}</span><button className="ai-live-refresh" onClick={() => pollerRef.current?.refresh()} disabled={sync.status === "paused" || sync.status === "syncing"} aria-label="刷新自动导演状态"><RefreshCw size={13} />刷新</button><button className="secondary" onClick={() => setShowStarter((value) => !value)} disabled={busy || startOutcomeUnknown || reconcilingStart}>{showStarter ? "返回当前运行" : "新建自动运行"}</button><button className="secondary" onClick={() => action("pause")} disabled={busy || !canPause}><Pause size={15} />暂停</button><button onClick={() => action("resume")} disabled={busy || !canResume}><Play size={15} />继续</button></div></header>
+    {error && <section className="section-card run-recovery" role="alert"><CircleAlert size={16} />{error}{startOutcomeUnknown && <button className="secondary" type="button" onClick={() => void reconcileStartOutcome()} disabled={reconcilingStart}>{reconcilingStart ? "正在核对运行状态…" : "核对运行状态"}</button>}</section>}
+    {startOutcomeUnknown && !error && <section className="section-card run-recovery" role="alert"><CircleAlert size={16} />创建结果待核对，请先刷新权威运行状态。<button className="secondary" type="button" onClick={() => void reconcileStartOutcome()} disabled={reconcilingStart}>{reconcilingStart ? "正在核对运行状态…" : "核对运行状态"}</button></section>}
     {loadError && <section className="section-card" role="alert"><p>{loadError}</p><Link href="/">返回书库</Link></section>}
     {sync.status === "offline" && <p className="preview-warning" role="status">与本地服务的连接暂断。{run ? "下方保留上次读取的进度。" : "暂时无法读取运行。"}{sync.retryAt && <> 预计 {recoveryTime(new Date(sync.retryAt).toISOString())} 重新同步。</>}</p>}
     {!loaded && sync.status !== "offline" && <p className="muted" role="status">正在读取运行进度…</p>}
-    {(showStarter || (loaded && !requestedRunId && !run)) ? <section className="section-card auto-start-card"><div><p className="eyebrow">START AUTO DIRECTOR</p><h2>让 AI 从这本小说继续创作</h2><p className="muted">系统会自动生成方向、人物、世界边界、整本卷纲、章节任务、正文、审核与可修复问题。你只需随时观看、暂停或接管修改。</p></div><div className="form-grid"><label className="field full"><span>小说灵感 / 已有设定</span><textarea value={start.inspiration} onChange={(event) => setStart({ ...start, inspiration: event.target.value })} placeholder="输入一句灵感，或保留项目中已保存的设定。" /></label><label className="field"><span>整本规划章节数</span><input type="number" min={1} max={100000} value={start.target_chapters} onChange={(event) => setStart({ ...start, target_chapters: Number(event.target.value) })} /></label><label className="field"><span>本次自动生成正文</span><input type="number" min={1} max={100000} value={start.max_chapters} onChange={(event) => setStart({ ...start, max_chapters: Number(event.target.value) })} /></label><label className="field"><span>每章目标字数</span><input type="number" min={500} max={20000} value={start.target_words_per_chapter} onChange={(event) => setStart({ ...start, target_words_per_chapter: Number(event.target.value) })} /></label><label className="field"><span>本次 token 预算</span><input type="number" min={1} max={10000000} value={start.max_tokens} onChange={(event) => setStart({ ...start, max_tokens: Number(event.target.value) })} /></label><label className="field"><span>整体文风</span><input value={start.tone} onChange={(event) => setStart({ ...start, tone: event.target.value })} placeholder="可选，例如克制、悬疑、短句" /></label></div><div className="planning-save-bar"><span>未知 usage 会显示预留并计入本次预算。</span><button onClick={() => void startRun()} disabled={busy || !start.inspiration.trim()}><Play size={15} />{busy ? "正在启动…" : "启动自动导演"}</button></div></section> : run && (!requestedRunId || run.id === requestedRunId) && <><section className="section-card"><div className="section-card-header"><div><p className="eyebrow">CURRENT CHECKPOINT</p><h2>{runStageLabel(run.current_stage, labels)}</h2></div></div><RunRecoveryPanel run={run} />{isBudgetPause(run) && <div className="row"><label className="field"><span>提高 token 预算</span><input type="number" min={tokenBudgetMinimum} max={100000000} value={tokenBudgetIncrease} onChange={(event) => setTokenBudgetIncrease(event.target.value)} placeholder={`至少 ${tokenBudgetMinimum}`} /></label><button onClick={() => { const max_tokens = Number(tokenBudgetIncrease); if (Number.isInteger(max_tokens) && max_tokens >= tokenBudgetMinimum) void action("resume", { max_tokens }); }} disabled={busy || !Number.isInteger(Number(tokenBudgetIncrease)) || Number(tokenBudgetIncrease) < tokenBudgetMinimum}><Play size={15} />增加预算并继续</button></div>}<div className="row">{canRetry && <button className="secondary" onClick={() => action("retry")} disabled={busy}><RotateCcw size={15} />重试当前阶段</button>}{canTakeover && <button className="secondary" onClick={() => action("takeover")} disabled={busy}><UserRoundCog size={15} />接管编辑</button>}</div><div className="run-metrics"><span>当前章节：第 {run.context?.current_chapter_number || 1} 章</span><span>已完成：{(run.context?.completed_chapters as unknown[] | undefined)?.length || 0} 章</span><span>自动采用：{run.context?.adopted_chapters || 0} 次</span><span>本次目标：{run.settings?.max_chapters || run.settings?.target_chapters || 0} 章</span><span>整本规划：{run.settings?.target_chapters || 0} 章</span><span>当前阶段 token：{currentStep?.usage_metrics?.total_tokens || currentStep?.token_usage?.total_tokens || currentStep?.token_usage?.tokens || 0}</span><span>累计 token：{run.usage_metrics?.total_tokens || run.token_usage?.total_tokens || 0}</span><span>输入/输出：{run.usage_metrics?.prompt_tokens || 0} / {run.usage_metrics?.completion_tokens || 0}</span><span>未知调用：{run.token_usage?.unknown_usage_calls || 0}</span><span>失败/重试：{run.steps.filter((step) => ["FAILED", "BLOCKED"].includes(step.status)).length}</span><span>估算成本：{run.usage_metrics?.cost_status === "UNKNOWN" ? "未知" : (run.usage_metrics?.estimated_cost || "-")}</span></div></section>
+    {(showStarter || (loaded && !requestedRunId && !run)) ? <section className="section-card auto-start-card"><div><p className="eyebrow">START AUTO DIRECTOR</p><h2>让 AI 从这本小说继续创作</h2><p className="muted">系统会自动生成方向、人物、世界边界、整本卷纲、章节任务、正文、审核与可修复问题。你只需随时观看、暂停或接管修改。</p></div><div className="form-grid"><label className="field full"><span>小说灵感 / 已有设定</span><textarea value={start.inspiration} onChange={(event) => setStart({ ...start, inspiration: event.target.value })} placeholder="输入一句灵感，或保留项目中已保存的设定。" /></label><label className="field"><span>整本规划章节数</span><input type="number" min={1} max={100000} value={start.target_chapters} onChange={(event) => setStart({ ...start, target_chapters: Number(event.target.value) })} /></label><label className="field"><span>本次自动生成正文</span><input type="number" min={1} max={100000} value={start.max_chapters} onChange={(event) => setStart({ ...start, max_chapters: Number(event.target.value) })} /></label><label className="field"><span>每章目标字数</span><input type="number" min={500} max={20000} value={start.target_words_per_chapter} onChange={(event) => setStart({ ...start, target_words_per_chapter: Number(event.target.value) })} /></label><label className="field"><span>本次 token 预算</span><input type="number" min={1} max={10000000} value={start.max_tokens} onChange={(event) => setStart({ ...start, max_chapters: Number(event.target.value) })} /></label><label className="field"><span>整体文风</span><input value={start.tone} onChange={(event) => setStart({ ...start, tone: event.target.value })} /></label></div><div className="planning-save-bar"><span>未知 usage 会显示预留并计入本次预算。</span><button onClick={() => void startRun()} disabled={busy || startOutcomeUnknown || reconcilingStart || !start.inspiration.trim()}><Play size={15} />{busy ? "正在启动…" : "启动自动导演"}</button></div></section> : run && (!requestedRunId || run.id === requestedRunId) && <><section className="section-card"><div className="section-card-header"><div><p className="eyebrow">CURRENT CHECKPOINT</p><h2>{runStageLabel(run.current_stage, labels)}</h2></div></div><RunRecoveryPanel run={run} />{isBudgetPause(run) && <div className="row"><label className="field"><span>提高 token 预算</span><input type="number" min={tokenBudgetMinimum} max={100000000} value={tokenBudgetIncrease} onChange={(event) => setTokenBudgetIncrease(event.target.value)} /></label><button onClick={() => { const max_tokens = Number(tokenBudgetIncrease); if (Number.isInteger(max_tokens) && max_tokens >= tokenBudgetMinimum) void action("resume", { max_tokens }); }} disabled={busy || !Number.isInteger(Number(tokenBudgetIncrease)) || Number(tokenBudgetIncrease) < tokenBudgetMinimum}><Play size={15} />增加预算并继续</button></div>}<div className="row">{canRetry && <button className="secondary" onClick={() => action("retry")} disabled={busy}><RotateCcw size={15} />重试当前阶段</button>}{canTakeover && <button className="secondary" onClick={() => action("takeover")} disabled={busy}><UserRoundCog size={15} />接管编辑</button>}</div><div className="run-metrics"><span>当前章节：第 {run.context?.current_chapter_number || 1} 章</span><span>已完成：{(run.context?.completed_chapters as unknown[] | undefined)?.length || 0} 章</span><span>自动采用：{run.context?.adopted_chapters || 0} 次</span><span>本次目标：{run.settings?.max_chapters || run.settings?.target_chapters || 0} 章</span><span>整本规划：{run.settings?.target_chapters || 0} 章</span><span>当前阶段 token：{currentStep?.usage_metrics?.total_tokens || currentStep?.token_usage?.total_tokens || currentStep?.token_usage?.tokens || 0}</span><span>累计 token：{run.usage_metrics?.total_tokens || run.token_usage?.total_tokens || 0}</span><span>输入/输出：{run.usage_metrics?.prompt_tokens || 0} / {run.token_usage?.completion_tokens || 0}</span><span>未知调用：{run.token_usage?.unknown_usage_calls || 0}</span><span>失败/重试：{run.steps.filter((step) => ["FAILED", "BLOCKED"].includes(step.status)).length}</span><span>估算成本：{run.usage_metrics?.cost_status === "UNKNOWN" ? "未知" : (run.usage_metrics?.estimated_cost || "-")}</span></div></section>
       <section className="section-card"><p className="eyebrow">STAGE TIMELINE</p><div className="stage-timeline">{stages.map((stage) => { const done = run.steps.some((step) => step.stage === stage && step.status === "COMMITTED"); const active = stage === activeStage; return <div className={`stage-item ${done ? "done" : ""} ${active ? "active" : ""}`} key={stage}><span>{done ? <Check size={13} /> : active ? "●" : "○"}</span><small>{labels[stage]}</small></div>; })}</div></section>
       {run.current_stage === "DIRECTION_SELECTION" && directions.length > 0 && <section className="section-card"><p className="eyebrow">CHOOSE BOOK DIRECTION</p><h2>确认整本方向后，系统会自动继续</h2><div className="direction-options">{directions.map((direction, index) => <article className="direction-detail" key={`${direction.title}-${index}`}><h3>{direction.title || `方向 ${index + 1}`}</h3><p>{direction.selling_point || direction.premise}</p><p><strong>主角目标：</strong>{direction.protagonist?.desire || "未设置"}</p><p><strong>核心冲突：</strong>{direction.core_conflict || "未设置"}</p><p><strong>前十章承诺：</strong>{(direction.first_ten_chapter_promises || []).join("、") || "未设置"}</p><p><strong>预计篇幅：</strong>{run.settings?.target_chapters || "开放长度"} 章</p><p><strong>文风建议：</strong>{direction.style_advice || "未设置"}</p><button onClick={() => action("select-direction", { direction_index: index })} disabled={busy || !canOperate}><Check size={15} />采用此方向</button></article>)}</div></section>}
       {selectedDirection && <section className="section-card"><div className="section-card-header"><div><p className="eyebrow">SELECTED DIRECTION</p><h2>{selectedDirection.title || "已选方向"}</h2></div><span className="status-badge"><Check size={13} />已确认</span></div><p>{selectedDirection.selling_point || selectedDirection.premise}</p><button className="secondary" type="button" onClick={() => setDirectionOpen((value) => !value)}><Eye size={14} />{directionOpen ? "收起方向详情" : "查看方向详情"}</button>{directionOpen && <div className="direction-detail"><p><strong>主角目标：</strong>{selectedDirection.protagonist?.desire || "未设置"}</p><p><strong>核心冲突：</strong>{selectedDirection.core_conflict || "未设置"}</p><p><strong>前十章承诺：</strong>{(selectedDirection.first_ten_chapter_promises || []).join("、") || "未设置"}</p><p><strong>世界边界：</strong>{(selectedDirection.world_boundaries || []).join("、") || "未设置"}</p><p><strong>文风建议：</strong>{selectedDirection.style_advice || "未设置"}</p></div>}</section>}

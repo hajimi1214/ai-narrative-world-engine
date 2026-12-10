@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
 const ts = require("typescript");
 
 const page = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
@@ -68,6 +69,235 @@ function findNodes(root, predicate, matches = []) {
   });
   return matches;
 }
+
+function functionDeclaration(name) {
+  const declaration = findNodes(sourceFile, (node) =>
+    ts.isFunctionDeclaration(node) && node.name?.text === name,
+  )[0];
+  assert.ok(declaration, `${name} should remain directly testable`);
+  return declaration;
+}
+
+function compileHandler(name, runtime) {
+  const declaration = functionDeclaration(name);
+  const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\nexports.${name} = ${name};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiled, runtime);
+  return runtime.exports[name];
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+function createStartHarness({ projectId = "project-a" } = {}) {
+  const key = `auto-ui-${projectId}-1700000000000`;
+  const state = { unknown: false, unknownKey: null, busy: false, error: "", run: undefined, showStarter: true };
+  const requests = [];
+  const apiResult = createDeferred();
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    startRequestSequence: { current: 0 },
+    startOutcomeUnknown: false,
+    reconcilingStart: false,
+    start: { inspiration: "synthetic story seed" },
+    Date: { now: () => 1700000000000 },
+    setBusy(value) { state.busy = value; },
+    setError(value) { state.error = value; },
+    setUnknownStartKey(value) { state.unknownKey = value; },
+    setStartOutcomeUnknown(value) { state.unknown = value; runtime.startOutcomeUnknown = value; },
+    setRun(value) { state.run = value; },
+    setShowStarter(value) { state.showStarter = value; },
+    api(path, options) { requests.push({ path, options }); return apiResult.promise; },
+    router: { replace(value) { state.navigation = value; } },
+    directorHref(project, run) { return `/projects/${project}/director/auto?run_id=${run.id}`; },
+    ApiError: class ApiError extends Error {},
+  };
+  runtime.exports = {};
+  const startRun = compileHandler("startRun", runtime);
+  return { state, requests, apiResult, runtime, startRun, key };
+}
+
+function createReconcileHarness({ projectId = "project-a", key = "request-key" } = {}) {
+  const state = { unknown: true, unknownKey: key, reconciling: false, error: "previous creation error", run: undefined, showStarter: true, navigations: [], refreshes: 0 };
+  const requests = [];
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    startOutcomeUnknown: true,
+    unknownStartKey: key,
+    reconcilingStart: false,
+    reconcileRequestSequence: { current: 0 },
+    reconcileController: { current: null },
+    AbortController,
+    setReconcilingStart(value) { state.reconciling = value; runtime.reconcilingStart = value; },
+    setError(value) { state.error = value; },
+    setRun(value) { state.run = value; },
+    setShowStarter(value) { state.showStarter = value; },
+    setStartOutcomeUnknown(value) { state.unknown = value; runtime.startOutcomeUnknown = value; },
+    setUnknownStartKey(value) { state.unknownKey = value; runtime.unknownStartKey = value; },
+    api(path, options) {
+      const apiResult = createDeferred();
+      requests.push({ path, options, ...apiResult });
+      return apiResult.promise;
+    },
+    router: { replace(value) { state.navigations.push(value); } },
+    directorHref(project, run) { return `/projects/${project}/director/auto?run_id=${run.id}`; },
+    pollerRef: { current: { refresh() { state.refreshes += 1; } } },
+    ApiError: class ApiError extends Error {},
+  };
+  compileHandler("selectRecoverableFullAutoRun", runtime);
+  const reconcile = compileHandler("reconcileStartOutcome", runtime);
+  return { state, requests, runtime, reconcile };
+}
+
+test("failed start creation retains its idempotency key and marks the outcome unknown", async () => {
+  const harness = createStartHarness();
+  const completion = harness.startRun();
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].path, "/projects/project-a/auto-director/runs");
+  const body = JSON.parse(harness.requests[0].options.body);
+  assert.equal(body.idempotency_key, harness.key);
+
+  harness.apiResult.reject(new Error("synthetic POST timeout"));
+  await completion;
+
+  assert.equal(harness.state.unknown, true);
+  assert.equal(harness.state.unknownKey, harness.key);
+  assert.match(harness.state.error, /核对运行状态/);
+  await harness.startRun();
+  assert.equal(harness.requests.length, 1, "unknown creation outcome must block a direct retry POST");
+});
+
+test("start button is disabled while the creation outcome is unknown", () => {
+  const button = findNodes(sourceFile, (node) =>
+    ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "button"
+    && node.getText(sourceFile).includes("启动自动导演"),
+  )[0];
+  assert.ok(button, "the start button should remain identifiable");
+  const disabled = button.openingElement.attributes.properties.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === "disabled",
+  );
+  assert.match(disabled?.getText(sourceFile) || "", /startOutcomeUnknown/);
+  assert.match(disabled?.getText(sourceFile) || "", /reconcilingStart/);
+  assert.match(button.getText(sourceFile), /busy \? "正在启动…" : "启动自动导演"/);
+  assert.match(page, /创建结果待核对，请先刷新权威运行状态/);
+
+  const expression = disabled?.initializer && ts.isJsxExpression(disabled.initializer) ? disabled.initializer.expression : null;
+  assert.ok(expression, "the start button should expose its disabled expression");
+  const compiled = ts.transpileModule(`exports.isDisabled = () => (${expression.getText(sourceFile)});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = { exports: {}, busy: false, startOutcomeUnknown: true, reconcilingStart: false, start: { inspiration: "synthetic seed" } };
+  vm.runInNewContext(compiled, runtime);
+  assert.equal(runtime.exports.isDisabled(), true, "an unresolved POST must disable another start");
+  runtime.startOutcomeUnknown = false;
+  assert.equal(runtime.exports.isDisabled(), false, "a confirmed empty result should enable a new start");
+});
+
+test("authoritative reconciliation finds and routes each matching FULL_AUTO run", async () => {
+  for (const status of ["RUNNING", "PAUSED", "FAILED", "BLOCKED", "CREATED", "COMPLETED"]) {
+    const harness = createReconcileHarness();
+    const completion = harness.reconcile();
+    assert.equal(harness.requests[0].path, "/projects/project-a/auto-director/runs");
+    assert.equal(harness.requests[0].options.signal instanceof AbortSignal, true);
+    const match = { id: `run-${status.toLowerCase()}`, idempotency_key: "request-key", run_mode: "FULL_AUTO", status };
+    harness.requests[0].resolve([match]);
+    await completion;
+
+    assert.equal(harness.state.run, match, `${status} match should become the selected run`);
+    assert.deepEqual(harness.state.navigations, [`/projects/project-a/director/auto?run_id=${match.id}`]);
+    assert.equal(harness.state.unknown, false);
+    assert.equal(harness.state.unknownKey, null);
+    assert.equal(harness.state.refreshes, 1);
+  }
+});
+
+test("reconciliation selects only the exact matching idempotency key", async () => {
+  const harness = createReconcileHarness();
+  const completion = harness.reconcile();
+  const runs = [
+    { id: "newer-unrelated", idempotency_key: "other-key", run_mode: "FULL_AUTO", status: "RUNNING", updated_at: "2026-12-11T13:00:00Z" },
+    { id: "guided-match", idempotency_key: "request-key", run_mode: "AUTHOR_GUIDED_VOLUME", status: "RUNNING" },
+  ];
+  harness.requests[0].resolve(runs);
+  await completion;
+
+  assert.equal(harness.state.run, undefined);
+  assert.deepEqual(harness.state.navigations, []);
+  assert.equal(harness.state.unknown, false);
+  assert.equal(harness.state.unknownKey, null);
+});
+
+test("successful reconciliation with no matching run clears unknown and enables another start", async () => {
+  const harness = createReconcileHarness();
+  const completion = harness.reconcile();
+  harness.requests[0].resolve([]);
+  await completion;
+
+  assert.equal(harness.state.unknown, false);
+  assert.equal(harness.state.unknownKey, null);
+  assert.equal(harness.state.reconciling, false);
+  assert.equal(harness.state.error, "");
+});
+
+test("failed reconciliation preserves unknown state and leaves a retry control", async () => {
+  const harness = createReconcileHarness();
+  const completion = harness.reconcile();
+  harness.requests[0].reject(new Error("synthetic list failure"));
+  await completion;
+
+  assert.equal(harness.state.unknown, true);
+  assert.equal(harness.state.unknownKey, "request-key");
+  assert.equal(harness.state.reconciling, false);
+  assert.match(harness.state.error, /重试核对/);
+  assert.match(page, /startOutcomeUnknown && <button[^>]*onClick=\{\(\) => void reconcileStartOutcome\(\)\}/);
+  const retry = harness.reconcile();
+  assert.equal(harness.requests.length, 2, "the visible control can start a fresh authoritative read");
+  harness.requests[1].resolve([]);
+  await retry;
+  assert.equal(harness.state.unknown, false, "a later successful retry resolves the unknown state");
+});
+
+test("a malformed authoritative run list is a reconciliation failure and preserves unknown", async () => {
+  const harness = createReconcileHarness();
+  const completion = harness.reconcile();
+  harness.requests[0].resolve({ runs: [] });
+  await completion;
+
+  assert.equal(harness.state.unknown, true);
+  assert.equal(harness.state.unknownKey, "request-key");
+  assert.equal(harness.state.reconciling, false);
+  assert.match(harness.state.error, /重试核对/);
+});
+
+test("late reconciliation from a previous project cannot update current state", async () => {
+  const harness = createReconcileHarness();
+  const completion = harness.reconcile();
+  harness.runtime.currentProjectId.current = "project-b";
+  harness.state.unknown = false;
+  harness.runtime.startOutcomeUnknown = false;
+  harness.state.unknownKey = null;
+  harness.runtime.unknownStartKey = null;
+  harness.state.reconciling = false;
+  const staleRun = { id: "stale-project-a-run", idempotency_key: "request-key", run_mode: "FULL_AUTO", status: "RUNNING" };
+  harness.requests[0].resolve([staleRun]);
+  await completion;
+
+  assert.equal(harness.state.run, undefined);
+  assert.deepEqual(harness.state.navigations, []);
+  assert.equal(harness.state.unknown, false);
+  assert.equal(harness.state.unknownKey, null);
+  assert.equal(harness.state.reconciling, false);
+});
 
 const chapterDetailEffect = findNodes(sourceFile, (node) =>
   ts.isCallExpression(node)
