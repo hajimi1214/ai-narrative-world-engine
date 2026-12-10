@@ -2,9 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Archive, Download, Lock } from "lucide-react";
+import { Archive, Clock3, Download, Lock, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../../../lib";
-import { buildContinuityLedgerExport, summarizePublishedSceneWorldTime } from "../../../continuity-ledger-export";
+import { buildContinuityLedgerExport, summarizeActiveTimelineWorldTime, summarizePublishedSceneWorldTime } from "../../../continuity-ledger-export";
 import { buildStoryBibleExport } from "../../../story-bible-export";
 import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
@@ -69,6 +69,14 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const sceneFocusRequestSequence = useRef(0);
   const [sceneFocus, setSceneFocus] = useState<{ key: string; events: ContinuitySceneEvent[]; status: "idle" | "loading" | "failed" | "empty" | "ready" }>({ key: "", events: [], status: "idle" });
   const [sceneFocusRetry, setSceneFocusRetry] = useState(0);
+  const [activeWorldTimeRetry, setActiveWorldTimeRetry] = useState(0);
+  const activeWorldTimeRequestSequence = useRef(0);
+  const [activeWorldTimeState, setActiveWorldTimeState] = useState<{
+    projectId: string;
+    retry: number;
+    status: "loading" | "failed" | "ready";
+    summary?: ReturnType<typeof summarizeActiveTimelineWorldTime>;
+  }>({ projectId: "", retry: 0, status: "loading" });
   const requestedSceneId = continuitySceneIdFromSearchParam(searchParams?.scene_id);
   const sceneQueryProvided = searchParams?.scene_id !== undefined;
   const currentSceneFocusKey = continuitySceneFocusKey(params.id, requestedSceneId, sceneFocusRetry);
@@ -127,6 +135,28 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       if (sceneFocusRequestSequence.current === requestId) sceneFocusRequestSequence.current += 1;
     };
   }, [params.id, requestedSceneId, sceneFocusRetry]);
+  useEffect(() => {
+    const projectId = params.id;
+    const retry = activeWorldTimeRetry;
+    const requestId = ++activeWorldTimeRequestSequence.current;
+    const controller = new AbortController();
+    setActiveWorldTimeState({ projectId, retry, status: "loading" });
+    void api(`/projects/${projectId}/timeline?active_only=true`, { signal: controller.signal })
+      .then((value: unknown) => {
+        if (controller.signal.aborted || requestId !== activeWorldTimeRequestSequence.current || currentProjectId.current !== projectId) return;
+        if (!Array.isArray(value)) throw new Error("Invalid timeline response");
+        setActiveWorldTimeState({ projectId, retry, status: "ready", summary: summarizeActiveTimelineWorldTime(value) });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && requestId === activeWorldTimeRequestSequence.current && currentProjectId.current === projectId) {
+          setActiveWorldTimeState({ projectId, retry, status: "failed" });
+        }
+      });
+    return () => {
+      controller.abort();
+      if (activeWorldTimeRequestSequence.current === requestId) activeWorldTimeRequestSequence.current += 1;
+    };
+  }, [params.id, activeWorldTimeRetry]);
   async function read(volume: Volume) {
     const projectId = params.id;
     const requestId = ++snapshotRequestSequence.current;
@@ -225,6 +255,9 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const worldTimeCompleteness = snapshot?.snapshot?.timeline_end
     ? summarizePublishedSceneWorldTime(publishedScenes, snapshot.snapshot.timeline_end.scene_count)
     : null;
+  const activeWorldTime = activeWorldTimeState.projectId === params.id && activeWorldTimeState.retry === activeWorldTimeRetry
+    ? activeWorldTimeState
+    : { projectId: params.id, retry: activeWorldTimeRetry, status: "loading" as const };
   return <main className="stack">
     <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
     {error && <ErrorState message={error} />}
@@ -236,6 +269,13 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       {requestedSceneId && visibleSceneFocus.status === "ready" && <div className="resource-list">{visibleSceneFocus.events.map((item, index) => <article className="resource-row" key={`${item.sequence ?? "unknown"}-${item.ordinal ?? "unknown"}-${index}`}><strong className="resource-title">{item.eventType}</strong><span>正式场景序号 {item.sequence ?? "未知"}.{item.ordinal ?? "未知"}</span><small>世界时间 {item.worldTime || "未记录"}</small></article>)}</div>}
     </SectionCard>}
     <AutoCrossVolumeSetting projectId={params.id} />
+    <SectionCard title="项目时间线世界时间覆盖" description="只统计活动的场景发生与状态变化事件。覆盖率仅反映有效时间字段是否存在，不代表时间顺序或整书连续性已通过。">
+      {activeWorldTime.status === "loading" && <p className="muted" role="status" aria-live="polite">正在读取项目活动时间线…</p>}
+      {activeWorldTime.status === "failed" && <div className="error-state" role="alert"><span>无法读取项目活动时间线。</span><button type="button" className="secondary" onClick={() => setActiveWorldTimeRetry((value) => value + 1)}><RefreshCw size={15} />重试</button></div>}
+      {activeWorldTime.status === "ready" && activeWorldTime.summary?.status === "UNVERIFIABLE" && <div className="preview-warning" role="status"><Clock3 size={16} /><span>当前没有可核验的活动场景时间线事件。其他活动账本事件（{activeWorldTime.summary.active_non_scene_event_count}）不适用世界时间。</span></div>}
+      {activeWorldTime.status === "ready" && activeWorldTime.summary?.status === "COMPLETE" && <div className="success-state" role="status"><Clock3 size={16} /><span>{activeWorldTime.summary.events_with_world_time}/{activeWorldTime.summary.active_scene_timeline_event_count} 条活动场景时间线事件有有效世界时间（{activeWorldTime.summary.coverage_percent}%）。其他活动账本事件（{activeWorldTime.summary.active_non_scene_event_count}）不计入覆盖率。</span></div>}
+      {activeWorldTime.status === "ready" && activeWorldTime.summary?.status === "INCOMPLETE" && <div className="preview-warning" role="status"><Clock3 size={16} /><div><span>{activeWorldTime.summary.events_with_world_time}/{activeWorldTime.summary.active_scene_timeline_event_count} 条活动场景时间线事件有有效世界时间（{activeWorldTime.summary.coverage_percent}%）；缺失或无效 {activeWorldTime.summary.events_missing_world_time} 条。其他活动账本事件（{activeWorldTime.summary.active_non_scene_event_count}）不计入覆盖率。</span><div className="resource-list">{activeWorldTime.summary.missing_events.map((event, index) => <article className="resource-row" key={`${event.scene_id || "scene"}-${event.sequence ?? "unknown"}-${event.ordinal ?? "unknown"}-${index}`}><strong className="resource-title">{event.event_type}</strong><span>场景 {event.scene_id || "未知"} · 序号 {event.sequence ?? "未知"}.{event.ordinal ?? "未知"}</span><small>未设有效世界时间</small></article>)}</div></div></div>}
+    </SectionCard>
     {!volumes.length && !error ? <LoadingState /> : <>
       <div className="library-grid">{volumes.map((volume) => { const loading = loadingVolumeId === volume.id; return <button type="button" className="world-card" key={volume.id} onClick={() => void read(volume)} disabled={loading} aria-busy={loading}>
         <div className="world-card-top"><span><Archive size={15} />第 {volume.volume_number} 卷</span><StatusBadge value={volume.status} /></div>

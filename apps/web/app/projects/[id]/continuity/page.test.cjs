@@ -398,6 +398,119 @@ test("optional scene focus reads only matching active timeline events with cance
   assert.doesNotMatch(section, /item\.(scene_id|source_id|target_id|path|before_value|after_value|event_fingerprint|structured_payload)/, "the focused view should render only projected fields");
 });
 
+function activeWorldTimeEffectSource() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && ts.isArrowFunction(node.arguments[0])
+      && node.arguments[1]?.getText(sourceFile) === "[params.id, activeWorldTimeRetry]") {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect, "the project-scoped world-time summary effect should remain testable");
+  return effect.getText(sourceFile);
+}
+
+function createActiveWorldTimeRuntime(projectId = "project-a") {
+  const requests = [];
+  const states = [];
+  const compiledEffect = ts.transpileModule(`exports.effect = ${activeWorldTimeEffectSource()};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    activeWorldTimeRetry: 0,
+    activeWorldTimeRequestSequence: { current: 0 },
+    setActiveWorldTimeState(value) { states.push(value); },
+    summarizeActiveTimelineWorldTime(events) {
+      return { status: events.length ? "COMPLETE" : "UNVERIFIABLE", event_count: events.length };
+    },
+    AbortController,
+    api(path, options) {
+      const request = deferred();
+      requests.push({ path, signal: options.signal, ...request });
+      return request.promise;
+    },
+  };
+  vm.runInNewContext(compiledEffect, runtime);
+  return { runtime, requests, states, effect: runtime.exports.effect };
+}
+
+async function flushActiveWorldTimeEffect() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("project timeline coverage loads with a project-scoped request and shows loading state", () => {
+  const { requests, states, effect } = createActiveWorldTimeRuntime();
+  const cleanup = effect();
+
+  assert.deepEqual(requests.map(({ path }) => path), ["/projects/project-a/timeline?active_only=true"]);
+  assert.equal(states.at(-1).status, "loading");
+  assert.equal(states.at(-1).projectId, "project-a");
+  assert.equal(requests[0].signal.aborted, false);
+  cleanup();
+  assert.equal(requests[0].signal.aborted, true);
+});
+
+test("a failed project timeline request exposes failed state and retry starts a fresh request", async () => {
+  const { runtime, requests, states, effect } = createActiveWorldTimeRuntime();
+  let cleanup = effect();
+  requests[0].reject(new Error("timeline unavailable"));
+  await flushActiveWorldTimeEffect();
+  assert.equal(states.at(-1).status, "failed");
+
+  cleanup();
+  runtime.activeWorldTimeRetry = 1;
+  cleanup = effect();
+  assert.equal(states.at(-1).status, "loading");
+  assert.equal(requests.length, 2);
+  requests[1].resolve([]);
+  await flushActiveWorldTimeEffect();
+  assert.equal(states.at(-1).status, "ready");
+  assert.equal(states.at(-1).summary.status, "UNVERIFIABLE");
+  cleanup();
+});
+
+test("changing projects aborts and discards the previous project timeline response", async () => {
+  const { runtime, requests, states, effect } = createActiveWorldTimeRuntime();
+  const cleanupFirst = effect();
+  runtime.params.id = "project-b";
+  runtime.currentProjectId.current = "project-b";
+  cleanupFirst();
+  const cleanupSecond = effect();
+
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve([{ active: true, event_type: "SCENE_OCCURRED" }]);
+  await flushActiveWorldTimeEffect();
+  assert.equal(states.at(-1).projectId, "project-b");
+  assert.equal(states.at(-1).status, "loading", "the stale result must not replace the current loading state");
+
+  requests[1].resolve([{ active: true, event_type: "SCENE_OCCURRED" }]);
+  await flushActiveWorldTimeEffect();
+  assert.equal(states.at(-1).projectId, "project-b");
+  assert.equal(states.at(-1).status, "ready");
+  cleanupSecond();
+});
+
+test("project coverage UI displays non-verifiable, complete, incomplete, and retry states safely", () => {
+  assert.match(source, /<SectionCard title="项目时间线世界时间覆盖"/);
+  for (const status of ["loading", "failed", "ready"]) {
+    assert.ok(source.includes(`activeWorldTime.status === "${status}"`));
+  }
+  for (const summaryStatus of ["UNVERIFIABLE", "COMPLETE", "INCOMPLETE"]) {
+    assert.ok(source.includes(`activeWorldTime.summary?.status === "${summaryStatus}"`));
+  }
+  assert.match(source, /setActiveWorldTimeRetry\(\(value\) => value \+ 1\)/, "failed reads should expose a retry action");
+  assert.match(source, /activeWorldTime\.summary\.missing_events\.map\(\(event, index\)/);
+  assert.match(source, /场景 \{event\.scene_id \|\| "未知"\} · 序号 \{event\.sequence \?\? "未知"\}\.\{event\.ordinal \?\? "未知"\}/);
+  assert.match(source, /未设有效世界时间/);
+  assert.doesNotMatch(source.slice(source.indexOf('title="项目时间线世界时间覆盖"'), source.indexOf("</SectionCard>", source.indexOf('title="项目时间线世界时间覆盖"'))), /event\.(world_time|before_value|after_value|structured_payload)/, "missing-time rows must not infer time or display state/prose payloads");
+});
+
 function namedFunctionSource(name) {
   let declaration;
   const findDeclaration = (node) => {

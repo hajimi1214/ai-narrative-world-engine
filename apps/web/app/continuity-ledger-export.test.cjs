@@ -14,6 +14,7 @@ vm.runInNewContext(compiled, { exports: helper });
 
 const build = helper.buildContinuityLedgerExport;
 const summarizePublishedSceneWorldTime = helper.summarizePublishedSceneWorldTime;
+const summarizeActiveTimelineWorldTime = helper.summarizeActiveTimelineWorldTime;
 
 test("published scene world-time coverage is complete only for valid timestamps", () => {
   const result = summarizePublishedSceneWorldTime([
@@ -157,6 +158,10 @@ test("timeline world-time coverage counts active ledger events and flags invalid
     events_with_world_time: 1,
     events_missing_world_time: 2,
     coverage_percent: 33,
+    missing_events: [
+      { event_type: "STATE_CHANGE", scene_id: "scene-1", sequence: 12, ordinal: 1 },
+      { event_type: "STATE_CHANGE", scene_id: "scene-1", sequence: 12, ordinal: 1 },
+    ],
     semantics: "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
   });
   assert.equal(result.timeline.event_count, events.length);
@@ -184,6 +189,35 @@ test("timeline world-time coverage is unverifiable without active events", () =>
   assert.equal(result.timeline.world_time_coverage.active_scene_timeline_event_count, 0);
   assert.equal(result.timeline.world_time_coverage.active_non_scene_event_count, 1);
   assert.equal(result.timeline.world_time_coverage.coverage_percent, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.timeline.world_time_coverage.missing_events)), []);
+});
+
+test("timeline world-time coverage lists only safe identifiers for missing or invalid times", () => {
+  const result = summarizeActiveTimelineWorldTime([
+    { active: true, event_type: "SCENE_OCCURRED", scene_id: "scene-no-time", sequence: 0, ordinal: 0, world_time: "", structured_payload: { prose: "private text" } },
+    { active: true, event_type: "STATE_CHANGE", scene_id: "scene-invalid-time", sequence: 4, ordinal: 2, world_time: "not-a-date", before_value: "private before", after_value: "private after" },
+    { active: true, event_type: "STATE_CHANGE", world_time: "", source_id: "secret-source", structured_payload: { prose: "private text" } },
+    null,
+  ]);
+
+  assert.equal(result.active_scene_timeline_event_count, 3);
+  assert.equal(result.events_missing_world_time, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.missing_events)), [
+    { event_type: "SCENE_OCCURRED", scene_id: "scene-no-time", sequence: 0, ordinal: 0 },
+    { event_type: "STATE_CHANGE", scene_id: "scene-invalid-time", sequence: 4, ordinal: 2 },
+    { event_type: "STATE_CHANGE" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result.missing_events), /private text|private before|private after|secret-source/);
+});
+
+test("an empty active scene timeline is unverifiable", () => {
+  const result = build("project-empty", [], []).timeline.world_time_coverage;
+
+  assert.equal(result.status, "UNVERIFIABLE");
+  assert.equal(result.active_scene_timeline_event_count, 0);
+  assert.equal(result.active_non_scene_event_count, 0);
+  assert.equal(result.coverage_percent, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.missing_events)), []);
 });
 
 test("foreshadowing export counts entries and preserves their API fields", () => {

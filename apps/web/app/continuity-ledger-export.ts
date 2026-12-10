@@ -42,7 +42,25 @@ export function summarizePublishedSceneWorldTime(scenes: unknown, declaredCount:
   };
 }
 
-function summarizeActiveTimelineWorldTime(events: unknown[]) {
+export type ActiveTimelineWorldTimeSummary = {
+  scope: "active_scene_timeline_events";
+  count_unit: "scene_timeline_ledger_events";
+  status: "UNVERIFIABLE" | "COMPLETE" | "INCOMPLETE";
+  active_scene_timeline_event_count: number;
+  active_non_scene_event_count: number;
+  events_with_world_time: number;
+  events_missing_world_time: number;
+  coverage_percent: number | null;
+  missing_events: Array<{
+    event_type: "SCENE_OCCURRED" | "STATE_CHANGE";
+    scene_id?: string;
+    sequence?: number;
+    ordinal?: number;
+  }>;
+  semantics: string;
+};
+
+export function summarizeActiveTimelineWorldTime(events: unknown[]): ActiveTimelineWorldTimeSummary {
   const activeEvents = events.filter((value) => (
     value !== null && typeof value === "object" && (value as Record<string, unknown>).active === true
   )) as Array<Record<string, unknown>>;
@@ -50,12 +68,22 @@ function summarizeActiveTimelineWorldTime(events: unknown[]) {
     event.event_type === "SCENE_OCCURRED" || event.event_type === "STATE_CHANGE"
   ));
   const eventCount = sceneTimelineEvents.length;
-  const eventsWithWorldTime = sceneTimelineEvents.filter((event) => (
-    typeof event.world_time === "string"
-    && event.world_time.trim().length > 0
-    && Number.isFinite(Date.parse(event.world_time.trim()))
-  )).length;
-  const eventsMissingWorldTime = eventCount - eventsWithWorldTime;
+  const missingEvents: ActiveTimelineWorldTimeSummary["missing_events"] = [];
+  let eventsWithWorldTime = 0;
+  for (const event of sceneTimelineEvents) {
+    const worldTime = event.world_time;
+    if (typeof worldTime === "string" && worldTime.trim() && Number.isFinite(Date.parse(worldTime.trim()))) {
+      eventsWithWorldTime += 1;
+      continue;
+    }
+    missingEvents.push({
+      event_type: event.event_type as "SCENE_OCCURRED" | "STATE_CHANGE",
+      ...(typeof event.scene_id === "string" ? { scene_id: event.scene_id } : {}),
+      ...(typeof event.sequence === "number" ? { sequence: event.sequence } : {}),
+      ...(typeof event.ordinal === "number" ? { ordinal: event.ordinal } : {}),
+    });
+  }
+  const eventsMissingWorldTime = missingEvents.length;
 
   return {
     scope: "active_scene_timeline_events",
@@ -66,6 +94,7 @@ function summarizeActiveTimelineWorldTime(events: unknown[]) {
     events_with_world_time: eventsWithWorldTime,
     events_missing_world_time: eventsMissingWorldTime,
     coverage_percent: eventCount === 0 ? null : Math.round(eventsWithWorldTime / eventCount * 100),
+    missing_events: missingEvents,
     semantics: "仅统计 active=true 且类型为 SCENE_OCCURRED 或 STATE_CHANGE 的场景时间线事件；RETCON_APPLIED、REPLAY_COMMITTED 等其他活动账本事件单列且不适用世界时间。此字段覆盖不代表场景数量、时间顺序或整书连续性验收通过。",
   };
 }
