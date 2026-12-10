@@ -75,3 +75,26 @@ test("page import confirms replacing saved notes and remains outside server draf
   assert.match(pageSource, /readOfflineNoteFile\(file\)/);
   assert.doesNotMatch(pageSource, /\bapi\s*\(/);
 });
+
+test("switching projects masks the old note and disables controls until the new project is loaded", () => {
+  const readiness = pageSource.match(/const\s+(\w+)\s*=\s*loadedProjectId\s*===\s*params\.id/);
+  assert.ok(readiness, "current project readiness must compare loadedProjectId with params.id");
+  const readyName = readiness[1];
+
+  assert.match(pageSource, new RegExp(`fieldsDisabled\\s*=\\s*[^;]*\\b${readyName}\\b`), "editing and save controls must use the project readiness gate");
+  const maskedValues = pageSource.match(new RegExp(`value=\\{[^}]*\\b${readyName}\\b`, "g")) || [];
+  assert.ok(maskedValues.length >= 2, "title and body values must both be masked before the current project loads");
+  const sharedDisabledGates = pageSource.match(/disabled=\{fieldsDisabled\}/g) || [];
+  const projectDisabledGates = pageSource.match(new RegExp(`disabled=\\{[^}]*\\b${readyName}\\b`, "g")) || [];
+  assert.ok(sharedDisabledGates.length >= 4, "download, edit, and save controls must use the shared disabled gate");
+  assert.ok(projectDisabledGates.length >= 2, "both import controls must be disabled until the active project loads");
+});
+
+test("the current project id becomes ready only after its local note is read", () => {
+  const readIndex = pageSource.indexOf("window.localStorage.getItem(offlineNoteKey(projectId))");
+  const readyIndex = pageSource.indexOf("setLoadedProjectId(projectId)", readIndex);
+
+  assert.ok(readIndex >= 0, "the active project note must be read from localStorage");
+  assert.ok(readyIndex > readIndex, "the page must not expose the project as ready before loading its note");
+  assert.match(pageSource, /\},\s*\[params\.id\]\)/, "changing params.id must reload project-local state");
+});

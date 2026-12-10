@@ -12,6 +12,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [body, setBody] = useState("");
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [loadState, setLoadState] = useState<LoadState>("loading");
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [corruptRaw, setCorruptRaw] = useState<string | null>(null);
   const [replaceCorrupt, setReplaceCorrupt] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -23,6 +24,9 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   currentProjectId.current = params.id;
 
   useEffect(() => {
+    const projectId = params.id;
+    if (projectId !== currentProjectId.current) return;
+    setLoadedProjectId(null);
     setTitle("写作便笺");
     setBody("");
     setSavedAt(null);
@@ -35,10 +39,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setLoadState("loading");
 
     try {
-      const raw = window.localStorage.getItem(offlineNoteKey(params.id));
+      const raw = window.localStorage.getItem(offlineNoteKey(projectId));
       const parsed = parseOfflineNote(raw);
       if (raw === null) {
         setLoadState("ready");
+        setLoadedProjectId(projectId);
         return;
       }
 
@@ -46,6 +51,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         setCorruptRaw(raw);
         setError("本机便笺数据无法解析或字段无效；原始数据已保留。");
         setLoadState("corrupt");
+        setLoadedProjectId(projectId);
         return;
       }
 
@@ -53,15 +59,19 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       setBody(parsed.body);
       setSavedAt(parsed.saved_at);
       setLoadState("ready");
+      setLoadedProjectId(projectId);
     } catch {
       setError("无法读取本机存储。请检查浏览器存储权限后重试。");
       setLoadState("unavailable");
+      setLoadedProjectId(projectId);
     }
   }, [params.id]);
 
-  const fieldsDisabled = importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
+  const projectLoaded = loadedProjectId === params.id;
+  const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
 
   function downloadText() {
+    if (!projectLoaded || projectIdChanged()) return;
     const blob = new Blob([offlineNoteText({ title, body })], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -74,7 +84,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function downloadCorruptBackup() {
-    if (corruptRaw === null) return;
+    if (!projectLoaded || projectIdChanged() || corruptRaw === null) return;
     const blob = new Blob([corruptRaw], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -87,6 +97,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function startReplacement() {
+    if (!projectLoaded || projectIdChanged() || loadState !== "corrupt" || replaceCorrupt) return;
     if (!window.confirm("本机便笺无法解析。请先下载原始备份；继续后，只有再次点击保存才会替换这条本机数据。")) return;
     setTitle("写作便笺");
     setBody("");
@@ -98,9 +109,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function persist(note: { title: string; body: string }, explicit: boolean) {
+    const projectId = params.id;
+    if (!projectLoaded || projectIdChanged() || loadedProjectId !== projectId) return false;
     const nextSavedAt = new Date().toISOString();
     try {
-      window.localStorage.setItem(offlineNoteKey(params.id), serializeOfflineNote(note, nextSavedAt));
+      window.localStorage.setItem(offlineNoteKey(projectId), serializeOfflineNote(note, nextSavedAt));
       setSavedAt(nextSavedAt);
       setLoadState("ready");
       setReplaceCorrupt(false);
@@ -117,13 +130,13 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   async function importTextFile(file: File, input: HTMLInputElement) {
     const projectId = params.id;
-    if (loadState !== "ready") { input.value = ""; return; }
+    if (!projectLoaded || projectIdChanged() || loadState !== "ready") { input.value = ""; return; }
     setImporting(true);
     setMessage("");
     setError("");
     try {
       const imported = await readOfflineNoteFile(file);
-      if (projectId !== currentProjectId.current) return;
+      if (projectId !== currentProjectId.current || loadedProjectId !== projectId) return;
       if ((savedAt !== null || title !== "写作便笺" || body.length > 0) && !window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
       setTitle(imported.title);
       setBody(imported.body);
@@ -137,6 +150,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function editTitle(value: string) {
+    if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
     setTitle(value);
     setDirty(true);
     setMessage("");
@@ -144,6 +158,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function editBody(value: string) {
+    if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
     setBody(value);
     setDirty(true);
     setMessage("");
@@ -151,21 +166,23 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function save() {
-    if (loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)) return;
+    if (!projectLoaded || projectIdChanged() || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)) return;
     persist({ title, body }, true);
   }
+
+  function projectIdChanged() { return params.id !== currentProjectId.current; }
 
   return <main className="stack">
     <PageHeader
       title="离线写作笺"
       description="记录暂存的创作想法；内容只保存在此浏览器，不进入章节正文或服务器规划。"
-      action={<button className="secondary" type="button" onClick={downloadText} disabled={loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)}><Download size={15} />下载 TXT</button>}
+      action={<button className="secondary" type="button" onClick={downloadText} disabled={fieldsDisabled}><Download size={15} />下载 TXT</button>}
     />
     <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
-      {message && <p className="success-state" role="status">{message}</p>}
-      {error && <p className="field-error" role="alert">{error}</p>}
-      {loadState === "loading" && <p className="muted" role="status">正在读取此浏览器中的便笺…</p>}
-      {loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
+      {projectLoaded && message && <p className="success-state" role="status">{message}</p>}
+      {projectLoaded && error && <p className="field-error" role="alert">{error}</p>}
+      {!projectLoaded || loadState === "loading" ? <p className="muted" role="status">正在读取此浏览器中的便笺…</p> : null}
+      {projectLoaded && loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
         <p>原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。</p>
         <div className="row">
           <button className="secondary" type="button" onClick={downloadCorruptBackup}><Download size={15} />下载原始备份</button>
@@ -176,18 +193,18 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         <div className="form-grid">
           <label className="field full">
             <span>便笺标题</span>
-            <input aria-label="便笺标题" value={title} onChange={(event) => editTitle(event.target.value)} disabled={fieldsDisabled} maxLength={120} />
+            <input aria-label="便笺标题" value={projectLoaded ? title : "写作便笺"} onChange={(event) => editTitle(event.target.value)} disabled={fieldsDisabled} maxLength={120} />
           </label>
           <label className="field full">
             <span>想法与写作记录</span>
-            <textarea aria-label="想法与写作记录" value={body} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
+            <textarea aria-label="想法与写作记录" value={projectLoaded ? body : ""} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
           </label>
         </div>
         <div className="row">
-          <input ref={importInput} type="file" accept=".txt,text/plain" aria-label="导入 TXT 写作便笺" hidden disabled={loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
-          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入 TXT…" : "导入 TXT"}</button>
+          <input ref={importInput} type="file" accept=".txt,text/plain" aria-label="导入 TXT 写作便笺" hidden disabled={!projectLoaded || loadState !== "ready" || importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
+          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || loadState !== "ready" || importing}><FileUp size={15} />{importing ? "正在导入 TXT…" : "导入 TXT"}</button>
           <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
-          <span className="muted" role="status">{dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
+          <span className="muted" role="status">{!projectLoaded ? "正在读取…" : dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
       </div>
       <p className="muted" role="note">本页不会把便笺发送给 AI，也不会将其写入正文、项目规划或服务器草稿。</p>
