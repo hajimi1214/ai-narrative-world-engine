@@ -1,0 +1,14 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+
+const source = fs.readFileSync(path.join(__dirname, "character-detail.tsx"), "utf8");
+
+test("voice editor exposes unsaved state and avoids redundant saves", () => {
+  assert.match(source, /const voiceProfileValue = \(draft: VoiceDraft\)/);
+  assert.match(source, /const voiceProfileSnapshot = \(draft: VoiceDraft\) => JSON\.stringify\(voiceProfileValue\(draft\)\)/);
+  assert.match(source, /有未保存的表达声线修改/);
+  assert.match(source, /disabled=\{voiceSaving \|\| voiceProfileSnapshot\(voiceDraft\) === voiceSavedSnapshot\}/);
+  assert.match(source, /voiceProfileSnapshot\(voiceDraft\) === voiceSavedSnapshot \? "已保存" : "保存表达声线"/);
+});
