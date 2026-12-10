@@ -15,6 +15,36 @@ vm.runInNewContext(code, { exports: api, TextDecoder });
 
 const note = { title: "潮汐线索", body: "第一段记录。\n\n第二段想法。" };
 
+function createLocalNoteLoader(getItem) {
+  const calls = { loadedProjectIds: [], titles: [], bodies: [], savedAts: [], states: [], errors: [], messages: [], dirty: [], corruptRaw: [], replaceCorrupt: [], importing: [] };
+  const helperStart = pageSource.indexOf("function loadLocalNote(");
+  const helperEnd = pageSource.indexOf("\n  useEffect(", helperStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart, "the shared local-note loader must be available for retry");
+  const helperSource = pageSource.slice(helperStart, helperEnd).trim();
+  const compiled = ts.transpileModule(`(${helperSource})`, {
+    compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const context = {
+    currentProjectId: { current: "project-1" },
+    offlineNoteKey: api.offlineNoteKey,
+    parseOfflineNote: api.parseOfflineNote,
+    window: { localStorage: { getItem } },
+    setLoadedProjectId(value) { calls.loadedProjectIds.push(value); },
+    setTitle(value) { calls.titles.push(value); },
+    setBody(value) { calls.bodies.push(value); },
+    setSavedAt(value) { calls.savedAts.push(value); },
+    setDirty(value) { calls.dirty.push(value); },
+    setCorruptRaw(value) { calls.corruptRaw.push(value); },
+    setReplaceCorrupt(value) { calls.replaceCorrupt.push(value); },
+    setImporting(value) { calls.importing.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    setError(value) { calls.errors.push(value); },
+    setLoadState(value) { calls.states.push(value); },
+  };
+  const loadLocalNote = vm.runInNewContext(compiled, context);
+  return { calls, loadLocalNote };
+}
+
 test("offline note keys are isolated by project", () => {
   const first = api.offlineNoteKey("project-1");
 
@@ -154,4 +184,41 @@ test("the current project id becomes ready only after its local note is read", (
   assert.ok(readIndex >= 0, "the active project note must be read from localStorage");
   assert.ok(readyIndex > readIndex, "the page must not expose the project as ready before loading its note");
   assert.match(pageSource, /\},\s*\[params\.id\]\)/, "changing params.id must reload project-local state");
+});
+
+test("retrying an unavailable local note reloads it and restores the editable ready state", () => {
+  const raw = api.serializeOfflineNote(note, "2026-12-10T01:02:03.000Z");
+  let reads = 0;
+  const { calls, loadLocalNote } = createLocalNoteLoader(() => {
+    reads += 1;
+    if (reads === 1) throw new Error("storage unavailable");
+    return raw;
+  });
+
+  loadLocalNote("project-1");
+  assert.equal(calls.states.at(-1), "unavailable");
+  assert.match(calls.errors.at(-1), /无法读取本机存储/);
+
+  loadLocalNote("project-1");
+
+  assert.equal(reads, 2, "retry must perform a new localStorage read");
+  assert.equal(calls.states.at(-1), "ready");
+  assert.equal(calls.loadedProjectIds.at(-1), "project-1");
+  assert.equal(calls.titles.at(-1), note.title);
+  assert.equal(calls.bodies.at(-1), note.body);
+  assert.equal(calls.savedAts.at(-1), "2026-12-10T01:02:03.000Z");
+  assert.equal(calls.errors.at(-1), "", "successful retry clears the read error");
+  assert.match(pageSource, /projectLoaded\s*&&\s*loadState\s*===\s*"unavailable"\s*&&\s*<button[^>]*onClick=\{\(\)\s*=>\s*loadLocalNote\(params\.id\)\}[^>]*>\s*<RefreshCw[^>]*\/>重试读取/s, "the unavailable state exposes a retry button for the active project");
+  assert.match(pageSource, /const fieldsDisabled\s*=\s*!projectLoaded\s*\|\|\s*importing\s*\|\|\s*loadState\s*===\s*"loading"\s*\|\|\s*loadState\s*===\s*"unavailable"/);
+});
+
+test("a localStorage retry failure stays unavailable and keeps the read error visible", () => {
+  const { calls, loadLocalNote } = createLocalNoteLoader(() => { throw new Error("storage unavailable"); });
+
+  loadLocalNote("project-1");
+  loadLocalNote("project-1");
+
+  assert.equal(calls.states.at(-1), "unavailable");
+  assert.equal(calls.loadedProjectIds.at(-1), "project-1");
+  assert.match(calls.errors.at(-1), /无法读取本机存储/);
 });

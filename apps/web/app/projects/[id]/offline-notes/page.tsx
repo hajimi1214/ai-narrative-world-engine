@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Download, FileUp, Save } from "lucide-react";
+import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import { offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
@@ -23,8 +23,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const currentProjectId = useRef(params.id);
   currentProjectId.current = params.id;
 
-  useEffect(() => {
-    const projectId = params.id;
+  function loadLocalNote(projectId: string) {
     if (projectId !== currentProjectId.current) return;
     setLoadedProjectId(null);
     setTitle("写作便笺");
@@ -65,6 +64,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       setLoadState("unavailable");
       setLoadedProjectId(projectId);
     }
+  }
+
+  useEffect(() => {
+    const projectId = params.id;
+    loadLocalNote(projectId);
   }, [params.id]);
 
   const projectLoaded = loadedProjectId === params.id;
@@ -204,6 +208,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
       {projectLoaded && message && <p className="success-state" role="status">{message}</p>}
       {projectLoaded && error && <p className="field-error" role="alert">{error}</p>}
+      {projectLoaded && loadState === "unavailable" && <button className="secondary" type="button" onClick={() => loadLocalNote(params.id)}><RefreshCw size={15} />重试读取</button>}
       {!projectLoaded || loadState === "loading" ? <p className="muted" role="status">正在读取此浏览器中的便笺…</p> : null}
       {projectLoaded && loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
         <p>原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。</p>
