@@ -7,6 +7,11 @@ import { directorHref, recoveryLabel, recoveryState, type RunSummary } from "../
 import { createLivePoller } from "../live/live-poller";
 
 type Project = { id: string; name: string };
+type LiveSnapshot = { projectId?: string; run: RunSummary | null; sync: string; lastSync: string };
+
+function emptyLiveSnapshot(projectId?: string): LiveSnapshot {
+  return { projectId, run: null, sync: projectId ? "等待同步" : "等待第一部作品", lastSync: "" };
+}
 
 const scenes = [
   { label: "故事规划", icon: GitBranch, title: "每一章，都有前进的方向。", subtitle: "把灵感展开成卷、故事弧与章节任务。", paper: "第一卷 · 风起时", lines: ["主线目标", "人物的选择与代价", "留给下一章的回响"], note: "作者定方向，AI 补全路径" },
@@ -17,11 +22,10 @@ const scenes = [
 export function CreationShowcase({ projects, selectedProjectId, selectedRunId, selectedRunMode }: { projects: Project[]; selectedProjectId?: string; selectedRunId?: string; selectedRunMode?: string }) {
   const [index, setIndex] = useState(0);
   const [hovered, setHovered] = useState(false);
-  const [run, setRun] = useState<RunSummary | null>(null);
-  const [sync, setSync] = useState("等待同步");
-  const [lastSync, setLastSync] = useState("");
+  const [liveSnapshot, setLiveSnapshot] = useState<LiveSnapshot>(() => emptyLiveSnapshot());
   const selectedProject = projects.find((project) => project.id === selectedProjectId) || projects[0];
   const projectId = selectedProject?.id;
+  const visibleSnapshot = liveSnapshot.projectId === projectId ? liveSnapshot : emptyLiveSnapshot(projectId);
   const showcaseId = useId();
   useEffect(() => {
     let cancelled = false; let timer: ReturnType<typeof setTimeout>;
@@ -30,18 +34,26 @@ export function CreationShowcase({ projects, selectedProjectId, selectedRunId, s
     return () => { cancelled = true; clearTimeout(timer); };
   }, [hovered]);
   useEffect(() => {
-    setRun(null);
-    setLastSync("");
-    if (!projectId) { setSync("等待第一部作品"); return; }
+    setLiveSnapshot(emptyLiveSnapshot(projectId));
+    if (!projectId) return;
     let cancelled = false;
     const poller = createLivePoller({
       intervalMs: 4000,
-      onState: (state) => { if (!cancelled) { setSync(state.status === "offline" ? "连接暂断，正在重试" : state.status === "syncing" ? "正在同步" : state.status === "paused" ? "后台暂停同步" : "已连接本地工作区"); if (state.lastUpdatedAt) setLastSync(new Date(state.lastUpdatedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })); } },
+      onState: (state) => {
+        if (!cancelled) setLiveSnapshot((current) => current.projectId !== projectId ? current : ({
+          ...current,
+          sync: state.status === "offline" ? "连接暂断，正在重试" : state.status === "syncing" ? "正在同步" : state.status === "paused" ? "后台暂停同步" : "已连接本地工作区",
+          lastSync: state.lastUpdatedAt ? new Date(state.lastUpdatedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : current.lastSync,
+        }));
+      },
       load: async (signal) => {
         const result = selectedRunId
           ? await api(`/projects/${projectId}/${selectedRunMode === "AUTHOR_GUIDED_VOLUME" ? "author-guided-volume" : "auto-director"}/runs/${selectedRunId}`, { signal }) as RunSummary
           : await api(`/projects/${projectId}/auto-director/runs?limit=20&step_limit=1`, { signal }) as RunSummary[];
-        if (!cancelled && !signal.aborted) setRun(Array.isArray(result) ? result.find((item) => ["CREATED", "RUNNING", "PAUSED", "FAILED", "BLOCKED"].includes(item.status || "")) || result[0] || null : result);
+        if (!cancelled && !signal.aborted) setLiveSnapshot((current) => current.projectId !== projectId ? current : ({
+          ...current,
+          run: Array.isArray(result) ? result.find((item) => ["CREATED", "RUNNING", "PAUSED", "FAILED", "BLOCKED"].includes(item.status || "")) || result[0] || null : result,
+        }));
       },
     });
     const visibility = () => poller.setPaused(document.hidden);
@@ -49,6 +61,7 @@ export function CreationShowcase({ projects, selectedProjectId, selectedRunId, s
     return () => { cancelled = true; poller.dispose(); document.removeEventListener("visibilitychange", visibility); };
   }, [projectId, selectedRunId, selectedRunMode]);
   const scene = scenes[index]; const Icon = scene.icon;
+  const run = visibleSnapshot.run;
   const state = run && recoveryState(run);
   const running = state === "RUNNING" || state === "QUEUED";
   const runText = recoveryLabel(run);
@@ -59,7 +72,7 @@ export function CreationShowcase({ projects, selectedProjectId, selectedRunId, s
       <div className="showcase-stage" key={index} role="tabpanel" id={`${showcaseId}-panel`} aria-labelledby={`${showcaseId}-tab-${index}`}><div className="showcase-stage-info"><span className="showcase-kicker"><Icon size={15} />{scene.label}</span><h2>{scene.title}</h2><p>{scene.subtitle}</p><span className="showcase-assurance"><CircleCheck size={15}/>{scene.note}</span></div><div className={`showcase-paper paper-${index}`} aria-label="功能演示内容"><div className="paper-eyebrow">创作流程演示 · {String(index + 1).padStart(2, "0")}</div><h3>{scene.paper}</h3><div className="paper-divider"/>{scene.lines.map((line, i) => <p key={line} style={{ animationDelay: `${i * 110}ms` }}>{index < 2 && <Check size={14}/>} {line}</p>)}<div className="paper-ink" aria-hidden="true"/><span className="paper-page">{String(index + 1).padStart(2, "0")} / 03</span></div></div>
       <div className="showcase-tabs" role="tablist" aria-label="创作阶段">{scenes.map((item, i) => <button type="button" role="tab" id={`${showcaseId}-tab-${i}`} aria-controls={`${showcaseId}-panel`} aria-selected={i === index} tabIndex={i === index ? 0 : -1} key={item.label} onClick={() => setIndex(i)} onKeyDown={(event) => { if (["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) { event.preventDefault(); const next = event.key === "Home" ? 0 : event.key === "End" ? scenes.length - 1 : (i + (event.key === "ArrowRight" ? 1 : -1) + scenes.length) % scenes.length; setIndex(next); document.getElementById(`${showcaseId}-tab-${next}`)?.focus(); } }}><item.icon size={15}/><span>{item.label}</span><div className={i === index ? "showcase-tab-progress" : ""}/></button>)}<div className="showcase-arrows"><button type="button" aria-label="上一个创作阶段" onClick={() => setIndex((index + scenes.length - 1) % scenes.length)}><ChevronLeft size={16}/></button><button type="button" aria-label="下一个创作阶段" onClick={() => setIndex((index + 1) % scenes.length)}><ChevronRight size={16}/></button></div></div>
     </div>
-    <div className="showcase-float float-live"><div><Radio size={15} className={running ? "live-radio-active" : ""}/><span>创作实况</span><b className={running ? "live-dot active" : "live-dot"}/></div><strong>{runText}</strong><p>{selectedProject?.name || "从一句灵感开始你的第一部小说"}</p><small title={lastSync ? `最近同步 ${lastSync}` : sync}>{sync}{lastSync && ` · ${lastSync}`}</small>{selectedProject && <a href={run ? directorHref(selectedProject.id, run) : `/projects/${selectedProject.id}/volumes`}>进入工作台<ArrowRight size={13}/></a>}</div>
+    <div className="showcase-float float-live"><div><Radio size={15} className={running ? "live-radio-active" : ""}/><span>创作实况</span><b className={running ? "live-dot active" : "live-dot"}/></div><strong>{runText}</strong><p>{selectedProject?.name || "从一句灵感开始你的第一部小说"}</p><small title={visibleSnapshot.lastSync ? `最近同步 ${visibleSnapshot.lastSync}` : visibleSnapshot.sync}>{visibleSnapshot.sync}{visibleSnapshot.lastSync && ` · ${visibleSnapshot.lastSync}`}</small>{selectedProject && <a href={run ? directorHref(selectedProject.id, run) : `/projects/${selectedProject.id}/volumes`}>进入工作台<ArrowRight size={13}/></a>}</div>
     <span className="showcase-caption"><Sparkles size={13}/>流程预览自动轮播 · 创作实况同步本地任务</span>
   </div>;
 }
