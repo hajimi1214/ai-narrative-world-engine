@@ -34,7 +34,7 @@ function findDialogContaining(text) {
   const visit = (node) => {
     if (found) return;
     if (ts.isJsxElement(node)
-      && node.openingElement.tagName.getText(sourceFile) === "div"
+      && ["div", "form"].includes(node.openingElement.tagName.getText(sourceFile))
       && node.openingElement.attributes.properties.some((property) =>
         ts.isJsxAttribute(property)
         && property.name.text === "className"
@@ -58,6 +58,24 @@ function descendantButtons(node) {
   };
   visit(node);
   return buttons;
+}
+
+function descendantElements(node, tagName) {
+  const elements = [];
+  const visit = (child) => {
+    if (ts.isJsxElement(child) && child.openingElement.tagName.getText(sourceFile) === tagName) elements.push(child);
+    if (ts.isJsxSelfClosingElement(child) && child.tagName.getText(sourceFile) === tagName) elements.push(child);
+    ts.forEachChild(child, visit);
+  };
+  visit(node);
+  return elements;
+}
+
+function jsxAttribute(element, name) {
+  const attributes = ts.isJsxElement(element) ? element.openingElement.attributes.properties : element.attributes.properties;
+  return attributes.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === name,
+  );
 }
 
 function assertPendingDialog(dialog, mutation, heading) {
@@ -221,6 +239,58 @@ test("applied history read retry refetches and reports its pending state", () =>
 test("creating a request disables both creation buttons and shows progress text", () => {
   assertPendingButton(findButtonContaining("setOpen(true)"), "create", "正在创建…", "新建影响分析");
   assertPendingButton(findButtonContaining("创建请求"), "create", "正在创建…", "创建请求");
+});
+
+test("pending request creation keeps its dialog open and disables every control", () => {
+  const dialog = findDialogContaining("新建历史改写");
+  assert.ok(dialog, "the new-history-revision dialog should remain identifiable");
+
+  for (const button of descendantButtons(dialog)) {
+    const disabled = jsxAttribute(button, "disabled");
+    assert.ok(disabled, `dialog button ${button.getText(sourceFile)} should be disabled while creation is pending`);
+    assert.match(disabled.getText(sourceFile), /create\.isPending/,
+      `dialog button ${button.getText(sourceFile)} should become available again when creation settles`);
+  }
+
+  for (const tagName of ["select", "textarea"]) {
+    const controls = descendantElements(dialog, tagName);
+    assert.ok(controls.length > 0, `the ${tagName} control should remain available in the creation dialog`);
+    for (const control of controls) {
+      const disabled = jsxAttribute(control, "disabled");
+      assert.ok(disabled, `${tagName} should be disabled while the request is pending`);
+      assert.match(disabled.getText(sourceFile), /create\.isPending/);
+    }
+  }
+
+  const pendingStatus = descendantElements(dialog, "p").find((paragraph) =>
+    jsxAttribute(paragraph, "role")?.initializer?.getText(sourceFile) === '"status"',
+  );
+  assert.ok(pendingStatus, "the pending creation dialog should announce progress with role=status");
+  assert.match(pendingStatus.getText(sourceFile), /正在创建/);
+});
+
+test("failed request creation leaves the dialog open and restores retry controls", () => {
+  const callbacks = mutationCallbacks("create");
+  const onError = callbacks.get("onError");
+  assert.ok(onError, "creation failure should keep a recovery callback");
+  assert.match(onError, /创建失败/);
+  assert.doesNotMatch(onError, /setOpen\(false\)/, "failure must not close the dialog so the author can retry");
+
+  const dialog = findDialogContaining("新建历史改写");
+  for (const button of descendantButtons(dialog)) {
+    assert.match(jsxAttribute(button, "disabled")?.getText(sourceFile) || "", /create\.isPending/,
+      "close, cancel, and retry controls should only be disabled for the active request");
+  }
+});
+
+test("successful request creation keeps its existing close and refresh behavior", () => {
+  const callbacks = mutationCallbacks("create");
+  const onSuccess = callbacks.get("onSuccess");
+  assert.ok(onSuccess, "successful creation should keep a completion callback");
+  assert.match(onSuccess, /toast\.success\("历史改写请求已创建"\)/);
+  assert.match(onSuccess, /setOpen\(false\)/, "success should close the creation dialog");
+  assert.match(onSuccess, /invalidateQueries\(\{queryKey:\["retcon-requests",projectId\]\}\)/,
+    "success should refresh the request list");
 });
 
 test("starting impact analysis disables its action and shows progress text", () => {
