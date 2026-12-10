@@ -55,7 +55,7 @@ function deferred() {
 }
 
 function createHarness(projectId = "project-a") {
-  const calls = { requests: [], selected: [], drafts: [] };
+  const calls = { requests: [], selected: [], drafts: [], draftStatuses: [], draftErrors: [] };
   const pending = new Map();
   const state = {
     projectId,
@@ -80,6 +80,8 @@ function createHarness(projectId = "project-a") {
     selectedChapterId: state.selectedChapterId,
     setSelected(value) { calls.selected.push(value); },
     setDraft(value) { calls.drafts.push(value); },
+    setChapterDraftStatus(value) { calls.draftStatuses.push(value); },
+    setChapterDraftError(value) { calls.draftErrors.push(value); },
     setMessage() {},
     setRenderingChapterId() {},
     setAdoptingChapterId() {},
@@ -97,11 +99,14 @@ function createRenderHarness(chapterId = "chapter-a", projectId = "project-a") {
   const state = {
     projectId,
     selected: { id: chapterId },
+    chapterDraftStatus: "ready",
     renderRequest: { current: 0 },
     renderInFlight: { current: new Set() },
     currentProjectId: { current: projectId },
     selectedChapterId: { current: chapterId },
     drafts: [],
+    draftStatuses: [],
+    draftErrors: [],
     messages: [],
     pending: [],
     errors: [],
@@ -111,6 +116,8 @@ function createRenderHarness(chapterId = "chapter-a", projectId = "project-a") {
   vm.runInNewContext(compiledRender, {
     exports,
     selected: state.selected,
+    chapterDraftStatus: state.chapterDraftStatus,
+    chapterDraftError: "",
     projectId: state.projectId,
     renderRequest: state.renderRequest,
     renderInFlight: state.renderInFlight,
@@ -118,6 +125,8 @@ function createRenderHarness(chapterId = "chapter-a", projectId = "project-a") {
     selectedChapterId: state.selectedChapterId,
     Error,
     setDraft(value) { state.drafts.push(value); },
+    setChapterDraftStatus(value) { state.draftStatuses.push(value); },
+    setChapterDraftError(value) { state.draftErrors.push(value); },
     setMessage(value) { state.messages.push(value); },
     setRenderingChapterId(value) { state.pending.push(value); },
     toast: { error(value) { state.errors.push(value); } },
@@ -205,12 +214,15 @@ test("a late chapter A draft detail cannot replace chapter B after B finishes fi
   await flushPromiseContinuations();
   resolveRequest(harness, draftDetailPath("chapter-b", "draft-b"), { id: "draft-b", status: "PENDING", prose: "B 的合成草稿" });
   await requestB;
+  const stateCountAfterB = harness.calls.draftStatuses.length;
 
   resolveRequest(harness, draftDetailPath("chapter-a", "draft-a"), { id: "draft-a", status: "VALIDATED", prose: "A 的迟到合成草稿" });
   await requestA;
 
   assert.equal(harness.calls.selected.at(-1).id, "chapter-b");
   assert.deepEqual(harness.calls.drafts.map((draft) => draft?.id ?? null), [null, null, "draft-b"]);
+  assert.equal(harness.calls.draftStatuses.length, stateCountAfterB, "late chapter A completion must not change chapter B status");
+  assert.equal(harness.calls.draftStatuses.at(-1), "ready");
   assert.equal(harness.calls.drafts.at(-1).status, "PENDING", "the validated A draft cannot enable adoption while B is selected");
 });
 
@@ -231,6 +243,86 @@ test("a late chapter A draft list does not request detail or change chapter B st
   assert.deepEqual(harness.calls.drafts.map((draft) => draft?.id ?? null), [null, null, "draft-b"]);
 });
 
+test("chapter draft loading distinguishes loading, empty, ready, and failed states in the UI", () => {
+  assert.match(page, /const \[chapterDraftStatus, setChapterDraftStatus\] = useState/);
+  assert.match(page, /chapterDraftStatus === "loading"/);
+  assert.match(page, /"error"/);
+  assert.match(page, /chapterDraftStatus === "empty"/);
+  assert.match(page, /正在读取章节草稿/);
+  assert.match(page, /无法读取章节草稿/);
+  assert.match(page, /chapterDraftError \? <div[^>]*role="alert"[\s\S]*?\{chapterDraftError\}[\s\S]*?重试读取/);
+  assert.match(page, /onClick=\{\(\) => void selectChapter\(selected\)\}/, "a failed read should offer a local retry for the selected chapter");
+});
+
+test("chapter draft list failure is visible and a local retry can load the current draft", async () => {
+  const harness = createHarness();
+  const failedRead = harness.selectChapter(chapter("chapter-a", 1));
+  assert.equal(harness.calls.draftStatuses.at(-1), "loading");
+  assert.equal(harness.calls.requests.at(-1), draftListPath("chapter-a"));
+
+  harness.pending.get(draftListPath("chapter-a")).reject(new Error("synthetic list failure"));
+  await failedRead;
+  assert.equal(harness.calls.draftStatuses.at(-1), "error", "a list request error must not be mistaken for no draft");
+  assert.ok(harness.calls.draftErrors.at(-1), "the current selection should expose a generic read error");
+  assert.deepEqual(harness.calls.drafts.map((value) => value ?? null), [null, null]);
+
+  const retry = harness.selectChapter(chapter("chapter-a", 1));
+  assert.equal(harness.calls.requests.filter((requestPath) => requestPath === draftListPath("chapter-a")).length, 2);
+  harness.pending.get(draftListPath("chapter-a")).resolve([{ id: "draft-a" }]);
+  await flushPromiseContinuations();
+  assert.equal(harness.calls.requests.at(-1), draftDetailPath("chapter-a", "draft-a"));
+  harness.pending.get(draftDetailPath("chapter-a", "draft-a")).resolve({ id: "draft-a", status: "PENDING", prose: "合成稿" });
+  await retry;
+
+  assert.equal(harness.calls.draftStatuses.at(-1), "ready");
+  assert.equal(harness.calls.draftErrors.at(-1), "");
+  assert.equal(harness.calls.drafts.at(-1).id, "draft-a");
+});
+
+test("chapter draft detail failure clears loading state without reporting a false empty result", async () => {
+  const harness = createHarness();
+  const request = harness.selectChapter(chapter("chapter-a", 1));
+  harness.pending.get(draftListPath("chapter-a")).resolve([{ id: "draft-a" }]);
+  await flushPromiseContinuations();
+  harness.pending.get(draftDetailPath("chapter-a", "draft-a")).reject(new Error("synthetic detail failure"));
+  await request;
+
+  assert.equal(harness.calls.draftStatuses.at(-1), "error", "a detail request error must remain distinct from an empty list");
+  assert.ok(harness.calls.draftErrors.at(-1));
+  assert.equal(harness.calls.drafts.at(-1), undefined, "failed detail reads must not publish an incomplete draft");
+});
+
+test("a successful empty draft list is distinct from a failed read", async () => {
+  const harness = createHarness();
+  const request = harness.selectChapter(chapter("chapter-a", 1));
+  harness.pending.get(draftListPath("chapter-a")).resolve([]);
+  await request;
+
+  assert.equal(harness.calls.draftStatuses.at(-1), "empty");
+  assert.equal(harness.calls.draftErrors.at(-1), "");
+  assert.equal(harness.calls.requests.length, 1, "an empty list must not request a draft detail");
+});
+
+test("late draft failures and completions from chapter A cannot change chapter B read state", async () => {
+  const harness = createHarness();
+  const requestA = harness.selectChapter(chapter("chapter-a", 1));
+  const requestB = harness.selectChapter(chapter("chapter-b", 2));
+  harness.pending.get(draftListPath("chapter-b")).resolve([{ id: "draft-b" }]);
+  await flushPromiseContinuations();
+  harness.pending.get(draftDetailPath("chapter-b", "draft-b")).resolve({ id: "draft-b", status: "VALIDATED" });
+  await requestB;
+  const stateCountAfterB = harness.calls.draftStatuses.length;
+  const draftCountAfterB = harness.calls.drafts.length;
+
+  harness.pending.get(draftListPath("chapter-a")).reject(new Error("late chapter A failure"));
+  await requestA;
+
+  assert.equal(harness.calls.draftStatuses.length, stateCountAfterB, "a stale A failure/finally must not mark B failed or clear its state");
+  assert.equal(harness.calls.draftStatuses.at(-1), "ready");
+  assert.equal(harness.calls.drafts.length, draftCountAfterB);
+  assert.equal(harness.calls.drafts.at(-1).id, "draft-b");
+});
+
 test("resource search misses are distinct from empty collections and can be cleared", () => {
   assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
   assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选<\/button>\}/);
@@ -244,7 +336,7 @@ test("the selected chapter render is single-flight and exposes pending button fe
   assert.equal(harness.state.requests.length, 1, "a rapid second click must not send another Writer request");
   assert.deepEqual(Array.from(harness.state.renderInFlight.current), ["chapter-a"]);
   assert.deepEqual(harness.state.pending, ["chapter-a"]);
-  assert.match(page, /<button onClick=\{render\} disabled=\{renderingChapterId === String\(selected\.id\)\}>[\s\S]*?正在生成…/);
+  assert.match(page, /<button onClick=\{render\} disabled=\{renderingChapterId === String\(selected\.id\) \|\| chapterDraftStatus === "loading" \|\| Boolean\(chapterDraftError\)\}>[\s\S]*?正在生成…/);
 
   harness.state.requests[0].resolve({ id: "rendered-a", status: "PENDING" });
   await Promise.all([first, duplicate]);
