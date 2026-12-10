@@ -34,7 +34,7 @@ export function ResourceWorkspace({ projectId, resource }: { projectId: string; 
   if (!spec) return <EmptyState title="页面尚未开放" description="该资源尚未提供普通工作台界面。" />;
   const queryClient = useQueryClient(); const [open, setOpen] = useState(false); const [search, setSearch] = useState(""); const [filter, setFilter] = useState("全部");
   const createLockRef = useRef(false);
-  const schema = useMemo(() => z.object(Object.fromEntries(spec.fields.map((field) => [field.key, field.required ? z.string().min(1, "请填写此字段") : z.string().optional()]))), [spec]);
+  const schema = useMemo(() => z.object(Object.fromEntries(spec.fields.map((field) => [field.key, field.required ? z.string().trim().min(1, "请填写此字段") : z.string().optional()]))), [spec]);
   const form = useForm<any>({ resolver:zodResolver(schema), defaultValues:Object.fromEntries(spec.fields.map(field => [field.key, field.key === "entity_type" ? "CUSTOM" : field.key === "fact_type" ? "WORLD_FACT" : field.key === "active" ? "true" : field.key === "locked" ? "false" : field.key === "version" ? "1" : field.key === "weight" ? "1" : ""])) });
   const query = useQuery({ queryKey:["resource",projectId,spec.endpoint], queryFn:() => api(`/projects/${projectId}/${spec.endpoint}`) as Promise<any[]> });
   const create = useMutation({

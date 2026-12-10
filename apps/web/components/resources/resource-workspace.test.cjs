@@ -507,3 +507,20 @@ test("a failed chapter adoption releases its lock so the author can retry", asyn
   assert.equal(harness.state.pending.at(-1), null);
   assert.equal(harness.state.adoptInFlight.current.size, 0);
 });
+
+test("required resource text rejects whitespace-only values and trims valid input", () => {
+  let requiredSchemaExpression;
+  const findRequiredSchema = (node) => {
+    if (ts.isConditionalExpression(node) && node.condition.getText(sourceFile) === "field.required") {
+      requiredSchemaExpression = node.whenTrue;
+      return;
+    }
+    ts.forEachChild(node, findRequiredSchema);
+  };
+  findRequiredSchema(sourceFile);
+  assert.ok(requiredSchemaExpression, "the resource schema should keep a testable required-field branch");
+
+  const requiredSchema = vm.runInNewContext(`(${requiredSchemaExpression.getText(sourceFile)})`, { z: require("zod").z });
+  assert.equal(requiredSchema.safeParse(" \t \n ").success, false, "whitespace-only values must fail required validation");
+  assert.equal(requiredSchema.parse(" tidal \n "), "tidal", "valid required text should be trimmed before submission");
+});
