@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { Activity, Check, CheckCircle2, CircleAlert, Database, Download, LoaderCircle, RotateCcw, Save, Zap, WandSparkles } from "lucide-react";
 import { api } from "../../../lib";
 import { modelConnectionFailureDiagnostic } from "../../../model-connection-error";
@@ -10,6 +10,7 @@ import { ErrorState, LoadingState, PageHeader, SectionCard } from "../../../../c
 import styles from "./model-config.module.css";
 
 type Config = Record<string, any>;
+function isCurrentModelConfigLoad(requestId: number, currentRequestId: number, projectId: string, currentProjectId: string) { return requestId === currentRequestId && projectId === currentProjectId; }
 const editableConfigFields = [
   "provider", "base_url", "single_model_mode", "shared_model", "character_model", "world_model", "director_model", "writer_model", "critic_model", "repair_model", "fallback_model",
   "auto_failover", "max_repair_attempts", "request_timeout_seconds", "max_retries", "rate_limit_per_minute", "embedding_enabled", "embedding_use_main_connection", "embedding_provider", "embedding_base_url", "embedding_model", "embedding_dimension",
@@ -61,19 +62,32 @@ function generationConnectionFailureMessages(detail: unknown) {
 export default function ModelConfigPage({ params }: { params: { id: string } }) {
   const [config, setConfig] = useState<Config>(defaults); const [generationKey, setGenerationKey] = useState(""); const [embeddingKey, setEmbeddingKey] = useState("");
   const [indexStatus, setIndexStatus] = useState<Config | null>(null); const [usage, setUsage] = useState<Config | null>(null);
-  const [loading, setLoading] = useState(true); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"idle" | "checking" | "ready" | "missing" | "error">("idle"); const [connectionMessage, setConnectionMessage] = useState(""); const [connectionTestUsed, setConnectionTestUsed] = useState(false); const [providerCapConfirmed, setProviderCapConfirmed] = useState(false);
+  const [loading, setLoading] = useState(true); const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"idle" | "checking" | "ready" | "missing" | "error">("idle"); const [connectionMessage, setConnectionMessage] = useState(""); const [connectionTestUsed, setConnectionTestUsed] = useState(false); const [providerCapConfirmed, setProviderCapConfirmed] = useState(false);
+  const loadRequestSequence = useRef(0); const loadController = useRef<AbortController | null>(null); const currentProjectId = useRef(params.id);
+  currentProjectId.current = params.id;
   const load = () => {
+    const projectId = params.id;
+    const requestId = ++loadRequestSequence.current;
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
+    if (loadedProjectId !== projectId) {
+      setConfig(defaults); setGenerationKey(""); setEmbeddingKey(""); setIndexStatus(null); setUsage(null);
+      setConnection("idle"); setConnectionMessage(""); setConnectionTestUsed(false); setProviderCapConfirmed(false); setMessage("");
+    }
     setLoading(true);
     setError("");
     void Promise.all([
-      api(`/projects/${params.id}/model-config`),
-      api(`/projects/${params.id}/memory-embeddings/status`).catch(() => null),
-      api(`/projects/${params.id}/model-config/usage`).catch(() => null),
+      api(`/projects/${projectId}/model-config`, { signal: controller.signal }),
+      api(`/projects/${projectId}/memory-embeddings/status`, { signal: controller.signal }).catch(() => null),
+      api(`/projects/${projectId}/model-config/usage`, { signal: controller.signal }).catch(() => null),
     ]).then(([value, status, telemetry]) => {
+      if (controller.signal.aborted || !isCurrentModelConfigLoad(requestId, loadRequestSequence.current, projectId, currentProjectId.current)) return;
       const next = { ...defaults, ...(value || {}) };
       setConfig(next);
       setIndexStatus(status as Config | null);
       setUsage(telemetry as Config | null);
+      setLoadedProjectId(projectId);
 
       const tidalEchoTest = next.tidal_echo_workspace
         ? next.tidal_echo_connection_test as Config | null
@@ -123,12 +137,24 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       setConnection("idle");
       setConnectionMessage("生成凭据已在本机加密保存，尚未发送连接测试请求。");
     }).catch(() => {
+      if (controller.signal.aborted || !isCurrentModelConfigLoad(requestId, loadRequestSequence.current, projectId, currentProjectId.current)) return;
       setConnection("error");
       setConnectionMessage("无法读取模型配置");
       setError("无法读取模型配置。" );
-    }).finally(() => setLoading(false));
+      setLoadedProjectId(projectId);
+    }).finally(() => {
+      if (!controller.signal.aborted && isCurrentModelConfigLoad(requestId, loadRequestSequence.current, projectId, currentProjectId.current)) {
+        setLoading(false);
+        if (loadController.current === controller) loadController.current = null;
+      }
+    });
   };
   useEffect(load, [params.id]);
+  useEffect(() => () => {
+    loadRequestSequence.current += 1;
+    loadController.current?.abort();
+    loadController.current = null;
+  }, []);
   const update = (name: string, value: unknown) => setConfig((current) => ({ ...current, [name]: value }));
   function applyOneModel() {
     setConfig((current) => ({ ...current, provider: "openai_compatible", base_url: current.base_url || "https://tokenrhythm.studio/v1", single_model_mode: true, shared_model: "deepseek-v4-pro", character_model: "deepseek-v4-pro", world_model: "deepseek-v4-pro", director_model: "deepseek-v4-pro", writer_model: "deepseek-v4-pro", critic_model: "deepseek-v4-pro", repair_model: "deepseek-v4-pro" }));
@@ -276,7 +302,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     try { const result = await api(`/projects/${params.id}/memory-embeddings/${rebuild ? "rebuild" : "index-missing"}`, { method: "POST" }) as any; setMessage(`索引完成：${result.indexed || 0} 条更新，${result.skipped || 0} 条跳过。`); setIndexStatus(await api(`/projects/${params.id}/memory-embeddings/status`) as Config); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "索引失败。"); } finally { setSaving(false); }
   }
-  if (loading) return <LoadingState />;
+  if (loadedProjectId !== params.id || loading) return <LoadingState />;
   return <form className="form" onSubmit={save}><PageHeader title="模型与记忆检索" description="先保存模型设置，再手动进行一次受控连接测试。打开本页不会自动调用模型。" action={<button className="button" disabled={saving}><Save size={16} />保存</button>} />
     {error && <ErrorState message={error} retry={load} />}{message && <div className="success-state"><Check size={18} />{message}</div>}
     <section className={`model-connection-banner model-connection-${connection}`}><div className="model-connection-icon">{connection === "checking" ? <LoaderCircle size={18} className="model-check-spin" /> : connection === "ready" ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}</div><div><strong>{connection === "checking" ? "正在进行连接测试…" : connection === "ready" ? "模型连接正常" : connection === "missing" ? "还没有完成模型设置" : connection === "idle" ? "模型连接尚未测试" : "模型连接需要检查"}</strong><p>{connectionMessage || "连接测试只会在你手动点击后发送一次最小请求。"}</p>{!connectionTestUsed && !config.tidal_echo_workspace && <label className="check-row"><input type="checkbox" checked={providerCapConfirmed} onChange={(event) => setProviderCapConfirmed(event.target.checked)} /><span>我已在供应商控制台设置不高于 ¥10 的消费限制并关闭自动充值。测试费用可能因供应商计价而异。</span></label>}</div><button type="button" className="button secondary" onClick={testGeneration} disabled={saving || connectionTestUsed || (!config.tidal_echo_workspace && !providerCapConfirmed) || !config.credentials?.GENERATION?.configured || config.provider === "disabled" || !config.base_url || !(config.shared_model || config.writer_model)}><Zap size={15} />{connectionTestUsed ? "本配置已测试" : "发送一次连接测试"}</button></section>

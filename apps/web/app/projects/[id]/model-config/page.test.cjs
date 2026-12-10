@@ -169,3 +169,178 @@ test("generation connection test follows the Writer model in per-role mode", () 
 
   assert.equal(selectModel({ single_model_mode: false, shared_model: "stale-shared-model", writer_model: "writer-model" }), "writer-model");
 });
+
+function compileModelConfigUnmountEffect(globals) {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && node.arguments[1]?.getText(sourceFile) === "[]") effect = node.arguments[0];
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect, "the page should invalidate pending loads on unmount");
+  const compiled = ts.transpileModule(`exports.run = ${effect.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  globals.exports = {};
+  vm.runInNewContext(compiled, globals);
+  return globals.exports.run;
+}
+
+function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId = projectId) {
+  const requests = [];
+  const state = {
+    config: { marker: "initial-config" },
+    indexStatus: { marker: "initial-index" },
+    usage: { marker: "initial-usage" },
+    loading: false,
+    error: "initial-error",
+    connection: "error",
+    connectionMessage: "initial-connection-message",
+    loadedProjectId,
+  };
+  const runtime = {
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    loadRequestSequence: { current: 0 },
+    loadController: { current: null },
+    loadedProjectId,
+    defaults: { provider: "disabled", base_url: "", shared_model: "" },
+    AbortController,
+    Promise,
+    setConfig(value) { state.config = value; },
+    setGenerationKey() {},
+    setEmbeddingKey() {},
+    setIndexStatus(value) { state.indexStatus = value; },
+    setUsage(value) { state.usage = value; },
+    setConnection(value) { state.connection = value; },
+    setConnectionMessage(value) { state.connectionMessage = value; },
+    setConnectionTestUsed() {},
+    setProviderCapConfirmed() {},
+    setMessage() {},
+    setLoading(value) { state.loading = value; },
+    setError(value) { state.error = value; },
+    setLoadedProjectId(value) { state.loadedProjectId = value; runtime.loadedProjectId = value; },
+    api(path, options) {
+      const request = deferred();
+      requests.push({ path, signal: options.signal, ...request });
+      return request.promise;
+    },
+  };
+  runtime.exports = {};
+  runtime.isCurrentModelConfigLoad = compileNamedFunction("isCurrentModelConfigLoad");
+  runtime.generationTestModel = compileNamedFunction("generationTestModel");
+  runtime.persistedConnectionFailureDiagnostic = compileNamedFunction("persistedConnectionFailureDiagnostic", {
+      modelConnectionFailureDiagnostic: diagnosticExports.modelConnectionFailureDiagnostic,
+  });
+  const compiledLoad = ts.transpileModule(`exports.run = ${functionSource("load")};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiledLoad, runtime);
+  runtime.load = runtime.exports.run;
+  runtime.unmount = compileModelConfigUnmountEffect(runtime);
+  return { runtime, requests, state };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+function resolveModelConfigLoad(requests, prefix) {
+  const [config, indexStatus, usage] = requests;
+  config.resolve({ provider: "disabled", marker: `${prefix}-config` });
+  indexStatus.resolve({ marker: `${prefix}-index` });
+  usage.resolve({ marker: `${prefix}-usage` });
+}
+
+async function flushModelConfigLoad() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+function modelConfigLoadSnapshot(state) {
+  return JSON.parse(JSON.stringify({
+    config: state.config,
+    indexStatus: state.indexStatus,
+    usage: state.usage,
+    error: state.error,
+    loading: state.loading,
+    connection: state.connection,
+    connectionMessage: state.connectionMessage,
+    loadedProjectId: state.loadedProjectId,
+  }));
+}
+
+test("a newer model-config load for the same project wins over a late earlier response", async () => {
+  const { runtime, requests, state } = createModelConfigLoadHarness();
+  runtime.load();
+  const earlierRequests = requests.slice(0, 3);
+  runtime.load();
+  const latestRequests = requests.slice(3, 6);
+
+  assert.ok(earlierRequests.every((request) => request.signal.aborted), "starting a new load should abort the previous request group");
+  resolveModelConfigLoad(latestRequests, "latest");
+  await flushModelConfigLoad();
+  const latestState = modelConfigLoadSnapshot(state);
+
+  resolveModelConfigLoad(earlierRequests, "earlier");
+  await flushModelConfigLoad();
+  assert.deepEqual(modelConfigLoadSnapshot(state), latestState, "late config, index, usage, error, and loading writes must be ignored");
+  assert.equal(state.config.marker, "latest-config");
+  assert.equal(state.indexStatus.marker, "latest-index");
+  assert.equal(state.usage.marker, "latest-usage");
+  assert.equal(state.loading, false);
+});
+
+test("switching projects prevents the previous model-config load from replacing current state", async () => {
+  const { runtime, requests, state } = createModelConfigLoadHarness("project-a", "project-a");
+  runtime.load();
+  const projectARequests = requests.slice(0, 3);
+  runtime.params.id = "project-b";
+  runtime.currentProjectId.current = "project-b";
+  runtime.load();
+  const projectBRequests = requests.slice(3, 6);
+
+  assert.ok(projectARequests.every((request) => request.signal.aborted));
+  assert.ok(projectBRequests.every((request) => request.path.includes("/projects/project-b/")));
+  resolveModelConfigLoad(projectBRequests, "project-b");
+  await flushModelConfigLoad();
+  const projectBState = modelConfigLoadSnapshot(state);
+
+  resolveModelConfigLoad(projectARequests, "project-a-late");
+  await flushModelConfigLoad();
+  assert.deepEqual(modelConfigLoadSnapshot(state), projectBState);
+  assert.equal(state.loadedProjectId, "project-b");
+  assert.equal(state.config.marker, "project-b-config");
+  assert.equal(state.indexStatus.marker, "project-b-index");
+  assert.equal(state.usage.marker, "project-b-usage");
+});
+
+test("unmount invalidates late model-config successes and preserves all load state", async () => {
+  const { runtime, requests, state } = createModelConfigLoadHarness();
+  runtime.load();
+  const beforeUnmount = modelConfigLoadSnapshot(state);
+  const cleanup = runtime.unmount();
+  cleanup();
+
+  assert.ok(requests.every((request) => request.signal.aborted));
+  resolveModelConfigLoad(requests, "unmounted-late");
+  await flushModelConfigLoad();
+  assert.deepEqual(modelConfigLoadSnapshot(state), beforeUnmount);
+});
+
+test("unmount ignores a late model-config failure without changing error or loading state", async () => {
+  const { runtime, requests, state } = createModelConfigLoadHarness();
+  runtime.load();
+  const beforeUnmount = modelConfigLoadSnapshot(state);
+  const cleanup = runtime.unmount();
+  cleanup();
+
+  requests[0].reject(new Error("late failure after unmount"));
+  requests[1].resolve({ marker: "late-index" });
+  requests[2].resolve({ marker: "late-usage" });
+  await flushModelConfigLoad();
+  assert.deepEqual(modelConfigLoadSnapshot(state), beforeUnmount);
+});
