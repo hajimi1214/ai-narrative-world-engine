@@ -28,8 +28,8 @@ test("only the latest volume snapshot request may update result or error state",
   assert.equal(helper.isCurrentSnapshotRequest(firstRequest, latestRequest), false);
   assert.equal(helper.isCurrentSnapshotRequest(latestRequest, latestRequest), true);
   assert.match(source, /const requestId = \+\+snapshotRequestSequence\.current/);
-  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) setSnapshotState\(\{ projectId, value: nextSnapshot \}\)/);
-  assert.match(source, /catch \(reason: unknown\) \{\s*if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) setError/);
+  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) \{\s*setSnapshotState\(\{ projectId, value: nextSnapshot \}\);\s*setSnapshotReadError\(null\);\s*\}/);
+  assert.match(source, /catch \{\s*if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) \{\s*setSnapshotReadError\(\{ projectId, volume, message: "无法读取该卷的封存快照，请重试。" \}\);\s*\}/);
   assert.match(source, /useEffect\(\(\) => \(\) => \{ snapshotRequestSequence\.current \+= 1; \}, \[params\.id\]\)/);
 });
 
@@ -54,6 +54,7 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
   const state = {
     volumeList: { projectId: "old-project", values: [{ id: "stale" }] },
     snapshot: { projectId: "old-project", value: { snapshot: { stale: true } } },
+    snapshotReadError: { projectId: "old-project", volume: { id: "old-volume" }, message: "old snapshot error" },
     error: "old error",
     message: "old message",
     unresolvedQuery: "old foreshadowing query",
@@ -67,6 +68,7 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
     volumeListRequestSequence: { current: 0 },
     setVolumeList(value) { state.volumeList = value; },
     setSnapshotState(value) { state.snapshot = value; },
+    setSnapshotReadError(value) { state.snapshotReadError = value; },
     setError(value) { state.error = value; },
     setMessage(value) { state.message = value; },
     setUnresolvedForeshadowingQuery(value) { state.unresolvedQuery = value; },
@@ -95,6 +97,7 @@ test("changing projects clears old continuity data before the new volume list lo
   assert.deepEqual(requests.map((request) => request.path), ["/projects/project-a/volumes"]);
   assert.equal(state.volumeList, null);
   assert.equal(state.snapshot, null);
+  assert.equal(state.snapshotReadError, null);
   assert.equal(state.error, "");
   assert.equal(state.message, "");
   assert.equal(state.unresolvedQuery, "");
@@ -164,7 +167,7 @@ test("incomplete world-time entries link valid chapters and preserve scene numbe
   assert.match(section, /场景 \{item\.sequence \?\? "\?"\}/, "each missing entry should retain its scene sequence");
 });
 
-test("starting another snapshot request keeps its loading state when an older request finishes", async () => {
+function createSnapshotReadHarness(initialSnapshotReadError = null) {
   let readDeclaration;
   const visit = (node) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "read") readDeclaration = node;
@@ -176,18 +179,28 @@ test("starting another snapshot request keeps its loading state when an older re
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const requests = [];
-  let loadingVolumeId = null;
+  const state = {
+    loadingVolumeId: null,
+    snapshotReadError: initialSnapshotReadError,
+    snapshot: null,
+    errors: [],
+    snapshotReadErrors: [],
+  };
   const runtime = {
     exports: {},
     params: { id: "test-project" },
     currentProjectId: { current: "test-project" },
     snapshotRequestSequence: { current: 0 },
-    setLoadingVolumeId(value) { loadingVolumeId = value; },
-    setError() {}, setSnapshotState() {}, setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
+    setLoadingVolumeId(value) { state.loadingVolumeId = value; },
+    setError(value) { state.errors.push(value); },
+    setSnapshotReadError(value) { state.snapshotReadError = value; state.snapshotReadErrors.push(value); },
+    setSnapshotState(value) { state.snapshot = value; },
+    setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
     api(path) {
       let resolve;
-      const promise = new Promise((complete) => { resolve = complete; });
-      requests.push({ path, resolve });
+      let reject;
+      const promise = new Promise((complete, fail) => { resolve = complete; reject = fail; });
+      requests.push({ path, resolve, reject });
       return promise;
     },
     isCurrentSnapshotRequest: helper.isCurrentSnapshotRequest,
@@ -195,16 +208,75 @@ test("starting another snapshot request keeps its loading state when an older re
   };
   vm.runInNewContext(readCompiled, runtime);
 
+  return { runtime, requests, state };
+}
+
+test("starting another snapshot request keeps its loading state when an older request finishes", async () => {
+  const { runtime, requests, state } = createSnapshotReadHarness();
   const first = runtime.exports.read({ id: "volume-a" });
-  assert.equal(loadingVolumeId, "volume-a", "the selected volume should enter loading state immediately");
+  assert.equal(state.loadingVolumeId, "volume-a", "the selected volume should enter loading state immediately");
   const second = runtime.exports.read({ id: "volume-b" });
-  assert.equal(loadingVolumeId, "volume-b", "the latest selection should own the loading state");
+  assert.equal(state.loadingVolumeId, "volume-b", "the latest selection should own the loading state");
   requests[0].resolve({ snapshot: {} });
   await first;
-  assert.equal(loadingVolumeId, "volume-b", "an obsolete request must not clear a newer selection's loading state");
+  assert.equal(state.loadingVolumeId, "volume-b", "an obsolete request must not clear a newer selection's loading state");
   requests[1].resolve({ snapshot: {} });
   await second;
-  assert.equal(loadingVolumeId, null, "the current request should clear its loading state when it settles");
+  assert.equal(state.loadingVolumeId, null, "the current request should clear its loading state when it settles");
+});
+
+test("failed sealed-volume snapshot reads expose an accessible retry scoped to the current project", () => {
+  const start = source.indexOf('{visibleSnapshotReadError &&');
+  const end = source.indexOf('}', start);
+  assert.ok(start >= 0 && end > start, "snapshot read failures should have a dedicated visible error region");
+  const section = source.slice(start, source.indexOf('</div>}', start) + '</div>'.length);
+
+  assert.match(source, /const visibleSnapshotReadError = snapshotReadError\?\.projectId === params\.id \? snapshotReadError : null/);
+  assert.match(section, /role="alert"/);
+  assert.match(section, /visibleSnapshotReadError\.message/);
+  assert.match(section, /onClick=\{\(\) => void read\(visibleSnapshotReadError\.volume\)\}/, "retry must read the volume that failed");
+  assert.match(section, /重试读取封存快照/);
+});
+
+test("retrying the same volume clears its failure and stores the returned snapshot", async () => {
+  const previousFailure = { projectId: "test-project", volume: { id: "volume-a", volume_number: 1 }, message: "无法读取该卷的封存快照，请重试。" };
+  const { runtime, requests, state } = createSnapshotReadHarness(previousFailure);
+  const volume = previousFailure.volume;
+
+  const first = runtime.exports.read(volume);
+  assert.equal(state.snapshotReadError, null, "a new read should immediately clear the previous error");
+  assert.equal(requests[0].path, "/projects/test-project/volumes/volume-a/continuity");
+  requests[0].reject(new Error("synthetic unavailable"));
+  await first;
+  assert.equal(state.snapshotReadError.volume.id, "volume-a");
+
+  const retry = runtime.exports.read(state.snapshotReadError.volume);
+  assert.equal(state.loadingVolumeId, "volume-a");
+  assert.equal(state.snapshotReadError, null, "retry should remove the failure while the same volume is loading");
+  assert.equal(requests[1].path, requests[0].path, "retry should request the same sealed volume");
+  requests[1].resolve({ volume: { id: "volume-a" }, snapshot: { summary: "recovered" } });
+  await retry;
+
+  assert.equal(state.loadingVolumeId, null);
+  assert.equal(state.snapshotReadError, null);
+  assert.equal(state.snapshot.value.snapshot.summary, "recovered");
+  assert.equal(state.snapshotReadErrors.filter((value) => value === null).length, 3, "the initial read, retry start, and successful completion all clear the read error");
+});
+
+test("a stale snapshot failure cannot replace the newer selected volume state", async () => {
+  const { runtime, requests, state } = createSnapshotReadHarness();
+  const first = runtime.exports.read({ id: "volume-a", volume_number: 1 });
+  const second = runtime.exports.read({ id: "volume-b", volume_number: 2 });
+
+  requests[0].reject(new Error("stale volume failure"));
+  await first;
+  assert.equal(state.snapshotReadError, null, "an older failure must not show after selecting another volume");
+  assert.equal(state.loadingVolumeId, "volume-b", "the stale finally handler must not clear the current volume's loading state");
+
+  requests[1].reject(new Error("current volume failure"));
+  await second;
+  assert.equal(state.snapshotReadError.volume.id, "volume-b", "the current request should own the visible retry target");
+  assert.equal(state.loadingVolumeId, null);
 });
 
 test("only the selected snapshot card is disabled and marked busy while it loads", () => {

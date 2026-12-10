@@ -12,6 +12,7 @@ import { continuityEvidenceChapterHref } from "../../../continuity-evidence-link
 import { continuitySceneFocusKey, continuitySceneIdFromSearchParam, continuityTimelineEventsForScene, type ContinuitySceneEvent } from "../../../continuity-scene-links";
 
 type Volume = { id: string; volume_number: number; title?: string; status: string; progress?: Record<string, any>; next_volume_hooks?: unknown[] };
+type SnapshotReadError = { projectId: string; volume: Volume; message: string };
 const list = (value: unknown): any[] => Array.isArray(value) ? value : [];
 const mapEntries = (value: unknown): Array<[string, any]> => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value as Record<string, any>) : [];
 const recordLabel = (item: any) => item.label || item.title || item.foreshadow_ref || item.event_ref || item.id || "未命名记录";
@@ -60,6 +61,8 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const [exporting, setExporting] = useState(false);
   const [snapshotState, setSnapshotState] = useState<{ projectId: string; value: Record<string, any> } | null>(null);
   const snapshot = snapshotState?.projectId === params.id ? snapshotState.value : undefined;
+  const [snapshotReadError, setSnapshotReadError] = useState<SnapshotReadError | null>(null);
+  const visibleSnapshotReadError = snapshotReadError?.projectId === params.id ? snapshotReadError : null;
   const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
   const currentProjectId = useRef(params.id);
   currentProjectId.current = params.id;
@@ -94,6 +97,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     const requestId = ++volumeListRequestSequence.current;
     setVolumeList(null);
     setSnapshotState(null);
+    setSnapshotReadError(null);
     setError(""); setMessage(""); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setLoadingVolumeId(null);
     void api(`/projects/${projectId}/volumes`)
       .then((value: unknown) => {
@@ -161,12 +165,17 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     const projectId = params.id;
     const requestId = ++snapshotRequestSequence.current;
     setLoadingVolumeId(volume.id);
-    setError(""); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery("");
+    setError(""); setSnapshotReadError(null); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery("");
     try {
       const nextSnapshot = await api(`/projects/${projectId}/volumes/${volume.id}/continuity`) as Record<string, any>;
-      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setSnapshotState({ projectId, value: nextSnapshot });
-    } catch (reason: unknown) {
-      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setError(reason instanceof ApiError ? reason.message : "无法读取封存快照");
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) {
+        setSnapshotState({ projectId, value: nextSnapshot });
+        setSnapshotReadError(null);
+      }
+    } catch {
+      if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) {
+        setSnapshotReadError({ projectId, volume, message: "无法读取该卷的封存快照，请重试。" });
+      }
     } finally {
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setLoadingVolumeId(null);
     }
@@ -262,6 +271,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
     {error && <ErrorState message={error} />}
     {message && <div className="success-state" role="status">{message}</div>}
+    {visibleSnapshotReadError && <div className="error-state" role="alert"><span>{visibleSnapshotReadError.message}</span><button type="button" className="secondary" onClick={() => void read(visibleSnapshotReadError.volume)} disabled={loadingVolumeId === visibleSnapshotReadError.volume.id}><RefreshCw size={15} />重试读取封存快照</button></div>}
     {sceneQueryProvided && <SectionCard title="场景事件定位" description={requestedSceneId ? `仅显示正式时间线中场景 ${requestedSceneId} 的匹配事件。` : "场景定位链接无效，请从章节工作台重新打开。"} action={<Link className="button secondary" href={`/projects/${params.id}/continuity`}>返回连续性总览</Link>}>
       {requestedSceneId && visibleSceneFocus.status === "loading" && <p className="muted" role="status" aria-live="polite">正在读取该场景的正式时间线事件…</p>}
       {requestedSceneId && visibleSceneFocus.status === "failed" && <div className="error-state" role="alert"><span>读取该场景的时间线事件失败。</span><button type="button" className="button secondary" onClick={() => setSceneFocusRetry((value) => value + 1)}>重试</button></div>}
