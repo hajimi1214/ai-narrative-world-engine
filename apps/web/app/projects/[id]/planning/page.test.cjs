@@ -94,6 +94,11 @@ test("selected chapter task links to its workbench only in chapter view", () => 
   assert.match(source, /action=\{view === "chapter" && chapter \? <Link className="button secondary" href=\{`\/projects\/\$\{params\.id\}\/chapters\?chapter_number=\$\{chapter\.number\}`\}>打开章节工作台<\/Link> : undefined\}/);
 });
 
+test("locked chapter task fields are read-only", () => {
+  assert.match(source, /disabled=\{busy \|\| \(view === "chapter" && Boolean\(chapter\?\.locked\)\)\}/);
+  assert.match(source, /\{chapter\.locked && <StatusBadge value="已锁定，不能直接修改" \/>\}/);
+});
+
 test("a late successful load from the previous project cannot overwrite the current planning page", async () => {
   const harness = createPlanningLoader();
   harness.load(false);
