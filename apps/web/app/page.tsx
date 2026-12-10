@@ -9,6 +9,7 @@ import { EmptyState, ErrorState, LoadingState, StatusBadge } from "../components
 import { CreationShowcase } from "../components/home/creation-showcase";
 
 type Project = { id: string; name: string; status: string; story_seed?: string; updated_at?: string };
+type ResumableRun = RunSummary & { updated_at?: string; projectId: string };
 type Direction = Record<string, any>;
 type Mode = "inspiration" | "outline" | "prose" | "world" | "blank";
 type Workflow = "author" | "auto" | "planning";
@@ -21,6 +22,36 @@ const modes: Array<{ id: Mode; title: string; description: string; icon: typeof 
 ];
 const blankDirection = { title: "", selling_point: "", premise: "", ending: "", core_conflict: "", world_boundaries: [], protagonist: { name: "", role: "", desire: "", cost: "" }, first_volume_goal: "", first_ten_chapter_promises: [], foreshadowing_directions: [], style_advice: "" };
 const lines = (value: unknown) => Array.isArray(value) ? value.join("\n") : String(value || "");
+
+async function findLatestActiveRunAcrossProjects(
+  projects: Project[],
+  loadRuns: (project: Project, signal?: AbortSignal) => Promise<Array<RunSummary & { updated_at?: string }>>,
+  signal?: AbortSignal,
+): Promise<ResumableRun | undefined> {
+  const resumableStatuses = new Set(["CREATED", "RUNNING", "PAUSED", "FAILED", "BLOCKED"]);
+  let latest: ResumableRun | undefined;
+  for (let offset = 0; offset < projects.length; offset += 4) {
+    if (signal?.aborted) return undefined;
+    const groups = await Promise.all(projects.slice(offset, offset + 4).map(async (project) => {
+      try {
+        const runs = await loadRuns(project, signal);
+        return runs
+          .filter((run) => resumableStatuses.has(run.status || ""))
+          .map((run) => ({ ...run, updated_at: run.updated_at || "", projectId: project.id }));
+      } catch {
+        return [];
+      }
+    }));
+    if (signal?.aborted) return undefined;
+    const batchLatest = groups.flat().sort((left, right) =>
+      `${right.updated_at}-${right.id}`.localeCompare(`${left.updated_at}-${left.id}`),
+    )[0];
+    if (batchLatest && (!latest || `${batchLatest.updated_at}-${batchLatest.id}`.localeCompare(`${latest.updated_at}-${latest.id}`) > 0)) {
+      latest = batchLatest;
+    }
+  }
+  return latest;
+}
 
 export default function Home() {
   const dialogRef = useRef<HTMLElement | null>(null);
@@ -76,13 +107,12 @@ export default function Home() {
   useEffect(() => {
     const controller = new AbortController();
     if (!projects.length) { setAutoProjectId(""); setActiveRunId(""); setActiveRunMode(""); setActiveRunHref(""); return; }
-    void Promise.all(projects.slice(0, 20).map(async (project) => {
-      const runs = await api(`/projects/${project.id}/auto-director/runs?limit=20&step_limit=1`, { signal: controller.signal }).catch(() => []);
-      return (runs as Array<RunSummary & { updated_at?: string }>).filter((run) => ["CREATED", "RUNNING", "PAUSED", "FAILED", "BLOCKED"].includes(run.status || "")).map((run) => ({ projectId: project.id, updated_at: run.updated_at || "", id: run.id, run_mode: run.run_mode, href: directorHref(project.id, run) }));
-    })).then((groups) => {
+    void findLatestActiveRunAcrossProjects(projects, async (project, signal) =>
+      await api(`/projects/${project.id}/auto-director/runs?limit=20&step_limit=1`, { signal }) as Array<RunSummary & { updated_at?: string }>,
+      controller.signal,
+    ).then((latest) => {
       if (controller.signal.aborted) return;
-      const latest = groups.flat().sort((a, b) => `${b.updated_at}-${b.id}`.localeCompare(`${a.updated_at}-${a.id}`))[0];
-      setAutoProjectId(latest?.projectId || ""); setActiveRunId(latest?.id || ""); setActiveRunMode(latest?.run_mode || ""); setActiveRunHref(latest?.href || "");
+      setAutoProjectId(latest?.projectId || ""); setActiveRunId(latest?.id || ""); setActiveRunMode(latest?.run_mode || ""); setActiveRunHref(latest ? directorHref(latest.projectId, latest) : "");
     }).catch(() => undefined);
     return () => controller.abort();
   }, [projects]);
