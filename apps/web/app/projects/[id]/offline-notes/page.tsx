@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
-import { offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
+import { offlineNoteCharacterCount, offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
 type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
@@ -224,7 +224,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
             <input aria-label="便笺标题" value={projectLoaded ? title : "写作便笺"} onChange={(event) => editTitle(event.target.value)} disabled={fieldsDisabled} maxLength={120} />
           </label>
           <label className="field full">
-            <span>想法与写作记录</span>
+            <span>想法与写作记录 <small>{offlineNoteCharacterCount(projectLoaded ? body : "").toLocaleString("zh-CN")} 字符</small></span>
             <textarea aria-label="想法与写作记录" value={projectLoaded ? body : ""} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
           </label>
         </div>

@@ -43,6 +43,10 @@ export function offlineNoteText(note: OfflineNote) {
   return `${note.title}\n\n${note.body}`;
 }
 
+export function offlineNoteCharacterCount(body: string) {
+  return Array.from(body).length;
+}
+
 export async function readOfflineNoteFile(file: OfflineTextFile): Promise<OfflineNote> {
   const fileName = file.name.split(/[\\/]/).pop() || "";
   const extension = fileName.toLowerCase().slice(fileName.lastIndexOf("."));

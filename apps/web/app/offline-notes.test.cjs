@@ -77,6 +77,10 @@ test("TXT export keeps the title and separates note paragraphs", () => {
   assert.ok(text.indexOf(note.title) < text.indexOf("第一段记录。"));
 });
 
+test("offline note character count uses Unicode characters, including emoji", () => {
+  assert.equal(api.offlineNoteCharacterCount("潮汐🌊"), 3);
+});
+
 test("TXT import preserves UTF-8 paragraphs and uses the filename as its title", async () => {
   const bytes = new TextEncoder().encode(note.body);
   const imported = await api.readOfflineNoteFile({
@@ -137,6 +141,7 @@ test("page import confirms replacing saved notes and remains outside server draf
   assert.match(pageSource, /accept="\.txt,\.json,text\/plain,application\/json"/);
   assert.match(pageSource, /下载 JSON 备份/);
   assert.match(pageSource, /导入 TXT \/ JSON/);
+  assert.match(pageSource, /offlineNoteCharacterCount\(projectLoaded \? body : ""\)\.toLocaleString\("zh-CN"\)\} 字符/);
   const importIndex = pageSource.indexOf("const imported = await readOfflineNoteFile(file)");
   const persistIndex = pageSource.indexOf("persist(imported, false)", importIndex);
   assert.ok(importIndex >= 0 && persistIndex > importIndex, "the file must validate before imported content is persisted");
