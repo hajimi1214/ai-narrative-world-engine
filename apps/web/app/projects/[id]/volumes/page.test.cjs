@@ -7,9 +7,9 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "volumeActionSubmittedMessage");
-assert.ok(declaration, "volume action feedback should stay testable");
-const compiled = ts.transpileModule(`exports.volumeActionSubmittedMessage = ${declaration.getText(sourceFile)}`, {
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject"].includes(statement.name?.text));
+assert.equal(declarations.length, 2, "volume action feedback and project ownership should stay testable");
+const compiled = ts.transpileModule(`const noVolumes = []; ${declarations.map((declaration) => `exports.${declaration.name.text} = ${declaration.getText(sourceFile)}`).join("; ")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -27,6 +27,20 @@ test("volume actions report distinct submitted feedback", () => {
   assert.equal(helper.volumeActionSubmittedMessage(2, "continue"), "第 2 卷已提交继续请求。");
   assert.equal(helper.volumeActionSubmittedMessage(2, "extend"), "第 2 卷已提交扩展请求。");
   assert.equal(helper.volumeActionSubmittedMessage(2, "seal"), "第 2 卷已提交封存请求。");
+});
+
+test("volume data is hidden until it belongs to the current project and draft restore uses only that data", () => {
+  const projectAVolumes = [{ id: "volume-a" }];
+  assert.deepEqual(Array.from(helper.volumesForProject("project-a", "project-a", projectAVolumes)), projectAVolumes);
+  assert.deepEqual(Array.from(helper.volumesForProject("project-b", "project-a", projectAVolumes)), []);
+  assert.match(source, /const projectVolumes = volumesForProject\(params\.id, loadedProjectId, volumes\)/);
+  assert.match(source, /if \(editingVolumeId \|\| restoredDraftRef\.current \|\| !projectVolumes\.length\) return;/);
+  assert.match(source, /for \(const volume of projectVolumes\)/);
+  assert.match(source, /restoredDraftRef\.current = false;/);
+  assert.match(source, /setEditingVolumeId\(null\);\s*setPlanDraft\(\{ goal: "", conflict: "", closingState: "\{\}" \}\)/);
+  assert.match(source, /if \(loadedProjectId !== params\.id && !\(syncProjectId === params\.id && projectSync\.status === "offline"\)\) return <LoadingState \/>/);
+  assert.match(source, /if \(!cancelled\) \{ setSync\(state\); setSyncProjectId\(projectId\); \}/);
+  assert.match(source, /const projectSync = syncProjectId === params\.id \? sync : initialSyncState/);
 });
 
 test("volume action clears stale feedback and reports success before refreshing", () => {

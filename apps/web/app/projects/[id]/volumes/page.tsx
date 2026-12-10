@@ -77,6 +77,8 @@ type Volume = {
   }>;
 };
 
+const noVolumes: Volume[] = [];
+
 const missingFieldLabels: Record<string, string> = {
   volume_goal: "下一卷目标",
   core_conflict: "核心冲突",
@@ -96,8 +98,20 @@ function volumeActionSubmittedMessage(
   return `第 ${volumeNumber} 卷已提交${action}请求。`;
 }
 
+function volumesForProject(projectId: string, loadedProjectId: string | null, volumes: Volume[]) {
+  return loadedProjectId === projectId ? volumes : noVolumes;
+}
+
+const initialSyncState: LiveSyncState = {
+  status: "paused",
+  lastUpdatedAt: null,
+  retryAt: null,
+  failures: 0,
+};
+
 export default function VolumesPage({ params }: { params: { id: string } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]);
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -110,26 +124,37 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [planError, setPlanError] = useState("");
   const restoredDraftRef = useRef(false);
   const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null);
-  const [sync, setSync] = useState<LiveSyncState>({
-    status: "paused",
-    lastUpdatedAt: null,
-    retryAt: null,
-    failures: 0,
-  });
+  const [sync, setSync] = useState<LiveSyncState>(initialSyncState);
+  const [syncProjectId, setSyncProjectId] = useState<string | null>(null);
+  const projectVolumes = volumesForProject(params.id, loadedProjectId, volumes);
+  const projectSync = syncProjectId === params.id ? sync : initialSyncState;
   useEffect(() => {
     let cancelled = false;
+    const projectId = params.id;
+    setLoadedProjectId(null);
+    setVolumes([]);
+    setEditingVolumeId(null);
+    setPlanDraft({ goal: "", conflict: "", closingState: "{}" });
+    setPlanError("");
+    setError("");
+    setMessage("");
+    setBusy(false);
+    setSync(initialSyncState);
+    setSyncProjectId(null);
+    restoredDraftRef.current = false;
     const poller = createLivePoller({
       intervalMs: 2000,
       load: async (signal) => {
-        const value: unknown = await api(`/projects/${params.id}/volumes`, {
+        const value: unknown = await api(`/projects/${projectId}/volumes`, {
           signal,
         });
         if (signal.aborted || cancelled) return;
         if (!Array.isArray(value)) throw new Error("INVALID_VOLUMES_RESPONSE");
         setVolumes(value as Volume[]);
+        setLoadedProjectId(projectId);
       },
       onState: (state) => {
-        if (!cancelled) setSync(state);
+        if (!cancelled) { setSync(state); setSyncProjectId(projectId); }
       },
     });
     pollerRef.current = poller;
@@ -144,9 +169,9 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     };
   }, [params.id]);
   useEffect(() => {
-    if (editingVolumeId || restoredDraftRef.current || !volumes.length) return;
+    if (editingVolumeId || restoredDraftRef.current || !projectVolumes.length) return;
     restoredDraftRef.current = true;
-    for (const volume of volumes) {
+    for (const volume of projectVolumes) {
       const key = volumePlanDraftStorageKey(
         params.id,
         volume.id,
@@ -166,10 +191,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         return;
       }
     }
-  }, [editingVolumeId, params.id, volumes]);
+  }, [editingVolumeId, params.id, projectVolumes]);
   useEffect(() => {
     if (!editingVolumeId) return;
-    const volume = volumes.find((item) => item.id === editingVolumeId);
+    const volume = projectVolumes.find((item) => item.id === editingVolumeId);
     const key = volume
       ? volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint)
       : null;
@@ -179,7 +204,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     } catch {
       // Session storage can be disabled or full; the form remains usable.
     }
-  }, [editingVolumeId, params.id, planDraft, volumes]);
+  }, [editingVolumeId, params.id, planDraft, projectVolumes]);
   function showActionError(reason: unknown, fallback: string) {
     setError(reason instanceof ApiError ? reason.message : fallback);
   }
@@ -304,20 +329,21 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     }
   }
   const syncLabel =
-    sync.status === "paused"
+    projectSync.status === "paused"
       ? "后台暂停同步"
-      : sync.status === "syncing"
+      : projectSync.status === "syncing"
         ? "正在同步卷状态"
-        : sync.status === "offline"
+        : projectSync.status === "offline"
           ? "连接暂断，自动重试中"
           : "卷状态已同步";
-  const lastUpdated = sync.lastUpdatedAt
-    ? new Date(sync.lastUpdatedAt).toLocaleTimeString("zh-CN", {
+  const lastUpdated = projectSync.lastUpdatedAt
+    ? new Date(projectSync.lastUpdatedAt).toLocaleTimeString("zh-CN", {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
       })
     : "尚未同步";
+  if (loadedProjectId !== params.id && !(syncProjectId === params.id && projectSync.status === "offline")) return <LoadingState />;
   return (
     <main className="stack">
       <PageHeader
@@ -334,12 +360,12 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         }
       />
       <div
-        className={`ai-live-sync${sync.status === "offline" ? " ai-live-sync-offline" : ""}`}
+        className={`ai-live-sync${projectSync.status === "offline" ? " ai-live-sync-offline" : ""}`}
         aria-live="polite"
       >
         <span>
           {syncLabel}
-          {sync.status === "offline" && volumes.length > 0
+          {projectSync.status === "offline" && projectVolumes.length > 0
             ? " · 保留已显示数据"
             : ""}
         </span>
@@ -347,13 +373,13 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         <button
           className="ai-live-refresh"
           onClick={() => pollerRef.current?.refresh()}
-          disabled={sync.status === "paused" || sync.status === "syncing"}
+          disabled={projectSync.status === "paused" || projectSync.status === "syncing"}
           aria-label={
-            sync.status === "offline" ? "立即重试同步卷状态" : "刷新卷状态"
+            projectSync.status === "offline" ? "立即重试同步卷状态" : "刷新卷状态"
           }
         >
           <RotateCcw size={14} />
-          {sync.status === "offline" ? "立即重试" : "刷新"}
+          {projectSync.status === "offline" ? "立即重试" : "刷新"}
         </button>
       </div>
       {error && (
@@ -370,17 +396,17 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
           {message}
         </div>
       )}
-      {!volumes.length && !sync.lastUpdatedAt && sync.status !== "offline" ? (
+      {!projectVolumes.length && !projectSync.lastUpdatedAt && projectSync.status !== "offline" ? (
         <LoadingState />
-      ) : !volumes.length ? (
+      ) : !projectVolumes.length ? (
         <p className="muted">
-          {sync.status === "offline"
+          {projectSync.status === "offline"
             ? "暂时无法同步卷总览，请重试。"
             : "当前还没有卷。"}
         </p>
       ) : (
         <div className="stack">
-          {volumes.map((volume) => (
+          {projectVolumes.map((volume) => (
             <SectionCard
               key={volume.id}
               title={`第 ${volume.volume_number} 卷 · ${volume.title || "未命名"}`}
@@ -662,7 +688,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                     </button>
                   )}
                 {volume.status === "SEALED" &&
-                  !volumes.some(
+                  !projectVolumes.some(
                     (candidate) =>
                       candidate.volume_number === volume.volume_number + 1 &&
                       candidate.auto_cross_volume_checkpoint?.status ===
