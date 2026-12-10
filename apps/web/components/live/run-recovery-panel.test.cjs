@@ -16,6 +16,10 @@ const runStageLabelDeclaration = sourceFile.statements.find((statement) =>
 );
 assert.ok(checkpointLabelsStatement, "the recovery panel should keep its known checkpoint labels");
 assert.ok(runStageLabelDeclaration, "run stage display should use a testable label helper");
+assert.ok(
+  runStageLabelDeclaration.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword),
+  "the auto director should reuse the shared run stage label helper",
+);
 
 const compiled = ts.transpileModule(
   `${checkpointLabelsStatement.getText(sourceFile)}\n${runStageLabelDeclaration.getText(sourceFile)}\nexports.runStageLabel = runStageLabel;`,
@@ -26,11 +30,14 @@ vm.runInNewContext(compiled, { exports: helper });
 
 test("known run stages keep their author-facing labels", () => {
   assert.equal(helper.runStageLabel("CHAPTER_EXECUTION"), "正文写作");
+  assert.equal(helper.runStageLabel("IDEA", { IDEA: "灵感" }), "灵感");
+  assert.equal(helper.runStageLabel("CHAPTER_EXECUTION", { CHAPTER_EXECUTION: "章节正文" }), "章节正文");
 });
 
 test("unknown or malformed run stages use a readable fallback", () => {
+  const existingLabels = { IDEA: "灵感", CHAPTER_EXECUTION: "章节正文" };
   for (const stage of ["FUTURE_STAGE", "", undefined, null, 7]) {
-    assert.equal(helper.runStageLabel(stage), "阶段信息待识别", String(stage));
+    assert.equal(helper.runStageLabel(stage, existingLabels), "阶段信息待识别", String(stage));
   }
 });
 

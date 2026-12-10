@@ -158,3 +158,24 @@ test("chapter changes and unmounts invalidate old detail responses", () => {
   assert.match(effectText, /run\?\.current_chapter_id\s*!==\s*chapterId/);
   assert.match(effectText, /return\s*\(\)\s*=>\s*\{\s*controller\.abort\(\)/);
 });
+
+test("current checkpoint title uses the shared safe run-stage label", () => {
+  const labelImport = sourceFile.statements.find((statement) =>
+    ts.isImportDeclaration(statement)
+    && statement.moduleSpecifier.text.endsWith("components/live/run-recovery-panel"),
+  );
+  assert.ok(labelImport, "the auto director should import the shared run-stage label");
+  assert.match(labelImport.getText(sourceFile), /runStageLabel/);
+
+  const stageHeadings = findNodes(sourceFile, (node) =>
+    ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "h2"
+    && node.getText(sourceFile).includes("run.current_stage"),
+  );
+  assert.equal(stageHeadings.length, 1, "the current-stage heading should remain identifiable");
+  const heading = stageHeadings[0].getText(sourceFile);
+  assert.match(heading, /\{runStageLabel\(run\.current_stage,\s*labels\)\}/);
+  assert.doesNotMatch(heading, /labels\[run\.current_stage\]\s*\|\|\s*run\.current_stage/);
+  assert.match(page, /IDEA:\s*"灵感"/);
+  assert.match(page, /CHAPTER_EXECUTION:\s*"章节正文"/);
+});

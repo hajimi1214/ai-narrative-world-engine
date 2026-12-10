@@ -40,8 +40,8 @@ const checkpointLabels: Record<string, string> = {
   FAILED: "运行失败",
 };
 
-function runStageLabel(stage: string): string {
-  return checkpointLabels[stage] || "阶段信息待识别";
+export function runStageLabel(stage: string, preferredLabels?: Record<string, string>): string {
+  return preferredLabels?.[stage] || checkpointLabels[stage] || "阶段信息待识别";
 }
 
 const branchStatusLabels: Record<string, string> = {
