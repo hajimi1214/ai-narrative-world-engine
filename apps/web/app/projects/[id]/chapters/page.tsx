@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, Copy, Download, FileCheck2, Lock, MapPin, PenLine, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, X } from "lucide-react";
 import { api, apiUrl, ApiError } from "../../../lib";
 import { normalizeManuscriptExportBlockers, type ManuscriptExportBlocker } from "../../../manuscript-export";
 import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
@@ -62,6 +62,36 @@ function canStartManualChapterEdit(isPlanned: boolean, chapterId: string | null 
   return isPlanned && Boolean(chapterId) && currentDraftId === null;
 }
 
+function stableTaskJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableTaskJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableTaskJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function formatTaskItems(value: unknown): string {
+  if (!Array.isArray(value) || value.length === 0) return "无";
+  return value.map((item) => typeof item === "string" ? item : stableTaskJson(item)).join("；");
+}
+
+function formatChapterTaskBrief(chapter: PlanChapter): string {
+  return [
+    `第 ${chapter.number} 章｜${chapter.title || `第 ${chapter.number} 章`}`,
+    `章节目标：${chapter.objective || "未设置"}`,
+    `核心冲突：${chapter.conflict || "未设置"}`,
+    `起始状态：${stableTaskJson(chapter.start_state || {})}`,
+    `结束状态：${stableTaskJson(chapter.end_state || {})}`,
+    `必须事件：${formatTaskItems(chapter.must_events)}`,
+    `禁止事件：${formatTaskItems(chapter.forbidden_events)}`,
+    `禁止揭示：${formatTaskItems(chapter.forbidden_reveals)}`,
+    `允许揭示：${formatTaskItems(chapter.allowed_reveals)}`,
+    `伏笔创建：${formatTaskItems(chapter.foreshadow_create)}`,
+    `伏笔回收：${formatTaskItems(chapter.foreshadow_payoff)}`,
+    `目标字数：${Number.isSafeInteger(chapter.target_words) ? chapter.target_words : "未设置"}`,
+  ].join("\n");
+}
+
 export default function ChaptersPage({ params }: { params: { id: string } }) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -83,6 +113,9 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [copyingTaskBrief, setCopyingTaskBrief] = useState(false);
+  const [taskBriefStatus, setTaskBriefStatus] = useState("");
+  const [taskBriefError, setTaskBriefError] = useState("");
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
   const [importingEdit, setImportingEdit] = useState(false);
@@ -270,7 +303,18 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     catch (reason) { if (loadId === draftLoad.current) setError(reason instanceof ApiError ? reason.message : "无法读取草稿版本"); }
     finally { if (loadId === draftLoad.current) setBusy(false); }
   };
-  const selectChapter = (number: number, alreadyConfirmed = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const copyChapterTaskBrief = async () => {
+    if (!planChapter) return;
+    setTaskBriefError(""); setTaskBriefStatus(""); setCopyingTaskBrief(true);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("此浏览器不支持剪贴板复制，请检查页面权限。");
+      await navigator.clipboard.writeText(formatChapterTaskBrief(planChapter));
+      setTaskBriefStatus("任务提纲已复制，可粘贴到本地写作工具。");
+    } catch {
+      setTaskBriefError("复制失败，请检查剪贴板权限后重试。");
+    } finally { setCopyingTaskBrief(false); }
+  };
+  const selectChapter = (number: number, alreadyConfirmed = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
@@ -548,6 +592,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   if (!evaluation?.enabled) return <main className="stack"><PageHeader title="章节工作台" description="从整本规划开始，逐章完成任务、生成正文并通过质量门禁。" /><SectionCard><EmptyState title="还没有审批规划" description="先填写灵感、故事种子和文风边界，生成并审批整本规划。" action={<Link className="button" href={`/projects/${params.id}/planning`}>进入整本规划 <ArrowRight size={15} /></Link>} /></SectionCard></main>;
 
   const summary = evaluation.summary || {};
+  const taskSummary = task || planChapter;
   return <main className="stack chapter-workspace">
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
     <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}><Download size={15} />下载阶段七完整交付包</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport()} disabled={busy}><Download size={15} />下载文学审校报告 JSON</button><span role="note">阶段七完整交付包始终同时包含 Markdown 和 TXT，格式选择不会改变 ZIP 内容；普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
@@ -583,8 +628,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             <small className={styles.lengthProgressMeta}>{savedDraftAvailable ? `${isCurrentDraft ? "当前工作稿" : "当前查看的历史稿"}${draft.version ? ` v${draft.version}` : ""}` : busy ? "正在读取草稿信息" : "尚无已保存正文"}{editing && hasUnsavedChanges ? "；未保存修改不会计入" : ""}</small>
           </div> : <p className={styles.lengthProgressUnavailable} role="note">本章任务未提供有效的目标字数，无法计算篇幅进度。</p>}
         </SectionCard>
+        {planChapter && <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。" action={<button type="button" className="secondary" onClick={() => void copyChapterTaskBrief()} disabled={copyingTaskBrief}><Copy size={15} />{copyingTaskBrief ? "正在复制…" : "复制任务提纲"}</button>}>
+          <div className="task-summary"><div><small>章节目标</small><p>{display(taskSummary?.objective)}</p></div><div><small>核心冲突</small><p>{display(taskSummary?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{stableTaskJson(taskSummary?.start_state || {})} → {stableTaskJson(taskSummary?.end_state || {})}</p></div><div><small>必须事件</small><p>{formatTaskItems(taskSummary?.must_events)}</p></div><div><small>禁止事件</small><p>{formatTaskItems(taskSummary?.forbidden_events)}</p></div><div><small>禁止揭示</small><p>{formatTaskItems(taskSummary?.forbidden_reveals)}</p></div><div><small>允许揭示</small><p>{formatTaskItems(taskSummary?.allowed_reveals)}</p></div><div><small>伏笔创建</small><p>{formatTaskItems(taskSummary?.foreshadow_create)}</p></div><div><small>伏笔回收</small><p>{formatTaskItems(taskSummary?.foreshadow_payoff)}</p></div><div><small>目标字数</small><p>{Number.isSafeInteger(taskSummary?.target_words) ? `${taskSummary.target_words} 字` : "未设置"}</p></div></div>
+          {taskBriefStatus && <p className="muted" role="status">{taskBriefStatus}</p>}{taskBriefError && <p className="field-error" role="alert">{taskBriefError}</p>}
+        </SectionCard>}
         {!chapterId ? <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p><Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
-          <SectionCard title="本章任务" description="这些边界会同时进入 Writer 和质量门禁。"><div className="task-summary"><div><small>章节目标</small><p>{display(task?.objective)}</p></div><div><small>核心冲突</small><p>{display(task?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{JSON.stringify(task?.start_state || {})} → {JSON.stringify(task?.end_state || {})}</p></div><div><small>必须事件</small><p>{list(task?.must_events).join("；") || "无"}</p></div><div><small>禁止事件 / 揭示</small><p>{list(task?.forbidden_events).join("；") || "无"} · {list(task?.forbidden_reveals).join("；") || "无"}</p></div></div></SectionCard>
           {quality?.current_assessment && qualityFindingsStatus !== "idle" && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。">
           {qualityFindingsStatus === "loading" && <p className="muted" role="status">正在读取逐条审阅意见。</p>}
           {qualityFindingsStatus === "failed" && <p className="muted" role="status">逐条审阅意见暂不可用，请刷新状态重试。</p>}

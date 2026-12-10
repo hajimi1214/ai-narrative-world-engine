@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile"].includes(statement.name?.text));
-assert.equal(declarations.length, 5, "shared chapter calculations, navigation, and TXT validation should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
+assert.equal(declarations.length, 8, "shared chapter calculations, navigation, TXT validation, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -120,6 +120,76 @@ test("manual authoring opens only for a planned chapter row without a current dr
   assert.match(source, /base_draft_id: editBase\.draftId, expected_current_draft_id: editBase\.currentId/);
   assert.match(source, /canStartManualChapterEdit\(Boolean\(planChapter\), chapterId, row\?\.chapter\?\.current_writer_draft_id\) && <button className="secondary" onClick=\{beginManualEdit\}[^\n]*>开始手写正文<\/button>/);
   assert.match(source, /editBase\?\.draftId === null \? Boolean\(editContent\.trim\(\)\)/, "a blank new editor starts clean and becomes dirty after prose is entered");
+});
+
+test("chapter task brief formats Chinese fields and event objects without leaking undefined", () => {
+  const brief = helper.formatChapterTaskBrief({
+    number: 9,
+    title: "北向信号",
+    objective: "核对北向信号的原始来源",
+    conflict: "母亲愿意解释节奏，却不肯公开姓名",
+    start_state: { signal: "来源未知" },
+    end_state: { signal: "物理记录已核，身份仍未知" },
+    must_events: [{ id: "signal-check", description: "林遥完成原始记录核对" }],
+    forbidden_events: [{ id: "no-reveal", description: "不得公开幸存者姓名" }],
+    allowed_reveals: ["纸带时间码可确认"],
+    foreshadow_create: [{ ref: "tide-echo", description: "留下北向短波痕迹" }],
+    foreshadow_payoff: [{ ref: "old-register", description: "回收旧名册线索" }],
+    target_words: 3200,
+  });
+
+  for (const text of ["第 9 章", "北向信号", "核对北向信号的原始来源", "母亲愿意解释节奏", "来源未知", "物理记录已核", "林遥完成原始记录核对", "不得公开幸存者姓名", "纸带时间码可确认", "留下北向短波痕迹", "回收旧名册线索", "3200"]) {
+    assert.ok(brief.includes(text), `task brief should include ${text}`);
+  }
+  assert.doesNotMatch(brief, /undefined|null/);
+});
+
+test("chapter task brief accepts missing optional fields and arrays", () => {
+  const brief = helper.formatChapterTaskBrief({ number: 10, title: "低潮窗", objective: "守住撤离窗口", target_words: 0 });
+  assert.ok(brief.includes("第 10 章"));
+  assert.ok(brief.includes("低潮窗"));
+  assert.ok(brief.includes("守住撤离窗口"));
+  assert.ok(brief.includes("目标字数：0"), "a zero target should remain explicit rather than being treated as absent");
+  assert.doesNotMatch(brief, /undefined|null/);
+});
+
+test("copy chapter task brief uses the planned task, is a non-submit button, and reports success or failure", async () => {
+  assert.match(source, /<button type="button"[^>]*onClick=\{\(\) => void copyChapterTaskBrief\(\)\}[^>]*>[^\n]*复制任务提纲/);
+  assert.match(source, /formatChapterTaskBrief\(planChapter\)/, "copying should use the currently loaded plan task, including when there is no Chapter row");
+
+  let copyHandlerInitializer;
+  const findCopyHandler = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "copyChapterTaskBrief") {
+      copyHandlerInitializer = node.initializer;
+      return;
+    }
+    ts.forEachChild(node, findCopyHandler);
+  };
+  findCopyHandler(sourceFile);
+  assert.ok(copyHandlerInitializer, "the task-brief copy handler should exist");
+  const copyHandlerCompiled = ts.transpileModule(`exports.copy = async (planChapter, formatChapterTaskBrief, navigator, setTaskBriefStatus, setTaskBriefError, setCopyingTaskBrief) => (${copyHandlerInitializer.getText(sourceFile)})();`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runCopy = async (writeText) => {
+    const events = [];
+    const compiled = {};
+    vm.runInNewContext(copyHandlerCompiled, { exports: compiled });
+    const task = { number: 9, title: "北向信号" };
+    await compiled.copy(task, (value) => `brief:${value.title}`, { clipboard: { writeText } },
+      (value) => events.push(["message", value]), (value) => events.push(["error", value]), (value) => events.push(["busy", value]));
+    return events;
+  };
+
+  const success = await runCopy(async (text) => { assert.equal(text, "brief:北向信号"); });
+  assert.deepEqual(success, [
+    ["error", ""], ["message", ""], ["busy", true],
+    ["message", "任务提纲已复制，可粘贴到本地写作工具。"], ["busy", false],
+  ], "successful copy should clear old feedback and announce the completed copy");
+  const failure = await runCopy(async () => { throw new Error("clipboard unavailable"); });
+  assert.deepEqual(failure, [
+    ["error", ""], ["message", ""], ["busy", true],
+    ["error", "复制失败，请检查剪贴板权限后重试。"], ["busy", false],
+  ], "clipboard failure should clear stale feedback, explain the failure, and clear busy state");
 });
 
 test("chapter TXT import accepts an explicitly empty manual first draft and a current-draft edit only", () => {
