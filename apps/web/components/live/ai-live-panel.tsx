@@ -6,9 +6,22 @@ import { useProjectLive, type Trace } from "./use-project-live";
 import { directorHref, recoveryLabel, recoveryState, recoveryTime } from "../../app/run-recovery";
 
 const stageLabels: Record<string, string> = { WRITER: "正文写作", CRITIC: "章节审核", REPAIR: "问题修复", DIRECTOR: "导演规划", CHARACTER_ACTOR: "角色行动", WORLD_RESOLVER: "世界裁定", SCENE_COMMIT: "保存场景", AUTONOMOUS_LOOP: "自动推进", FRAMING: "整书方向", CAST_PREPARATION: "人物准备", WORLD_BUILDING: "世界设定", STORY_MACRO: "故事主线", VOLUME_PLANNING: "卷纲规划", CHAPTER_PLANNING: "章节规划", CHAPTER_DETAIL: "章节任务", CHAPTER_EXECUTION: "正文写作", QUALITY_REVIEW: "质量审核", QUALITY_REPAIR: "问题修复", AUTHOR_ADOPTION: "采用正文", AUTHOR_WINDOW_PLANNING: "当前窗口规划" };
-const statusLabels: Record<string, string> = { STARTED: "进行中", RUNNING: "进行中", PENDING: "等待开始", SUCCEEDED: "已完成", FAILED: "失败", BLOCKED: "已暂停", PAUSED: "已暂停" };
+const statusLabels: Record<string, string> = { STARTED: "进行中", RUNNING: "进行中", PENDING: "等待开始", SUCCEEDED: "已完成", FAILED: "失败", BLOCKED: "已暂停", PAUSED: "已暂停", NOT_RUNNING: "未运行" };
 const stageText = (value?: string, sourceType?: string | null) => value === "DIRECTOR" && sourceType === "STORY_PLAN" ? "整书规划" : stageLabels[value || ""] || value || "AI 任务";
 const statusText = (value?: string) => statusLabels[value || ""] || "等待中";
+
+export function autoRunStepStatus(runStatus: string | undefined, stepStatus: string | undefined, isCurrentStage: boolean) {
+  if (stepStatus === "COMMITTED") return "SUCCEEDED";
+  if (stepStatus === "FAILED" || stepStatus === "BLOCKED") return stepStatus;
+  const inProgress = stepStatus === "STARTED" || stepStatus === "RUNNING";
+  if (inProgress && (runStatus === "PAUSED" || runStatus === "FAILED" || runStatus === "BLOCKED")) return runStatus;
+  if (inProgress && runStatus === "CREATED") return "PENDING";
+  if (inProgress && runStatus === "COMPLETED") return "SUCCEEDED";
+  if (runStatus === "RUNNING") return isCurrentStage ? "STARTED" : inProgress ? "NOT_RUNNING" : stepStatus;
+  // Preserve the step signal when the run status is absent or from a newer API version.
+  return stepStatus;
+}
+
 const timestamp = (value?: string | null) => {
   if (!value) return NaN;
   // Persisted execution timestamps use UTC without a suffix; live SSE uses Z.
@@ -35,7 +48,7 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
   const traces = useMemo(() => {
     const autoTraces: Trace[] = autoRuns.flatMap((run) => (run.steps || []).map((step) => ({
       id: `auto-${step.id}`, stage: step.stage,
-      status: step.status === "COMMITTED" ? "SUCCEEDED" : step.status === "FAILED" || step.status === "BLOCKED" ? step.status : run.status === "RUNNING" && step.stage === run.current_stage ? "STARTED" : step.status,
+      status: autoRunStepStatus(run.status, step.status, step.stage === run.current_stage),
       model: step.usage_metrics?.model, latency_ms: step.usage_metrics?.latency_ms,
       error_code: step.error_code, created_at: step.started_at || run.updated_at,
       completed_at: step.completed_at, source_type: "AUTO_DIRECTOR",

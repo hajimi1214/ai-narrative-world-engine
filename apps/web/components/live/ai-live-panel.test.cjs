@@ -1,0 +1,82 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+const source = fs.readFileSync(path.join(__dirname, "ai-live-panel.tsx"), "utf8");
+const sourceFile = ts.createSourceFile("ai-live-panel.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+let autoRunStepStatusNode;
+let autoRunStepStatusInitializer;
+const findAutoRunStepStatus = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "autoRunStepStatus") {
+    autoRunStepStatusNode = node;
+    return;
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "autoRunStepStatus") {
+    autoRunStepStatusNode = node;
+    autoRunStepStatusInitializer = node.initializer;
+    return;
+  }
+  ts.forEachChild(node, findAutoRunStepStatus);
+};
+findAutoRunStepStatus(sourceFile);
+assert.ok(autoRunStepStatusNode, "the run-aware step status mapper should be testable as autoRunStepStatus");
+
+const statusHelperSource = autoRunStepStatusInitializer
+  ? `const autoRunStepStatus = ${autoRunStepStatusInitializer.getText(sourceFile)};\nexports.autoRunStepStatus = autoRunStepStatus;`
+  : `${autoRunStepStatusNode.getText(sourceFile)}\nexports.autoRunStepStatus = autoRunStepStatus;`;
+const statusHelperCompiled = ts.transpileModule(statusHelperSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const statusHelper = {};
+vm.runInNewContext(statusHelperCompiled, { exports: statusHelper });
+
+let activeInitializer;
+const findActive = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "active") {
+    activeInitializer = node.initializer;
+    return;
+  }
+  ts.forEachChild(node, findActive);
+};
+findActive(sourceFile);
+assert.ok(activeInitializer, "the active-work aggregate should remain testable");
+const activeCompiled = ts.transpileModule(`exports.isActive = (traces, liveSessions) => (${activeInitializer.getText(sourceFile)});`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const activeHelper = {};
+vm.runInNewContext(activeCompiled, { exports: activeHelper });
+
+test("a paused, failed, or blocked parent maps leftover in-progress steps to the parent status", () => {
+  for (const status of ["PAUSED", "FAILED", "BLOCKED"]) {
+    for (const stepStatus of ["RUNNING", "STARTED"]) {
+      assert.equal(
+        statusHelper.autoRunStepStatus(status, stepStatus, true),
+        status,
+        `${status} parent runs must not leave their old ${stepStatus} step active`,
+      );
+    }
+  }
+});
+
+test("a started step in the current stage of a running parent stays active", () => {
+  assert.equal(statusHelper.autoRunStepStatus("RUNNING", "STARTED", true), "STARTED");
+  assert.equal(statusHelper.autoRunStepStatus("RUNNING", "RUNNING", true), "STARTED");
+});
+
+test("a created parent maps a leftover in-progress step to pending", () => {
+  assert.equal(statusHelper.autoRunStepStatus("CREATED", "STARTED", true), "PENDING");
+  assert.equal(statusHelper.autoRunStepStatus("CREATED", "RUNNING", true), "PENDING");
+});
+
+test("a completed parent cannot leave a started step active", () => {
+  assert.equal(statusHelper.autoRunStepStatus("COMPLETED", "STARTED", true), "SUCCEEDED");
+});
+
+test("a running live session keeps the activity aggregate active independently", () => {
+  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "RUNNING" }]), true);
+  assert.equal(activeHelper.isActive([{ status: "PAUSED" }], [{ status: "COMPLETED" }]), false);
+});
