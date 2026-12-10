@@ -242,7 +242,8 @@ function createImportPageHarness(options = {}) {
   const effects = [];
   const writes = [];
   const imports = [];
-  const storage = new Map();
+  const storage = new Map(Object.entries(options.initialStorage || {}));
+  let failWrites = options.failWrites ?? false;
   const listeners = { window: new Map(), document: new Map() };
   const confirmCalls = [];
   const historyCalls = [];
@@ -327,7 +328,7 @@ function createImportPageHarness(options = {}) {
       localStorage: {
         getItem(key) { return storage.get(key) ?? null; },
         setItem(key, value) {
-          if (options.failWrites) throw new Error("synthetic localStorage write failure");
+          if (failWrites) throw new Error("synthetic localStorage write failure");
           writes.push({ key, value }); storage.set(key, value);
         },
       },
@@ -379,6 +380,8 @@ function createImportPageHarness(options = {}) {
     confirmCalls,
     historyCalls,
     setConfirmResult(value) { confirmResult = value; },
+    setFailWrites(value) { failWrites = value; },
+    storageValue(key) { return storage.get(key) ?? null; },
     setLocation(href) { setBrowserLocation(href); },
     dispatchWindow(type, event) { dispatch("window", type, event); },
     dispatchDocument(type, event) { dispatch("document", type, event); },
@@ -516,6 +519,43 @@ test("a stale A import failure cannot surface in the active A page after A→B�
   assert.equal(page.writes.length, 1, "the current import still completes after the stale failure");
   assert.equal(JSON.parse(page.writes[0].value).title, "当前导入");
   assert.doesNotMatch(visibleText(tree), /正在导入…/);
+});
+
+test("a validated import stays editable after localStorage fails and can be saved on retry", async () => {
+  const previousNote = { title: "原有便笺", body: "原有正文仍保留。" };
+  const importedNote = { title: "导入的新便笺", body: "新正文第一段。\n\n新正文第二段。" };
+  const originalRaw = api.serializeOfflineNote(previousNote, "2026-12-10T01:02:03.000Z");
+  const key = api.offlineNoteKey("A");
+  const page = createImportPageHarness({ initialStorage: { [key]: originalRaw }, failWrites: true });
+
+  page.render("A");
+  await Promise.resolve();
+  let tree = page.render("A");
+  await importFrom(page, tree, "new-note.json");
+  assert.equal(page.imports.length, 1, "the synthetic validated backup reaches the import completion path");
+  page.imports[0].request.resolve(importedNote);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  tree = page.render("A");
+  const titleInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题");
+  const bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  assert.equal(titleInput.props.value, importedNote.title, "the imported title remains in the editor after persistence fails");
+  assert.equal(bodyInput.props.value, importedNote.body, "the imported paragraphs remain in the editor after persistence fails");
+  assert.match(visibleText(tree), /有未保存修改/, "the failed import is explicitly marked unsaved");
+  assert.equal(page.storageValue(key), originalRaw, "a failed write leaves the prior saved backup untouched");
+
+  page.setFailWrites(false);
+  const saveButton = findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机"));
+  assert.ok(saveButton, "the retained import can be retried through the normal save action");
+  saveButton.props.onClick();
+
+  tree = page.render("A");
+  const saved = api.parseOfflineNote(page.storageValue(key));
+  assert.equal(saved.title, importedNote.title, "a successful retry stores the imported title");
+  assert.equal(saved.body, importedNote.body, "a successful retry stores the imported body");
+  assert.ok(Number.isFinite(Date.parse(saved.saved_at)), "a successful retry writes a valid save timestamp");
+  assert.doesNotMatch(visibleText(tree), /有未保存修改/, "successful retry clears the unsaved marker");
 });
 
 test("failed local saves mark the note dirty and prevent browser unload", async () => {

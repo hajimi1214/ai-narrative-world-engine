@@ -211,9 +211,13 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         if (!window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
       }
       if (!isCurrentImport() || loadedProjectId !== projectId) return;
+      setTitle(imported.title);
+      setBody(imported.body);
+      setDirty(true);
+      setMessage("");
+      setError("");
+      if (replacingCorrupt) setReplaceCorrupt(true);
       if (persist(imported, false)) {
-        setTitle(imported.title);
-        setBody(imported.body);
         setCorruptRaw(null);
         setError("");
         setMessage(`${file.name.toLowerCase().endsWith(".json") ? "JSON 备份" : "TXT"} 已导入并保存在此浏览器的本机存储中。`);
@@ -266,7 +270,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       {projectLoaded && loadState === "unavailable" && <button className="secondary" type="button" onClick={() => loadLocalNote(params.id)}><RefreshCw size={15} />重试读取</button>}
       {!projectLoaded || loadState === "loading" ? <p className="muted" role="status">正在读取此浏览器中的便笺…</p> : null}
       {projectLoaded && loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
-        <p>原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。</p>
+        <p>{replaceCorrupt ? "原始本机数据仍未修改。保存当前已导入的有效便笺后，才会替换这条数据。" : "原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。"}</p>
         <div className="row">
           <button className="secondary" type="button" onClick={downloadCorruptBackup}><Download size={15} />下载原始备份</button>
           {!replaceCorrupt && <button className="secondary" type="button" onClick={startReplacement}>开始空白便笺</button>}
