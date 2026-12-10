@@ -1,4 +1,4 @@
-export type ManuscriptExportBlocker = { chapterNumber: number; reasons: string[] };
+export type ManuscriptExportBlocker = { chapterNumber: number; reasons: string[]; planningIssue: boolean };
 
 const chapterReasonLabels: Record<string, string> = {
   CHAPTER_MISSING: "缺少章节正文",
@@ -20,21 +20,23 @@ export function normalizeManuscriptExportBlockers(status: number, detail: unknow
   if (payload.code !== "MANUSCRIPT_INCOMPLETE") return null;
   if (!Array.isArray(payload.chapters)) return [];
 
-  const blockers = new Map<number, Set<string>>();
+  const blockers = new Map<number, { reasons: Set<string>; planningIssue: boolean }>();
   for (const item of payload.chapters.slice(0, 1000)) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const chapter = item as Record<string, unknown>;
     const number = chapter.chapter_number;
     if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) continue;
 
-    let reasons = blockers.get(number);
-    if (!reasons) {
+    let blocker = blockers.get(number);
+    if (!blocker) {
       if (blockers.size >= 100) continue;
-      reasons = new Set<string>();
-      blockers.set(number, reasons);
+      blocker = { reasons: new Set<string>(), planningIssue: false };
+      blockers.set(number, blocker);
     }
 
     const values = Array.isArray(chapter.reasons) ? chapter.reasons : [];
+    blocker.planningIssue ||= values.includes("PLAN_CHAPTER_MISSING") || values.includes("CHAPTER_OUT_OF_RANGE");
+    const { reasons } = blocker;
     if (!values.length && !reasons.size) reasons.add("未满足完整导出条件");
     for (const reason of values.slice(0, 100)) {
       const label = typeof reason === "string" && Object.prototype.hasOwnProperty.call(chapterReasonLabels, reason)
@@ -52,5 +54,5 @@ export function normalizeManuscriptExportBlockers(status: number, detail: unknow
 
   return Array.from(blockers.entries())
     .sort(([left], [right]) => left - right)
-    .map(([chapterNumber, reasons]) => ({ chapterNumber, reasons: Array.from(reasons) }));
+    .map(([chapterNumber, blocker]) => ({ chapterNumber, reasons: Array.from(blocker.reasons), planningIssue: blocker.planningIssue }));
 }

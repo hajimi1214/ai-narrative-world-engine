@@ -8,6 +8,26 @@ const ts = require("typescript");
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const projectShellSource = fs.readFileSync(path.join(__dirname, "../../../../components/layout/project-shell.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+let exportBlockerAction;
+const findExportBlockerAction = (node) => {
+  if (ts.isConditionalExpression(node) && node.condition.getText(sourceFile) === "chapterExists"
+    && node.whenTrue.getText(sourceFile).includes("打开本章")) {
+    exportBlockerAction = node;
+    return;
+  }
+  ts.forEachChild(node, findExportBlockerAction);
+};
+findExportBlockerAction(sourceFile);
+assert.ok(exportBlockerAction, "export blocker navigation should remain a testable chapter/planning/fallback choice");
+const exportBlockerActionCompiled = ts.transpileModule(`exports.render = (chapterExists, blocker, params, selectChapter, busy) => (${exportBlockerAction.getText(sourceFile)});`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React },
+}).outputText;
+const exportBlockerActionHelper = {};
+vm.runInNewContext(exportBlockerActionCompiled, {
+  exports: exportBlockerActionHelper,
+  React: { createElement: (type, props, ...children) => ({ type: typeof type === "string" ? type : "Link", props: { ...props, children: children.length === 1 ? children[0] : children } }) },
+  Link: "Link",
+});
 const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
 assert.equal(declarations.length, 10, "shared chapter calculations, navigation, TXT validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
@@ -125,6 +145,28 @@ const draftDiffCompiled = ts.transpileModule(draftDiffSource, {
 }).outputText;
 const draftDiffHelper = {};
 vm.runInNewContext(draftDiffCompiled, { exports: draftDiffHelper, Uint32Array });
+
+test("an absent planning blocker links back to the same project's planning page", () => {
+  const action = exportBlockerActionHelper.render(false, { chapterNumber: 12, planningIssue: true }, { id: "tidal-echo-project" }, () => {}, false);
+
+  assert.equal(action.type, "Link");
+  assert.equal(action.props.href, "/projects/tidal-echo-project/planning");
+  assert.equal(action.props.children, "检查整本规划");
+});
+
+test("a blocker with an existing chapter keeps the chapter action even when it is also a planning issue", () => {
+  const action = exportBlockerActionHelper.render(true, { chapterNumber: 3, planningIssue: true }, { id: "tidal-echo-project" }, () => {}, false);
+
+  assert.equal(action.type, "button");
+  assert.equal(action.props.children, "打开本章");
+});
+
+test("an absent non-planning blocker keeps its informational fallback", () => {
+  const action = exportBlockerActionHelper.render(false, { chapterNumber: 8, planningIssue: false }, { id: "tidal-echo-project" }, () => {}, false);
+
+  assert.equal(action.type, "span");
+  assert.equal(action.props.children, "该章节不在当前计划列表中");
+});
 
 test("editing counts match Writer CJK characters and contiguous alphanumeric runs", () => {
   const result = helper.editorLengthProgress("潮汐，回声！ A12 test_42\n㐀豈 🌊", 20);

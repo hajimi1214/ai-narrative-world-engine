@@ -711,7 +711,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           const chapterExists = evaluation?.chapters.some((chapter) => chapter.number === blocker.chapterNumber) || false;
           return <div className="row" key={blocker.chapterNumber}>
             <span><strong>第 {blocker.chapterNumber} 章</strong>：{blocker.reasons.join("、")}</span>
-            {chapterExists ? <button className="secondary" onClick={() => selectChapter(blocker.chapterNumber)} disabled={busy}>打开本章</button> : <span className="muted">该章节不在当前计划列表中</span>}
+            {chapterExists ? <button className="secondary" onClick={() => selectChapter(blocker.chapterNumber)} disabled={busy}>打开本章</button> : blocker.planningIssue ? <Link className="button secondary" href={`/projects/${params.id}/planning`}>检查整本规划</Link> : <span className="muted">该章节不在当前计划列表中</span>}
           </div>;
         })}
         {exportBlockerListLong && <p className="muted">阻断信息较多，部分章节可能未列出。</p>}

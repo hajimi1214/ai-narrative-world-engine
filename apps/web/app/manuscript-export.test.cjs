@@ -32,8 +32,8 @@ test("known chapter reasons are translated, deduplicated and merged by chapter",
     message: "DO_NOT_RENDER_SERVER_TEXT",
   });
   assert.deepEqual(JSON.parse(JSON.stringify(result)), [
-    { chapterNumber: 1, reasons: ["缺少章节正文", "未满足完整导出条件"] },
-    { chapterNumber: 3, reasons: ["质量审校已过期", "当前工作稿与正式正文不一致"] },
+    { chapterNumber: 1, reasons: ["缺少章节正文", "未满足完整导出条件"], planningIssue: false },
+    { chapterNumber: 3, reasons: ["质量审校已过期", "当前工作稿与正式正文不一致"], planningIssue: false },
   ]);
   assert.doesNotMatch(JSON.stringify(result), /SECRET_SERVER_TEXT|DO_NOT_RENDER_SERVER_TEXT/);
 });
@@ -52,8 +52,26 @@ test("malformed chapter rows and identifiers are ignored without echoing input",
     ],
   });
   assert.deepEqual(JSON.parse(JSON.stringify(result)), [
-    { chapterNumber: 4, reasons: ["未满足完整导出条件"] },
+    { chapterNumber: 4, reasons: ["未满足完整导出条件"], planningIssue: false },
   ]);
+});
+
+test("planning-scope blockers are marked for navigation without exposing raw reason codes", () => {
+  const result = helper.normalizeManuscriptExportBlockers(409, {
+    code: "MANUSCRIPT_INCOMPLETE",
+    chapters: [
+      { chapter_number: 2, reasons: ["PLAN_CHAPTER_MISSING"] },
+      { chapter_number: 4, reasons: ["CHAPTER_OUT_OF_RANGE"] },
+      { chapter_number: 7, reasons: ["CURRENT_PASS_ASSESSMENT_STALE"] },
+    ],
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), [
+    { chapterNumber: 2, reasons: ["缺少已审批的章节任务"], planningIssue: true },
+    { chapterNumber: 4, reasons: ["章节超出全书规划范围"], planningIssue: true },
+    { chapterNumber: 7, reasons: ["质量审校已过期"], planningIssue: false },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PLAN_CHAPTER_MISSING|CHAPTER_OUT_OF_RANGE/);
 });
 
 test("chapter and reason lists are bounded", () => {
