@@ -147,6 +147,94 @@ test("manual authoring opens only for a planned chapter row without a current dr
   assert.match(source, /editBase\?\.draftId === null \? Boolean\(editContent\.trim\(\)\)/, "a blank new editor starts clean and becomes dirty after prose is entered");
 });
 
+test("blank manual first-draft editor discovers the matching local plan draft", () => {
+  const calls = [];
+  const begin = compileHandler("beginManualEdit", "planChapter, chapterId, row, params, setError, setMessage, setRestoringVersion, setSelectedFinding, setShowDiff, setCompareCurrent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, window, setEditContent, setEditBase, setEditing, crypto", {
+    canStartManualChapterEdit: helper.canStartManualChapterEdit,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  const callbacks = [
+    ...["error", "message", "restoring", "finding", "diff", "compare", "available", "imported", "offline-error", "content", "base", "editing"].map((name) => (value) => calls.push([name, value])),
+  ];
+  const runBegin = (planChapter, chapterId, currentDraftId, localCopy) => begin(
+    planChapter,
+    chapterId,
+    { chapter: { current_writer_draft_id: currentDraftId } },
+    { id: "project-2" },
+    ...callbacks.slice(0, 9),
+    { localStorage: { getItem(key) { calls.push(["get", key]); return localCopy; } } },
+    ...callbacks.slice(9),
+    { randomUUID: () => "manual-key" },
+  );
+
+  runBegin({ id: "plan-chapter-9" }, "chapter-9", null, "saved local prose");
+  const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
+  assert.ok(calls.some(([type, value]) => type === "get" && value === key), "lookup must use this project and planned chapter ID");
+  assert.ok(calls.some(([type, value]) => type === "available" && value === true), "non-empty backup exposes the import action");
+  assert.match(source, /offlinePlanDraftAvailable && editBase\?\.draftId === null && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "the import button is hidden unless an empty manual first-draft editor has a local copy");
+
+  calls.length = 0;
+  runBegin({ id: "plan-chapter-9" }, "chapter-9", "draft-1", "saved local prose");
+  assert.deepEqual(calls, [], "a chapter with a current draft cannot enter the blank first-draft path");
+});
+
+test("local plan-draft import cancel leaves current edits and local backup untouched", () => {
+  const calls = [];
+  const backup = "saved local prose";
+  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
+    canStartManualChapterEdit: helper.canStartManualChapterEdit,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  const runImport = (confirm) => handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
+    { draftId: null, currentId: null }, "already typed edit", { id: "project-2" }, { confirm },
+    (value) => calls.push(["content", value]), (value) => calls.push(["available", value]),
+    (value) => calls.push(["imported", value]), (value) => calls.push(["error", value]), (value) => calls.push(["message", value]));
+
+  runImport(() => { calls.push(["confirm"]); return false; });
+  assert.deepEqual(calls, [["confirm"]], "cancel must not read, replace, or alter import state");
+  assert.equal(backup, "saved local prose");
+  assert.doesNotMatch(variableInitializer("importOfflinePlanDraft").getText(sourceFile), /\bapi\s*\(/, "local import must not invoke the API");
+});
+
+test("local plan-draft import copies into editor, preserves backup, and reports success or read failure", () => {
+  const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
+  const backup = new Map([[key, "离线正文🌊"]]);
+  const events = [];
+  let deleteCalls = 0;
+  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
+    canStartManualChapterEdit: helper.canStartManualChapterEdit,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  const callbacks = [
+    (value) => events.push(["content", value]), (value) => events.push(["available", value]),
+    (value) => events.push(["imported", value]), (value) => events.push(["error", value]),
+    (value) => events.push(["message", value]),
+  ];
+  handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
+    { draftId: null, currentId: null }, "", { id: "project-2" }, { localStorage: {
+      getItem(storageKey) { assert.equal(storageKey, key); return backup.get(storageKey); },
+      removeItem() { deleteCalls += 1; backup.delete(key); },
+    } }, ...callbacks);
+
+  assert.deepEqual(events, [
+    ["content", "离线正文🌊"], ["available", false], ["imported", true], ["error", ""],
+    ["message", "本机离线稿已载入编辑器；它仍未保存为版本化作者稿。核对后点击“保存工作稿”创建新版本。"],
+  ]);
+  assert.equal(backup.get(key), "离线正文🌊", "importing must retain the local backup");
+  assert.equal(deleteCalls, 0);
+
+  const failed = [];
+  handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
+    { draftId: null, currentId: null }, "", { id: "project-2" }, { localStorage: { getItem() { throw new Error("storage denied"); } } },
+    (value) => failed.push(["content", value]), (value) => failed.push(["available", value]),
+    (value) => failed.push(["imported", value]), (value) => failed.push(["error", value]), (value) => failed.push(["message", value]));
+  assert.deepEqual(failed, [["error", "读取本机离线稿失败；当前编辑内容和本机备份均未更改。"]], "storage failure must be visible without changing editor content");
+
+  assert.match(source, /offlinePlanDraftAvailable && editBase\?\.draftId === null && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "only the explicit blank-first-draft editor offers local import");
+  assert.match(source, /offlinePlanDraftError && <p className="field-error" role="alert">\{offlinePlanDraftError\}<\/p>/, "storage errors must be visible to the author");
+  assert.match(source, /offlinePlanDraftImported && <p className="muted" role="status">本机备份仍保留/);
+});
+
 test("offline chapter draft storage is isolated by project and planned chapter", () => {
   assert.equal(helper.offlineChapterDraftStorageKey("project / one", "plan:chapter-9"), "nwe-offline-chapter-draft:project%20%2F%20one:plan%3Achapter-9");
   assert.notEqual(helper.offlineChapterDraftStorageKey("project-1", "plan-9"), helper.offlineChapterDraftStorageKey("project-2", "plan-9"));
