@@ -46,6 +46,18 @@ test("adopted chapter entries link valid chapters and preserve fingerprints with
   assert.match(section, /item\.content_fingerprint/, "each adopted chapter fingerprint should remain visible");
 });
 
+test("incomplete world-time entries link valid chapters and preserve scene numbers with a text fallback", () => {
+  const start = source.indexOf('worldTimeCompleteness?.status === "INCOMPLETE"');
+  const end = source.indexOf("<details><summary>发布场景与检查点", start);
+  assert.ok(start >= 0 && end > start, "the incomplete world-time warning should remain a bounded snapshot section");
+  const section = source.slice(start, end);
+  assert.match(section, /worldTimeCompleteness\.missing\.map\(\(item, index\)/, "render every missing scene entry");
+  assert.match(section, /const chapterHref = continuityEvidenceChapterHref\(params\.id, item\.chapter_number\)/, "resolve the missing entry chapter through the shared link helper");
+  assert.match(section, /chapterHref \? <Link href=\{chapterHref\}>第 \{item\.chapter_number\} 章<\/Link>/, "valid chapter numbers should link to the chapter workbench");
+  assert.match(section, /: `第 \$\{item\.chapter_number \?\? "\?"\} 章`/, "invalid chapter numbers should fall back to plain text");
+  assert.match(section, /场景 \{item\.sequence \?\? "\?"\}/, "each missing entry should retain its scene sequence");
+});
+
 test("starting another snapshot request keeps its loading state when an older request finishes", async () => {
   let readDeclaration;
   const visit = (node) => {
