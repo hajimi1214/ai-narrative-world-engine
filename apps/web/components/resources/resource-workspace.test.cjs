@@ -14,6 +14,7 @@ let selectChapterDeclaration;
 let renderDeclaration;
 let adoptDeclaration;
 let resourceCreateLockHelper;
+let resourceItemsInitializer;
 const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterSelection") currentSelectionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterRender") currentRenderGuard = node;
@@ -22,6 +23,8 @@ const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "selectChapter") selectChapterDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "render") renderDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "adopt") adoptDeclaration = node;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "items"
+    && node.initializer?.getText(sourceFile).includes("spec.itemTitle")) resourceItemsInitializer = node.initializer;
   ts.forEachChild(node, visit);
 };
 visit(sourceFile);
@@ -32,6 +35,7 @@ assert.ok(selectChapterDeclaration, "chapter selection should stay testable thro
 assert.ok(renderDeclaration, "chapter render should stay testable through its real handler");
 assert.ok(adoptDeclaration, "chapter adoption should stay testable through its real handler");
 assert.ok(resourceCreateLockHelper, "resource creation should expose its small single-flight lock helper");
+assert.ok(resourceItemsInitializer, "resource search should stay testable through its real filter expression");
 const compiledGuard = ts.transpileModule(`${currentSelectionGuard.getText(sourceFile)}\nexports.guard = isCurrentChapterSelection;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -55,6 +59,12 @@ const compiledCreateLock = ts.transpileModule(
 ).outputText;
 const createLockExports = {};
 vm.runInNewContext(compiledCreateLock, { exports: createLockExports });
+const compiledResourceSearch = ts.transpileModule(
+  `exports.filterResources = (query, resource, spec, search, filter, term) => ${resourceItemsInitializer.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const resourceSearchExports = {};
+vm.runInNewContext(compiledResourceSearch, { exports: resourceSearchExports });
 
 function deferred() {
   let resolve;
@@ -195,6 +205,18 @@ function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a") {
 const draftListPath = (chapterId) => `/projects/project-a/chapters/${chapterId}/writer/drafts`;
 const draftDetailPath = (chapterId, draftId) => `${draftListPath(chapterId)}/${draftId}`;
 const chapter = (id, number) => ({ id, number, title: `合成第${number}章` });
+const resourceTerm = (value) => ({ CITY: "城市", LOCATION: "地点" })[value] || value;
+const worldEntitySpec = {
+  itemTitle: (item) => item.name,
+  itemMeta: (item) => [resourceTerm(item.entity_type || "CUSTOM"), item.active === false ? "已停用" : "可用"],
+};
+const syntheticWorldEntities = [
+  { id: "entity-cn", name: "晨湾", entity_type: "CITY", active: true, profile: { description: "靠近旧海沟的风暴观测城" } },
+  { id: "entity-en", name: "白港", entity_type: "LOCATION", active: false, profile: { description: "The Storm Archive is beneath the eastern breakwater." } },
+];
+function filterResources(data, resource, search = "", filter = "全部", spec = worldEntitySpec) {
+  return Array.from(resourceSearchExports.filterResources({ data }, resource, spec, search, filter, resourceTerm));
+}
 async function flushPromiseContinuations() { await new Promise((resolve) => setImmediate(resolve)); }
 function resolveRequest(harness, requestPath, value) {
   const request = harness.pending.get(requestPath);
@@ -336,6 +358,36 @@ test("resource search misses are distinct from empty collections and can be clea
   assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
   assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选<\/button>\}/);
   assert.match(page, /<EmptyState title=\{`还没有\$\{spec\.title\}`\}/, "a truly empty collection should keep its create-first guidance");
+});
+
+test("world entity search matches Chinese description fragments", () => {
+  const matches = filterResources(syntheticWorldEntities, "world-entities", "旧海沟");
+  assert.deepEqual(matches.map((item) => item.id), ["entity-cn"]);
+});
+
+test("world entity search matches English description text without case sensitivity", () => {
+  const matches = filterResources(syntheticWorldEntities, "world-entities", "sToRm aRcHiVe");
+  assert.deepEqual(matches.map((item) => item.id), ["entity-en"]);
+});
+
+test("world entity name, type, and status remain searchable while other resource descriptions stay out of scope", () => {
+  assert.deepEqual(filterResources(syntheticWorldEntities, "world-entities", "晨湾").map((item) => item.id), ["entity-cn"]);
+  assert.deepEqual(filterResources(syntheticWorldEntities, "world-entities", "城市").map((item) => item.id), ["entity-cn"]);
+  assert.deepEqual(filterResources(syntheticWorldEntities, "world-entities", "已停用").map((item) => item.id), ["entity-en"]);
+
+  const characterSpec = {
+    itemTitle: (item) => item.name,
+    itemMeta: (item) => [item.current_state?.location_id ? `位置：${item.current_state.location_id}` : "位置尚未设定", item.goals?.current ? `目标：${item.goals.current}` : "当前目标尚未设定"],
+  };
+  const characters = [{ id: "character-a", name: "林澄", profile: { description: "曾在旧海沟工作" } }];
+  assert.deepEqual(filterResources(characters, "characters", "旧海沟", "全部", characterSpec), [],
+    "profile.description should be searchable only for world entities");
+  assert.deepEqual(filterResources(characters, "characters", "林澄", "全部", characterSpec).map((item) => item.id), ["character-a"],
+    "other resources should retain existing name search");
+});
+
+test("an empty world entity query still returns the complete collection", () => {
+  assert.deepEqual(filterResources(syntheticWorldEntities, "world-entities", "").map((item) => item.id), ["entity-cn", "entity-en"]);
 });
 
 test("resource creation lock allows one request and can be reused after settlement", () => {
