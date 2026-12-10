@@ -156,6 +156,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [qualityFindings, setQualityFindings] = useState<any[]>([]);
   const [qualityFindingsStatus, setQualityFindingsStatus] = useState<"idle" | "loading" | "failed" | "empty" | "ready">("idle");
   const [qualityFindingSeverity, setQualityFindingSeverity] = useState<"ALL" | "BLOCKING" | "MAJOR" | "MINOR" | "INFO">("ALL");
+  const [approvalConfirmation, setApprovalConfirmation] = useState<{ projectId: string; chapterId: string; assessmentId: string } | null>(null);
   const [writerPreview, setWriterPreview] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -253,7 +254,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     finally { if (generation === workspaceLoad.current) setBusy(false); }
   };
 
-  useEffect(() => { void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
+  useEffect(() => { setApprovalConfirmation(null); void load(); return () => { workspaceLoad.current += 1; }; }, [params.id]);
   useEffect(() => {
     offlineImportGeneration.current += 1;
     setImportingOfflineWriting(false);
@@ -277,6 +278,14 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const chapterId = row?.chapter?.id;
   currentChapterId.current = chapterId;
   const isCurrentDraft = Boolean(draft?.id && draft.id === row?.chapter?.current_writer_draft_id);
+  const approvalConfirmationIsCurrent = Boolean(
+    approvalConfirmation
+    && approvalConfirmation.projectId === params.id
+    && approvalConfirmation.chapterId === chapterId
+    && approvalConfirmation.assessmentId === quality?.current_assessment?.id
+    && quality?.effective_status === "PASS"
+    && isCurrentDraft,
+  );
   const canImportEdit = Boolean(
     editing && !restoringVersion && (
       (isCurrentDraft && editBase?.draftId === draft?.id && editBase?.currentId === row?.chapter?.current_writer_draft_id)
@@ -431,7 +440,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setImportingOfflineWriting(false); setOfflineImportPendingSave(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!projectLoaded || !evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
@@ -480,7 +489,16 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     finally { if (actionId === actionGeneration.current) setBusy(false); }
   };
   const assess = () => run(`/projects/${params.id}/chapters/${chapterId}/quality/assess`, { method: "POST", body: JSON.stringify({}) }, "质量评估完成。");
-  const approve = () => quality?.current_assessment?.id && run(`/projects/${params.id}/chapters/${chapterId}/quality/assessments/${quality.current_assessment.id}/approve`, { method: "POST" }, "质量已批准，章节进入正式稿状态。");
+  const approve = (assessmentId: string) => run(`/projects/${params.id}/chapters/${chapterId}/quality/assessments/${assessmentId}/approve`, { method: "POST" }, "质量已批准，章节进入正式稿状态。");
+  const requestApprovalConfirmation = () => {
+    const assessmentId = quality?.current_assessment?.id;
+    if (busy || !chapterId || quality?.effective_status !== "PASS" || !assessmentId || !isCurrentDraft) return;
+    setApprovalConfirmation({ projectId: params.id, chapterId, assessmentId });
+  };
+  const confirmApproval = () => {
+    if (busy || !approvalConfirmation || !approvalConfirmationIsCurrent) return;
+    void approve(approvalConfirmation.assessmentId).finally(() => setApprovalConfirmation(null));
+  };
   const repair = async () => { const value = quality?.current_assessment?.id && await run(`/projects/${params.id}/chapters/${chapterId}/quality/assessments/${quality.current_assessment.id}/repair`, { method: "POST", body: JSON.stringify({}) }, "修复草稿已生成，请检查后采用。"); if (value?.draft) setDraft(value.draft); };
   const adopt = () => draft?.id && run(`/projects/${params.id}/writer-drafts/${draft.id}/adopt`, { method: "POST", body: JSON.stringify({}) }, "当前草稿已采用。");
   const adoptRepair = () => draft?.id && run(`/projects/${params.id}/chapters/${chapterId}/quality/repairs/${draft.id}/adopt`, { method: "POST" }, "修复稿已采用，请重新运行质量检查。");
@@ -981,7 +999,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             </>}
           </SectionCard>}
           {!isCurrentDraft && draft && <div className="preview-warning"><FileCheck2 size={17} /><span>此版本尚未作为当前工作稿。质量检查针对当前工作稿；可将此版本编辑保存为新稿。</span></div>}
-          {!editing && !offlineWriting && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id) && <button className="secondary" onClick={beginManualEdit} disabled={busy}><PenLine size={15} />开始手写正文</button>}{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? <button onClick={approve} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
+          {!editing && !offlineWriting && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id) && <button className="secondary" onClick={beginManualEdit} disabled={busy}><PenLine size={15} />开始手写正文</button>}{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? approvalConfirmationIsCurrent ? <div className="preview-warning field full" role="group" aria-label={`第 ${row.number} 章批准正式稿确认`}><p>确认将第 {row.number} 章当前通过质量审核的工作稿批准为正式稿，并记录为正式章节。</p><div className="row"><button type="button" onClick={confirmApproval} disabled={busy}>{busy ? "正在批准…" : "确认批准为正式稿"}</button><button type="button" className="secondary" onClick={() => setApprovalConfirmation(null)} disabled={busy}>取消</button>{busy && <span className="muted" role="status">正在批准当前审核通过的工作稿…</span>}</div></div> : <button onClick={requestApprovalConfirmation} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
         </>}</>}</section></div>
     {timelineErrors.total > 0 && <div className="preview-warning" role="alert"><AlertTriangle size={17} /><div><span>正式历史时间线存在 {timelineErrors.total} 个错误，建议先处理连续性问题再继续生成。</span><details><summary>查看时间线错误</summary><div className="resource-list">{timelineErrors.items.map((item, index) => { const sceneHref = continuitySceneHref(params.id, item.sceneId); return <article className="resource-row" key={`${item.sceneId || "unknown"}-${item.sequence ?? "unknown"}-${index}`}><strong className="resource-title">{item.label}</strong><small>场景 ID {item.sceneId || "未提供"} · 正式场景序号 {item.sequence ?? "未知"}{sceneHref ? <> · <Link href={sceneHref}>定位场景事件</Link></> : null}</small></article>; })}</div>{timelineErrors.remaining > 0 && <small className="muted">另有 {timelineErrors.remaining} 个错误未展开。</small>}</details><Link className="button secondary" href={`/projects/${params.id}/continuity`}>查看连续性检查</Link></div></div>}
     {timelineWarnings.length > 0 && <div className="preview-warning" role="status"><AlertTriangle size={17} /><div><span>正式历史有 {timelineWarnings.length} 个已发生场景未记录世界时间。此项为连续性提醒，不单独改变章节质量状态。</span><details><summary>定位缺失时间场景</summary><div className="resource-list">{timelineWarnings.slice(0, 50).map((item, index) => <article className="resource-row" key={item.scene_id || `${item.sequence}-${index}`}><strong className="resource-title">{item.chapter_number ? <Link href={`/projects/${params.id}/chapters?chapter_number=${item.chapter_number}`}>第 {item.chapter_number} 章</Link> : "未关联章节"} · 正式场景序号 {item.sequence ?? "未知"}</strong><small>场景 ID {item.scene_id || "未提供"}</small></article>)}</div>{timelineWarnings.length > 50 && <small className="muted">另有 {timelineWarnings.length - 50} 个场景未展开。</small>}</details><small>世界时间字段缺失不会单独改变章节质量状态，也不代表完整的时间顺序验收。</small></div></div>}

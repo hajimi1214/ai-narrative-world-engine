@@ -1562,3 +1562,188 @@ test("formal timeline-error rows offer a scene link only after validating the sc
   assert.ok(section.includes("{sceneHref ? <> · <Link href={sceneHref}>定位场景事件</Link></> : null}"));
   assert.doesNotMatch(section, /href=.*item\.sceneId/, "raw scene ids should not be interpolated into a URL");
 });
+
+function approvalConfirmationGroup() {
+  let match;
+  const visit = (node) => {
+    if (match) return;
+    if (ts.isJsxElement(node) && node.getText(sourceFile).includes("批准正式稿确认")) {
+      const label = node.openingElement.attributes.properties.find((item) =>
+        ts.isJsxAttribute(item) && item.name.getText(sourceFile) === "aria-label");
+      if (label) match = node;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(match, "chapter approval should expose an explicit confirmation group");
+  return match;
+}
+
+function findChapterButton(label, root = sourceFile, clickHandlerName) {
+  let match;
+  const visit = (node) => {
+    if (match) return;
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") {
+      const text = node.getText(sourceFile);
+      if (text.includes(label)) {
+        const onClick = buttonClickExpression(node);
+        if (!clickHandlerName || onClick.getText(sourceFile) === clickHandlerName) match = node;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  assert.ok(match, `chapter approval UI should expose the ${label} button`);
+  return match;
+}
+
+function buttonClickExpression(button) {
+  const attribute = button.openingElement.attributes.properties.find((item) =>
+    ts.isJsxAttribute(item) && item.name.getText(sourceFile) === "onClick");
+  assert.ok(attribute?.initializer && ts.isJsxExpression(attribute.initializer), "approval buttons should expose a testable click handler");
+  return attribute.initializer.expression;
+}
+
+function compileApprovalFlow(options = {}) {
+  const state = { busy: options.busy ?? false, errors: [], messages: [], approvalConfirmation: [] };
+  const calls = { requests: [], pending: [], loads: 0, loadedChapterContexts: [] };
+  const deferredRequest = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+    return { promise, resolve, reject };
+  };
+  class ApiError extends Error {}
+  const context = {
+    params: { id: "project-a" },
+    chapterId: "chapter-9",
+    currentChapterId: { current: "chapter-9" },
+    actionGeneration: { current: 0 },
+    quality: options.quality || { effective_status: "PASS", current_assessment: { id: "assessment-9" } },
+    isCurrentDraft: options.isCurrentDraft ?? true,
+    approvalConfirmation: { projectId: "project-a", chapterId: "chapter-9", assessmentId: "assessment-9" },
+    approvalConfirmationIsCurrent: options.confirmationIsCurrent ?? true,
+    busy: state.busy,
+    setBusy(value) { state.busy = value; },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    setApprovalConfirmation(value) { state.approvalConfirmation.push(value); },
+    api(url, requestOptions) {
+      const request = deferredRequest();
+      calls.requests.push({ url, options: requestOptions });
+      calls.pending.push(request);
+      return request.promise;
+    },
+    load() {
+      calls.loads += 1;
+      return Promise.resolve({ chapters: [{ chapter: { id: "chapter-9" } }] });
+    },
+    loadChapterData(row) { calls.loadedChapterContexts.push(row); return Promise.resolve(); },
+    Promise,
+    ApiError,
+  };
+  const names = ["run", "approve", "requestApprovalConfirmation", "confirmApproval"];
+  const compiledSource = names.map((name) => `const ${name} = ${variableInitializer(name).getText(sourceFile)};`).join("\n")
+    + "\nexports.requestApprovalConfirmation = requestApprovalConfirmation; exports.confirmApproval = confirmApproval; exports.ApiError = ApiError;";
+  const compiled = ts.transpileModule(compiledSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const handlers = {};
+  vm.runInNewContext(compiled, { exports: handlers, ...context });
+  return { handlers, calls, state };
+}
+
+function compileButtonClick(expression, globals) {
+  const compiled = ts.transpileModule(`exports.click = ${expression.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const handlers = {};
+  vm.runInNewContext(compiled, { exports: handlers, ...globals });
+  return handlers.click;
+}
+
+async function flushApprovalPromises() {
+  for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("the PASS approval action opens confirmation without sending the approval request", () => {
+  const flow = compileApprovalFlow();
+  const approvalButton = findChapterButton("批准为正式稿", sourceFile, "requestApprovalConfirmation");
+  assert.equal(buttonClickExpression(approvalButton).getText(sourceFile), "requestApprovalConfirmation");
+  assert.match(source, /quality\?\.effective_status === "PASS" && quality\.current_assessment\?\.id && isCurrentDraft/,
+    "approval remains available only for a PASS assessment tied to the current draft");
+
+  flow.handlers.requestApprovalConfirmation();
+
+  assert.equal(flow.calls.requests.length, 0, "opening the confirmation must not call the approval endpoint");
+  assert.deepEqual(JSON.parse(JSON.stringify(flow.state.approvalConfirmation.at(-1))), {
+    projectId: "project-a",
+    chapterId: "chapter-9",
+    assessmentId: "assessment-9",
+  });
+});
+
+test("canceling approval confirmation closes it without sending a request", () => {
+  const flow = compileApprovalFlow();
+  const cancelButton = findChapterButton("取消", approvalConfirmationGroup());
+  const cancel = compileButtonClick(buttonClickExpression(cancelButton), {
+    setApprovalConfirmation(value) { flow.state.approvalConfirmation.push(value); },
+  });
+
+  cancel();
+
+  assert.deepEqual(flow.state.approvalConfirmation, [null]);
+  assert.equal(flow.calls.requests.length, 0);
+});
+
+test("only explicit approval confirmation sends one POST and successful approval keeps feedback and refresh", async () => {
+  const flow = compileApprovalFlow();
+  flow.handlers.confirmApproval();
+  flow.handlers.confirmApproval();
+
+  assert.equal(flow.calls.requests.length, 1, "a repeated confirmation before React rerenders must not submit the same approval twice");
+  assert.equal(flow.calls.requests[0].url, "/projects/project-a/chapters/chapter-9/quality/assessments/assessment-9/approve");
+  assert.equal(flow.calls.requests[0].options.method, "POST");
+  assert.equal(flow.state.busy, true, "the existing action handler reports the request as pending");
+
+  flow.calls.pending[0].resolve({ status: "QUALITY_APPROVED" });
+  await flushApprovalPromises();
+
+  assert.equal(flow.calls.loads, 1, "successful approval reloads the chapter workspace");
+  assert.equal(flow.calls.loadedChapterContexts.length, 1);
+  assert.equal(flow.state.messages.at(-1), "质量已批准，章节进入正式稿状态。");
+  assert.equal(flow.state.busy, false);
+  assert.deepEqual(flow.state.approvalConfirmation, [null], "the confirmation closes after the request completes");
+});
+
+test("approval failure shows the existing error, clears pending, and allows another confirmation attempt", async () => {
+  const flow = compileApprovalFlow();
+  flow.handlers.confirmApproval();
+  flow.calls.pending[0].reject(new flow.handlers.ApiError("批准失败"));
+  await flushApprovalPromises();
+
+  assert.equal(flow.state.errors.at(-1), "批准失败");
+  assert.equal(flow.state.busy, false);
+  assert.deepEqual(flow.state.approvalConfirmation, [null], "a failed request also closes the confirmation prompt");
+
+  const retry = compileApprovalFlow();
+  retry.handlers.requestApprovalConfirmation();
+  retry.handlers.confirmApproval();
+  assert.equal(retry.calls.requests.length, 1, "the author can open a fresh confirmation and retry after failure");
+});
+
+test("approval confirmation controls are disabled while pending and announce the state", () => {
+  const group = approvalConfirmationGroup();
+  const confirmButton = findChapterButton("确认批准为正式稿", group);
+  const cancelButton = findChapterButton("取消", group);
+  assert.match(confirmButton.getText(sourceFile), /disabled=\{busy\}/);
+  assert.match(cancelButton.getText(sourceFile), /disabled=\{busy\}/);
+  assert.match(source, /busy && <span className="muted" role="status">正在批准当前审核通过的工作稿…<\/span>/);
+  assert.match(source, /approvalConfirmationIsCurrent = Boolean\([\s\S]*approvalConfirmation\.projectId === params\.id[\s\S]*approvalConfirmation\.chapterId === chapterId[\s\S]*approvalConfirmation\.assessmentId === quality\?\.current_assessment\?\.id/,
+    "a stale confirmation must not authorize another project, chapter, or assessment");
+
+  const flow = compileApprovalFlow({ busy: true });
+  flow.handlers.confirmApproval();
+  assert.equal(flow.calls.requests.length, 0, "the handler itself also rejects duplicate confirmation while busy");
+});
