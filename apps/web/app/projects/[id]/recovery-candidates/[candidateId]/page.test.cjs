@@ -8,6 +8,16 @@ const ts = require("typescript");
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const actionDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentCandidateAction");
+const jsonValidationDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isValidJson");
+const patchesErrorDeclaration = (() => {
+  let result;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "patchesError") result = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return result;
+})();
 let actDeclaration;
 const findAct = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "act") {
@@ -18,6 +28,8 @@ const findAct = (node) => {
 };
 findAct(sourceFile);
 assert.ok(actionDeclaration, "candidate operation freshness should stay testable");
+assert.ok(jsonValidationDeclaration, "manual JSON validation should stay testable");
+assert.ok(patchesErrorDeclaration?.initializer, "the inline JSON error should remain derived from current input");
 assert.ok(actDeclaration, "candidate operations should stay testable through their shared handler");
 
 const actionExports = {};
@@ -26,6 +38,17 @@ const actionCompiled = ts.transpileModule(`${actionDeclaration.getText(sourceFil
 }).outputText;
 vm.runInNewContext(actionCompiled, { exports: actionExports });
 
+const jsonValidationExports = {};
+const jsonValidationCompiled = ts.transpileModule(`${jsonValidationDeclaration.getText(sourceFile)}\nexports.isValidJson = isValidJson;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+vm.runInNewContext(jsonValidationCompiled, { exports: jsonValidationExports, JSON });
+const patchesErrorCompiled = ts.transpileModule(`exports.getPatchesError = (patches) => { const patchesValid = isValidJson(patches); return ${patchesErrorDeclaration.initializer.getText(sourceFile)}; };`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const patchesErrorExports = {};
+vm.runInNewContext(patchesErrorCompiled, { exports: patchesErrorExports, isValidJson: jsonValidationExports.isValidJson });
+
 function deferred() {
   let resolve;
   let reject;
@@ -33,7 +56,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createActionHarness(projectId = "project-a", candidateId = "candidate-a") {
+function createActionHarness(projectId = "project-a", candidateId = "candidate-a", patches = '[{"operation":"SET","path":"/decision_summary","value":"revised"}]') {
   const calls = { requests: [], pendingRequests: [], actionStates: [], errors: [], loads: 0 };
   const params = { id: projectId, candidateId };
   const currentRouteKey = { current: `${projectId}\u0000${candidateId}` };
@@ -53,8 +76,9 @@ function createActionHarness(projectId = "project-a", candidateId = "candidate-a
     actionSequence,
     activeAction,
     isCurrentCandidateAction: actionExports.isCurrentCandidateAction,
+    isValidJson: jsonValidationExports.isValidJson,
     data: { candidate: { current_version_number: 3 } },
-    patches: '[{"operation":"SET","path":"/decision_summary","value":"revised"}]',
+    patches,
     window: { confirm: () => true },
     api(path, options) {
       calls.requests.push({ path, options });
@@ -97,6 +121,55 @@ test("only the current candidate operation may publish completion state", () => 
   assert.equal(actionExports.isCurrentCandidateAction(1, 1, "project-a\u0000candidate-a", "project-b\u0000candidate-a"), false);
 });
 
+test("manual patch JSON validation accepts valid JSON and rejects malformed input", () => {
+  assert.equal(jsonValidationExports.isValidJson('[{"operation":"SET","value":"revised"}]'), true);
+  assert.equal(jsonValidationExports.isValidJson('{"nested":[1,true,null]}'), true);
+  for (const invalid of ["{", "[1,]", "{'operation':'SET'}", "undefined", ""]) {
+    assert.equal(jsonValidationExports.isValidJson(invalid), false, `malformed JSON must be rejected: ${invalid}`);
+  }
+});
+
+test("manual patch feedback is immediate, stable, and clears as soon as the JSON is corrected", () => {
+  const invalid = '[{"operation":]';
+  const valid = '[{"operation":"SET","value":"revised"}]';
+  const expectedError = "JSON 格式无效，请检查括号、引号和逗号。";
+
+  assert.equal(patchesErrorExports.getPatchesError(invalid), expectedError);
+  assert.equal(patchesErrorExports.getPatchesError(valid), "", "correcting the text clears the derived error without another submit");
+  assert.match(source, /<textarea value=\{patches\} onChange=\{\(e\) => setPatches\(e\.target\.value\)\} rows=\{10\} disabled=\{actionBusy\} aria-invalid=\{!patchesValid\} \/>\{patchesError && <p className="field-error" role="alert">\{patchesError\}<\/p>\}/);
+  assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{actionBusy \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/,
+    "the save button stays disabled while current JSON input is invalid");
+});
+
+test("invalid manual patch exits before pending state or API request", async () => {
+  const harness = createActionHarness("project-a", "candidate-a", '[{"operation":]');
+
+  await harness.act("edit");
+
+  assert.equal(harness.calls.requests.length, 0, "invalid JSON must not call the edit API");
+  assert.equal(harness.calls.actionStates.length, 0, "invalid JSON must not enter pending state");
+  assert.equal(harness.activeAction.current, null, "invalid JSON must not acquire the action guard");
+});
+
+test("valid manual patch keeps the existing edit endpoint and parsed payload", async () => {
+  const patches = '[{"operation":"SET","path":"/decision_summary","value":"修订内容"}]';
+  const harness = createActionHarness("project-a", "candidate-a", patches);
+  const pending = harness.act("edit");
+
+  assert.equal(harness.calls.requests.length, 1);
+  assert.equal(harness.calls.requests[0].path, "/projects/project-a/recovery-candidates/candidate-a/edit");
+  assert.equal(harness.calls.requests[0].options.method, "POST");
+  assert.deepEqual(JSON.parse(harness.calls.requests[0].options.body), {
+    base_version: 3,
+    changes: [{ operation: "SET", path: "/decision_summary", value: "修订内容" }],
+  });
+
+  harness.calls.pendingRequests[0].resolve({ ok: true });
+  await pending;
+  assert.equal(harness.calls.loads, 1, "successful edit keeps the existing detail refresh behavior");
+  assert.equal(harness.calls.actionStates.at(-1), null);
+});
+
 test("every candidate operation shares the in-flight guard and exposes disabled progress UI", async (t) => {
   for (const kind of ["edit", "ai-repair", "adopt", "abort"]) {
     await t.test(kind, async () => {
@@ -108,7 +181,7 @@ test("every candidate operation shares the in-flight guard and exposes disabled 
       assert.equal(harness.calls.requests.length, 1, "a second operation must not send another request");
       assert.equal(harness.calls.actionStates.length, 1);
       assert.equal(harness.calls.actionStates[0].kind, kind);
-      assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{actionBusy\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/);
+      assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{actionBusy \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/);
       assert.match(source, /<button onClick=\{\(\) => act\("ai-repair"\)\} disabled=\{actionBusy\}>\{actionLabel\("ai-repair", "AI 修复"\)\}<\/button>/);
       assert.match(source, /<button onClick=\{\(\) => act\("adopt"\)\} disabled=\{actionBusy\}>\{actionLabel\("adopt", "采用"\)\}<\/button>/);
       assert.match(source, /<button className="secondary" onClick=\{\(\) => act\("abort"\)\} disabled=\{actionBusy\}>\{actionLabel\("abort", "放弃"\)\}<\/button>/);
