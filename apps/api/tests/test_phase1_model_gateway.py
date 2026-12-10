@@ -333,6 +333,65 @@ def test_openai_provider_stream_preserves_content_usage_and_safe_reported_model(
     assert captured["json"]["stream"] is True
 
 
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_openai_provider_stream_auth_failure_keeps_safe_diagnostics_and_one_call(monkeypatch, status_code):
+    api_key = "synthetic-stream-api-key"
+
+    class MockStreamResponse:
+        def __init__(self):
+            self.status_code = status_code
+            self.headers = {"x-request-id": f"stream-request-safe-{status_code}"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def json(self):
+            return {
+                "error": {
+                    "code": "invalid_api_key",
+                    "type": "authentication_error",
+                    "message": f"Rejected {api_key}; Authorization: Bearer {api_key}",
+                }
+            }
+
+    calls = []
+
+    def stream(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return MockStreamResponse()
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    provider = OpenAICompatibleProvider(
+        "https://provider.example/v1", api_key, max_retries=0,
+    )
+
+    with pytest.raises(ModelProviderError) as failure:
+        provider.generate_stream(
+            [{"role": "user", "content": "synthetic prompt"}],
+            "synthetic-model",
+            lambda _delta: None,
+        )
+
+    error = failure.value
+    assert error.code == "MODEL_AUTH_FAILED"
+    assert error.upstream_status == status_code
+    assert error.accounted_calls == 1
+    assert error.latency_ms is not None
+    assert error.request_id == f"stream-request-safe-{status_code}"
+    assert error.provider_error_code == "invalid_api_key"
+    assert error.provider_error_type == "authentication_error"
+    assert error.provider_error_message == "Rejected [REDACTED]; Authorization: Bearer [REDACTED]"
+    assert len(calls) == 1
+    assert calls[0][0:2] == ("POST", "https://provider.example/v1/chat/completions")
+    assert calls[0][2]["headers"]["Authorization"] == f"Bearer {api_key}"
+    assert calls[0][2]["json"]["model"] == "synthetic-model"
+    assert calls[0][2]["json"]["stream"] is True
+    assert api_key not in repr(error.__dict__)
+
+
 def test_openai_provider_applies_frozen_sampling_and_output_limit(monkeypatch):
     captured = {}
 
