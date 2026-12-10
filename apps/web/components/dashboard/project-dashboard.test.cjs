@@ -36,6 +36,39 @@ const availabilityCompiled = ts.transpileModule(`exports.workflowAvailable = (da
 const availabilityApi = {};
 vm.runInNewContext(availabilityCompiled, { exports: availabilityApi });
 
+const runningWorldDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "RunningWorld",
+);
+assert.ok(runningWorldDeclaration, "the dashboard running-world readiness should remain testable");
+const runningWorldDeclarations = new Map();
+const readinessHeadingExpression = (() => {
+  let expression;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+      && ["hasCharacters", "primaryActionHref", "primaryActionLabel"].includes(node.name.text)) {
+      runningWorldDeclarations.set(node.name.text, node.initializer?.getText(sourceFile));
+    }
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "h2"
+      && node.getText(sourceFile).includes("所有要素都已就位")) {
+      const child = node.children.find((item) => ts.isJsxExpression(item) && item.expression);
+      expression = child?.expression?.getText(sourceFile);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(runningWorldDeclaration);
+  return expression;
+})();
+assert.ok(runningWorldDeclarations.get("hasCharacters"), "character readiness should stay testable");
+assert.ok(runningWorldDeclarations.get("primaryActionHref"), "the primary action route should stay testable");
+assert.ok(runningWorldDeclarations.get("primaryActionLabel"), "the primary action label should stay testable");
+assert.ok(readinessHeadingExpression, "the readiness heading should stay testable");
+const runningWorldReadinessCompiled = ts.transpileModule(
+  `exports.readiness = (projectId, characters, scenes) => { const hasCharacters = ${runningWorldDeclarations.get("hasCharacters")}; const primaryActionHref = ${runningWorldDeclarations.get("primaryActionHref")}; const primaryActionLabel = ${runningWorldDeclarations.get("primaryActionLabel")}; const headline = ${readinessHeadingExpression}; return { hasCharacters, primaryActionHref, primaryActionLabel, headline }; };`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const runningWorldReadinessApi = {};
+vm.runInNewContext(runningWorldReadinessCompiled, { exports: runningWorldReadinessApi });
+
 async function runDashboardQuery(failurePath) {
   const calls = [];
   const api = async (path) => {
@@ -102,4 +135,28 @@ test("the empty-world automatic-generation CTA is hidden when auxiliary reads ar
   assert.equal(availabilityApi.workflowAvailable({ workflowReadFailures: ["整本规划"] }), false);
   assert.equal(availabilityApi.workflowAvailable({ workflowReadFailures: ["下一任务"] }), false);
   assert.match(source, /workflowAvailable \? <Link className="path-run" href=\{`\/projects\/\$\{projectId\}\/director\/auto`\}>[\s\S]*?: <Link className="path-run" href=\{`\/projects\/\$\{projectId\}\/chapters`\}>/);
+});
+
+test("an existing story arc without active characters prompts the author to create a character", () => {
+  const projectId = "synthetic-project";
+  const result = JSON.parse(JSON.stringify(runningWorldReadinessApi.readiness(projectId, [], [])));
+
+  assert.equal(result.hasCharacters, false);
+  assert.equal(result.headline, "先建立人物，再开始第一场。");
+  assert.equal(result.primaryActionHref, `/projects/${projectId}/characters`);
+  assert.equal(result.primaryActionLabel, "建立人物");
+  assert.match(source, /const emptyWorld = .*&& !arc/,
+    "an existing story arc keeps the world in the running-world view where this prerequisite is shown");
+  assert.match(source, /先创建人物，才能生成角色行为。/,
+    "the dashboard's character guidance should agree with the primary next step");
+});
+
+test("an active character keeps the existing first-scene action and readiness headline", () => {
+  const projectId = "synthetic-project";
+  const result = JSON.parse(JSON.stringify(runningWorldReadinessApi.readiness(projectId, [{ id: "character-1" }], [])));
+
+  assert.equal(result.hasCharacters, true);
+  assert.equal(result.headline, "所有要素都已就位，可以开始第一场。");
+  assert.equal(result.primaryActionHref, `/projects/${projectId}/director?mode=autonomy`);
+  assert.equal(result.primaryActionLabel, "运行一场");
 });
