@@ -6,9 +6,10 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
+const projectShellSource = fs.readFileSync(path.join(__dirname, "../../../../components/layout/project-shell.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
-assert.equal(declarations.length, 8, "shared chapter calculations, navigation, TXT validation, and task-brief formatting should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
+assert.equal(declarations.length, 10, "shared chapter calculations, navigation, TXT validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -16,6 +17,30 @@ const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper, TextDecoder });
+
+function variableInitializer(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      initializer = node.initializer;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `the ${name} handler should exist`);
+  return initializer;
+}
+
+function compileHandler(name, parameters, globals = {}) {
+  const initializer = variableInitializer(name);
+  const handlerCompiled = ts.transpileModule(`exports.run = (${parameters}) => (${initializer.getText(sourceFile)})();`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(handlerCompiled, { exports, ...globals });
+  return exports.run;
+}
 
 let canImportEditInitializer;
 const findCanImportEdit = (node) => {
@@ -120,6 +145,156 @@ test("manual authoring opens only for a planned chapter row without a current dr
   assert.match(source, /base_draft_id: editBase\.draftId, expected_current_draft_id: editBase\.currentId/);
   assert.match(source, /canStartManualChapterEdit\(Boolean\(planChapter\), chapterId, row\?\.chapter\?\.current_writer_draft_id\) && <button className="secondary" onClick=\{beginManualEdit\}[^\n]*>开始手写正文<\/button>/);
   assert.match(source, /editBase\?\.draftId === null \? Boolean\(editContent\.trim\(\)\)/, "a blank new editor starts clean and becomes dirty after prose is entered");
+});
+
+test("offline chapter draft storage is isolated by project and planned chapter", () => {
+  assert.equal(helper.offlineChapterDraftStorageKey("project / one", "plan:chapter-9"), "nwe-offline-chapter-draft:project%20%2F%20one:plan%3Achapter-9");
+  assert.notEqual(helper.offlineChapterDraftStorageKey("project-1", "plan-9"), helper.offlineChapterDraftStorageKey("project-2", "plan-9"));
+  assert.notEqual(helper.offlineChapterDraftStorageKey("project-1", "plan-9"), helper.offlineChapterDraftStorageKey("project-1", "plan-10"));
+});
+
+test("offline chapter length cap counts Unicode code points", () => {
+  assert.equal(helper.chapterCharacterCount("潮汐🌊"), 3, "two CJK characters and one astral character count as three characters");
+  assert.equal(helper.chapterCharacterCount("a".repeat(500_000)), 500_000, "the exact maximum stays saveable");
+  assert.equal(helper.chapterCharacterCount("a".repeat(500_001)), 500_001, "one character over the limit is rejected");
+});
+
+test("planned chapter offline editor opens only without a persisted Chapter and loads its local draft", () => {
+  const calls = [];
+  const begin = compileHandler("beginOfflineWriting", "planChapter, chapterId, leaveEditor, params, window, setOfflineWriting, setOfflineContent, setOfflineSavedContent, setOfflineError, setOfflineMessage", {
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  const planChapter = { id: "plan-chapter-9" };
+  const args = [planChapter, null, () => true, { id: "project-2" }, { localStorage: {
+    getItem(key) { calls.push(["get", key]); return "saved local prose"; },
+  } },
+  (value) => calls.push(["writing", value]),
+  (value) => calls.push(["content", value]),
+  (value) => calls.push(["saved-content", value]),
+  (value) => calls.push(["error", value]),
+  (value) => calls.push(["message", value])];
+
+  begin(...args);
+  assert.deepEqual(calls, [
+    ["writing", true], ["content", ""], ["saved-content", ""], ["error", ""], ["message", ""],
+    ["get", helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9")],
+    ["content", "saved local prose"], ["saved-content", "saved local prose"],
+  ]);
+  calls.length = 0;
+  begin({ ...planChapter }, "chapter-9", () => true, { id: "project-2" }, { localStorage: { getItem() { calls.push(["get"]); } } }, ...args.slice(5));
+  assert.deepEqual(calls, [], "a real Chapter must keep using the existing server-backed editor");
+  calls.length = 0;
+  begin(null, null, () => true, { id: "project-2" }, { localStorage: { getItem() { calls.push(["get"]); } } }, ...args.slice(5));
+  assert.deepEqual(calls, [], "an unplanned row cannot open offline writing");
+  assert.match(source, /!chapterId \? offlineWriting && planChapter \? <section className=\{styles\.editor\} data-no-page-draft/);
+  assert.match(source, /planChapter && <button type="button" className="secondary" onClick=\{beginOfflineWriting\}[^\n]*>[^\n]*本机离线写作/);
+});
+
+test("offline save writes only to project-and-plan localStorage and accepts the exact limit", () => {
+  const entries = new Map([["nwe-offline-chapter-draft:project-2:plan-chapter-9", "old local copy"]]);
+  const events = [];
+  let apiCalls = 0;
+  const save = compileHandler("saveOfflineWriting", "planChapter, chapterId, offlineWriting, offlineContent, params, window, chapterCharacterCount, offlineChapterDraftStorageKey, setOfflineSavedContent, setOfflineError, setOfflineMessage", {
+    chapterCharacterCount: helper.chapterCharacterCount,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  const localStorage = {
+    getItem(key) { return entries.get(key) ?? null; },
+    setItem(key, value) { entries.set(key, value); events.push(["setItem", key, value]); },
+  };
+  const exactLimit = "a".repeat(500_000);
+  save({ id: "plan-chapter-9" }, null, true, exactLimit, { id: "project-2" }, { localStorage },
+    helper.chapterCharacterCount, helper.offlineChapterDraftStorageKey,
+    (value) => events.push(["saved", value]), (value) => events.push(["error", value]), (value) => events.push(["message", value]));
+  const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
+  assert.equal(entries.get(key), exactLimit);
+  assert.deepEqual(events, [
+    ["setItem", key, exactLimit], ["saved", exactLimit], ["error", ""],
+    ["message", "已保存到本机浏览器；不会上传到项目服务器。"],
+  ]);
+  assert.equal(apiCalls, 0);
+  const saveSource = variableInitializer("saveOfflineWriting").getText(sourceFile);
+  assert.doesNotMatch(saveSource, /\bapi\s*\(/, "offline save must not call the project API");
+  assert.match(saveSource, /window\.localStorage\.setItem/);
+});
+
+test("offline save rejects one-over-limit text without replacing the previous local copy", () => {
+  const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
+  const entries = new Map([[key, "previous good text"]]);
+  const events = [];
+  let writes = 0;
+  const save = compileHandler("saveOfflineWriting", "planChapter, chapterId, offlineWriting, offlineContent, params, window, chapterCharacterCount, offlineChapterDraftStorageKey, setOfflineSavedContent, setOfflineError, setOfflineMessage", {
+    chapterCharacterCount: helper.chapterCharacterCount,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  save({ id: "plan-chapter-9" }, null, true, "x".repeat(500_001), { id: "project-2" }, { localStorage: {
+    setItem(storageKey, value) { writes += 1; entries.set(storageKey, value); },
+  } }, helper.chapterCharacterCount, helper.offlineChapterDraftStorageKey,
+  (value) => events.push(["saved", value]), (value) => events.push(["error", value]), (value) => events.push(["message", value]));
+  assert.equal(writes, 0, "oversized content must be rejected before storage is touched");
+  assert.equal(entries.get(key), "previous good text", "the prior saved version must remain intact");
+  assert.deepEqual(events, [["error", "本机草稿超过 500,000 字，未保存。请先下载或拆分文本后重试。"], ["message", ""]]);
+});
+
+test("offline storage failure reports recovery guidance and preserves editor memory", () => {
+  const events = [];
+  const content = "仍在内存中的正文";
+  const save = compileHandler("saveOfflineWriting", "planChapter, chapterId, offlineWriting, offlineContent, params, window, chapterCharacterCount, offlineChapterDraftStorageKey, setOfflineSavedContent, setOfflineError, setOfflineMessage", {
+    chapterCharacterCount: helper.chapterCharacterCount,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  save({ id: "plan-chapter-9" }, null, true, content, { id: "project-2" }, { localStorage: {
+    setItem() { throw new Error("quota exceeded"); },
+  } }, helper.chapterCharacterCount, helper.offlineChapterDraftStorageKey,
+  (value) => events.push(["saved", value]), (value) => events.push(["error", value]), (value) => events.push(["message", value]));
+  assert.deepEqual(events, [
+    ["error", "本机存储不可用或空间不足；编辑内容仍保留在当前页面，请立即下载 TXT 留存。"], ["message", ""],
+  ]);
+  assert.equal(content, "仍在内存中的正文");
+});
+
+test("offline writing blocks closing with unsaved changes and marks prose as excluded from page autosave", () => {
+  const events = [];
+  const close = compileHandler("closeOfflineWriting", "leaveEditor, setOfflineWriting, setOfflineContent, setOfflineSavedContent, setOfflineError, setOfflineMessage");
+  close(() => false,
+    (value) => events.push(["writing", value]), (value) => events.push(["content", value]),
+    (value) => events.push(["saved-content", value]), (value) => events.push(["error", value]), (value) => events.push(["message", value]));
+  assert.deepEqual(events, [], "canceling the unsaved-changes prompt must leave the in-memory draft intact");
+  assert.match(source, /const offlineHasUnsavedChanges = offlineWriting && offlineContent !== offlineSavedContent/);
+  assert.match(source, /window\.addEventListener\("beforeunload", protect\)/);
+  assert.match(source, /const protectNavigation = \(event: MouseEvent\) =>/);
+  assert.match(source, /if \(!leaveEditor\(\)\) event\.preventDefault\(\)/);
+  assert.match(source, /const protectBack = \(event: PopStateEvent\) => \{\s*if \(leaveEditor\(\)\) return;\s*event\.stopImmediatePropagation\(\);\s*window\.history\.pushState\(window\.history\.state, "", protectedUrl\);\s*\};\s*document\.addEventListener\("click", protectNavigation, true\);\s*window\.addEventListener\("popstate", protectBack, true\);[\s\S]*?window\.removeEventListener\("popstate", protectBack, true\)/, "the capture-phase Back guard must stop canceled navigation, restore the current URL, and remove its listener on cleanup");
+  assert.match(source, /<section className=\{styles\.editor\} data-no-page-draft>/, "the parent form-draft scanner must skip local manuscript text");
+  assert.match(projectShellSource, /!field\.closest\("\[data-no-page-draft\]"\)/, "project-level draft save should respect the isolation marker");
+});
+
+test("offline TXT download is UTF-8, uses an honest local-draft filename, and calls no API", () => {
+  const operations = [];
+  class TestBlob {
+    constructor(parts, options) { this.parts = parts; this.options = options; operations.push(["blob", parts, options]); }
+  }
+  const anchor = {
+    click() { operations.push(["click"]); },
+    remove() { operations.push(["remove"]); },
+    set href(value) { operations.push(["href", value]); },
+    set download(value) { operations.push(["download", value]); },
+  };
+  const download = compileHandler("downloadOfflineWriting", "planChapter, offlineWriting, offlineContent, Blob, URL, document, window", {
+    Blob: TestBlob,
+    URL: { createObjectURL(blob) { operations.push(["object-url", blob]); return "blob:offline"; }, revokeObjectURL(value) { operations.push(["revoke", value]); } },
+    document: { body: { appendChild(value) { operations.push(["append", value]); } }, createElement() { operations.push(["anchor"]); return anchor; } },
+  });
+  download({ number: 9 }, true, "中文离线稿🌊", TestBlob,
+    { createObjectURL(blob) { operations.push(["object-url", blob]); return "blob:offline"; }, revokeObjectURL(value) { operations.push(["revoke", value]); } },
+    { body: { appendChild(value) { operations.push(["append", value]); } }, createElement() { operations.push(["anchor"]); return anchor; } },
+    { setTimeout(callback, ms) { operations.push(["timeout", ms]); callback(); } });
+  const blobCall = operations.find((item) => item[0] === "blob");
+  assert.equal(JSON.stringify(blobCall[1]), JSON.stringify(["中文离线稿🌊"]));
+  assert.equal(blobCall[2].type, "text/plain;charset=utf-8");
+  assert.ok(operations.some((item) => item[0] === "download" && item[1] === "第9章-本机离线稿.txt"));
+  assert.ok(operations.some((item) => item[0] === "revoke" && item[1] === "blob:offline"));
+  assert.doesNotMatch(variableInitializer("downloadOfflineWriting").getText(sourceFile), /\bapi\s*\(/);
 });
 
 test("chapter task brief formats Chinese fields and event objects without leaking undefined", () => {

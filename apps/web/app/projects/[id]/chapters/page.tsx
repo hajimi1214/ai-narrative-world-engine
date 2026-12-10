@@ -62,6 +62,14 @@ function canStartManualChapterEdit(isPlanned: boolean, chapterId: string | null 
   return isPlanned && Boolean(chapterId) && currentDraftId === null;
 }
 
+function offlineChapterDraftStorageKey(projectId: string, planChapterId: string) {
+  return `nwe-offline-chapter-draft:${encodeURIComponent(projectId)}:${encodeURIComponent(planChapterId)}`;
+}
+
+function chapterCharacterCount(content: string) {
+  return Array.from(content).length;
+}
+
 function stableTaskJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableTaskJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -116,6 +124,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [copyingTaskBrief, setCopyingTaskBrief] = useState(false);
   const [taskBriefStatus, setTaskBriefStatus] = useState("");
   const [taskBriefError, setTaskBriefError] = useState("");
+  const [offlineWriting, setOfflineWriting] = useState(false);
+  const [offlineContent, setOfflineContent] = useState("");
+  const [offlineSavedContent, setOfflineSavedContent] = useState("");
+  const [offlineError, setOfflineError] = useState("");
+  const [offlineMessage, setOfflineMessage] = useState("");
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
   const [importingEdit, setImportingEdit] = useState(false);
@@ -138,13 +151,38 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const actionGeneration = useRef(0);
   const chapterRequest = useRef<AbortController | null>(null);
   const currentChapterId = useRef<string | undefined>(undefined);
-  const hasUnsavedChanges = editing && (editBase?.draftId === null ? Boolean(editContent.trim()) : editContent !== (draft?.content || draft?.prose || ""));
+  const offlineHasUnsavedChanges = offlineWriting && offlineContent !== offlineSavedContent;
+  const hasUnsavedChanges = (editing && (editBase?.draftId === null ? Boolean(editContent.trim()) : editContent !== (draft?.content || draft?.prose || ""))) || offlineHasUnsavedChanges;
   const leaveEditor = () => !importingEdit && (!hasUnsavedChanges || window.confirm("当前修改尚未保存，确定放弃吗？"));
   useEffect(() => {
     const protect = (event: BeforeUnloadEvent) => { if (hasUnsavedChanges) { event.preventDefault(); event.returnValue = ""; } };
     window.addEventListener("beforeunload", protect);
     return () => window.removeEventListener("beforeunload", protect);
   }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!offlineHasUnsavedChanges) return;
+    const protectedUrl = window.location.href;
+    const protectNavigation = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const anchor = event.target.closest("a[href]");
+      if (!(anchor instanceof HTMLAnchorElement) || anchor.target || anchor.hasAttribute("download") || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const destination = new URL(anchor.href, window.location.href);
+      if (destination.origin === window.location.origin && destination.pathname === window.location.pathname && destination.search === window.location.search) return;
+      if (!leaveEditor()) event.preventDefault();
+    };
+    const protectBack = (event: PopStateEvent) => {
+      if (leaveEditor()) return;
+      event.stopImmediatePropagation();
+      window.history.pushState(window.history.state, "", protectedUrl);
+    };
+    document.addEventListener("click", protectNavigation, true);
+    window.addEventListener("popstate", protectBack, true);
+    return () => {
+      document.removeEventListener("click", protectNavigation, true);
+      window.removeEventListener("popstate", protectBack, true);
+    };
+  }, [offlineHasUnsavedChanges, importingEdit, hasUnsavedChanges]);
 
   const load = async (keepSelection = false) => {
     const generation = ++workspaceLoad.current;
@@ -208,6 +246,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const timelineWarnings = list(evaluation?.continuity?.timeline_warnings);
   const targetWords = Number.isSafeInteger(task?.target_words) && task.target_words > 0 ? task.target_words : null;
   const editingLength = useMemo(() => editorLengthProgress(editContent, targetWords), [editContent, targetWords]);
+  const offlineEditingLength = useMemo(() => editorLengthProgress(offlineContent, targetWords), [offlineContent, targetWords]);
   const savedDraftAvailable = Boolean(draft);
   const savedWordCount = !draft ? (busy ? null : 0) : Number.isSafeInteger(draft.word_count) && draft.word_count >= 0 ? draft.word_count : null;
   const lengthProgress = savedWordCount !== null ? lengthProgressPercent(savedWordCount, targetWords) : null;
@@ -314,7 +353,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       setTaskBriefError("复制失败，请检查剪贴板权限后重试。");
     } finally { setCopyingTaskBrief(false); }
   };
-  const selectChapter = (number: number, alreadyConfirmed = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); setExportBlockers(null); setExportBlockerListLong(false); setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
@@ -372,6 +411,42 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     if (!canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id)) return;
     setError(""); setMessage(""); setRestoringVersion(false); setSelectedFinding(null); setShowDiff(false); setCompareCurrent(null);
     setEditContent(""); setEditBase({ draftId: null, currentId: null, key: `author-${crypto.randomUUID()}` }); setEditing(true);
+  };
+  const beginOfflineWriting = () => {
+    if (!planChapter || chapterId || !leaveEditor()) return;
+    const key = offlineChapterDraftStorageKey(params.id, planChapter.id);
+    setOfflineWriting(true); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
+    try {
+      const saved = window.localStorage.getItem(key) ?? "";
+      setOfflineContent(saved); setOfflineSavedContent(saved);
+    } catch {
+      setOfflineError("无法读取本机草稿；当前编辑内容仍可继续使用，但请先下载 TXT 留存。");
+    }
+  };
+  const saveOfflineWriting = () => {
+    if (!planChapter || chapterId || !offlineWriting) return;
+    if (chapterCharacterCount(offlineContent) > 500_000) {
+      setOfflineError("本机草稿超过 500,000 字，未保存。请先下载或拆分文本后重试。"); setOfflineMessage(""); return;
+    }
+    try {
+      window.localStorage.setItem(offlineChapterDraftStorageKey(params.id, planChapter.id), offlineContent);
+      setOfflineSavedContent(offlineContent); setOfflineError(""); setOfflineMessage("已保存到本机浏览器；不会上传到项目服务器。");
+    } catch {
+      setOfflineError("本机存储不可用或空间不足；编辑内容仍保留在当前页面，请立即下载 TXT 留存。"); setOfflineMessage("");
+    }
+  };
+  const downloadOfflineWriting = () => {
+    if (!planChapter || !offlineWriting) return;
+    const url = URL.createObjectURL(new Blob([offlineContent], { type: "text/plain;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `第${planChapter.number}章-本机离线稿.txt`;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const closeOfflineWriting = () => {
+    if (!leaveEditor()) return;
+    setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
   };
   const restoreVersion = () => {
     if (!draft?.id || !row?.chapter?.current_writer_draft_id || draft.id === row.chapter.current_writer_draft_id || !leaveEditor()) return;
@@ -632,7 +707,22 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           <div className="task-summary"><div><small>章节目标</small><p>{display(taskSummary?.objective)}</p></div><div><small>核心冲突</small><p>{display(taskSummary?.conflict)}</p></div><div><small>起始 → 结束状态</small><p>{stableTaskJson(taskSummary?.start_state || {})} → {stableTaskJson(taskSummary?.end_state || {})}</p></div><div><small>必须事件</small><p>{formatTaskItems(taskSummary?.must_events)}</p></div><div><small>禁止事件</small><p>{formatTaskItems(taskSummary?.forbidden_events)}</p></div><div><small>禁止揭示</small><p>{formatTaskItems(taskSummary?.forbidden_reveals)}</p></div><div><small>允许揭示</small><p>{formatTaskItems(taskSummary?.allowed_reveals)}</p></div><div><small>伏笔创建</small><p>{formatTaskItems(taskSummary?.foreshadow_create)}</p></div><div><small>伏笔回收</small><p>{formatTaskItems(taskSummary?.foreshadow_payoff)}</p></div><div><small>目标字数</small><p>{Number.isSafeInteger(taskSummary?.target_words) ? `${taskSummary.target_words} 字` : "未设置"}</p></div></div>
           {taskBriefStatus && <p className="muted" role="status">{taskBriefStatus}</p>}{taskBriefError && <p className="field-error" role="alert">{taskBriefError}</p>}
         </SectionCard>}
-        {!chapterId ? <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p><Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
+        {!chapterId ? offlineWriting && planChapter ? <section className={styles.editor} data-no-page-draft>
+          <label htmlFor="offline-chapter-prose">第 {planChapter.number} 章本机离线稿</label>
+          <p className={styles.hint} role="note">仅保存在此浏览器的本机存储中；不会上传到项目服务器、触发模型生成、创建质量记录或成为正式正文。形成正式章节后，可下载 TXT 并通过章节工作台导入。</p>
+          <textarea id="offline-chapter-prose" value={offlineContent} onChange={(event) => { setOfflineContent(event.target.value); setOfflineError(""); setOfflineMessage(""); }} spellCheck={false} aria-describedby="offline-chapter-length" />
+          <div id="offline-chapter-length" className={styles.lengthProgress}>
+            <div className={styles.lengthProgressHeader}><strong>{offlineEditingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{offlineHasUnsavedChanges ? "尚未保存到本机" : offlineContent ? "与本机保存内容一致" : "空白本机编辑器"}</span></div>
+            {offlineEditingLength.percent !== null && <div className={styles.lengthProgressTrack} role="progressbar" aria-label="本机离线稿篇幅进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={offlineEditingLength.percent}><span className={`${styles.lengthProgressFill} ${targetWords && offlineEditingLength.wordCount > targetWords ? styles.lengthProgressOver : ""}`} style={{ width: `${offlineEditingLength.percent}%` }} /></div>}
+            <small className={styles.lengthProgressMeta}>{chapterCharacterCount(offlineContent).toLocaleString("zh-CN")} / 500,000 字符上限{targetWords ? `；目标进度 ${offlineEditingLength.percent}%` : "；本章未设置字数目标"}</small>
+          </div>
+          {offlineMessage && <p className="success-state" role="status">{offlineMessage}</p>}{offlineError && <p className="field-error" role="alert">{offlineError}</p>}
+          <div className={styles.editorActions}>
+            <button type="button" className="secondary" onClick={saveOfflineWriting} disabled={!offlineHasUnsavedChanges}><Save size={15} />保存到本机</button>
+            <button type="button" className="secondary" onClick={downloadOfflineWriting}><Download size={15} />下载 TXT</button>
+            <button type="button" className="secondary" onClick={closeOfflineWriting}><X size={15} />关闭编辑</button>
+          </div>
+        </section> : <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p>{planChapter && <button type="button" className="secondary" onClick={beginOfflineWriting}><PenLine size={15} />本机离线写作</button>}<Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
           {quality?.current_assessment && qualityFindingsStatus !== "idle" && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。">
           {qualityFindingsStatus === "loading" && <p className="muted" role="status">正在读取逐条审阅意见。</p>}
           {qualityFindingsStatus === "failed" && <p className="muted" role="status">逐条审阅意见暂不可用，请刷新状态重试。</p>}
@@ -685,7 +775,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             </>}
           </SectionCard>}
           {!isCurrentDraft && draft && <div className="preview-warning"><FileCheck2 size={17} /><span>此版本尚未作为当前工作稿。质量检查针对当前工作稿；可将此版本编辑保存为新稿。</span></div>}
-          {!editing && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id) && <button className="secondary" onClick={beginManualEdit} disabled={busy}><PenLine size={15} />开始手写正文</button>}{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? <button onClick={approve} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
+          {!editing && !offlineWriting && <div className={`chapter-actions ${styles.actions}`}><button className="secondary" onClick={previewWriter} disabled={busy}><FileCheck2 size={15} />预览 Writer 上下文</button><button onClick={render} disabled={busy}><Sparkles size={15} />生成正文草稿</button>{canStartManualChapterEdit(Boolean(planChapter), chapterId, row?.chapter?.current_writer_draft_id) && <button className="secondary" onClick={beginManualEdit} disabled={busy}><PenLine size={15} />开始手写正文</button>}{draft?.content && !["FAILED", "REJECTED", "GENERATING", "STALE"].includes(draft.status) && <button className="secondary" onClick={beginEdit} disabled={busy}><PenLine size={15} />编辑正文</button>}<button className="secondary" onClick={assess} disabled={busy || !isCurrentDraft}><ShieldCheck size={15} />运行质量检查</button>{quality?.effective_status === "PASS" && quality.current_assessment?.id && isCurrentDraft ? <button onClick={approve} disabled={busy}><CheckCircle2 size={15} />批准为正式稿</button> : null}{quality?.repair_available && isCurrentDraft && <button className="secondary" onClick={repair} disabled={busy}><RefreshCw size={15} />生成修复稿</button>}{draft?.status === "VALIDATED" && draft?.origin !== "QUALITY_REPAIR" && <button className="secondary" onClick={adopt} disabled={busy}><CheckCircle2 size={15} />设为工作稿</button>}{draft?.origin === "QUALITY_REPAIR" && draft?.status === "VALIDATED" && <button onClick={adoptRepair} disabled={busy}><CheckCircle2 size={15} />采用修复稿</button>}</div>}
         </>}</>}</section></div>
     {evaluation.continuity?.timeline_errors?.length ? <div className="preview-warning"><AlertTriangle size={17} /><span>正式历史时间线存在 {evaluation.continuity.timeline_errors.length} 个错误，建议先处理连续性问题再继续生成。</span></div> : null}
     {timelineWarnings.length > 0 && <div className="preview-warning" role="status"><AlertTriangle size={17} /><div><span>正式历史有 {timelineWarnings.length} 个已发生场景未记录世界时间。此项为连续性提醒，不单独改变章节质量状态。</span><details><summary>定位缺失时间场景</summary><div className="resource-list">{timelineWarnings.slice(0, 50).map((item, index) => <article className="resource-row" key={item.scene_id || `${item.sequence}-${index}`}><strong className="resource-title">{item.chapter_number ? <Link href={`/projects/${params.id}/chapters?chapter_number=${item.chapter_number}`}>第 {item.chapter_number} 章</Link> : "未关联章节"} · 正式场景序号 {item.sequence ?? "未知"}</strong><small>场景 ID {item.scene_id || "未提供"}</small></article>)}</div>{timelineWarnings.length > 50 && <small className="muted">另有 {timelineWarnings.length - 50} 个场景未展开。</small>}</details><small>世界时间字段缺失不会单独改变章节质量状态，也不代表完整的时间顺序验收。</small></div></div>}
