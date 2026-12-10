@@ -188,7 +188,7 @@ test("start button is disabled while the creation outcome is unknown", () => {
   );
   assert.match(disabled?.getText(sourceFile) || "", /startOutcomeUnknown/);
   assert.match(disabled?.getText(sourceFile) || "", /reconcilingStart/);
-  assert.match(button.getText(sourceFile), /busy \? "正在启动…" : "启动自动导演"/);
+  assert.match(button.getText(sourceFile), /busy \? "正在启动…" : reconcilingStart \? "正在核对运行状态…" : startOutcomeUnknown \? "创建结果待核对" : "启动自动导演"/);
   assert.match(page, /创建结果待核对，请先刷新权威运行状态/);
 
   const expression = disabled?.initializer && ts.isJsxExpression(disabled.initializer) ? disabled.initializer.expression : null;
@@ -201,6 +201,38 @@ test("start button is disabled while the creation outcome is unknown", () => {
   assert.equal(runtime.exports.isDisabled(), true, "an unresolved POST must disable another start");
   runtime.startOutcomeUnknown = false;
   assert.equal(runtime.exports.isDisabled(), false, "a confirmed empty result should enable a new start");
+});
+
+test("the token budget input updates max_tokens without changing max_chapters", () => {
+  const tokenBudgetLabel = findNodes(sourceFile, (node) =>
+    ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "label"
+    && node.getText(sourceFile).includes("本次 token 预算"),
+  )[0];
+  assert.ok(tokenBudgetLabel, "the per-run token budget field should remain identifiable");
+  const input = findNodes(tokenBudgetLabel, (node) =>
+    ts.isJsxSelfClosingElement(node) && node.tagName.getText(sourceFile) === "input",
+  )[0];
+  assert.ok(input, "the token budget field should remain an input");
+  assert.match(input.getText(sourceFile), /value=\{start\.max_tokens\}/);
+  const onChange = input.attributes.properties.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === "onChange",
+  );
+  assert.ok(onChange?.initializer && ts.isJsxExpression(onChange.initializer) && onChange.initializer.expression, "the token budget input should expose an update handler");
+  const compiled = ts.transpileModule(`exports.update = ${onChange.initializer.expression.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  let nextStart;
+  const runtime = {
+    exports: {},
+    start: { max_tokens: 50000, max_chapters: 10 },
+    setStart(value) { nextStart = value; },
+  };
+  vm.runInNewContext(compiled, runtime);
+  runtime.exports.update({ target: { value: "90000" } });
+
+  assert.equal(nextStart.max_tokens, 90000);
+  assert.equal(nextStart.max_chapters, 10, "editing the token budget must not change the chapter count");
 });
 
 test("authoritative reconciliation finds and routes each matching FULL_AUTO run", async () => {
@@ -297,6 +329,23 @@ test("late reconciliation from a previous project cannot update current state", 
   assert.equal(harness.state.unknown, false);
   assert.equal(harness.state.unknownKey, null);
   assert.equal(harness.state.reconciling, false);
+});
+
+test("project-run effect cleanup invalidates pending start and reconciliation requests", () => {
+  const projectRunEffect = findNodes(sourceFile, (node) =>
+    ts.isCallExpression(node)
+    && ts.isIdentifier(node.expression)
+    && node.expression.text === "useEffect"
+    && node.arguments[0]?.getText(sourceFile).includes("auto-director/runs"),
+  )[0];
+  assert.ok(projectRunEffect, "the project-scoped run effect should remain identifiable");
+  const effectText = projectRunEffect.getText(sourceFile);
+  const cleanupStart = effectText.indexOf("return () =>");
+  assert.ok(cleanupStart >= 0, "the project-scoped run effect should clean up on project change and unmount");
+  const cleanup = effectText.slice(cleanupStart);
+  assert.match(cleanup, /startRequestSequence\.current\s*\+=\s*1/);
+  assert.match(cleanup, /reconcileRequestSequence\.current\s*\+=\s*1/);
+  assert.match(cleanup, /reconcileController\.current\?\.abort\(\)/);
 });
 
 const chapterDetailEffect = findNodes(sourceFile, (node) =>
