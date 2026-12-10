@@ -120,6 +120,51 @@ const buttonLabelCode = ts.transpileModule(`exports.label = (step, stepError) =>
 const labelExports = {};
 vm.runInNewContext(buttonLabelCode, { exports: labelExports });
 
+const pageCompiled = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
+}).outputText;
+
+function createReplayPage(status, cursor = 0, queue = [{ scene_id: "scene-1", sequence: 1, mode: "REPLAY", reason: "synthetic" }]) {
+  const exports = {};
+  const state = [];
+  let stateIndex = 0;
+  const jsxRuntime = {
+    Fragment: "Fragment",
+    jsx(type, props) { return { type, props: props || {} }; },
+    jsxs(type, props) { return { type, props: props || {} }; },
+  };
+  vm.runInNewContext(pageCompiled, {
+    exports,
+    require(name) {
+      if (name === "react/jsx-runtime") return jsxRuntime;
+      if (name === "react") return { useState(initial) { const index = stateIndex++; state[index] ??= initial; return [state[index], (value) => { state[index] = value; }]; } };
+      if (name === "@tanstack/react-query") return {
+        useQuery: () => ({ data: { status, cursor, queue }, isLoading: false, isError: false, isFetching: false, refetch() {} }),
+        useMutation: () => ({ mutate() {}, isPending: false }),
+        useQueryClient: () => ({ invalidateQueries() {} }),
+      };
+      if (name.endsWith("/lib")) return { api() { throw new Error("page rendering must not call API"); } };
+      throw new Error(`Unexpected module: ${name}`);
+    },
+  });
+  return exports.default({ params: { id: "synthetic-project", sessionId: "synthetic-session" } });
+}
+
+function renderedText(node) {
+  if (Array.isArray(node)) return node.map(renderedText).join("");
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  return renderedText(node.props?.children);
+}
+
+function renderedButtons(node, result = []) {
+  if (Array.isArray(node)) { for (const child of node) renderedButtons(child, result); return result; }
+  if (!node || typeof node !== "object") return result;
+  if (node.type === "button") result.push(node);
+  renderedButtons(node.props?.children, result);
+  return result;
+}
+
 test("a rejected step displays its error and offers an explicit retry", () => {
   const mutation = createCallbacks();
   mutation.onError(new Error("synthetic replay failure"));
@@ -239,4 +284,34 @@ test("successful adopt-history commit closes the dialog and invalidates the curr
     { queryKey: JSON.parse(JSON.stringify(keyExports.key({ id: "synthetic-project", sessionId: "synthetic-session" }))) },
   ]);
   assert.deepEqual(mutation.events.errors, []);
+});
+
+test("a completed replay explains its terminal state and hides the next-step action", () => {
+  const page = createReplayPage("COMPLETED", 1);
+
+  assert.match(renderedText(page), /历史重演已完成，请返回历史改写列表查看状态。/);
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("采用新的历史")), false,
+    "a completed session must not imply a second adoption action");
+});
+
+test("a blocked replay keeps its existing stopped-state explanation and hides the next-step action", () => {
+  const page = createReplayPage("BLOCKED", 0);
+  const text = renderedText(page);
+
+  assert.match(text, /历史重演已停止/);
+  assert.match(text, /需要人工检查/);
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
+});
+
+test("a running replay with remaining queue entries can still advance", () => {
+  const page = createReplayPage("RUNNING", 0);
+
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), true);
+});
+
+test("an aborted replay is terminal and does not offer another step", () => {
+  const page = createReplayPage("ABORTED", 0);
+
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
 });
