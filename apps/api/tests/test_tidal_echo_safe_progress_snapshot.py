@@ -113,7 +113,8 @@ def test_safe_snapshot_selects_only_whitelisted_fields_and_omits_sensitive_value
     assert all("SUMMARY" not in statement for statement in selects)
     assert all("SETTINGS" not in statement for statement in selects)
     scene_count_query = next(statement for statement in selects if "FROM SCENES" in statement)
-    assert "COUNT(WORLD_TIME)" in scene_count_query
+    assert "JULIANDAY(TRIM(WORLD_TIME))" in scene_count_query
+    assert "TRIM(WORLD_TIME) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'" in scene_count_query
     assert "SCENE_ID" not in scene_count_query
     assert not any("PROVIDER-CALL-LEDGER" in statement for statement in statements)
 
@@ -125,6 +126,11 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
             "INSERT INTO scenes VALUES (?, ?, ?, ?, ?, ?)",
             [
                 ("PRIVATE_SCENE_ID_MISSING", "synthetic-project", "ACTIVE", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_EMPTY", "synthetic-project", "ACTIVE", "OCCURRED", "", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_WHITESPACE", "synthetic-project", "ACTIVE", "OCCURRED", "   ", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_INVALID", "synthetic-project", "ACTIVE", "OCCURRED", "INVALID_WORLD_TIME_SENTINEL", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_NOW", "synthetic-project", "ACTIVE", "OCCURRED", "now", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_INVALID_DATE", "synthetic-project", "ACTIVE", "OCCURRED", "2062-99-99T10:00:00Z", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_TIMED", "synthetic-project", "ACTIVE", "OCCURRED", "2062-09-18T10:00:00Z", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_STAGED", "synthetic-project", "STAGED", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_PLANNED", "synthetic-project", "ACTIVE", "PLANNED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
@@ -135,13 +141,14 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
     result = snapshot_module.build_safe_progress_snapshot(workspace)
 
     assert result["continuity_metadata"] == {
-        "active_scene_count": 2,
-        "active_scenes_without_world_time": 1,
+        "active_scene_count": 7,
+        "active_scenes_without_world_time": 6,
     }
     assert result["content_included"] is False
     serialized = json.dumps(result)
     for private_value in (
         "PRIVATE_SCENE_ID_", "PRIVATE_SCENE_CONTENT_SENTINEL", "2062-09-18T10:00:00Z",
+        "INVALID_WORLD_TIME_SENTINEL", "now", "2062-99-99T10:00:00Z",
     ):
         assert private_value not in serialized
 

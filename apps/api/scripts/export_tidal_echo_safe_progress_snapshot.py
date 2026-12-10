@@ -76,7 +76,12 @@ LATEST_RUN_SQL = text("""
 SCENE_TIME_COUNTS_SQL = text("""
     SELECT
         COUNT(*) AS active_scene_count,
-        COUNT(*) - COUNT(world_time) AS active_scenes_without_world_time
+        COUNT(*) - COUNT(CASE
+            WHEN trim(world_time) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+             AND julianday(trim(world_time)) IS NOT NULL
+            THEN 1
+        END)
+            AS active_scenes_without_world_time
     FROM scenes
     WHERE project_id = :project_id
       AND history_status = 'ACTIVE'
