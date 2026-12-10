@@ -10,6 +10,20 @@ type Snapshot = { id: string; snapshot_type: string; state_fingerprint: string; 
 
 const dateText = (value?: string | null) => value ? new Date(value).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "尚未建立";
 function visibleSnapshots(snapshots: Snapshot[], expanded: boolean): Snapshot[] { return expanded ? snapshots : snapshots.slice(0, 8); }
+function snapshotTypeLabel(type: string) {
+  return ({
+    BASELINE: "作品恢复点",
+    PRE_REVISION: "修订前状态",
+    POST_REVISION: "修订后状态",
+    ROLLBACK_POINT: "回滚点",
+    PRE_REPLAY_COMMIT: "历史重演采用前",
+    POST_REPLAY_COMMIT: "历史重演采用后",
+    PRE_SCENE_COMMIT: "场景提交前",
+    POST_SCENE_COMMIT: "场景提交后",
+    PRE_SCENE_STATE: "场景状态变更前",
+    POST_SCENE_STATE: "场景状态变更后",
+  } as Record<string, string>)[type] || "历史状态";
+}
 function isCurrentSafetyRequest(requestId: number, currentRequestId: number, projectId: string, currentProjectId: string) { return requestId === currentRequestId && projectId === currentProjectId; }
 
 export default function SafetyPage({ params }: { params: { id: string } }) {
@@ -51,7 +65,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
     {error && <ErrorState message={error} retry={() => void load()} />}{actionStatusMessage && <p className="muted" role="status">{actionStatusMessage}</p>}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
     <section className="safety-hero"><div className="safety-hero-icon"><ShieldCheck size={25} /></div><div><p className="eyebrow">LOCAL & PRIVATE</p><h2>你的小说留在本机</h2><p>{status?.message || "导出的备份不包含模型密钥。"}</p></div><StatusBadge value={status ? status.safe ? "安全" : "需要检查" : "状态未知"} /></section>
     <section className="safety-actions"><SectionCard title="保存一份备份" description="包含整本规划、人物、世界设定、研究资料、章节正文和写作规则。"><div className="safety-action-row"><div><strong>下载项目备份</strong><p>生成一个可以放进云盘、移动硬盘或另一台电脑的小说文件。</p></div><button onClick={download} disabled={busy}><Download size={16} />{activeAction === "download" ? "正在导出…" : "下载备份"}</button></div></SectionCard><SectionCard title="从备份恢复" description="会创建新的小说副本，当前作品不会被替换。"><div className="safety-action-row"><div><strong>导入小说备份</strong><p>选择之前下载的 `.json` 备份文件，恢复后可以继续写作。</p></div><input ref={inputRef} type="file" accept=".json,application/json" hidden onChange={importBackup} /><button className="secondary" onClick={() => inputRef.current?.click()} disabled={busy}><Upload size={16} />{activeAction === "import" ? "正在导入…" : "选择备份文件"}</button></div></SectionCard></section>
-    <SectionCard title="恢复点" description="恢复点记录某个时刻的作品状态，用于查看和保护历史。"><div className="checkpoint-toolbar"><div><strong>{status?.snapshot_count ?? "—"}</strong><span> 个恢复点</span><small>最近一次：{status ? dateText(status.last_snapshot_at) : "暂不可用"}</small></div><button className="secondary" onClick={checkpoint} disabled={busy}><FileCheck2 size={16} />{activeAction === "checkpoint" ? "正在记录…" : "记录当前状态"}</button></div>{snapshots.length ? <><div id="recovery-snapshot-list" className="snapshot-list">{visibleSnapshots(snapshots, snapshotsExpanded).map((snapshot) => <div key={snapshot.id}><History size={15} /><div><strong>{snapshot.snapshot_type === "BASELINE" ? "作品恢复点" : "历史状态"}</strong><small>{dateText(snapshot.created_at)}</small></div><StatusBadge value="已保存" /></div>)}</div>{snapshots.length > 8 && <button type="button" className="secondary" aria-expanded={snapshotsExpanded} aria-controls="recovery-snapshot-list" onClick={() => setSnapshotsExpanded((expanded) => !expanded)}>{snapshotsExpanded ? "收起较早的恢复点" : `展开较早的 ${snapshots.length - 8} 个恢复点`}</button>}</> : status ? <p className="muted safety-empty">还没有恢复点。下载备份时也会保留当前作品内容。</p> : <p className="muted safety-empty" role="status">无法读取恢复点列表，请重试刷新状态。</p>}</SectionCard>
+    <SectionCard title="状态快照" description="快照记录不同操作前后的作品状态；可在这里记录作者恢复点并查看历史快照。"><div className="checkpoint-toolbar"><div><strong>{status?.snapshot_count ?? "—"}</strong><span> 个快照</span><small>最近一次：{status ? dateText(status.last_snapshot_at) : "暂不可用"}</small></div><button className="secondary" onClick={checkpoint} disabled={busy}><FileCheck2 size={16} />{activeAction === "checkpoint" ? "正在记录…" : "记录当前状态"}</button></div>{snapshots.length ? <><div id="recovery-snapshot-list" className="snapshot-list">{visibleSnapshots(snapshots, snapshotsExpanded).map((snapshot) => <div key={snapshot.id}><History size={15} /><div><strong>{snapshotTypeLabel(snapshot.snapshot_type)}</strong><small>{dateText(snapshot.created_at)}</small></div><StatusBadge value="已保存" /></div>)}</div>{snapshots.length > 8 && <button type="button" className="secondary" aria-expanded={snapshotsExpanded} aria-controls="recovery-snapshot-list" onClick={() => setSnapshotsExpanded((expanded) => !expanded)}>{snapshotsExpanded ? "收起较早的快照" : `展开较早的 ${snapshots.length - 8} 个快照`}</button>}</> : status ? <p className="muted safety-empty">还没有状态快照。下载备份时也会保留当前作品内容。</p> : <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态。</p>}</SectionCard>
     <section className="safety-note"><Archive size={18} /><div><strong>小建议</strong><p>每完成一卷、一次大改或一次满意的章节质量检查，就下载一次备份。恢复副本会出现在小说库中，原稿始终保留。</p></div></section>
   </main>;
 }

@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["visibleSnapshots", "isCurrentSafetyRequest"].includes(statement.name?.text));
-assert.equal(declarations.length, 2, "snapshot visibility and request ownership helpers should stay testable");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["visibleSnapshots", "snapshotTypeLabel", "isCurrentSafetyRequest"].includes(statement.name?.text));
+assert.equal(declarations.length, 3, "snapshot visibility, type labels, and request ownership helpers should stay testable");
 const compiled = ts.transpileModule(declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -27,6 +27,35 @@ test("expand control appears only beyond eight and exposes its state to assistiv
   assert.match(source, /snapshots\.length > 8 && <button type="button" className="secondary" aria-expanded=\{snapshotsExpanded\} aria-controls="recovery-snapshot-list"/);
   assert.match(source, /onClick=\{\(\) => setSnapshotsExpanded\(\(expanded\) => !expanded\)\}/);
   assert.match(source, /visibleSnapshots\(snapshots, snapshotsExpanded\)/);
+});
+
+test("snapshot type labels distinguish author and system snapshots and fail safely for new types", () => {
+  const expected = {
+    BASELINE: "作品恢复点",
+    PRE_REVISION: "修订前状态",
+    POST_REVISION: "修订后状态",
+    ROLLBACK_POINT: "回滚点",
+    PRE_REPLAY_COMMIT: "历史重演采用前",
+    POST_REPLAY_COMMIT: "历史重演采用后",
+    PRE_SCENE_COMMIT: "场景提交前",
+    POST_SCENE_COMMIT: "场景提交后",
+    PRE_SCENE_STATE: "场景状态变更前",
+    POST_SCENE_STATE: "场景状态变更后",
+  };
+
+  for (const [type, label] of Object.entries(expected)) {
+    assert.equal(helper.snapshotTypeLabel(type), label, `${type} should have a stable author-facing label`);
+  }
+  assert.equal(helper.snapshotTypeLabel("FUTURE_SNAPSHOT"), "历史状态");
+  assert.equal(helper.snapshotTypeLabel(""), "历史状态");
+});
+
+test("snapshot section uses an accurate scope and keeps the author baseline action", () => {
+  assert.match(source, /<SectionCard title="状态快照" description="快照记录不同操作前后的作品状态；可在这里记录作者恢复点并查看历史快照。">/);
+  assert.match(source, /<strong>\{status\?\.snapshot_count \?\? "—"\}<\/strong><span> 个快照<\/span>/);
+  assert.match(source, /snapshotTypeLabel\(snapshot\.snapshot_type\)/);
+  assert.match(source, /body: JSON\.stringify\(\{ snapshot_type: "BASELINE" \}\)/);
+  assert.match(source, /当前作品状态已记为恢复点/);
 });
 
 test("late safety status requests and actions cannot publish across a project switch or over a newer request", () => {
@@ -70,7 +99,7 @@ test("failed safety reads keep recovery point values unknown instead of showing 
   assert.match(source, /<StatusBadge value=\{status \? status\.safe \? "安全" : "需要检查" : "状态未知"\} \/>/);
   assert.match(source, /\{status\?\.snapshot_count \?\? "—"\}/);
   assert.match(source, /最近一次：\{status \? dateText\(status\.last_snapshot_at\) : "暂不可用"\}/);
-  assert.match(source, /: status \? <p className="muted safety-empty">还没有恢复点。下载备份时也会保留当前作品内容。<\/p> : <p className="muted safety-empty" role="status">无法读取恢复点列表，请重试刷新状态/);
+  assert.match(source, /: status \? <p className="muted safety-empty">还没有状态快照。下载备份时也会保留当前作品内容。<\/p> : <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态/);
 });
 
 test("safety status badge keeps known unsafe status distinct from an unreadable status", () => {
