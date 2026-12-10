@@ -58,6 +58,23 @@ function compileHandler(name, parameters, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const exports = {};
+  vm.runInNewContext(handlerCompiled, {
+    exports,
+    importingOfflineWriting: false,
+    offlineImportGeneration: { current: 0 },
+    setImportingOfflineWriting() {},
+    setOfflineImportPendingSave() {},
+    ...globals,
+  });
+  return exports.run;
+}
+
+function compileEventHandler(name, globals = {}) {
+  const initializer = variableInitializer(name);
+  const handlerCompiled = ts.transpileModule(`exports.run = (event) => (${initializer.getText(sourceFile)})(event);`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
   vm.runInNewContext(handlerCompiled, { exports, ...globals });
   return exports.run;
 }
@@ -392,7 +409,7 @@ test("offline writing blocks closing with unsaved changes and marks prose as exc
     (value) => events.push(["writing", value]), (value) => events.push(["content", value]),
     (value) => events.push(["saved-content", value]), (value) => events.push(["error", value]), (value) => events.push(["message", value]));
   assert.deepEqual(events, [], "canceling the unsaved-changes prompt must leave the in-memory draft intact");
-  assert.match(source, /const offlineHasUnsavedChanges = offlineWriting && offlineContent !== offlineSavedContent/);
+  assert.match(source, /const offlineHasUnsavedChanges = offlineWriting && \(offlineContent !== offlineSavedContent \|\| offlineImportPendingSave\)/);
   assert.match(source, /window\.addEventListener\("beforeunload", protect\)/);
   assert.match(source, /const protectNavigation = \(event: MouseEvent\) =>/);
   assert.match(source, /if \(!leaveEditor\(\)\) event\.preventDefault\(\)/);
@@ -714,6 +731,105 @@ test("chapter TXT import rejects non-TXT, empty, oversized, and invalid UTF-8 fi
   assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 0, new ArrayBuffer(0)), /内容为空/);
   assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 5 * 1024 * 1024 + 1, new ArrayBuffer(0)), /不能超过 5 MiB/);
   assert.throws(() => helper.decodeChapterTextFile("chapter.txt", 1, new Uint8Array([0xff]).buffer), /有效的 UTF-8/);
+});
+
+test("offline writing TXT import validates, confirms replacement, and stages without writing", async () => {
+  const events = [];
+  const bytes = new TextEncoder().encode("导入的离线修订稿");
+  const file = { name: "revision.txt", size: bytes.byteLength, arrayBuffer: async () => { events.push(["read"]); return bytes.buffer; } };
+  let storageWrites = 0;
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-9" }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "已有本机稿", params: { id: "project-2" }, chapterLoad: { current: 4 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-9", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile,
+    window: { confirm() { events.push(["confirm"]); return true; }, localStorage: { setItem() { storageWrites += 1; } } },
+    setImportingOfflineWriting(value) { events.push(["importing", value]); },
+    setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage(value) { events.push(["message", value]); },
+    setOfflineContent(value) { events.push(["content", value]); },
+    setOfflineImportPendingSave(value) { events.push(["pending-save", value]); },
+  });
+  const input = { files: [file], value: "revision.txt" };
+
+  await importFile({ currentTarget: input });
+
+  assert.equal(input.value, "", "the file picker resets after selection");
+  assert.deepEqual(events.find(([kind]) => kind === "confirm") && events.filter(([kind]) => ["read", "confirm", "content"].includes(kind)).map(([kind]) => kind), ["read", "confirm", "content"], "the file must validate before replacement confirmation and staging");
+  assert.ok(events.some(([kind, value]) => kind === "content" && value === "导入的离线修订稿"));
+  assert.ok(events.some(([kind, value]) => kind === "pending-save" && value === true), "the imported text is marked pending even when it equals the currently saved text");
+  assert.equal(events.some(([kind]) => kind === "saved-content"), false, "import must not mark the text as saved");
+  assert.equal(storageWrites, 0, "importing stages text only; it does not write localStorage");
+  const saveSource = variableInitializer("saveOfflineWriting").getText(sourceFile);
+  assert.ok(saveSource.indexOf("window.localStorage.setItem") < saveSource.indexOf("setOfflineImportPendingSave(false)"), "explicit local save clears the pending marker only after storage succeeds");
+});
+
+test("canceling offline TXT replacement preserves editor content and local storage", async () => {
+  const events = [];
+  const bytes = new TextEncoder().encode("另一份稿件");
+  const file = { name: "replacement.txt", size: bytes.byteLength, arrayBuffer: async () => bytes.buffer };
+  let storageWrites = 0;
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-3" }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "保留的本机稿", params: { id: "project-2" }, chapterLoad: { current: 1 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-3", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile,
+    window: { confirm() { return false; }, localStorage: { setItem() { storageWrites += 1; } } },
+    setImportingOfflineWriting() {}, setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage() {},
+    setOfflineContent(value) { events.push(["content", value]); }, setOfflineImportPendingSave(value) { events.push(["pending-save", value]); },
+  });
+
+  await importFile({ currentTarget: { files: [file], value: "replacement.txt" } });
+
+  assert.equal(events.some(([kind]) => kind === "content" || kind === "pending-save"), false, "cancel must not stage or mark the replacement");
+  assert.equal(storageWrites, 0, "cancel must not write localStorage");
+});
+
+test("invalid offline TXT import is rejected before confirmation without changing content", async () => {
+  const events = [];
+  let confirmations = 0;
+  const file = { name: "invalid.txt", size: 1, arrayBuffer: async () => new Uint8Array([0xff]).buffer };
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-3" }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "保留的本机稿", params: { id: "project-2" }, chapterLoad: { current: 1 },
+    offlineImportGeneration: { current: 0 }, currentOfflineWritingTarget: { current: { projectId: "project-2", planChapterId: "plan-chapter-3", active: true } },
+    decodeChapterTextFile: helper.decodeChapterTextFile, window: { confirm() { confirmations += 1; return true; } },
+    setImportingOfflineWriting() {}, setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage() {},
+    setOfflineContent(value) { events.push(["content", value]); }, setOfflineImportPendingSave(value) { events.push(["pending-save", value]); },
+  });
+
+  await importFile({ currentTarget: { files: [file], value: "invalid.txt" } });
+
+  assert.equal(confirmations, 0, "invalid UTF-8 is rejected before asking to replace existing text");
+  assert.equal(events.some(([kind]) => kind === "content" || kind === "pending-save"), false);
+  assert.match(events.filter(([kind]) => kind === "error").at(-1)[1], /未更改/, "an invalid backup must produce a visible preservation error");
+});
+
+test("late offline TXT import from a previous chapter cannot stage content", async () => {
+  const events = [];
+  let resolveBuffer;
+  const bytes = new TextEncoder().encode("过期章节的内容");
+  const file = { name: "late.txt", size: bytes.byteLength, arrayBuffer: () => new Promise((resolve) => { resolveBuffer = () => resolve(bytes.buffer); }) };
+  const generation = { current: 0 };
+  const target = { current: { projectId: "project-2", planChapterId: "plan-chapter-3", active: true } };
+  const chapterLoad = { current: 1 };
+  const importFile = compileEventHandler("importOfflineWriting", {
+    planChapter: { id: "plan-chapter-3" }, chapterId: null, offlineWriting: true, importingOfflineWriting: false,
+    offlineContent: "当前章节稿", params: { id: "project-2" }, chapterLoad,
+    offlineImportGeneration: generation, currentOfflineWritingTarget: target,
+    decodeChapterTextFile: helper.decodeChapterTextFile,
+    window: { confirm() { throw new Error("stale response must not prompt for replacement"); } },
+    setImportingOfflineWriting() {}, setOfflineError(value) { events.push(["error", value]); }, setOfflineMessage() {},
+    setOfflineContent(value) { events.push(["content", value]); }, setOfflineImportPendingSave(value) { events.push(["pending-save", value]); },
+  });
+
+  const pending = importFile({ currentTarget: { files: [file], value: "late.txt" } });
+  target.current = { projectId: "project-2", planChapterId: "plan-chapter-4", active: true };
+  chapterLoad.current += 1;
+  generation.current += 1;
+  resolveBuffer();
+  await pending;
+
+  assert.equal(events.some(([kind]) => kind === "content" || kind === "pending-save"), false, "an old chapter response cannot touch the current editor");
 });
 
 test("chapter TXT selection stages editor text locally and requires explicit save", () => {
