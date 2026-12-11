@@ -67,6 +67,11 @@ export function RunRecoveryPanel({
     state === "WAITING_RETRY"
       ? recoveryTime(recovery?.next_retry_at)
       : undefined;
+  const errorCode = recovery?.error_code?.trim();
+  const safeErrorCode =
+    state === "NEEDS_AUTHOR" && errorCode && /^[A-Z][A-Z0-9_]{1,79}$/.test(errorCode)
+      ? errorCode
+      : undefined;
   const action = nextAction || run.next_action;
   const context = run.context || {};
   const stage =
@@ -102,6 +107,7 @@ export function RunRecoveryPanel({
       <p className="run-recovery-state" role="status">
         {recoveryLabel(run)}
       </p>
+      {safeErrorCode && <p>错误代码：{safeErrorCode}</p>}
       {stage && (
         <p>
           {stageHeading}：{runStageLabel(stage)}

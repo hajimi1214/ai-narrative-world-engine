@@ -14,6 +14,16 @@ const checkpointLabelsStatement = sourceFile.statements.find((statement) =>
 const runStageLabelDeclaration = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "runStageLabel",
 );
+function findVariableInitializer(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) initializer = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `${name} should remain available to the recovery panel`);
+  return initializer;
+}
 assert.ok(checkpointLabelsStatement, "the recovery panel should keep its known checkpoint labels");
 assert.ok(runStageLabelDeclaration, "run stage display should use a testable label helper");
 assert.ok(
@@ -27,6 +37,18 @@ const compiled = ts.transpileModule(
 ).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
+const errorCodeExpression = ts.transpileModule(
+  `exports.resolve = (state, recovery) => {
+    const errorCode = ${findVariableInitializer("errorCode").getText(sourceFile)};
+    return ${findVariableInitializer("safeErrorCode").getText(sourceFile)};
+  };`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const errorCodeHelper = {};
+vm.runInNewContext(errorCodeExpression, { exports: errorCodeHelper });
+const panelSource = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "RunRecoveryPanel",
+).getText(sourceFile);
 
 test("known run stages keep their author-facing labels", () => {
   assert.equal(helper.runStageLabel("CHAPTER_EXECUTION"), "正文写作");
@@ -42,11 +64,21 @@ test("unknown or malformed run stages use a readable fallback", () => {
 });
 
 test("the current run stage is rendered through the safe label helper", () => {
-  const panel = sourceFile.statements.find((statement) =>
-    ts.isFunctionDeclaration(statement) && statement.name?.text === "RunRecoveryPanel",
-  );
-  assert.ok(panel, "the recovery panel should remain available");
-  const panelSource = panel.getText(sourceFile);
   assert.match(panelSource, /\{stageHeading\}：\{runStageLabel\(stage\)\}/);
   assert.doesNotMatch(panelSource, /\{stageHeading\}：\{checkpointLabels\[stage\]\s*\|\|\s*stage\}/);
+});
+
+test("only safe error codes appear while the run needs author handling", () => {
+  assert.equal(errorCodeHelper.resolve("NEEDS_AUTHOR", { error_code: "WRITER_SOURCE_CHANGED" }), "WRITER_SOURCE_CHANGED");
+  assert.equal(errorCodeHelper.resolve("NEEDS_AUTHOR", { error_code: "" }), undefined);
+  assert.equal(errorCodeHelper.resolve("NEEDS_AUTHOR", {}), undefined);
+  assert.equal(errorCodeHelper.resolve("NEEDS_AUTHOR", { error_code: "provider request failed\nretry after 10 seconds" }), undefined);
+  assert.equal(errorCodeHelper.resolve("RUNNING", { error_code: "WRITER_SOURCE_CHANGED" }), undefined);
+  assert.match(panelSource, /\{safeErrorCode && <p>错误代码：\{safeErrorCode\}<\/p>\}/);
+});
+
+test("the recovery panel keeps its existing state and checkpoint hints", () => {
+  assert.match(panelSource, /\{recoveryLabel\(run\)\}/);
+  assert.match(panelSource, /最近保存的检查点：/);
+  assert.match(panelSource, /\{stageHeading\}：\{runStageLabel\(stage\)\}/);
 });
