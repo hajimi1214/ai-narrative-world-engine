@@ -361,7 +361,7 @@ test("blank manual first-draft editor discovers the matching local plan draft", 
   const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
   assert.ok(calls.some(([type, value]) => type === "get" && value === key), "lookup must use this project and planned chapter ID");
   assert.ok(calls.some(([type, value]) => type === "available" && value === true), "non-empty backup exposes the import action");
-  assert.match(source, /offlinePlanDraftAvailable && editBase\?\.draftId === null && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "the import button is hidden unless an empty manual first-draft editor has a local copy");
+  assert.match(source, /offlinePlanDraftAvailable && canImportEdit && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "the import button is available only in an eligible editor with a matching local copy");
 
   calls.length = 0;
   runBegin({ id: "plan-chapter-9" }, "chapter-9", "draft-1", "saved local prose");
@@ -371,12 +371,13 @@ test("blank manual first-draft editor discovers the matching local plan draft", 
 test("local plan-draft import cancel leaves current edits and local backup untouched", () => {
   const calls = [];
   const backup = "saved local prose";
-  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
+  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, hasUnsavedChanges, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
     canStartManualChapterEdit: helper.canStartManualChapterEdit,
     offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+    canImportEdit: true, busy: false, importingEdit: false,
   });
   const runImport = (confirm) => handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
-    { draftId: null, currentId: null }, "already typed edit", { id: "project-2" }, { confirm },
+    { draftId: null, currentId: null }, "already typed edit", true, { id: "project-2" }, { confirm },
     (value) => calls.push(["content", value]), (value) => calls.push(["available", value]),
     (value) => calls.push(["imported", value]), (value) => calls.push(["error", value]), (value) => calls.push(["message", value]));
 
@@ -391,9 +392,10 @@ test("local plan-draft import copies into editor, preserves backup, and reports 
   const backup = new Map([[key, "离线正文🌊"]]);
   const events = [];
   let deleteCalls = 0;
-  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
+  const handler = compileHandler("importOfflinePlanDraft", "offlinePlanDraftAvailable, planChapter, chapterId, row, editBase, editContent, hasUnsavedChanges, params, window, setEditContent, setOfflinePlanDraftAvailable, setOfflinePlanDraftImported, setOfflinePlanDraftError, setMessage", {
     canStartManualChapterEdit: helper.canStartManualChapterEdit,
     offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+    canImportEdit: true, busy: false, importingEdit: false,
   });
   const callbacks = [
     (value) => events.push(["content", value]), (value) => events.push(["available", value]),
@@ -401,28 +403,210 @@ test("local plan-draft import copies into editor, preserves backup, and reports 
     (value) => events.push(["message", value]),
   ];
   handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
-    { draftId: null, currentId: null }, "", { id: "project-2" }, { localStorage: {
+    { draftId: null, currentId: null }, "", false, { id: "project-2" }, { localStorage: {
       getItem(storageKey) { assert.equal(storageKey, key); return backup.get(storageKey); },
       removeItem() { deleteCalls += 1; backup.delete(key); },
     } }, ...callbacks);
 
   assert.deepEqual(events, [
     ["content", "离线正文🌊"], ["available", false], ["imported", true], ["error", ""],
-    ["message", "本机离线稿已载入编辑器；它仍未保存为版本化作者稿。核对后点击“保存工作稿”创建新版本。"],
+    ["message", ""],
   ]);
   assert.equal(backup.get(key), "离线正文🌊", "importing must retain the local backup");
   assert.equal(deleteCalls, 0);
 
   const failed = [];
   handler(true, { id: "plan-chapter-9" }, "chapter-9", { chapter: { current_writer_draft_id: null } },
-    { draftId: null, currentId: null }, "", { id: "project-2" }, { localStorage: { getItem() { throw new Error("storage denied"); } } },
+    { draftId: null, currentId: null }, "", false, { id: "project-2" }, { localStorage: { getItem() { throw new Error("storage denied"); } } },
     (value) => failed.push(["content", value]), (value) => failed.push(["available", value]),
     (value) => failed.push(["imported", value]), (value) => failed.push(["error", value]), (value) => failed.push(["message", value]));
   assert.deepEqual(failed, [["error", "读取本机离线稿失败；当前编辑内容和本机备份均未更改。"]], "storage failure must be visible without changing editor content");
 
-  assert.match(source, /offlinePlanDraftAvailable && editBase\?\.draftId === null && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "only the explicit blank-first-draft editor offers local import");
+  assert.match(source, /offlinePlanDraftAvailable && canImportEdit && <button type="button" className="secondary" onClick=\{importOfflinePlanDraft\}/, "both eligible first-draft and current-draft editors can offer a matching local import");
   assert.match(source, /offlinePlanDraftError && <p className="field-error" role="alert">\{offlinePlanDraftError\}<\/p>/, "storage errors must be visible to the author");
-  assert.match(source, /offlinePlanDraftImported && <p className="muted" role="status">本机备份仍保留/);
+  assert.match(source, /offlinePlanDraftImported && <p className="muted" role="status">\{offlinePlanDraftMatchesCurrent \? "本机离线稿与当前工作稿一致；本机备份已保留，无需另存。" : "本机备份仍保留；当前内容尚未保存为作者稿版本。"\}/,
+    "the status announces either a matching backup or an unsaved staged draft");
+});
+
+function createOfflineToCurrentChapterHandoff(overrides = {}) {
+  const key = helper.offlineChapterDraftStorageKey("project-2", "plan-chapter-9");
+  const entries = new Map();
+  const events = [];
+  const state = {
+    params: { id: "project-2" }, planChapter: { id: "plan-chapter-9", number: 9 }, chapterId: "chapter-9",
+    events,
+    row: { chapter: { id: "chapter-9", current_writer_draft_id: "draft-3" } },
+    draft: { id: "draft-3", version: 3, content: "当前已保存的第三版正文" },
+    isCurrentDraft: true, busy: false, importingEdit: false, restoringVersion: false, editing: false,
+    editContent: "", editBase: null, offlinePlanDraftAvailable: false, offlinePlanDraftImported: false,
+    offlinePlanDraftError: "", error: "", message: "", compareCurrent: null, selectedFinding: null,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+    crypto: { randomUUID: () => "edit-request-key" },
+    window: {
+      confirm(message) { events.push(["confirm", message]); return true; },
+      localStorage: {
+        getItem(storageKey) { events.push(["read", storageKey]); return entries.get(storageKey) ?? null; },
+        setItem(storageKey, value) { events.push(["local-set", storageKey, value]); entries.set(storageKey, value); },
+        removeItem() { throw new Error("local import must not delete the backup"); },
+      },
+    },
+    run: async (url, options, message) => {
+      events.push(["run", url, options]);
+      state.message = message;
+      return { id: "draft-4", version: 4, content: JSON.parse(options.body).content };
+    },
+    api() { throw new Error("handoff must not call API directly"); },
+    fetch() { throw new Error("handoff must not fetch"); },
+    ...overrides,
+  };
+  Object.defineProperty(state, "canImportEdit", { get: () => state.editing && !state.restoringVersion && state.isCurrentDraft
+    && state.editBase?.draftId === state.draft.id && state.editBase?.currentId === state.row.chapter.current_writer_draft_id });
+  Object.defineProperty(state, "hasUnsavedChanges", { get: () => state.editing && (state.editBase?.draftId === null
+    ? Boolean(state.editContent.trim()) : state.editContent !== (state.draft?.content || state.draft?.prose || "")) });
+  for (const name of ["error", "message", "restoringVersion", "editing", "editContent", "editBase", "offlinePlanDraftAvailable", "offlinePlanDraftImported", "offlinePlanDraftError", "draft", "compareCurrent", "selectedFinding"]) {
+    state[`set${name[0].toUpperCase()}${name.slice(1)}`] = (value) => { state[name] = value; };
+  }
+  const handlerSource = ["beginEdit", "importOfflinePlanDraft", "saveEdit"].map((name) => `exports.${name} = ${variableInitializer(name).getText(sourceFile)};`).join("\n");
+  const compiled = ts.transpileModule(handlerSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  state.exports = {};
+  vm.runInNewContext(compiled, state);
+  return { state, actions: state.exports, entries, key, events };
+}
+
+function saveOfflineLocalCopy(state, content) {
+  const save = compileHandler("saveOfflineWriting", "planChapter, chapterId, offlineWriting, offlineContent, params, window, chapterCharacterCount, offlineChapterDraftStorageKey, setOfflineSavedContent, setOfflineError, setOfflineMessage", {
+    chapterCharacterCount: helper.chapterCharacterCount,
+    offlineChapterDraftStorageKey: helper.offlineChapterDraftStorageKey,
+  });
+  save(state.planChapter, null, true, content, state.params, state.window,
+    helper.chapterCharacterCount, helper.offlineChapterDraftStorageKey,
+    (value) => state.events.push(["local-saved-content", value]),
+    (value) => state.events.push(["local-error", value]),
+    (value) => state.events.push(["local-message", value]));
+}
+
+test("an offline chapter draft becomes a visible new working version only after the author's explicit save", async () => {
+  const { state, actions, entries, key, events } = createOfflineToCurrentChapterHandoff();
+  const savedContent = state.draft.content;
+  const offlineContent = "本机离线新稿\n第二段🌊";
+  saveOfflineLocalCopy(state, offlineContent);
+  assert.equal(entries.get(key), offlineContent, "the first workflow step must persist the local draft under this chapter key");
+  assert.equal(events.some(([kind]) => kind === "api" || kind === "fetch" || kind === "run"), false, "saving locally must not call project endpoints");
+  events.length = 0;
+
+  actions.beginEdit();
+  assert.equal(state.editing, true);
+  assert.equal(state.editContent, savedContent, "opening the editor must initially preserve the saved working version");
+  assert.equal(state.offlinePlanDraftAvailable, true, "the matching local copy exposes the load action");
+  assert.equal(events[0][1], key, "discovery must be bound to project and planned chapter identity");
+
+  actions.importOfflinePlanDraft();
+  assert.equal(events.some(([kind]) => kind === "confirm"), false, "loading into the unchanged current editor must not ask the author to discard saved text");
+  assert.equal(state.editContent, offlineContent, "the loaded local text is visible as the current unsaved edit");
+  assert.equal(state.draft.content, savedContent, "loading local text must not replace the persisted working version");
+  assert.equal(state.offlinePlanDraftImported, true);
+  assert.equal(entries.get(key), offlineContent, "the local recovery copy stays intact");
+  assert.equal(state.message, "", "loading local text clears stale operation feedback without claiming a save");
+  assert.match(source, /offlinePlanDraftImported \? \(offlinePlanDraftMatchesCurrent \? "本机离线稿与当前工作稿一致；无需另存。" : "本机离线稿与当前工作稿不同；保存为新版本后需要重新审核。"\)/,
+    "the author should see whether the staged local draft matches the saved version before choosing to save");
+  assert.match(source, /offlinePlanDraftImported && <p className="muted" role="status">\{offlinePlanDraftMatchesCurrent \? "本机离线稿与当前工作稿一致；本机备份已保留，无需另存。" : "本机备份仍保留；当前内容尚未保存为作者稿版本。"\}<\/p>/,
+    "the live status must distinguish an unchanged backup from pending content");
+  assert.equal(events.filter(([kind]) => kind === "run").length, 0, "loading must not create a server version");
+
+  await actions.saveEdit();
+  const requests = events.filter(([kind]) => kind === "run");
+  assert.equal(requests.length, 1, "only the author's explicit Save creates one versioned edit request");
+  assert.equal(requests[0][1], "/projects/project-2/chapters/chapter-9/writer/edit");
+  assert.equal(requests[0][2].method, "POST");
+  assert.deepEqual(JSON.parse(requests[0][2].body), {
+    content: offlineContent, base_draft_id: "draft-3", expected_current_draft_id: "draft-3", client_request_id: "author-edit-request-key",
+  });
+  assert.equal(state.editing, false);
+  assert.equal(state.draft.id, "draft-4");
+  assert.equal(state.draft.content, offlineContent, "the returned version is shown after Save succeeds");
+  assert.equal(entries.get(key), offlineContent);
+});
+
+test("canceling a current working draft handoff preserves typed changes and its recovery copy", () => {
+  const { state, actions, entries, key, events } = createOfflineToCurrentChapterHandoff();
+  saveOfflineLocalCopy(state, "本机离线新稿\n第二段🌊");
+  actions.beginEdit();
+  state.editContent = "作者尚未保存的手写修改";
+  state.window.confirm = () => { events.push(["confirm"]); return false; };
+  const readCount = events.filter(([kind]) => kind === "read").length;
+
+  actions.importOfflinePlanDraft();
+
+  assert.equal(state.editContent, "作者尚未保存的手写修改");
+  assert.equal(state.offlinePlanDraftAvailable, true);
+  assert.equal(entries.get(key), "本机离线新稿\n第二段🌊");
+  assert.equal(events.filter(([kind]) => kind === "confirm").length, 1, "only the genuinely dirty edit asks before replacement");
+  assert.equal(events.filter(([kind]) => kind === "read").length, readCount, "Cancel must not read or replace the local copy");
+  assert.equal(events.some(([kind]) => kind === "run"), false);
+});
+
+test("current-draft handoff reports missing or unreadable local data without replacing the editor", () => {
+  for (const problem of ["missing", "blank", "denied"]) {
+    const { state, actions, entries, key, events } = createOfflineToCurrentChapterHandoff();
+    saveOfflineLocalCopy(state, "可载入的本机离线稿");
+    actions.beginEdit();
+    const content = state.editContent;
+    if (problem === "missing") entries.delete(key);
+    else if (problem === "blank") entries.set(key, " \n ");
+    else state.window.localStorage.getItem = () => { throw new Error("storage unavailable"); };
+
+    actions.importOfflinePlanDraft();
+
+    assert.equal(state.editContent, content, `${problem} data must leave the current editor untouched`);
+    assert.ok(state.offlinePlanDraftError, `${problem} data must have visible recovery guidance`);
+    assert.equal(state.offlinePlanDraftImported, false);
+    assert.equal(events.some(([kind]) => kind === "run"), false);
+  }
+});
+
+test("loading a local draft identical to the current version leaves the formal Save action ineligible", () => {
+  const currentContent = "本机稿与当前工作稿相同";
+  const { state, actions, entries, key, events } = createOfflineToCurrentChapterHandoff();
+  saveOfflineLocalCopy(state, currentContent);
+  state.draft.content = currentContent;
+  events.length = 0;
+
+  actions.beginEdit();
+  actions.importOfflinePlanDraft();
+
+  assert.equal(state.editContent, currentContent);
+  assert.equal(entries.get(key), currentContent);
+  assert.equal(events.some(([kind]) => kind === "run" || kind === "api" || kind === "fetch"), false);
+  assert.match(source, /offlinePlanDraftMatchesCurrent \? "本机离线稿与当前工作稿一致；本机备份已保留，无需另存。"/,
+    "an identical local copy must be described as already matching the saved version");
+  assert.match(source, /disabled=\{busy \|\| importingEdit \|\| !editContent\.trim\(\) \|\| \(!hasUnsavedChanges && !restoringVersion\)\}[\s\S]*?<Save size=\{15\} \/>\{restoringVersion \? "另存恢复版本" : "保存工作稿"\}/, "an unchanged imported copy must not create a no-op version");
+});
+
+test("local handoff is unavailable for historical or mismatched editor bases and excludes prose from page-draft autosave", () => {
+  const history = createOfflineToCurrentChapterHandoff({ isCurrentDraft: false });
+  history.actions.beginEdit();
+  assert.equal(history.state.offlinePlanDraftAvailable, false);
+  assert.equal(history.events.some(([kind]) => kind === "read"), false);
+
+  for (const change of [
+    (state) => { state.restoringVersion = true; },
+    (state) => { state.editBase.currentId = "replaced-draft"; },
+    (state) => { state.busy = true; },
+    (state) => { state.importingEdit = true; },
+  ]) {
+    const { state, actions, events } = createOfflineToCurrentChapterHandoff();
+    actions.beginEdit();
+    const content = state.editContent;
+    const count = events.length;
+    change(state);
+    actions.importOfflinePlanDraft();
+    assert.equal(state.editContent, content);
+    assert.equal(events.length, count, "ineligible editors must not read storage, prompt, or save");
+  }
+  assert.match(source, /editing \? <div className=\{styles\.editor\} data-no-page-draft>/, "the formal manuscript editor must also be excluded from page form drafts");
+  assert.match(projectShellSource, /!field\.closest\("\[data-no-page-draft\]"\)/, "the shared page draft scanner must honor the manuscript exclusion marker");
 });
 
 test("offline chapter draft storage is isolated by project and planned chapter", () => {
