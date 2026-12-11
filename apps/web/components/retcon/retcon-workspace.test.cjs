@@ -137,7 +137,7 @@ function componentInitializer(name) {
   return initializer.getText(sourceFile);
 }
 
-function replayCallbacksHarness(projectId = "project-a", pendingReplayLocks = { current: new Set() }) {
+function replayCallbacksHarness(projectId = "project-a", pendingReplayLocks = { current: new Set() }, currentProjectId = { current: projectId }) {
   const replayCallbacks = mutationCallbacks("replay");
   const callbackCode = ts.transpileModule(`exports.callbacks = {
     onSuccess: ${replayCallbacks.get("onSuccess")},
@@ -151,6 +151,7 @@ function replayCallbacksHarness(projectId = "project-a", pendingReplayLocks = { 
   vm.runInNewContext(callbackCode, {
     exports,
     projectId,
+    currentProjectId,
     replaySessionHref: helper.replaySessionHref,
     router: { push(href) { events.routes.push(href); } },
     toast: {
@@ -307,6 +308,18 @@ test("valid replay responses navigate to the current project's replay session", 
   assert.deepEqual(callbacks.events.routes, ["/projects/project-a/retcon/replay/session-a"]);
   assert.deepEqual(callbacks.events.successes, ["历史重演已开始"]);
   assert.deepEqual(callbacks.events.errors, []);
+});
+
+test("a replay response from a previous project cannot toast or navigate after switching projects", () => {
+  const currentProjectId = { current: "project-a" };
+  const callbacks = replayCallbacksHarness("project-a", { current: new Set() }, currentProjectId);
+
+  currentProjectId.current = "project-b";
+  callbacks.onSuccess({ id: "late-session-a" });
+
+  assert.deepEqual(callbacks.events.routes, [], "the old project's replay must not navigate from the new project");
+  assert.deepEqual(callbacks.events.successes, [], "the old project's response must not announce success in project B");
+  assert.deepEqual(callbacks.events.errors, [], "a stale success is ignored without showing an error");
 });
 
 test("missing replay session IDs show retry guidance without navigating", () => {

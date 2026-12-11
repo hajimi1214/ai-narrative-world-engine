@@ -29,6 +29,8 @@ function downloadRetconImpactPlan(plan: any, items: any[]) {
 
 export function RetconWorkspace({ projectId }: { projectId: string }) {
   const router=useRouter(); const client=useQueryClient(); const [open,setOpen]=useState(false); const [revisionId,setRevisionId]=useState(""); const [reason,setReason]=useState(""); const [rollbackId,setRollbackId]=useState<string | null>(null);
+  const currentProjectId = useRef(projectId);
+  currentProjectId.current = projectId;
   const revisions=useQuery({queryKey:["revisions",projectId],queryFn:()=>api(`/projects/${projectId}/revisions`) as Promise<any[]>}); const requests=useQuery({queryKey:["retcon-requests",projectId],queryFn:()=>api(`/projects/${projectId}/retcon/requests`) as Promise<any[]>}); const applications=useQuery({queryKey:["retcon-applications",projectId],queryFn:()=>api(`/projects/${projectId}/retcon/applications`) as Promise<any[]>});
   const create=useMutation({mutationFn:()=>api(`/projects/${projectId}/retcon/requests`,{method:"POST",body:JSON.stringify({source_revision_id:revisionId,reason})}),onSuccess:()=>{toast.success("历史改写请求已创建");setOpen(false);client.invalidateQueries({queryKey:["retcon-requests",projectId]})},onError:(e:Error)=>toast.error(`创建失败：${e.message}`)}); const analyze=useMutation({mutationKey:["retcon-analyze",projectId],mutationFn:(id:string)=>api(`/projects/${projectId}/retcon/requests/${id}/analyze`,{method:"POST"}),onSuccess:()=>{toast.success("影响分析完成");client.invalidateQueries({queryKey:["retcon-requests",projectId]})},onError:(e:Error)=>toast.error(`分析失败：${(e as ApiError).message||e.message}`)}); const abort=useMutation({mutationKey:["retcon-abort",projectId],mutationFn:(id:string)=>api(`/projects/${projectId}/retcon/requests/${id}/abort`,{method:"POST"}),onSuccess:()=>{toast.success("已放弃历史改写");client.invalidateQueries({queryKey:["retcon-requests",projectId]})},onError:(e:Error)=>toast.error(`放弃失败：${(e as ApiError).message||e.message}`)}); const pendingAnalyzes=useMutationState({filters:{mutationKey:["retcon-analyze",projectId],status:"pending"},select:(mutation)=>mutation.state.variables}) as string[]; const pendingAborts=useMutationState({filters:{mutationKey:["retcon-abort",projectId],status:"pending"},select:(mutation)=>mutation.state.variables}) as string[];
   const pendingReplayLocks = useRef(new Set<string>());
@@ -36,6 +38,7 @@ export function RetconWorkspace({ projectId }: { projectId: string }) {
     mutationKey: ["retcon-replay", projectId],
     mutationFn: (id: string) => api(`/projects/${projectId}/retcon/applications/${id}/replay-sessions`, { method: "POST" }) as Promise<{ id?: unknown }>,
     onSuccess: (session) => {
+      if (currentProjectId.current !== projectId) return;
       const href = replaySessionHref(projectId, session?.id);
       if (!href) {
         toast.error("无法开始历史重演：未收到有效会话 ID，请重试。");
@@ -44,7 +47,9 @@ export function RetconWorkspace({ projectId }: { projectId: string }) {
       toast.success("历史重演已开始");
       router.push(href);
     },
-    onError: (error: Error) => toast.error(`无法开始历史重演：${(error as ApiError).message || error.message}`),
+    onError: (error: Error) => {
+      if (currentProjectId.current === projectId) toast.error(`无法开始历史重演：${(error as ApiError).message || error.message}`);
+    },
     onSettled: (_session, _error, applicationId) => {
       pendingReplayLocks.current.delete(`${projectId}\u0000${applicationId}`);
     },
