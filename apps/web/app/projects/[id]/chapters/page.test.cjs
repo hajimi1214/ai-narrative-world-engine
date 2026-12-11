@@ -1217,6 +1217,93 @@ test("chapter editor Ctrl/Cmd+S saves only an eligible edit and preserves the bu
   assert.match(source, /<button onClick=\{\(\) => void saveEdit\(\)\} disabled=\{busy \|\| importingEdit \|\| !editContent\.trim\(\) \|\| \(!hasUnsavedChanges && !restoringVersion\)\}/, "the existing Save button should retain its eligibility guard");
 });
 
+function compileOfflineProseKeyHandler() {
+  let keyHandler;
+  const visit = (node) => {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(sourceFile) === "textarea") {
+      const attributes = node.attributes.properties;
+      const id = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "id");
+      if (id?.initializer && ts.isStringLiteral(id.initializer) && id.initializer.text === "offline-chapter-prose") {
+        const onKeyDown = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onKeyDown");
+        if (onKeyDown?.initializer && ts.isJsxExpression(onKeyDown.initializer)) keyHandler = onKeyDown.initializer.expression;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(keyHandler, "the local offline prose textarea should expose a keyboard save handler");
+  const compiledHandler = ts.transpileModule(`exports.handle = ${keyHandler.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = { exports: {}, importingOfflineWriting: false, offlineHasUnsavedChanges: true, saveOfflineWriting: () => runtime.calls.push("local-save"), calls: [] };
+  vm.runInNewContext(compiledHandler, runtime);
+  return runtime;
+}
+
+test("offline prose Ctrl/Cmd+S prevents browser save and calls only the local save handler", () => {
+  const runtime = compileOfflineProseKeyHandler();
+  const press = (overrides = {}) => runtime.exports.handle({
+    key: "s", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, repeat: false,
+    defaultPrevented: false, nativeEvent: { isComposing: false }, preventDefault: () => runtime.calls.push("prevent"),
+    ...overrides,
+  });
+
+  press({ ctrlKey: true });
+  assert.deepEqual(runtime.calls, ["prevent", "local-save"], "Ctrl+S should prevent browser save and invoke the local save callback");
+  runtime.calls.length = 0;
+  press({ metaKey: true });
+  assert.deepEqual(runtime.calls, ["prevent", "local-save"], "Meta+S should use the same local save callback");
+  assert.doesNotMatch(variableInitializer("saveOfflineWriting").getText(sourceFile), /\b(?:api|fetch)\s*\(/, "the shortcut target must remain a local-storage save");
+});
+
+test("repeated offline prose Ctrl/Cmd+S prevents browser save without saving twice", () => {
+  const runtime = compileOfflineProseKeyHandler();
+  runtime.exports.handle({
+    key: "s", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, repeat: true,
+    defaultPrevented: false, nativeEvent: { isComposing: false }, preventDefault: () => runtime.calls.push("prevent"),
+  });
+
+  assert.deepEqual(runtime.calls, ["prevent"], "a repeated shortcut should prevent the browser action but not repeat persistence");
+});
+
+test("offline prose save shortcut ignores unrelated, modified, composing, or handled key events", () => {
+  const runtime = compileOfflineProseKeyHandler();
+  const press = (overrides = {}) => runtime.exports.handle({
+    key: "s", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, repeat: false,
+    defaultPrevented: false, nativeEvent: { isComposing: false }, preventDefault: () => runtime.calls.push("prevent"),
+    ...overrides,
+  });
+  for (const event of [
+    {},
+    { ctrlKey: true, shiftKey: true },
+    { ctrlKey: true, altKey: true },
+    { ctrlKey: true, key: "x" },
+    { ctrlKey: true, nativeEvent: { isComposing: true } },
+    { ctrlKey: true, defaultPrevented: true },
+  ]) {
+    runtime.calls.length = 0;
+    press(event);
+    assert.deepEqual(runtime.calls, [], `ignored event should have no effect: ${JSON.stringify(event)}`);
+  }
+});
+
+test("offline prose save shortcut prevents default while importing or when the draft is clean", () => {
+  const runtime = compileOfflineProseKeyHandler();
+  const press = () => runtime.exports.handle({
+    key: "s", ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, repeat: false,
+    defaultPrevented: false, nativeEvent: { isComposing: false }, preventDefault: () => runtime.calls.push("prevent"),
+  });
+
+  runtime.importingOfflineWriting = true;
+  press();
+  assert.deepEqual(runtime.calls, ["prevent"], "importing should suppress persistence after intercepting the browser shortcut");
+  runtime.calls.length = 0;
+  runtime.importingOfflineWriting = false;
+  runtime.offlineHasUnsavedChanges = false;
+  press();
+  assert.deepEqual(runtime.calls, ["prevent"], "a clean draft should not be written again");
+});
+
 test("chapter TXT import decodes valid UTF-8 while preserving line endings and removing a BOM", () => {
   const bytes = new TextEncoder().encode("\uFEFF第一行\r\n第二行\n");
   const content = helper.decodeChapterTextFile("chapter.txt", bytes.byteLength, bytes.buffer);
