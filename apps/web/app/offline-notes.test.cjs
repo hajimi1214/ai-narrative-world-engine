@@ -678,7 +678,7 @@ test("save shortcut listener follows the project lifecycle and honors the shared
   const effectSource = shortcutEffect.arguments[0].getText(pageSourceFile);
   assert.match(effectSource, /window\.addEventListener\("keydown", handleSaveShortcut\)/);
   assert.match(effectSource, /return\s*\(\)\s*=>\s*window\.removeEventListener\("keydown", handleSaveShortcut\)/, "unmount cleanup must remove the same handler");
-  assert.match(pageSource, /saveShortcut\.current\.fieldsDisabled\) saveShortcut\.current\.save\(\)/, "the shortcut must honor the same save-disabled gate as the button");
+  assert.match(pageSource, /event\.repeat \|\| saveShortcut\.current\.fieldsDisabled\) return;[\s\S]*saveShortcut\.current\.save\(\)/, "the shortcut must honor repeat and save-disabled gates");
 });
 
 test("save shortcut does not replace unavailable, corrupt, or currently importing note data", async () => {

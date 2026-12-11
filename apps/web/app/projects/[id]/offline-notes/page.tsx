@@ -275,11 +275,12 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   saveShortcut.current = { save, fieldsDisabled };
   useEffect(() => {
     const handleSaveShortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey
+      if (event.defaultPrevented || event.altKey || event.shiftKey
         || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
 
       event.preventDefault();
-      if (!saveShortcut.current.fieldsDisabled) saveShortcut.current.save();
+      if (event.repeat || saveShortcut.current.fieldsDisabled) return;
+      saveShortcut.current.save();
     };
     window.addEventListener("keydown", handleSaveShortcut);
     return () => window.removeEventListener("keydown", handleSaveShortcut);
