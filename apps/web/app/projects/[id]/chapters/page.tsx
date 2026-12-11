@@ -56,7 +56,14 @@ function decodeChapterTextFile(fileName: string, size: number, buffer: ArrayBuff
   return content;
 }
 
-function parseOfflineChapterDraftJsonFile(fileName: string, size: number, buffer: ArrayBuffer, chapterNumber: number) {
+function parseOfflineChapterDraftJsonFile(
+  fileName: string,
+  size: number,
+  buffer: ArrayBuffer,
+  chapterNumber: number,
+  expectedProjectId?: string,
+  expectedPlanChapterId?: string,
+) {
   if (!fileName.toLowerCase().endsWith(".json")) throw new Error("只能导入 .json 离线稿备份。");
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_CHAPTER_IMPORT_BYTES) throw new Error("JSON 文件不能超过 5 MiB。");
   let raw: string;
@@ -74,8 +81,18 @@ function parseOfflineChapterDraftJsonFile(fileName: string, size: number, buffer
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JSON 不是有效的本机章节备份。");
   const record = value as Record<string, unknown>;
+  const hasProjectId = Object.prototype.hasOwnProperty.call(record, "project_id");
+  const hasPlanChapterId = Object.prototype.hasOwnProperty.call(record, "plan_chapter_id");
+  const ownershipMatches = (!hasProjectId || (
+    typeof record.project_id === "string" && Boolean(record.project_id.trim())
+    && Boolean(expectedProjectId) && record.project_id === expectedProjectId
+  )) && (!hasPlanChapterId || (
+    typeof record.plan_chapter_id === "string" && Boolean(record.plan_chapter_id.trim())
+    && Boolean(expectedPlanChapterId) && record.plan_chapter_id === expectedPlanChapterId
+  ));
   if (record.schema_version !== "offline-chapter-draft.v1"
     || record.chapter_number !== chapterNumber
+    || !ownershipMatches
     || typeof record.title !== "string"
     || typeof record.content !== "string"
     || typeof record.saved_at !== "string"
@@ -594,7 +611,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     try {
       const buffer = await file.arrayBuffer();
       const content = file.name.toLowerCase().endsWith(".json")
-        ? parseOfflineChapterDraftJsonFile(file.name, file.size, buffer, planChapter.number)
+        ? parseOfflineChapterDraftJsonFile(file.name, file.size, buffer, planChapter.number, projectId, planChapterId)
         : decodeChapterTextFile(file.name, file.size, buffer);
       if (chapterCharacterCount(content) > 500_000) throw new Error("本机离线稿超过 500,000 字符，未导入。");
       if (!isCurrentImport()) return;
@@ -638,6 +655,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     }
     const backup = {
       schema_version: "offline-chapter-draft.v1",
+      project_id: params.id,
+      plan_chapter_id: planChapter.id,
       chapter_number: planChapter.number,
       title: planChapter.title || `第 ${planChapter.number} 章`,
       content: offlineContent,
@@ -705,6 +724,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     }
     const backup = {
       schema_version: "offline-chapter-draft.v1",
+      project_id: params.id,
+      ...(planChapter?.id ? { plan_chapter_id: planChapter.id } : {}),
       chapter_number: row.number,
       title: row.title || `第 ${row.number} 章`,
       content: editContent,
@@ -744,13 +765,15 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
 
     const importChapterId = chapterId;
     const importChapterNumber = row.number;
+    const importProjectId = params.id;
+    const importPlanChapterId = planChapter?.id;
     const importDraftId = editBase.draftId;
     const importLoadId = chapterLoad.current;
     setError(""); setMessage(""); setImportingEdit(true);
     try {
       const buffer = await file.arrayBuffer();
       const content = isJsonBackup
-        ? parseOfflineChapterDraftJsonFile(file.name, file.size, buffer, importChapterNumber)
+        ? parseOfflineChapterDraftJsonFile(file.name, file.size, buffer, importChapterNumber, importProjectId, importPlanChapterId)
         : decodeChapterTextFile(file.name, file.size, buffer);
       if (
         currentChapterId.current !== importChapterId

@@ -94,6 +94,7 @@ function createChapterEditorImport(file, overrides = {}) {
     chapterId: "chapter-9",
     hasUnsavedChanges: true,
     params: { id: "project-2" },
+    planChapter: { id: "plan-chapter-9", number: 9 },
     row: { number: 9 },
     ...refs,
     editing: true,
@@ -126,6 +127,7 @@ function createChapterJsonExport(options = {}) {
   }
   const context = {
     row: { number: 9, title: "风暴预警" },
+    planChapter: { id: "plan-chapter-9", number: 9, title: "风暴预警" },
     params: { id: "project-2" },
     safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
     importingEdit: false,
@@ -145,10 +147,10 @@ function createChapterJsonExport(options = {}) {
     setMessage(value) { calls.messages.push(value); },
     ...options,
   };
-  const handler = compileHandler("downloadEditJson", "row, importingEdit, editContent, params, safeOfflineChapterProjectId, chapterCharacterCount, Blob, URL, document, window, setError, setMessage");
+  const handler = compileHandler("downloadEditJson", "row, planChapter, importingEdit, editContent, params, safeOfflineChapterProjectId, chapterCharacterCount, Blob, URL, document, window, setError, setMessage");
   return {
     calls,
-    handler: () => handler(context.row, context.importingEdit, context.editContent,
+    handler: () => handler(context.row, context.planChapter, context.importingEdit, context.editContent,
       context.params, context.safeOfflineChapterProjectId, context.chapterCharacterCount,
       context.Blob, context.URL, context.document, context.window, context.setError, context.setMessage),
     anchor,
@@ -818,6 +820,8 @@ test("formal chapter JSON backup contains the current edit, metadata, and a proj
   const backup = JSON.parse(calls.blobs[0].parts[0]);
   assert.deepEqual(backup, {
     schema_version: "offline-chapter-draft.v1",
+    project_id: "project-2",
+    plan_chapter_id: "plan-chapter-9",
     chapter_number: 9,
     title: "风暴预警",
     content: "编辑框中的未保存内容🌊",
@@ -834,6 +838,17 @@ test("formal chapter JSON backup stays local and never calls project APIs", () =
 
   assert.doesNotMatch(handlerSource, /\b(?:api|fetch|run)\s*\(/);
   assert.match(source, /<button[^>]*onClick=\{downloadEditJson\}[^>]*>[^<]*<Download size=\{15\} \/>[^<]*(?:JSON|json)[^<]*(?:当前编辑|含当前)/);
+});
+
+test("formal chapter JSON backup remains downloadable without a plan chapter", () => {
+  const jsonExport = createChapterJsonExport({ planChapter: undefined });
+
+  jsonExport.handler();
+
+  assert.equal(jsonExport.calls.blobs.length, 1);
+  const backup = JSON.parse(jsonExport.calls.blobs[0].parts[0]);
+  assert.equal(backup.project_id, "project-2");
+  assert.equal(Object.prototype.hasOwnProperty.call(backup, "plan_chapter_id"), false);
 });
 
 test("oversized formal chapter JSON export is rejected while the TXT download remains available", () => {
@@ -1005,6 +1020,49 @@ test("offline chapter JSON backup parses the versioned envelope for its chapter"
   const bytes = new TextEncoder().encode(JSON.stringify(envelope));
 
   assert.equal(helper.parseOfflineChapterDraftJsonFile("chapter.json", bytes.byteLength, bytes.buffer, 9), envelope.content);
+});
+
+test("offline chapter JSON backup accepts matching project and plan chapter metadata", () => {
+  const envelope = {
+    schema_version: "offline-chapter-draft.v1",
+    project_id: "project-2",
+    plan_chapter_id: "plan-chapter-9",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "带归属的离线正文",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(envelope));
+
+  assert.equal(helper.parseOfflineChapterDraftJsonFile(
+    "chapter.json", bytes.byteLength, bytes.buffer, 9, "project-2", "plan-chapter-9",
+  ), envelope.content);
+});
+
+test("offline chapter JSON backup rejects mismatched or partial project ownership metadata", () => {
+  const base = {
+    schema_version: "offline-chapter-draft.v1",
+    project_id: "project-2",
+    plan_chapter_id: "plan-chapter-9",
+    chapter_number: 9,
+    title: "风暴预警",
+    content: "带归属的离线正文",
+    saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const invalid = [
+    { ...base, project_id: "project-other" },
+    { ...base, plan_chapter_id: "plan-chapter-8" },
+    { ...base, project_id: "" },
+    { ...base, plan_chapter_id: "" },
+    { ...base, plan_chapter_id: null },
+  ];
+
+  for (const value of invalid) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    assert.throws(() => helper.parseOfflineChapterDraftJsonFile(
+      "chapter.json", bytes.byteLength, bytes.buffer, 9, "project-2", "plan-chapter-9",
+    ), /本机章节备份|格式无效|不属于当前章节/);
+  }
 });
 
 test("offline chapter JSON backup rejects malformed metadata and a different chapter", () => {
@@ -1234,7 +1292,7 @@ test("offline chapter JSON export includes project and chapter identity and pres
   let exportedName = "";
   const errors = [];
   const handler = compileHandler("downloadOfflineWritingJson", "planChapter, offlineWriting, importingOfflineWriting, offlineContent, params, safeOfflineChapterProjectId, chapterCharacterCount, Blob, URL, document, window, setOfflineError, setOfflineMessage", {
-    planChapter: { number: 9, title: "风暴预警" }, offlineWriting: true, importingOfflineWriting: false,
+    planChapter: { id: "plan-chapter-9", number: 9, title: "风暴预警" }, offlineWriting: true, importingOfflineWriting: false,
     offlineContent: "编辑框中的未保存内容", chapterCharacterCount: helper.chapterCharacterCount,
     Blob: class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
     URL: { createObjectURL(blob) { exportedBlob = blob; return "blob:offline-backup"; }, revokeObjectURL() {} },
@@ -1243,7 +1301,7 @@ test("offline chapter JSON export includes project and chapter identity and pres
   });
 
   handler(
-    { number: 9, title: "风暴预警" }, true, false, "编辑框中的未保存内容", { id: "project-2" }, helper.safeOfflineChapterProjectId, helper.chapterCharacterCount,
+    { id: "plan-chapter-9", number: 9, title: "风暴预警" }, true, false, "编辑框中的未保存内容", { id: "project-2" }, helper.safeOfflineChapterProjectId, helper.chapterCharacterCount,
     class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
     { createObjectURL(blob) { exportedBlob = blob; return "blob:offline-backup"; }, revokeObjectURL() {} },
     { body: { appendChild() {} }, createElement() { return { click() {}, remove() {}, set download(value) { exportedName = value; }, set href(_value) {} }; } },
@@ -1255,7 +1313,7 @@ test("offline chapter JSON export includes project and chapter identity and pres
   assert.equal(exportedName, "project-2-第9章-本机离线稿.json");
   assert.equal(exportedBlob.options.type, "application/json;charset=utf-8");
   assert.deepEqual(JSON.parse(JSON.stringify(result)), {
-    schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "风暴预警",
+    schema_version: "offline-chapter-draft.v1", project_id: "project-2", plan_chapter_id: "plan-chapter-9", chapter_number: 9, title: "风暴预警",
     content: "编辑框中的未保存内容", saved_at: result.saved_at,
   });
   assert.ok(Number.isFinite(Date.parse(result.saved_at)));
