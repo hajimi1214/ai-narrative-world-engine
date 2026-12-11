@@ -85,8 +85,11 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
     setBusy(true); setActiveAction("download"); setError(""); setMessage("");
     try {
       const response = await fetch(`${apiUrl}/projects/${projectId}/backup/export`);
+      if (!isCurrentAction()) return;
       if (!response.ok) throw new Error("备份导出失败");
-      const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
+      const blob = await response.blob();
+      if (!isCurrentAction()) return;
+      const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
       anchor.href = url; anchor.download = `小说备份-${safeSafetyProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       if (isCurrentAction()) setMessage("备份已下载到本机。建议保存在云盘或移动硬盘中。");
     } catch (reason) {

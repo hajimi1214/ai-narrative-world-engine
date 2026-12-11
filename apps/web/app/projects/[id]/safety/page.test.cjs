@@ -285,6 +285,72 @@ test("backup downloads distinguish projects without changing the request URL or 
   assert.notEqual(filenames[0], filenames[1], "same-day backups from different projects should have distinguishable names");
 });
 
+test("late backup responses cannot read or download a project after switching away", async () => {
+  const harness = createActionHarness("project-a");
+  let blobReads = 0;
+  const pendingDownload = harness.download();
+  assert.equal(harness.state.fetches.length, 1);
+
+  harness.params.id = "project-b";
+  harness.currentProjectId.current = "project-b";
+  harness.actionSequence.current += 1;
+  harness.actionLock.current = { projectId: "project-b", actionId: harness.actionSequence.current };
+  harness.state.projectId = "project-b";
+  harness.state.busy = [true];
+  harness.state.active = ["checkpoint"];
+  harness.state.messages = ["project-b action pending"];
+  harness.state.errors = [];
+
+  harness.state.fetches[0].resolve({
+    ok: true,
+    async blob() { blobReads += 1; return "synthetic project-a backup"; },
+  });
+  await pendingDownload;
+
+  assert.equal(blobReads, 0, "a stale response should stop before reading the old project's backup blob");
+  assert.equal(harness.state.objectUrls.length, 0, "a stale response must not create an object URL");
+  assert.equal(harness.state.downloads, 0, "a stale response must not trigger a file download");
+  assert.deepEqual(harness.state.busy, [true], "the old finally handler must not clear project B pending state");
+  assert.deepEqual(harness.state.active, ["checkpoint"]);
+  assert.deepEqual(harness.state.messages, ["project-b action pending"]);
+  assert.deepEqual(harness.state.errors, []);
+  assert.equal(harness.actionLock.current.projectId, "project-b", "the old action must not release project B's lock");
+});
+
+test("a project switch while reading the backup blob prevents a late download", async () => {
+  const harness = createActionHarness("project-a");
+  const blob = deferred();
+  let blobReads = 0;
+  const pendingDownload = harness.download();
+  harness.state.fetches[0].resolve({
+    ok: true,
+    blob() { blobReads += 1; return blob.promise; },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(blobReads, 1, "the current response should begin reading its blob before the switch");
+
+  harness.params.id = "project-b";
+  harness.currentProjectId.current = "project-b";
+  harness.actionSequence.current += 1;
+  harness.actionLock.current = { projectId: "project-b", actionId: harness.actionSequence.current };
+  harness.state.projectId = "project-b";
+  harness.state.busy = [true];
+  harness.state.active = ["checkpoint"];
+  harness.state.messages = ["project-b action pending"];
+  harness.state.errors = [];
+
+  blob.resolve("synthetic project-a backup");
+  await pendingDownload;
+
+  assert.equal(harness.state.objectUrls.length, 0, "a stale blob must not create an object URL");
+  assert.equal(harness.state.downloads, 0, "a stale blob must not trigger a file download");
+  assert.deepEqual(harness.state.busy, [true], "the old finally handler must not clear project B pending state");
+  assert.deepEqual(harness.state.active, ["checkpoint"]);
+  assert.deepEqual(harness.state.messages, ["project-b action pending"]);
+  assert.deepEqual(harness.state.errors, []);
+  assert.equal(harness.actionLock.current.projectId, "project-b", "the old action must not release project B's lock");
+});
+
 test("safety actions expose one accessible status message for the active operation", () => {
   assert.match(source, /const actionStatusMessage = activeAction === "download" \? "正在导出备份…" : activeAction === "checkpoint" \? "正在记录恢复点…" : activeAction === "import" \? "正在导入备份…" : null/);
   assert.match(source, /actionStatusMessage && <p className="muted" role="status">\{actionStatusMessage\}<\/p>/);
