@@ -29,8 +29,18 @@ function createShowcaseHarness() {
   const pollers = [];
   const requests = [];
   const documentListeners = new Map();
+  const timers = new Map();
+  const document = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    addEventListener(name, callback) { documentListeners.set(name, callback); },
+    removeEventListener(name, callback) { if (documentListeners.get(name) === callback) documentListeners.delete(name); },
+  };
+  let reducedMotion = false;
   let hookIndex = 0;
   let nextId = 0;
+  let nextTimerId = 0;
+  let currentTime = 0;
 
   function useState(initialValue) {
     const index = hookIndex++;
@@ -57,7 +67,7 @@ function createShowcaseHarness() {
     return slots[index].value;
   }
 
-  const iconNames = ["ArrowRight", "BookOpen", "Check", "ChevronLeft", "ChevronRight", "CircleCheck", "FileText", "GitBranch", "LoaderCircle", "Radio", "ShieldCheck", "Sparkles", "Users"];
+  const iconNames = ["ArrowRight", "BookOpen", "Check", "ChevronLeft", "ChevronRight", "CircleCheck", "FileText", "GitBranch", "LoaderCircle", "Pause", "Play", "Radio", "ShieldCheck", "Sparkles", "Users"];
   const icons = Object.fromEntries(iconNames.map((name) => [name, function MockIcon() {}]));
   const jsx = (type, props) => ({ type, props: props || {} });
   const react = {
@@ -117,14 +127,19 @@ function createShowcaseHarness() {
       throw new Error(`Unexpected module import: ${specifier}`);
     },
     AbortController,
-    document: {
-      hidden: false,
-      documentElement: { dataset: {} },
-      addEventListener(name, callback) { documentListeners.set(name, callback); },
-      removeEventListener(name, callback) { if (documentListeners.get(name) === callback) documentListeners.delete(name); },
+    document,
+    window: {
+      matchMedia(query) {
+        assert.equal(query, "(prefers-reduced-motion: reduce)");
+        return { matches: reducedMotion };
+      },
     },
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout(callback, delay) {
+      const id = ++nextTimerId;
+      timers.set(id, { callback, dueAt: currentTime + delay });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
     Date,
     Promise,
     Array,
@@ -153,7 +168,25 @@ function createShowcaseHarness() {
     for (const slot of slots) slot?.cleanup?.();
   }
 
-  return { render, commitEffects, unmount, pollers, requests, documentListeners };
+  function advanceTime(milliseconds) {
+    const targetTime = currentTime + milliseconds;
+    while (true) {
+      const next = Array.from(timers.entries())
+        .filter(([, timer]) => timer.dueAt <= targetTime)
+        .sort((left, right) => left[1].dueAt - right[1].dueAt)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      timers.delete(id);
+      currentTime = timer.dueAt;
+      timer.callback();
+    }
+    currentTime = targetTime;
+  }
+
+  return {
+    render, commitEffects, unmount, pollers, requests, document, documentListeners, timers, advanceTime,
+    setReducedMotion(value) { reducedMotion = value; },
+  };
 }
 
 function childrenText(node) {
@@ -180,6 +213,27 @@ function clickButton(button) {
   assert.ok(button, "expected the retry action to be visible");
   assert.notEqual(button.props.disabled, true, "a disabled retry action cannot be activated");
   button.props.onClick();
+}
+
+function selectedSceneLabel(view) {
+  const selected = findNodes(view, (node) => node.props?.role === "tab" && node.props["aria-selected"] === true)[0];
+  assert.ok(selected, "one creation stage should remain selected");
+  return childrenText(selected);
+}
+
+function autoplayToggle(view) {
+  return findNodes(view, (node) => node.type === "button"
+    && node.props["aria-label"] === "自动轮播")[0];
+}
+
+function autoplayArea(view) {
+  return findNodes(view, (node) => node.props?.className === "showcase-autoplay-area")[0];
+}
+
+function rerenderShowcase(harness) {
+  const view = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  return view;
 }
 
 function props(projectId, runId) {
@@ -327,4 +381,137 @@ test("project changes and unmount abort pending manual retries and ignore late r
   assert.equal(harness.documentListeners.has("visibilitychange"), false, "unmount should remove visibility polling listener");
   unmountRequest.reject(new Error("late failure after unmount"));
   await pendingRefresh;
+});
+
+test("autoplay has an accessible pause control and remains paused until explicitly resumed", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  const initialScene = selectedSceneLabel(initialView);
+  const pauseButton = autoplayToggle(initialView);
+
+  assert.ok(pauseButton, "the carousel should expose an explicit autoplay control");
+  assert.equal(findNodes(autoplayArea(initialView), (node) => node === pauseButton).length, 0,
+    "the explicit control must remain outside the hover/focus-paused demo area so it can resume playback");
+  assert.equal(pauseButton.props["aria-label"], "自动轮播");
+  assert.equal(pauseButton.props["aria-pressed"], false);
+
+  pauseButton.props.onClick();
+  const pausedView = rerenderShowcase(harness);
+  const resumeButton = autoplayToggle(pausedView);
+  assert.equal(resumeButton.props["aria-label"], "自动轮播");
+  assert.equal(resumeButton.props["aria-pressed"], true);
+  assert.equal(harness.timers.size, 0, "explicit pause should clear the scheduled auto-advance timer");
+
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "an explicitly paused carousel must not advance through elapsed timer intervals");
+  harness.unmount();
+});
+
+test("resuming autoplay waits a fresh 5200ms before advancing", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  const initialScene = selectedSceneLabel(initialView);
+  autoplayToggle(initialView).props.onClick();
+  const pausedView = rerenderShowcase(harness);
+  autoplayToggle(pausedView).props.onClick();
+  rerenderShowcase(harness);
+
+  harness.advanceTime(5199);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "resume must wait a full interval instead of inheriting elapsed time from before pause");
+  harness.advanceTime(1);
+  assert.notEqual(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "auto-advance should occur once the resumed 5200ms interval completes");
+  harness.unmount();
+});
+
+test("manual stage tabs remain usable while autoplay is paused", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  autoplayToggle(initialView).props.onClick();
+  const pausedView = rerenderShowcase(harness);
+  const tabs = findNodes(pausedView, (node) => node.props?.role === "tab");
+  assert.equal(tabs.length, 3);
+  tabs[1].props.onClick();
+
+  const manuallySelectedView = rerenderShowcase(harness);
+  assert.equal(selectedSceneLabel(manuallySelectedView), childrenText(tabs[1]));
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), childrenText(tabs[1]),
+    "manual selection should remain selected while the carousel is paused");
+  harness.unmount();
+});
+
+test("hover pauses autoplay and leaving hover restarts a full interval", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  const initialScene = selectedSceneLabel(initialView);
+  autoplayArea(initialView).props.onMouseEnter();
+  rerenderShowcase(harness);
+
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "hovering the demo content should keep automatic stage changes paused");
+  autoplayArea(rerenderShowcase(harness)).props.onMouseLeave();
+  rerenderShowcase(harness);
+  harness.advanceTime(5199);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene);
+  harness.advanceTime(1);
+  assert.notEqual(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "leaving hover should start a fresh auto-advance interval");
+  harness.unmount();
+});
+
+test("keyboard focus pauses autoplay until focus leaves the demo content", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  const initialScene = selectedSceneLabel(initialView);
+  const area = autoplayArea(initialView);
+  area.props.onFocusCapture();
+  rerenderShowcase(harness);
+
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "keyboard focus inside the demo content should pause automatic changes");
+  autoplayArea(rerenderShowcase(harness)).props.onBlurCapture({
+    currentTarget: { contains: () => false },
+    relatedTarget: null,
+  });
+  rerenderShowcase(harness);
+  harness.advanceTime(5200);
+  assert.notEqual(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "leaving the focused demo content should resume with a fresh interval");
+  harness.unmount();
+});
+
+test("hidden pages, global motion pause, and reduced-motion preference block autoplay", () => {
+  const harness = createShowcaseHarness();
+  const initialView = harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+  const initialScene = selectedSceneLabel(initialView);
+
+  harness.document.hidden = true;
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene, "hidden tabs must not auto-advance");
+  harness.document.hidden = false;
+
+  harness.document.documentElement.dataset.motion = "paused";
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene, "the global motion control must pause auto-advance");
+  harness.document.documentElement.dataset.motion = "running";
+
+  harness.setReducedMotion(true);
+  harness.advanceTime(10400);
+  assert.equal(selectedSceneLabel(rerenderShowcase(harness)), initialScene, "prefers-reduced-motion must block auto-advance");
+  harness.setReducedMotion(false);
+  harness.advanceTime(5200);
+  assert.notEqual(selectedSceneLabel(rerenderShowcase(harness)), initialScene,
+    "autoplay remains available after the motion preference is changed back");
+  harness.unmount();
 });
