@@ -755,6 +755,7 @@ function createExportRuntime(name) {
     },
     ApiError: class ApiError extends Error {},
     buildContinuityLedgerExport(projectId, events, entries) { return { projectId, events, entries }; },
+    narrativeLedgerExportMarkdown(data) { state.markdownData = data; return `ledger-markdown:${data.projectId}:${data.events.length}:${data.entries.length}`; },
     buildStoryBibleExport(projectId, characters, worldEntities, canonFacts, storyThreads) {
       return { projectId, characters, worldEntities, canonFacts, storyThreads };
     },
@@ -800,6 +801,31 @@ function resolveExportRequests(requests, projectId, exportName) {
   for (const request of matches) request.resolve([]);
 }
 
+test("narrative ledger Markdown download reuses the two current project reads and the same safe export data", async () => {
+  const harness = createExportRuntime("downloadNarrativeLedger");
+  const exportPromise = harness.export("md");
+  const matches = requestsFor(harness.requests, "project-a", "downloadNarrativeLedger");
+
+  assert.deepEqual(matches.map((request) => request.path), [
+    "/projects/project-a/timeline?active_only=false",
+    "/projects/project-a/foreshadowings",
+  ]);
+  for (const request of matches) request.resolve([]);
+  await exportPromise;
+
+  assert.equal(harness.state.downloads.length, 1);
+  assert.equal(harness.state.downloads[0].filename, "narrative-ledger-project-a-2026-12-11.md");
+  assert.equal(harness.state.createdUrls[0].blob.type, "text/markdown;charset=utf-8");
+  assert.equal(harness.state.createdUrls[0].blob.parts[0], "ledger-markdown:project-a:0:0");
+  assert.deepEqual(harness.state.markdownData, {
+    projectId: "project-a",
+    events: [],
+    entries: [],
+  });
+  assert.deepEqual(harness.state.exporting, [true, false]);
+  assert.match(harness.state.messages.at(-1).value, /Markdown/);
+});
+
 async function flushExportHandlers() {
   await new Promise((resolve) => setImmediate(resolve));
 }
@@ -825,6 +851,8 @@ for (const exportName of ["downloadNarrativeLedger", "downloadStoryBible"]) {
     ]);
     assert.notEqual(harness.state.downloads[0].filename, harness.state.downloads[1].filename,
       "same-day exports for different projects should remain distinguishable");
+    assert.ok(harness.state.createdUrls.every(({ blob }) => blob.type === "application/json;charset=utf-8"),
+      "the default format should remain the existing JSON export");
 
     const firstPayload = JSON.parse(harness.state.createdUrls[0].blob.parts[0]);
     const secondPayload = JSON.parse(harness.state.createdUrls[1].blob.parts[0]);

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Archive, Clock3, Download, Lock, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../../../lib";
-import { buildContinuityLedgerExport, summarizeActiveTimelineWorldTime, summarizePublishedSceneWorldTime } from "../../../continuity-ledger-export";
+import { buildContinuityLedgerExport, narrativeLedgerExportMarkdown, summarizeActiveTimelineWorldTime, summarizePublishedSceneWorldTime } from "../../../continuity-ledger-export";
 import { buildStoryBibleExport, storyBibleExportMarkdown } from "../../../story-bible-export";
 import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../../../../components/ui/primitives";
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
@@ -202,7 +202,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) setLoadingVolumeId(null);
     }
   }
-  async function downloadNarrativeLedger() {
+  async function downloadNarrativeLedger(format: "json" | "md" = "json") {
     const projectId = params.id;
     const requestId = ++exportRequestSequence.current;
     const isCurrentRequest = () => requestId === exportRequestSequence.current && currentProjectId.current === projectId;
@@ -215,13 +215,18 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       if (!isCurrentRequest()) return;
       if (!Array.isArray(events) || !Array.isArray(entries)) throw new Error("Invalid narrative ledger response");
       const data = buildContinuityLedgerExport(projectId, events, entries);
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+      const markdown = format === "md";
+      const blob = new Blob([
+        markdown ? narrativeLedgerExportMarkdown(data) : JSON.stringify(data, null, 2),
+      ], { type: markdown ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = `narrative-ledger-${safeContinuityProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.href = url; anchor.download = `narrative-ledger-${safeContinuityProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.${format}`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage("整书时间线与伏笔账本已下载。时间字段摘要只统计活动的场景发生/状态变化事件；RETCON 与 REPLAY 事件单列为不适用。字段覆盖不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
+      setMessage(markdown
+        ? "整书时间线与伏笔账本 Markdown 已下载。仅包含允许导出的账本字段，不含状态变化前后值或结构化载荷。世界时间只统计活动的场景发生/状态变化事件；覆盖率不表示时间顺序或整书连续性通过。时间线与伏笔来自独立读取，不保证同属一个数据库快照。"
+        : "整书时间线与伏笔账本已下载。时间字段摘要只统计活动的场景发生/状态变化事件；RETCON 与 REPLAY 事件单列为不适用。字段覆盖不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
     } catch (reason: unknown) {
       if (isCurrentRequest()) setError(reason instanceof ApiError ? reason.message : "无法导出整书时间线与伏笔账本；未生成下载文件。");
     } finally { if (isCurrentRequest()) setExporting(false); }
@@ -304,7 +309,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     ? activeWorldTimeState
     : { projectId: params.id, retry: activeWorldTimeRetry, status: "loading" as const };
   return <main className="stack">
-    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible("md")} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 Markdown"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
+    <PageHeader title="跨卷连续性" description="封存卷以不可变快照提供后续卷读取；角色未知信息和导演内部推理不会进入正文上下文。" action={<div style={{ display: "grid", gap: 6, minWidth: 0 }}><div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本 JSON"}</button><button type="button" className="secondary" onClick={() => void downloadNarrativeLedger("md")} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载整书时间线与伏笔账本 Markdown"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible()} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 JSON"}</button><button type="button" className="secondary" onClick={() => void downloadStoryBible("md")} disabled={exporting}><Download size={15} />{exporting ? "正在导出…" : "下载人物与世界设定集 Markdown"}</button></div><small className="muted" role="note" style={{ textAlign: "right" }}>设定集可能包含人物秘密和核心世界设定，请保存在本地受控位置。</small></div>} />
     {error && <ErrorState message={error} />}
     {message && <div className="success-state" role="status">{message}</div>}
     {visibleSnapshotReadError && <div className="error-state" role="alert"><span>{visibleSnapshotReadError.message}</span><button type="button" className="secondary" onClick={() => void read(visibleSnapshotReadError.volume)} disabled={loadingVolumeId === visibleSnapshotReadError.volume.id}><RefreshCw size={15} />重试读取封存快照</button></div>}

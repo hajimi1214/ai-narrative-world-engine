@@ -117,3 +117,88 @@ export function buildContinuityLedgerExport(projectId: string, events: unknown[]
     },
   };
 }
+
+type LedgerRecord = Record<string, unknown>;
+
+function isLedgerRecord(value: unknown): value is LedgerRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function ledgerMarkdownValue(value: unknown) {
+  const raw = typeof value === "string" ? value : value == null ? "未提供" : JSON.stringify(value) ?? String(value);
+  return `\`${raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/`/g, "&#96;").replace(/[\r\n]+/g, " ↵ ")}\``;
+}
+
+const timelineMarkdownFields = [
+  "event_type", "scene_id", "sequence", "ordinal", "world_time", "origin", "source_type", "source_id",
+  "target_type", "target_id", "path",
+];
+const foreshadowingMarkdownFields = [
+  "id", "foreshadow_ref", "title", "description", "status", "source_volume_id", "source_chapter_id",
+  "earliest_payoff_volume", "target_payoff_volume", "allowed_reveal_level", "related_character_ids",
+  "related_fact_ids", "aliases",
+];
+
+function ledgerMarkdownRecords(title: string, values: unknown, fields: readonly string[]) {
+  const records = Array.isArray(values) ? values.filter(isLedgerRecord) : [];
+  return [
+    `## ${title}`,
+    "",
+    ...(records.length
+      ? records.flatMap((record, index) => [
+        `### 记录 ${index + 1}`,
+        "",
+        ...fields
+          .filter((field) => Object.prototype.hasOwnProperty.call(record, field))
+          .map((field) => `- ${ledgerMarkdownValue(field)}：${ledgerMarkdownValue(record[field])}`),
+        "",
+      ])
+      : ["- 无记录", ""]),
+  ].join("\n");
+}
+
+export function narrativeLedgerExportMarkdown(report: unknown) {
+  const value = isLedgerRecord(report) ? report : {};
+  const timeline = isLedgerRecord(value.timeline) ? value.timeline : {};
+  const coverage = isLedgerRecord(timeline.world_time_coverage) ? timeline.world_time_coverage : {};
+  const foreshadowings = isLedgerRecord(value.foreshadowings) ? value.foreshadowings : {};
+  const missingEvents = Array.isArray(coverage.missing_events) ? coverage.missing_events : [];
+
+  return [
+    "# 整书时间线与伏笔账本",
+    "",
+    `- 项目 ID：${ledgerMarkdownValue(value.project_id)}`,
+    `- 导出时间：${ledgerMarkdownValue(value.exported_at)}`,
+    `- 数据一致性：${ledgerMarkdownValue(value.consistency)}（时间线与伏笔来自独立 API 读取，不保证同属一个数据库快照。）`,
+    "",
+    "## 世界时间覆盖",
+    "",
+    `- 时间线账本事件总数：${ledgerMarkdownValue(timeline.event_count)}`,
+    `- 适用时间统计状态：${ledgerMarkdownValue(coverage.status)}`,
+    `- 适用场景事件数：${ledgerMarkdownValue(coverage.active_scene_timeline_event_count)}`,
+    `- 非场景事件数（不适用）：${ledgerMarkdownValue(coverage.active_non_scene_event_count)}`,
+    `- 含有效世界时间：${ledgerMarkdownValue(coverage.events_with_world_time)}`,
+    `- 缺少有效世界时间：${ledgerMarkdownValue(coverage.events_missing_world_time)}`,
+    `- 覆盖百分比：${ledgerMarkdownValue(coverage.coverage_percent)}`,
+    `- 统计语义：${ledgerMarkdownValue(coverage.semantics)}`,
+    "",
+    "### 缺少世界时间的场景事件",
+    "",
+    ...(missingEvents.length
+      ? missingEvents.filter(isLedgerRecord).flatMap((event, index) => [
+        `#### 事件 ${index + 1}`,
+        "",
+        ...["event_type", "scene_id", "sequence", "ordinal"]
+          .filter((field) => Object.prototype.hasOwnProperty.call(event, field))
+          .map((field) => `- ${ledgerMarkdownValue(field)}：${ledgerMarkdownValue(event[field])}`),
+        "",
+      ])
+      : ["- 无缺失事件", ""]),
+    ledgerMarkdownRecords("时间线账本记录", timeline.events, timelineMarkdownFields),
+    `## 伏笔状态（${ledgerMarkdownValue(foreshadowings.count)} 条）`,
+    "",
+    ledgerMarkdownRecords("伏笔条目", foreshadowings.entries, foreshadowingMarkdownFields).replace(/^## 伏笔条目\n/, ""),
+    "统计说明：世界时间仅统计 `active=true` 且类型为 `SCENE_OCCURRED` 或 `STATE_CHANGE` 的事件；覆盖率不代表时间顺序或整书连续性通过。",
+    "",
+  ].join("\n");
+}

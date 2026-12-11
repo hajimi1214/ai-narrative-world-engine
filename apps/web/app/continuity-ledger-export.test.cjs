@@ -256,3 +256,86 @@ test("ledger export does not mutate frozen API responses", () => {
 
   assert.equal(JSON.stringify({ events, entries }), before);
 });
+
+test("Markdown ledger reports incomplete world-time coverage and safe missing-event identifiers", () => {
+  const report = build("project-tidal-echo", [
+    eventFixture({ id: "valid", active: true, event_type: "SCENE_OCCURRED" }),
+    eventFixture({ id: "missing", active: true, event_type: "STATE_CHANGE", scene_id: "scene-missing", world_time: null }),
+    eventFixture({ id: "retcon", active: true, event_type: "RETCON_APPLIED", scene_id: null, world_time: null }),
+  ], []);
+  const markdown = helper.narrativeLedgerExportMarkdown(report);
+
+  assert.match(markdown, /适用时间统计状态：`INCOMPLETE`/);
+  assert.match(markdown, /含有效世界时间：`1`/);
+  assert.match(markdown, /缺少有效世界时间：`1`/);
+  assert.match(markdown, /覆盖百分比：`50`/);
+  assert.match(markdown, /场景事件数（不适用）：`1`/);
+  assert.match(markdown, /scene-missing/);
+  assert.match(markdown, /RETCON_APPLIED/);
+  assert.match(markdown, /覆盖率不代表时间顺序或整书连续性通过/);
+});
+
+test("Markdown ledger preserves seeded and paid-off foreshadowing status and payoff metadata", () => {
+  const report = build("project-tidal-echo", [], [
+    foreshadowingFixture({ status: "SEEDED" }),
+    foreshadowingFixture({
+      id: "foreshadow-2",
+      foreshadow_ref: "F02",
+      title: "潮汐记录的回声",
+      status: "PAID_OFF",
+      earliest_payoff_volume: 2,
+      target_payoff_volume: 3,
+    }),
+  ]);
+  const markdown = helper.narrativeLedgerExportMarkdown(report);
+
+  for (const value of ["SEEDED", "PAID_OFF", "提前二十年的警报", "潮汐记录的回声", "F01", "F02", "2", "3", "HINT", "character-1", "fact-1"]) {
+    assert.ok(markdown.includes(value), `Markdown ledger should retain ${value}`);
+  }
+});
+
+test("Markdown timeline records include only the approved event fields", () => {
+  const report = build("project-tidal-echo", [eventFixture({
+    event_type: "STATE_CHANGE",
+    scene_id: "scene-public",
+    before_value: "PRIVATE_BEFORE",
+    after_value: "PRIVATE_AFTER",
+    structured_payload: { prose: "PRIVATE_STRUCTURED_PROSE" },
+    event_fingerprint: "PRIVATE_EVENT_FINGERPRINT",
+    api_key: "PRIVATE_API_KEY",
+    request_id: "PRIVATE_REQUEST_ID",
+  })], [foreshadowingFixture({
+    private_note: "PRIVATE_FORESHADOW_NOTE",
+    api_key: "PRIVATE_FORESHADOW_API_KEY",
+    request_id: "PRIVATE_FORESHADOW_REQUEST_ID",
+  })]);
+  const markdown = helper.narrativeLedgerExportMarkdown(report);
+
+  for (const allowed of ["STATE_CHANGE", "scene-public", "sequence", "world_time", "CANON", "SCENE", "CHARACTER", "emotional_state.trust"]) {
+    assert.ok(markdown.includes(allowed), `Markdown ledger should include allowed field ${allowed}`);
+  }
+  assert.doesNotMatch(markdown, /PRIVATE_/);
+});
+
+test("Markdown ledger escapes hostile text and does not mutate its input report", () => {
+  const entries = [foreshadowingFixture({
+    title: "提前警报\n# 恶意标题 <img src=x onerror=alert(1)> `ticks`",
+    description: "说明\n[恶意链接](javascript:alert(1)) <svg onload=alert(1)>",
+  })];
+  const events = [eventFixture({
+    scene_id: "scene-1\n## injected",
+    before_value: "PRIVATE_BEFORE",
+  })];
+  const report = build("project-safe", events, entries);
+  deepFreeze(report);
+  const before = JSON.stringify(report);
+  const markdown = helper.narrativeLedgerExportMarkdown(report);
+  const outsideInlineCode = markdown.replace(/`[^`]*`/g, "");
+
+  assert.doesNotMatch(markdown, /\n# 恶意标题|\n## injected/);
+  assert.doesNotMatch(markdown, /<img\b|<svg\b/i);
+  assert.doesNotMatch(outsideInlineCode, /\]\(javascript:/i);
+  assert.match(markdown, /&lt;|&#60;/i);
+  assert.doesNotMatch(markdown, /PRIVATE_BEFORE/);
+  assert.equal(JSON.stringify(report), before, "Markdown rendering must not mutate the ledger report");
+});
