@@ -66,6 +66,12 @@ const ownershipHelperCompiled = ts.transpileModule(
 ).outputText;
 const ownershipHelpers = {};
 vm.runInNewContext(ownershipHelperCompiled, { exports: ownershipHelpers });
+const memoryFilterHelperCompiled = ts.transpileModule(
+  `${findFunction("filterCharacterMemories").getText(sourceFile).replace(/^export\s+/, "")}\nexports.filterCharacterMemories = filterCharacterMemories;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const memoryFilterHelpers = {};
+vm.runInNewContext(memoryFilterHelperCompiled, { exports: memoryFilterHelpers });
 
 const lineItemsInitializer = findVariableInitializer("lineItems");
 const voiceProfileValueInitializer = findVariableInitializer("voiceProfileValue");
@@ -317,6 +323,49 @@ test("mismatched character ownership uses a generic retry state before rendering
   const guard = source.indexOf("if (character.isError || !characterBelongsToProject)");
   const renderDetails = source.indexOf("<PageHeader title={data.name}");
   assert.ok(guard >= 0 && renderDetails > guard, "unowned response must be rejected before rendering the character name");
+});
+
+test("character memory search matches displayed content and time case-insensitively", () => {
+  const memories = [
+    { id: "memory-a", content: "Quiet Lantern", happened_at: "Night Market" },
+    { id: "memory-b", content: "旧港的潮声", happened_at: "2025 年春末" },
+  ];
+
+  assert.deepEqual(JSON.parse(JSON.stringify(memoryFilterHelpers.filterCharacterMemories(memories, "  NIGHT mArKeT  "))), [memories[0]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(memoryFilterHelpers.filterCharacterMemories(memories, "QUIET"))), [memories[0]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(memoryFilterHelpers.filterCharacterMemories(memories, "潮声"))), [memories[1]]);
+});
+
+test("blank character memory search restores all entries and other fields are not searchable", () => {
+  const memories = [
+    { id: "memory-a", content: "Quiet Lantern", happened_at: "Night Market", world_time: "hidden-time", secret: "hidden-secret" },
+    { id: "memory-b", content: "旧港的潮声", happened_at: "2025 年春末" },
+  ];
+  const filterCharacterMemories = memoryFilterHelpers.filterCharacterMemories;
+
+  assert.deepEqual(JSON.parse(JSON.stringify(filterCharacterMemories(memories, ""))), memories);
+  assert.deepEqual(JSON.parse(JSON.stringify(filterCharacterMemories(memories, "   "))), memories);
+  assert.deepEqual(JSON.parse(JSON.stringify(filterCharacterMemories(memories, "hidden-time"))), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(filterCharacterMemories(memories, "hidden-secret"))), []);
+});
+
+test("memory search is local, scoped to the memory tab, and distinguishes no matches from no records", () => {
+  assert.equal((source.match(/api\(`\/characters\/\$\{characterId\}\/memories`\)/g) || []).length, 1);
+  assert.match(source, /queryKey:\["memories", projectId, characterId\]/);
+  assert.match(source, /filterCharacterMemories\(memories\.data \|\| \[\], memoryQuery\)/);
+  assert.match(source, /没有匹配结果/);
+  assert.match(source, /暂无记忆记录/);
+  assert.match(source, /filterCharacterMemories\(memories\.data \|\| \[\], memoryQuery\)[\s\S]*?清除筛选/);
+  assert.match(source, /aria-label="筛选人物记忆"/);
+  assert.match(source, /setMemoryFilter\(\{ projectId, characterId, query: event\.target\.value \}\)/);
+  assert.match(source, /const memoryQuery = memoryFilter\.projectId === projectId && memoryFilter\.characterId === characterId \? memoryFilter\.query : ""/);
+  assert.match(source, /useEffect\(\(\) => \{\s*setMemoryFilter\(\{ projectId, characterId, query: "" \}\);\s*\}, \[projectId, characterId\]\)/);
+  const memoryTabStart = source.indexOf('{tab === "memory"');
+  const memoryTabEnd = source.indexOf('{tab === "relationships"', memoryTabStart);
+  assert.ok(memoryTabStart >= 0 && memoryTabEnd > memoryTabStart);
+  assert.match(source.slice(memoryTabStart, memoryTabEnd), /visibleMemories\.map\(item => <article[\s\S]*?<strong>\{item\.content\}<\/strong><small>\{item\.happened_at \|\| "时间未记录"\}<\/small>/);
+  assert.doesNotMatch(source.slice(0, memoryTabStart), /aria-label="筛选人物记忆"/);
+  assert.doesNotMatch(source.slice(memoryTabEnd), /aria-label="筛选人物记忆"/);
 });
 
 test("voice editor exposes unsaved state and avoids redundant saves", () => {
