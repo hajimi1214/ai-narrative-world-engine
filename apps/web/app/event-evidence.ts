@@ -52,8 +52,8 @@ export function requiredEventEvidenceRows(task: any, reviews: MandatoryEventRevi
     const matchIndex = reviews.findIndex((review, index) => {
       if (!unusedReviewIndexes.has(index)) return false;
       if (review.requirement_type && review.requirement_type !== requirement.requirement_type) return false;
-      if (requirement.requirement_ref && review.requirement_ref === requirement.requirement_ref) return true;
-      if (requirement.event_ref && review.event_ref === requirement.event_ref) return true;
+      if (review.requirement_ref) return review.requirement_ref === requirement.requirement_ref;
+      if (review.event_ref) return review.event_ref === requirement.event_ref;
       return Boolean(requirement.label && review.label === requirement.label);
     });
     const review = matchIndex < 0 ? null : reviews[matchIndex];

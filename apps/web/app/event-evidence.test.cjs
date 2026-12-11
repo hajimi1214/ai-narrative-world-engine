@@ -72,6 +72,41 @@ test("every required event and foreshadow payoff gets a row even when review is 
   assert.deepEqual(JSON.parse(JSON.stringify(result.unmatchedReviews)), []);
 });
 
+test("a conflicting requirement reference cannot be reassigned by a matching label", () => {
+  const review = {
+    requirement_type: "must_events",
+    requirement_ref: "must_events:another-event",
+    label: "找到钥匙",
+    confirmed: true,
+    start_offset: 0,
+    end_offset: 4,
+    excerpt: "找到钥匙",
+  };
+  const result = api.requiredEventEvidenceRows({
+    must_events: [{ event_ref: "key-found", label: "找到钥匙" }],
+  }, [review]);
+
+  assert.equal(result.rows[0].review, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.unmatchedReviews)), [review]);
+});
+
+test("a conflicting event reference without a requirement type cannot be reassigned by label", () => {
+  const review = {
+    event_ref: "another-event",
+    label: "找到钥匙",
+    confirmed: true,
+    start_offset: 0,
+    end_offset: 4,
+    excerpt: "找到钥匙",
+  };
+  const result = api.requiredEventEvidenceRows({
+    must_events: [{ event_ref: "key-found", label: "找到钥匙" }],
+  }, [review]);
+
+  assert.equal(result.rows[0].review, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.unmatchedReviews)), [review]);
+});
+
 test("pending evidence keeps missing, unconfirmed, invalid, and unknown rows while hiding confirmed rows", () => {
   const rows = [
     { id: "confirmed", review: { confirmed: true, start_offset: 0, end_offset: 2, excerpt: "钥匙" } },
