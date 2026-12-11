@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Brain, BriefcaseBusiness, HeartHandshake, MessageCircle, Package, Save, Sparkles, UserRound } from "lucide-react";
 import Link from "next/link";
@@ -37,6 +37,7 @@ export function filterCharacterMemories(items: any[], query: string) {
 
 export function CharacterDetail({ projectId, characterId }: { projectId: string; characterId: string }) {
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("overview");
+  const [profileFieldsExpanded, setProfileFieldsExpanded] = useState(false);
   const [memoryFilter, setMemoryFilter] = useState({ projectId, characterId, query: "" });
   const [voiceDraft, setVoiceDraft] = useState<VoiceDraft>(emptyVoice);
   const [voiceSavedSnapshot, setVoiceSavedSnapshot] = useState(voiceProfileSnapshot(emptyVoice));
@@ -45,6 +46,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
   const [voiceError, setVoiceError] = useState("");
   const currentProjectId = useRef(projectId);
   const currentCharacterId = useRef(characterId);
+  const profileFieldsId = useId();
   currentProjectId.current = projectId;
   currentCharacterId.current = characterId;
   const voiceDraftCharacterId = useRef(characterId);
@@ -62,6 +64,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
   const visibleMemories = filterCharacterMemories(memories.data || [], memoryQuery);
   useEffect(() => {
     setMemoryFilter({ projectId, characterId, query: "" });
+    setProfileFieldsExpanded(false);
   }, [projectId, characterId]);
   useEffect(() => {
     voiceSaveRequest.current += 1;
@@ -182,12 +185,14 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
     }
   }
   const facts = [["当前位置", data.current_state?.location_id], ["当前目标", data.goals?.current], ["当前情绪", data.emotional_state?.current || data.emotional_state?.mood], ["身体状态", data.physical_state?.status]];
+  const profileFields = Object.entries(data.profile || {}).filter(([, value]) => typeof value !== "object");
+  const visibleProfileFields = profileFieldsExpanded ? profileFields : profileFields.slice(0, 8);
   const renderList = (title:string, records:unknown, empty:string) => <SectionCard title={title}>{Array.isArray(records) && records.length ? <div className="detail-list">{records.map((item:any, index) => <div className="detail-line" key={item.id || index}><strong>{item.name || item.title || item.description || String(item)}</strong>{typeof item === "object" && <span>{present(item.status || item.cost || item.quantity)}</span>}</div>)}</div> : <EmptyState title={empty} description="随着世界演出和角色发展，这里会逐步出现记录。" />}</SectionCard>;
   return <main className="stack">
     <PageHeader title={data.name} description={data.profile?.role || data.profile?.identity || "人物档案"} action={<div className="row">{backToLibrary}<StatusBadge value={displayStatus(data.active === false ? "PAUSED" : "ACTIVE")} /></div>} />
     <section className="character-hero"><div className="avatar-placeholder" aria-hidden="true">{data.name?.slice(0, 1)}</div><div className="state-grid">{facts.map(([label, value]) => <div key={label}><small>{label}</small><strong>{present(value)}</strong></div>)}</div></section>
     <nav className="detail-tabs" aria-label="人物详情导航">{tabs.map(([key, label, Icon]) => <button key={key} className={tab === key ? "active" : ""} aria-current={tab === key ? "page" : undefined} onClick={() => setTab(key)}><Icon size={15} /> {label}</button>)}</nav>
-    {tab === "overview" && <SectionCard title="人物概览"><p>{data.profile?.description || data.profile?.summary || "暂无人物简介。"}</p><div className="key-value-grid">{Object.entries(data.profile || {}).filter(([,value]) => typeof value !== "object").slice(0,8).map(([key,value]) => <div key={key}><small>{key}</small><span>{String(value)}</span></div>)}</div></SectionCard>}
+    {tab === "overview" && <SectionCard title="人物概览"><p>{data.profile?.description || data.profile?.summary || "暂无人物简介。"}</p><div id={profileFieldsId} className="key-value-grid">{visibleProfileFields.map(([key, value]) => <div key={key}><small>{key}</small><span>{String(value)}</span></div>)}</div>{profileFields.length > 8 && <button type="button" className="secondary" aria-expanded={profileFieldsExpanded} aria-controls={profileFieldsId} onClick={() => setProfileFieldsExpanded((expanded) => !expanded)}>{profileFieldsExpanded ? "收起" : "显示全部"}</button>}</SectionCard>}
     {tab === "voice" && <SectionCard title="表达声线" description="只描述角色说话时的语域、节奏和措辞，不填写具体台词、剧情内容或秘密。Writer 会把这些设定作为对白风格参考，不会当成故事事实，也不会强迫角色重复口头禅。">{Boolean(data) && voiceProfileSnapshot(voiceDraft) !== voiceSavedSnapshot && <p className="preview-warning" role="status">有未保存的表达声线修改。</p>}<div className="form-grid">
       <label className="field"><span>语域与场合</span><textarea value={voiceDraft.register} onChange={(event) => setVoiceDraft({ ...voiceDraft, register: event.target.value })} placeholder="例如：对长辈客气，工作时简短清楚" disabled={voiceSaving} /></label>
       <label className="field"><span>常用措辞</span><textarea value={voiceDraft.diction} onChange={(event) => setVoiceDraft({ ...voiceDraft, diction: event.target.value })} placeholder="例如：偏具体名词，不用网络流行语" disabled={voiceSaving} /></label>

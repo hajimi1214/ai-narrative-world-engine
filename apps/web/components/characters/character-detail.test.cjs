@@ -73,6 +73,19 @@ const memoryFilterHelperCompiled = ts.transpileModule(
 const memoryFilterHelpers = {};
 vm.runInNewContext(memoryFilterHelperCompiled, { exports: memoryFilterHelpers });
 
+const profileFieldsInitializer = findVariableInitializer("profileFields");
+const visibleProfileFieldsInitializer = findVariableInitializer("visibleProfileFields");
+const profileFieldsCompiled = ts.transpileModule(
+  `exports.select = (data, profileFieldsExpanded) => {
+    const profileFields = ${profileFieldsInitializer.getText(sourceFile)};
+    const visibleProfileFields = ${visibleProfileFieldsInitializer.getText(sourceFile)};
+    return { profileFields, visibleProfileFields };
+  };`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const profileFieldsHelper = {};
+vm.runInNewContext(profileFieldsCompiled, { exports: profileFieldsHelper, Object });
+
 const lineItemsInitializer = findVariableInitializer("lineItems");
 const voiceProfileValueInitializer = findVariableInitializer("voiceProfileValue");
 const voiceProfileValueCompiled = ts.transpileModule(
@@ -287,6 +300,46 @@ test("character detail returns to the current project's character library from a
   assert.match(source, /<PageHeader[^\n]*action=\{<div className="row">\{backToLibrary\}<StatusBadge/);
 });
 
+test("profile overview shows all fields up to eight without an expand control", () => {
+  const fields = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`field-${index + 1}`, `value-${index + 1}`]));
+  const result = profileFieldsHelper.select({ profile: fields }, false);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.profileFields)), Object.entries(fields));
+  assert.deepEqual(JSON.parse(JSON.stringify(result.visibleProfileFields)), Object.entries(fields));
+  assert.match(source, /profileFields\.length > 8 && <button/);
+});
+
+test("profile overview initially shows eight of more than eight fields and labels the control", () => {
+  const fields = Object.fromEntries(Array.from({ length: 9 }, (_, index) => [`field-${index + 1}`, `value-${index + 1}`]));
+  const result = profileFieldsHelper.select({ profile: fields }, false);
+
+  assert.equal(result.visibleProfileFields.length, 8);
+  assert.equal(result.profileFields.length, 9);
+  assert.match(source, /const \[profileFieldsExpanded, setProfileFieldsExpanded\] = useState\(false\)/);
+  assert.match(source, /profileFields\.length > 8 && <button type="button" className="secondary" aria-expanded=\{profileFieldsExpanded\} aria-controls=\{profileFieldsId\}/);
+  assert.match(source, /\{profileFieldsExpanded \? "收起" : "显示全部"\}/);
+});
+
+test("profile overview expansion toggles the visible fields and exposes the controlled list", () => {
+  const fields = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`field-${index + 1}`, `value-${index + 1}`]));
+  const result = profileFieldsHelper.select({ profile: fields }, true);
+  assert.equal(result.visibleProfileFields.length, 12);
+
+  const section = source.slice(source.indexOf('{tab === "overview"'), source.indexOf('{tab === "voice"'));
+  assert.match(section, /<div id=\{profileFieldsId\} className="key-value-grid">\{visibleProfileFields\.map/);
+  assert.match(section, /aria-controls=\{profileFieldsId\}/);
+  assert.match(section, /onClick=\{\(\) => setProfileFieldsExpanded\(\(expanded\) => !expanded\)\}/);
+  assert.match(section, /aria-expanded=\{profileFieldsExpanded\}/);
+});
+
+test("profile overview expansion only changes local display state", () => {
+  const button = source.match(/<button type="button" className="secondary" aria-expanded=\{profileFieldsExpanded\}[\s\S]*?onClick=\{([^}]+(?:\([^}]*\)[^}]*)*)\}>\{profileFieldsExpanded \? "收起" : "显示全部"\}<\/button>/);
+  assert.ok(button, "the expand action should remain an ordinary local button");
+  assert.match(button[1], /setProfileFieldsExpanded\(\(expanded\) => !expanded\)/);
+  assert.doesNotMatch(button[1], /api\(|fetch\(|setQueryData|PATCH|POST/);
+  assert.match(source, /visibleProfileFields = profileFieldsExpanded \? profileFields : profileFields\.slice\(0, 8\)/);
+});
+
 test("character ownership accepts only an exact project and character match", () => {
   const character = { id: "character-a", project_id: "project-a", name: "Synthetic character" };
   assert.equal(ownershipHelpers.isCharacterInProject(character, "project-a", "character-a"), true);
@@ -359,7 +412,7 @@ test("memory search is local, scoped to the memory tab, and distinguishes no mat
   assert.match(source, /aria-label="筛选人物记忆"/);
   assert.match(source, /setMemoryFilter\(\{ projectId, characterId, query: event\.target\.value \}\)/);
   assert.match(source, /const memoryQuery = memoryFilter\.projectId === projectId && memoryFilter\.characterId === characterId \? memoryFilter\.query : ""/);
-  assert.match(source, /useEffect\(\(\) => \{\s*setMemoryFilter\(\{ projectId, characterId, query: "" \}\);\s*\}, \[projectId, characterId\]\)/);
+  assert.match(source, /useEffect\(\(\) => \{\s*setMemoryFilter\(\{ projectId, characterId, query: "" \}\);\s*setProfileFieldsExpanded\(false\);\s*\}, \[projectId, characterId\]\)/);
   const memoryTabStart = source.indexOf('{tab === "memory"');
   const memoryTabEnd = source.indexOf('{tab === "relationships"', memoryTabStart);
   assert.ok(memoryTabStart >= 0 && memoryTabEnd > memoryTabStart);
