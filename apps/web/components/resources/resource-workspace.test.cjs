@@ -74,7 +74,7 @@ function deferred() {
 }
 
 function createHarness(projectId = "project-a") {
-  const calls = { requests: [], selected: [], drafts: [], draftStatuses: [], draftErrors: [] };
+  const calls = { requests: [], selected: [], drafts: [], draftStatuses: [], draftErrors: [], refreshErrors: [] };
   const pending = new Map();
   const state = {
     projectId,
@@ -101,6 +101,7 @@ function createHarness(projectId = "project-a") {
     setDraft(value) { calls.drafts.push(value); },
     setChapterDraftStatus(value) { calls.draftStatuses.push(value); },
     setChapterDraftError(value) { calls.draftErrors.push(value); },
+    setAdoptionRefreshError(value) { calls.refreshErrors.push(value); },
     setMessage() {},
     setRenderingChapterId() {},
     setAdoptingChapterId() {},
@@ -161,7 +162,7 @@ function createRenderHarness(chapterId = "chapter-a", projectId = "project-a") {
   return { state, render: exports.render };
 }
 
-function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a") {
+function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a", options = {}) {
   const state = {
     projectId,
     selected: { id: chapterId, number: 1 },
@@ -171,6 +172,7 @@ function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a") {
     currentProjectId: { current: projectId },
     selectedChapterId: { current: chapterId },
     messages: [],
+    refreshErrors: [],
     pending: [],
     errors: [],
     requests: [],
@@ -186,8 +188,13 @@ function createAdoptHarness(chapterId = "chapter-a", projectId = "project-a") {
     adoptInFlight: state.adoptInFlight,
     currentProjectId: state.currentProjectId,
     selectedChapterId: state.selectedChapterId,
-    chapters: { refetch() { state.refetchCount += 1; } },
+    chapters: { refetch() {
+      state.refetchCount += 1;
+      if (options.refetchError) return Promise.reject(options.refetchError);
+      return Promise.resolve({ isError: Boolean(options.refetchIsError) });
+    } },
     setMessage(value) { if (value) state.messages.push(value); },
+    setAdoptionRefreshError(value) { if (value) state.refreshErrors.push(value); },
     setAdoptingChapterId(value) { state.pending.push(value); },
     toast: { error(value) { state.errors.push(value); } },
     Error,
@@ -636,6 +643,23 @@ test("chapter adoption is single-flight and exposes pending button feedback", as
   assert.equal(harness.state.refetchCount, 1);
   assert.equal(harness.state.pending.at(-1), null, "success releases the pending state");
   assert.equal(harness.state.adoptInFlight.current.size, 0);
+});
+
+test("chapter adoption remains successful when refreshing the chapter list fails", async () => {
+  const harness = createAdoptHarness("chapter-a", "project-a", { refetchError: new Error("synthetic list refresh failure") });
+  const request = harness.adopt();
+
+  harness.state.requests[0].resolve({ id: "chapter-a" });
+  await request;
+
+  assert.deepEqual(harness.state.messages, ["第 1 章草稿已采用为当前章节正文。"], "a successful adoption stays confirmed after a later refresh failure");
+  assert.deepEqual(harness.state.refreshErrors, ["草稿已采用，但章节列表刷新失败。请重试刷新以查看最新状态。"], "refresh failure is reported separately from adoption failure");
+  assert.deepEqual(harness.state.errors, [], "a refresh failure must not be reported as an adoption failure");
+  assert.equal(harness.state.refetchCount, 1);
+  assert.equal(harness.state.pending.at(-1), null);
+  assert.equal(harness.state.adoptInFlight.current.size, 0);
+  assert.match(page, /chapterListRefreshError && <div className="preview-warning" role="alert">[\s\S]*?重试刷新/,
+    "the distinct refresh failure should be visible with a refresh retry, not another adoption retry");
 });
 
 test("chapter adoption ignores late results after selection change, project change, or unmount", async () => {
