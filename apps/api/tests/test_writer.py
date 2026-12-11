@@ -969,6 +969,15 @@ def test_parser_rejects_control_or_format_only_prose_and_preserves_unicode_text(
     assert parsed["prose"] == prose
 
 
+def test_parser_rejects_mark_only_prose_and_preserves_combining_marks_in_text():
+    with pytest.raises(ValueError, match="WRITER_OUTPUT_INVALID"):
+        WriterProjectionService._parse(response(content="\u0301", scene_ids=["scene"]))
+
+    prose = "潮汐 A\u0301 🌊"
+    parsed = WriterProjectionService._parse(response(content=prose, scene_ids=["scene"]))
+    assert parsed["prose"] == prose
+
+
 def test_parser_rejects_missing_required_output_fields():
     value = json.loads(response(scene_ids=["scene"]))
     del value["scene_coverage"]

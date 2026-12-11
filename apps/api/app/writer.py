@@ -1107,7 +1107,9 @@ class WriterProjectionService:
                 raise ValueError("WRITER_OUTPUT_INVALID") from exc
             raise ValueError("MODEL_OUTPUT_INVALID") from exc
         if not any(
-            not character.isspace() and unicodedata.category(character) not in {"Cc", "Cf"}
+            not character.isspace()
+            and unicodedata.category(character) not in {"Cc", "Cf"}
+            and not unicodedata.category(character).startswith("M")
             for character in value.prose
         ):
             raise ValueError("WRITER_OUTPUT_INVALID")
