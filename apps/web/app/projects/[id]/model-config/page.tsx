@@ -64,10 +64,16 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
   const [indexStatus, setIndexStatus] = useState<Config | null>(null); const [usage, setUsage] = useState<Config | null>(null);
   const [loading, setLoading] = useState(true); const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"idle" | "checking" | "ready" | "missing" | "error">("idle"); const [connectionMessage, setConnectionMessage] = useState(""); const [connectionTestUsed, setConnectionTestUsed] = useState(false); const [providerCapConfirmed, setProviderCapConfirmed] = useState(false);
   const loadRequestSequence = useRef(0); const loadController = useRef<AbortController | null>(null); const currentProjectId = useRef(params.id);
+  const memoryActionSequence = useRef(0); const memoryActionLock = useRef<{ projectId: string; loadRequestId: number; actionId: number } | null>(null);
   currentProjectId.current = params.id;
   const load = () => {
     const projectId = params.id;
     const requestId = ++loadRequestSequence.current;
+    if (memoryActionLock.current) {
+      memoryActionLock.current = null;
+      memoryActionSequence.current += 1;
+      setSaving(false);
+    }
     loadController.current?.abort();
     const controller = new AbortController();
     loadController.current = controller;
@@ -176,10 +182,37 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       void api(`/projects/${params.id}/memory-embeddings/status`).then(setIndexStatus).catch(() => undefined);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败。"); } finally { setSaving(false); }
   }
+  function beginMemoryAction() {
+    const projectId = params.id;
+    const loadRequestId = loadRequestSequence.current;
+    const currentLock = memoryActionLock.current;
+    if (currentLock?.projectId === projectId && currentLock.loadRequestId === loadRequestId) return null;
+    const lock = { projectId, loadRequestId, actionId: ++memoryActionSequence.current };
+    memoryActionLock.current = lock;
+    return lock;
+  }
+  function isCurrentMemoryAction(lock: NonNullable<typeof memoryActionLock.current>) {
+    return memoryActionLock.current === lock
+      && isCurrentModelConfigLoad(lock.loadRequestId, loadRequestSequence.current, lock.projectId, currentProjectId.current);
+  }
   async function testEmbedding() {
+    const lock = beginMemoryAction();
+    if (!lock) return;
+    const isCurrentAction = () => isCurrentMemoryAction(lock);
     setSaving(true); setError(""); setMessage("");
-    try { const result = await api(`/projects/${params.id}/model-config/test-embedding`, { method: "POST", body: JSON.stringify({ embedding_use_main_connection: Boolean(config.embedding_use_main_connection), provider: config.embedding_use_main_connection ? config.provider : config.embedding_provider, base_url: config.embedding_use_main_connection ? config.base_url : config.embedding_base_url, model: config.embedding_model, dimension: config.embedding_dimension || undefined, api_key: (config.embedding_use_main_connection ? generationKey : embeddingKey) || undefined, test_text: "embedding connectivity test" }) }) as any; update("embedding_dimension", result.dimension); setMessage(`嵌入连接可用：${result.model}，${result.dimension} 维。`); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "嵌入连接测试失败。"); } finally { setSaving(false); }
+    try {
+      const projectId = lock.projectId;
+      const result = await api(`/projects/${projectId}/model-config/test-embedding`, { method: "POST", body: JSON.stringify({ embedding_use_main_connection: Boolean(config.embedding_use_main_connection), provider: config.embedding_use_main_connection ? config.provider : config.embedding_provider, base_url: config.embedding_use_main_connection ? config.base_url : config.embedding_base_url, model: config.embedding_model, dimension: config.embedding_dimension || undefined, api_key: (config.embedding_use_main_connection ? generationKey : embeddingKey) || undefined, test_text: "embedding connectivity test" }) }) as any;
+      if (!isCurrentAction()) return;
+      setConfig((current) => ({ ...current, embedding_dimension: result.dimension }));
+      setMessage(`嵌入连接可用：${result.model}，${result.dimension} 维。`);
+    } catch (reason) {
+      if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "嵌入连接测试失败。");
+    } finally {
+      const current = isCurrentAction();
+      if (memoryActionLock.current === lock) memoryActionLock.current = null;
+      if (current) setSaving(false);
+    }
   }
   async function testGeneration() {
     if (connectionTestUsed) return;
@@ -303,9 +336,24 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     }
   }
   async function indexMemories(rebuild = false) {
-    setSaving(true); setError("");
-    try { const result = await api(`/projects/${params.id}/memory-embeddings/${rebuild ? "rebuild" : "index-missing"}`, { method: "POST" }) as any; setMessage(`索引完成：${result.indexed || 0} 条更新，${result.skipped || 0} 条跳过。`); setIndexStatus(await api(`/projects/${params.id}/memory-embeddings/status`) as Config); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "索引失败。"); } finally { setSaving(false); }
+    const lock = beginMemoryAction();
+    if (!lock) return;
+    const isCurrentAction = () => isCurrentMemoryAction(lock);
+    setSaving(true); setError(""); setMessage("");
+    try {
+      const projectId = lock.projectId;
+      const result = await api(`/projects/${projectId}/memory-embeddings/${rebuild ? "rebuild" : "index-missing"}`, { method: "POST" }) as any;
+      if (!isCurrentAction()) return;
+      setMessage(`索引完成：${result.indexed || 0} 条更新，${result.skipped || 0} 条跳过。`);
+      const status = await api(`/projects/${projectId}/memory-embeddings/status`) as Config;
+      if (isCurrentAction()) setIndexStatus(status);
+    } catch (reason) {
+      if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "索引失败。");
+    } finally {
+      const current = isCurrentAction();
+      if (memoryActionLock.current === lock) memoryActionLock.current = null;
+      if (current) setSaving(false);
+    }
   }
   if (loadedProjectId !== params.id || loading) return <LoadingState />;
   return <form className="form" onSubmit={save}><PageHeader title="模型与记忆检索" description="先保存模型设置，再手动进行一次受控连接测试。打开本页不会自动调用模型。" action={<button className="button" disabled={saving}><Save size={16} />保存</button>} />

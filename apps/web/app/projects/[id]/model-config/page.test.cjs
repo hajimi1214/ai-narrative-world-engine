@@ -205,10 +205,13 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     loadRequestSequence: { current: 0 },
     loadController: { current: null },
     loadedProjectId,
+    memoryActionSequence: { current: 0 },
+    memoryActionLock: { current: null },
     defaults: { provider: "disabled", base_url: "", shared_model: "" },
+    Error,
     AbortController,
     Promise,
-    setConfig(value) { state.config = value; },
+    setConfig(value) { state.config = typeof value === "function" ? value(state.config) : value; runtime.config = state.config; },
     setGenerationKey() {},
     setEmbeddingKey() {},
     setIndexStatus(value) { state.indexStatus = value; },
@@ -217,14 +220,14 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     setConnectionMessage(value) { state.connectionMessage = value; },
     setConnectionTestUsed() {},
     setProviderCapConfirmed() {},
-    setMessage() {},
+    setMessage(value) { state.message = value; },
     setSaving(value) { state.saving = value; },
     setLoading(value) { state.loading = value; },
     setError(value) { state.error = value; },
     setLoadedProjectId(value) { state.loadedProjectId = value; runtime.loadedProjectId = value; },
     api(path, options) {
       const request = deferred();
-      requests.push({ path, signal: options.signal, ...request });
+      requests.push({ path, signal: options?.signal, ...request });
       return request.promise;
     },
   };
@@ -321,6 +324,11 @@ async function flushModelConfigLoad() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+async function flushUntilModelConfigRequests(requests, count) {
+  for (let attempt = 0; requests.length < count && attempt < 10; attempt += 1) await flushModelConfigLoad();
+  assert.ok(requests.length >= count, `expected ${count} model-config requests, received ${requests.length}`);
+}
+
 function modelConfigLoadSnapshot(state) {
   return JSON.parse(JSON.stringify({
     config: state.config,
@@ -331,6 +339,61 @@ function modelConfigLoadSnapshot(state) {
     connection: state.connection,
     connectionMessage: state.connectionMessage,
     loadedProjectId: state.loadedProjectId,
+  }));
+}
+
+function compileModelConfigMemoryAction(name, runtime) {
+  const declarations = ["beginMemoryAction", "isCurrentMemoryAction", name]
+    .map((functionName) => functionSource(functionName)).join("\n");
+  const compiled = ts.transpileModule(`${declarations}\nexports.run = ${name};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  runtime.exports = {};
+  vm.runInNewContext(compiled, runtime);
+  return runtime.exports.run;
+}
+
+function createModelConfigActionHarness(projectId = "project-a") {
+  const harness = createModelConfigLoadHarness(projectId, projectId);
+  const { runtime, requests, state } = harness;
+  state.saving = false;
+  state.message = "";
+  state.error = "";
+  runtime.config = {
+    embedding_use_main_connection: false,
+    embedding_provider: "openai_compatible",
+    embedding_base_url: `https://${projectId}.example/v1`,
+    embedding_model: "embedding-model",
+    embedding_dimension: 1024,
+    provider: "openai_compatible",
+    base_url: `https://${projectId}.example/v1`,
+  };
+  runtime.generationKey = "";
+  runtime.embeddingKey = "";
+  const testEmbedding = compileModelConfigMemoryAction("testEmbedding", runtime);
+  const indexMemories = compileModelConfigMemoryAction("indexMemories", runtime);
+  return { ...harness, testEmbedding, indexMemories };
+}
+
+async function loadActionProject(harness, projectId) {
+  const { runtime, requests } = harness;
+  runtime.params.id = projectId;
+  runtime.currentProjectId.current = projectId;
+  const start = requests.length;
+  runtime.load();
+  const projectLoads = requests.slice(start, start + 3);
+  resolveModelConfigLoad(projectLoads, projectId);
+  await flushModelConfigLoad();
+  return projectLoads;
+}
+
+function modelConfigActionSnapshot(state) {
+  return JSON.parse(JSON.stringify({
+    config: state.config,
+    indexStatus: state.indexStatus,
+    message: state.message,
+    error: state.error,
+    saving: state.saving,
   }));
 }
 
@@ -499,4 +562,144 @@ test("a generation configuration's one-shot attempt cannot be submitted again fr
 
   shared.requests[0].resolve(successfulGenerationResponse("project-a-model"));
   await pending;
+});
+
+test("embedding tests single-flight within a project and can be retried after success", async () => {
+  const harness = createModelConfigActionHarness();
+  const first = harness.testEmbedding();
+  const duplicate = harness.testEmbedding();
+
+  assert.equal(harness.requests.length, 1, "same-render repeated calls must issue one embedding POST");
+  assert.equal(harness.requests[0].path, "/projects/project-a/model-config/test-embedding");
+  assert.equal(harness.state.saving, true);
+  harness.requests[0].resolve({ model: "embedding-a", dimension: 768 });
+  await Promise.all([first, duplicate]);
+  assert.equal(harness.state.config.embedding_dimension, 768);
+  assert.equal(harness.state.message, "嵌入连接可用：embedding-a，768 维。");
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.saving, false);
+
+  const retry = harness.testEmbedding();
+  assert.equal(harness.requests.length, 2, "a settled action must permit a fresh retry");
+  assert.equal(harness.requests[1].path, "/projects/project-a/model-config/test-embedding");
+  harness.requests[1].resolve({ model: "embedding-a", dimension: 1024 });
+  await retry;
+  assert.equal(harness.state.config.embedding_dimension, 1024);
+  assert.equal(harness.state.saving, false);
+});
+
+test("late project A embedding success cannot change project B config, feedback, or saving", async () => {
+  const harness = createModelConfigActionHarness();
+  const projectA = harness.testEmbedding();
+
+  await loadActionProject(harness, "project-b");
+  const projectB = harness.testEmbedding();
+  const projectBPending = modelConfigActionSnapshot(harness.state);
+  assert.equal(harness.requests.at(-1).path, "/projects/project-b/model-config/test-embedding");
+
+  harness.requests[0].resolve({ model: "stale-a-model", dimension: 999 });
+  await projectA;
+  assert.deepEqual(modelConfigActionSnapshot(harness.state), projectBPending,
+    "late A success and finally must not mutate B's config, feedback, or saving state");
+
+  harness.requests.at(-1).resolve({ model: "project-b-model", dimension: 512 });
+  await projectB;
+  assert.equal(harness.state.config.embedding_dimension, 512);
+  assert.equal(harness.state.message, "嵌入连接可用：project-b-model，512 维。");
+  assert.equal(harness.state.saving, false);
+});
+
+test("late project A embedding failure cannot replace project B feedback or clear B saving", async () => {
+  const harness = createModelConfigActionHarness();
+  const projectA = harness.testEmbedding();
+
+  await loadActionProject(harness, "project-b");
+  const projectB = harness.testEmbedding();
+  const projectBPending = modelConfigActionSnapshot(harness.state);
+
+  harness.requests[0].reject(new Error("project-a embedding failed"));
+  await projectA;
+  assert.deepEqual(modelConfigActionSnapshot(harness.state), projectBPending,
+    "late A rejection and finally must not leak errors or clear B's pending state");
+
+  harness.requests.at(-1).reject(new Error("project-b embedding failed"));
+  await projectB;
+  assert.equal(harness.state.error, "project-b embedding failed");
+  assert.equal(harness.state.saving, false);
+});
+
+test("late project A index POST success neither reports completion nor starts a status read", async () => {
+  const harness = createModelConfigActionHarness();
+  const projectA = harness.indexMemories(false);
+
+  await loadActionProject(harness, "project-b");
+  const projectB = harness.indexMemories(true);
+  const projectBPending = modelConfigActionSnapshot(harness.state);
+  const requestCountBeforeLatePost = harness.requests.length;
+
+  harness.requests[0].resolve({ indexed: 7, skipped: 2 });
+  await projectA;
+  assert.deepEqual(modelConfigActionSnapshot(harness.state), projectBPending,
+    "late A POST success and finally must preserve B's pending state");
+  assert.equal(harness.requests.length, requestCountBeforeLatePost,
+    "a stale A POST must not trigger its follow-up status GET");
+
+  harness.requests.at(-1).resolve({ indexed: 3, skipped: 1 });
+  await flushUntilModelConfigRequests(harness.requests, requestCountBeforeLatePost + 1);
+  const statusRequest = harness.requests.at(-1);
+  assert.equal(statusRequest.path, "/projects/project-b/memory-embeddings/status");
+  statusRequest.resolve({ ready_count: 3, marker: "project-b-index" });
+  await projectB;
+  assert.match(harness.state.message, /3 条更新，1 条跳过/);
+  assert.equal(harness.state.indexStatus.marker, "project-b-index");
+  assert.equal(harness.state.saving, false);
+});
+
+test("late project A index status GET cannot overwrite project B index status or saving", async () => {
+  const harness = createModelConfigActionHarness();
+  const projectA = harness.indexMemories(false);
+  harness.requests[0].resolve({ indexed: 4, skipped: 0 });
+  await flushUntilModelConfigRequests(harness.requests, 2);
+  const projectAStatus = harness.requests[1];
+  assert.equal(projectAStatus.path, "/projects/project-a/memory-embeddings/status");
+
+  await loadActionProject(harness, "project-b");
+  const projectB = harness.indexMemories(true);
+  const projectBPending = modelConfigActionSnapshot(harness.state);
+  projectAStatus.resolve({ ready_count: 400, marker: "stale-project-a-status" });
+  await projectA;
+  assert.deepEqual(modelConfigActionSnapshot(harness.state), projectBPending,
+    "late A status success and finally must not update B's indexStatus, feedback, or saving");
+
+  const projectBPost = harness.requests.find((request) => request.path === "/projects/project-b/memory-embeddings/rebuild");
+  assert.ok(projectBPost, "B's rebuild POST should be present");
+  const statusRequestCount = harness.requests.length + 1;
+  projectBPost.resolve({ indexed: 2, skipped: 1 });
+  await flushUntilModelConfigRequests(harness.requests, statusRequestCount);
+  const projectBStatus = harness.requests.at(-1);
+  projectBStatus.resolve({ ready_count: 2, marker: "project-b-status" });
+  await projectB;
+  assert.equal(harness.state.indexStatus.marker, "project-b-status");
+  assert.equal(harness.state.saving, false);
+});
+
+test("a failed memory index action releases its lock and a fresh retry updates current status", async () => {
+  const harness = createModelConfigActionHarness();
+  const failed = harness.indexMemories(false);
+  assert.equal(harness.requests.length, 1);
+  harness.requests[0].reject(new Error("synthetic index failure"));
+  await failed;
+  assert.equal(harness.state.error, "synthetic index failure");
+  assert.equal(harness.state.saving, false);
+
+  const retry = harness.indexMemories(false);
+  assert.equal(harness.requests.length, 2, "a settled failed action must allow exactly one new POST");
+  harness.requests[1].resolve({ indexed: 1, skipped: 0 });
+  await flushUntilModelConfigRequests(harness.requests, 3);
+  assert.equal(harness.requests.length, 3, "the retry performs one current-project status read");
+  harness.requests[2].resolve({ ready_count: 1, marker: "retried-status" });
+  await retry;
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.indexStatus.marker, "retried-status");
+  assert.equal(harness.state.saving, false);
 });
