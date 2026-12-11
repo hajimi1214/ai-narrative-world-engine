@@ -40,6 +40,7 @@ export function useProjectLive(projectId: string) {
     let alive = true;
     let liveRevision = 0;
     let stream: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     setSnapshot(emptyProjectLiveSnapshot(projectId));
     const updateSnapshot = (update: (current: ProjectLiveSnapshot) => ProjectLiveSnapshot) => {
       if (!alive) return;
@@ -69,30 +70,54 @@ export function useProjectLive(projectId: string) {
       },
     });
     pollerRef.current = poller;
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    };
     const closeStream = () => { stream?.close(); stream = null; };
+    const scheduleReconnect = () => {
+      if (!alive || document.hidden || stream || reconnectTimer !== undefined) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (!alive || document.hidden) return;
+        connectStream();
+      }, 1000);
+    };
     const connectStream = () => {
       if (stream || !alive || document.hidden) return;
       if (typeof EventSource === "undefined") { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); return; }
       updateSnapshot((current) => ({ ...current, streamState: "connecting" }));
       let connection: EventSource;
       try { connection = new EventSource(`${apiUrl}/projects/${projectId}/ai-live/stream`); }
-      catch { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); return; }
+      catch { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); scheduleReconnect(); return; }
       stream = connection;
-      connection.onopen = () => { if (alive && stream === connection) updateSnapshot((current) => ({ ...current, streamState: "live" })); };
-      connection.onerror = () => { if (alive && stream === connection) updateSnapshot((current) => ({ ...current, streamState: "recovering" })); };
+      connection.onopen = () => {
+        if (alive && stream === connection) {
+          clearReconnectTimer();
+          updateSnapshot((current) => ({ ...current, streamState: "live" }));
+        }
+      };
+      connection.onerror = () => {
+        if (!alive || stream !== connection) return;
+        connection.close();
+        stream = null;
+        updateSnapshot((current) => ({ ...current, streamState: "recovering" }));
+        scheduleReconnect();
+      };
       connection.addEventListener("snapshot", (event: Event) => {
         if (!alive || document.hidden || stream !== connection) return;
         try {
           const sessions = JSON.parse((event as MessageEvent).data).sessions;
           if (!Array.isArray(sessions)) throw new Error("INVALID_LIVE_SNAPSHOT");
           liveRevision += 1;
+          clearReconnectTimer();
           updateSnapshot((current) => ({ ...current, liveSessions: sessions, lastStreamAt: Date.now(), streamState: "live" }));
         } catch { updateSnapshot((current) => ({ ...current, streamState: "recovering" })); }
       });
     };
     const visibilityChanged = () => {
       poller.setPaused(document.hidden);
-      if (document.hidden) { closeStream(); updateSnapshot((current) => ({ ...current, streamState: "paused" })); }
+      if (document.hidden) { clearReconnectTimer(); closeStream(); updateSnapshot((current) => ({ ...current, streamState: "paused" })); }
       else connectStream();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -102,6 +127,7 @@ export function useProjectLive(projectId: string) {
       poller.dispose();
       if (pollerRef.current === poller) pollerRef.current = null;
       document.removeEventListener("visibilitychange", visibilityChanged);
+      clearReconnectTimer();
       closeStream();
     };
   }, [projectId]);

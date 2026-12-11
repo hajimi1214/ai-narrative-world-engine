@@ -25,9 +25,11 @@ function createHookHarness() {
   const pollers = [];
   const streams = [];
   const requests = [];
+  const timers = [];
   const documentListeners = new Map();
   let hookIndex = 0;
   let documentHidden = false;
+  let timerSequence = 0;
 
   function useState(initialValue) {
     const index = hookIndex++;
@@ -65,10 +67,33 @@ function createHookHarness() {
     }
     addEventListener(name, callback) { this.listeners.set(name, callback); }
     close() { this.closed = true; }
+    emitOpen() { this.onopen?.(); }
+    emitError() { this.onerror?.(); }
     emitSnapshot(sessions) {
       this.listeners.get("snapshot")?.({ data: JSON.stringify({ sessions }) });
     }
   }
+
+  function setTimeoutMock(callback, delay) {
+    const timer = { id: ++timerSequence, callback, delay, cleared: false, fired: false };
+    timers.push(timer);
+    return timer.id;
+  }
+
+  function clearTimeoutMock(id) {
+    const timer = timers.find((item) => item.id === id);
+    if (timer) timer.cleared = true;
+  }
+
+  function runNextTimer() {
+    const timer = timers.find((item) => !item.cleared && !item.fired);
+    if (!timer) return false;
+    timer.fired = true;
+    timer.callback();
+    return true;
+  }
+
+  const pendingTimers = () => timers.filter((timer) => !timer.cleared && !timer.fired);
 
   const mockDocument = {
     get hidden() { return documentHidden; },
@@ -118,6 +143,8 @@ function createHookHarness() {
     AbortController,
     EventSource: MockEventSource,
     document: mockDocument,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
     Date: { now: () => 1700000000000 },
     JSON,
     Promise,
@@ -140,7 +167,11 @@ function createHookHarness() {
     }
   }
 
-  return { render, commitEffects, pollers, streams, requests, setDocumentHidden: (value) => { documentHidden = value; } };
+  function unmount() {
+    for (const slot of slots) slot?.cleanup?.();
+  }
+
+  return { render, commitEffects, unmount, pollers, streams, requests, timers, pendingTimers, runNextTimer, setDocumentHidden: (value) => { documentHidden = value; } };
 }
 
 function ids(value) {
@@ -220,4 +251,61 @@ test("switching projects masks the old live snapshot before the new effect runs"
   assert.deepEqual(ids(readyBView.liveSessions), ["stream-session-project-b"]);
   assert.equal(readyBView.streamState, "live");
   assert.equal(readyBView.lastStreamAt, 1700000000000);
+});
+
+test("an SSE error closes the old stream and schedules only one delayed reconnect", () => {
+  const harness = createHookHarness();
+  harness.render("project-a");
+  harness.commitEffects();
+  const failedStream = harness.streams[0];
+
+  failedStream.emitError();
+  assert.equal(failedStream.closed, true, "the errored connection should be closed before reconnecting");
+  assert.equal(harness.pollers[0].disposed, false, "SSE failure should retain the HTTP poller fallback");
+  assert.equal(harness.pendingTimers().length, 1, "one reconnect should be scheduled for the failed stream");
+  assert.ok(harness.pendingTimers()[0].delay > 0, "reconnect should use a non-zero backoff delay");
+
+  failedStream.emitError();
+  assert.equal(harness.pendingTimers().length, 1, "duplicate error events must not create concurrent reconnect timers");
+  assert.equal(harness.runNextTimer(), true);
+  assert.equal(harness.streams.length, 2, "the backoff timer should open exactly one replacement connection");
+  assert.equal(harness.streams[1].closed, false);
+});
+
+test("a reconnected SSE stream restores live state on open and snapshot", () => {
+  const harness = createHookHarness();
+  harness.render("project-a");
+  harness.commitEffects();
+  harness.streams[0].emitError();
+  harness.runNextTimer();
+  const reconnectedStream = harness.streams[1];
+
+  reconnectedStream.emitOpen();
+  assert.equal(harness.render("project-a").streamState, "live", "a successful EventSource open restores live status");
+  reconnectedStream.emitSnapshot([{ id: "recovered-session", status: "RUNNING" }]);
+  const recovered = harness.render("project-a");
+  assert.equal(recovered.streamState, "live");
+  assert.deepEqual(ids(recovered.liveSessions), ["recovered-session"]);
+  assert.equal(harness.pendingTimers().length, 0, "a healthy stream must not retain a reconnect timer");
+});
+
+test("project switch and unmount cancel pending SSE reconnect timers", () => {
+  const harness = createHookHarness();
+  harness.render("project-a");
+  harness.commitEffects();
+  harness.streams[0].emitError();
+  assert.equal(harness.pendingTimers().length, 1);
+
+  harness.render("project-b");
+  harness.commitEffects();
+  assert.equal(harness.pendingTimers().length, 0, "switching projects should clear A's reconnect timer");
+  assert.equal(harness.runNextTimer(), false, "a stale project timer must not create another connection");
+  assert.equal(harness.streams.length, 2, "only A's failed stream and B's initial stream should exist");
+
+  harness.streams[1].emitError();
+  assert.equal(harness.pendingTimers().length, 1);
+  harness.unmount();
+  assert.equal(harness.pendingTimers().length, 0, "unmount should clear pending reconnect work");
+  assert.equal(harness.runNextTimer(), false, "unmounted hooks must not reconnect");
+  assert.equal(harness.streams.length, 2);
 });
