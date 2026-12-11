@@ -7,12 +7,16 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const projectRunsDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "loadProjectRuns",
+);
+assert.ok(projectRunsDeclaration, "the library should expose its two-source run loader for isolated tests");
 const helperDeclaration = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "findLatestActiveRunAcrossProjects",
 );
 assert.ok(helperDeclaration, "the library should expose its active-run selector for isolated tests");
 const compiled = ts.transpileModule(
-  `${helperDeclaration.getText(sourceFile)}\nexports.findLatestActiveRunAcrossProjects = findLatestActiveRunAcrossProjects;`,
+  `${projectRunsDeclaration.getText(sourceFile)}\n${helperDeclaration.getText(sourceFile)}\nexports.loadProjectRuns = loadProjectRuns;\nexports.findLatestActiveRunAcrossProjects = findLatestActiveRunAcrossProjects;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const helper = {};
@@ -150,28 +154,89 @@ test("the current model test still reports a connection failure", async () => {
   assert.equal(harness.state.modelMessage, "synthetic connection failure");
 });
 
-test("resume selection includes projects after the twentieth and caps concurrent run reads at four", async () => {
+test("a failed Auto Director list still returns author-guided resumable runs", async () => {
+  const project = { id: "project-author" };
+  const paths = [];
+  const runs = await helper.loadProjectRuns(project, async (path) => {
+    paths.push(path);
+    if (path.includes("auto-director")) throw new Error("synthetic Auto Director list failure");
+    return [{ id: "author-run", status: "PAUSED", updated_at: "2026-12-11T12:00:00Z" }];
+  });
+
+  assert.equal(paths.length, 2, "a failure from one source must not skip the other source");
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].id, "author-run");
+  assert.equal(runs[0].run_mode, "AUTHOR_GUIDED_VOLUME");
+});
+
+test("a failed author-guided list still returns Auto Director resumable runs", async () => {
+  const project = { id: "project-auto" };
+  const paths = [];
+  const runs = await helper.loadProjectRuns(project, async (path) => {
+    paths.push(path);
+    if (path.includes("author-guided-volume")) throw new Error("synthetic author-guided list failure");
+    return [{ id: "auto-run", status: "RUNNING", updated_at: "2026-12-11T12:00:00Z" }];
+  });
+
+  assert.equal(paths.length, 2, "a failure from one source must not discard the other source");
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].id, "auto-run");
+  assert.equal(runs[0].run_mode, "FULL_AUTO");
+});
+
+test("aborting after the first run list prevents starting the second source", async () => {
+  const controller = new AbortController();
+  const paths = [];
+  const runs = await helper.loadProjectRuns({ id: "project-aborted" }, async (path, options) => {
+    paths.push(path);
+    assert.equal(options.signal, controller.signal);
+    controller.abort();
+    return [{ id: "already-loaded", status: "RUNNING", updated_at: "2026-12-11T12:00:00Z" }];
+  }, controller.signal);
+
+  assert.deepEqual(paths, ["/projects/project-aborted/auto-director/runs?limit=20&step_limit=1"]);
+  assert.equal(runs.length, 1, "the completed first source remains safe to return when cancellation stops the second request");
+});
+
+test("resume selection includes projects after the twentieth and caps HTTP requests at four across both modes", async () => {
   const projects = Array.from({ length: 21 }, (_, index) => ({ id: `project-${index + 1}` }));
   let active = 0;
   let peakActive = 0;
-  const loadedProjectIds = [];
-  const latest = await helper.findLatestActiveRunAcrossProjects(projects, async (project) => {
-    const projectId = typeof project === "string" ? project : project.id;
-    loadedProjectIds.push(projectId);
-    active += 1;
-    peakActive = Math.max(peakActive, active);
-    await new Promise((resolve) => setTimeout(resolve, 1));
-    active -= 1;
-    return projectId === "project-21"
-      ? [{ id: "run-21", run_mode: "AUTHOR_GUIDED_VOLUME", status: "PAUSED", updated_at: "2026-12-11T12:00:00Z" }]
-      : [];
+  const requestPaths = [];
+  let project20Runs = [];
+  const latest = await helper.findLatestActiveRunAcrossProjects(projects, async (project, signal) => {
+    const runs = await helper.loadProjectRuns(project, async (path, options) => {
+      requestPaths.push(path);
+      assert.equal(options.signal, signal, "each mode lookup receives the project's current abort signal");
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      active -= 1;
+      if (project.id === "project-20" && path.includes("auto-director")) {
+        return [{ id: "auto-run-20", status: "PAUSED", updated_at: "2026-12-11T12:00:00Z" }];
+      }
+      if (project.id === "project-21" && path.includes("auto-director")) {
+        return [{ id: "older-auto-run-21", status: "FAILED", updated_at: "2026-12-11T11:00:00Z" }];
+      }
+      if (project.id === "project-21" && path.includes("author-guided-volume")) {
+        return [{ id: "run-21", status: "BLOCKED", updated_at: "2026-12-11T13:00:00Z" }];
+      }
+      return [];
+    }, signal);
+    if (project.id === "project-20") project20Runs = runs;
+    return runs;
   });
 
   assert.equal(latest?.projectId, "project-21");
   assert.equal(latest?.id, "run-21");
-  assert.equal(loadedProjectIds.length, 21);
-  assert.deepEqual([...loadedProjectIds].sort(), projects.map((project) => project.id).sort());
-  assert.ok(peakActive <= 4, `run lookups peaked at ${peakActive} concurrent requests`);
+  assert.equal(latest?.run_mode, "AUTHOR_GUIDED_VOLUME");
+  assert.equal(project20Runs[0]?.run_mode, "FULL_AUTO", "Auto Director records without an explicit mode use the correct source fallback");
+  assert.equal(requestPaths.length, 42, "both list endpoints are requested for every project");
+  assert.ok(requestPaths.includes("/projects/project-21/auto-director/runs?limit=20&step_limit=1"));
+  assert.ok(requestPaths.includes("/projects/project-21/author-guided-volume/runs"));
+  assert.ok(peakActive <= 4, `HTTP run-list requests peaked at ${peakActive} concurrent requests`);
+  assert.match(source, /directorHref\(latest\.projectId, latest\)/, "the selected mode is passed through to the mode-aware destination helper");
+  assert.match(source, /selectedRunMode=\{activeRunMode\}/, "the selected mode is also passed to the live showcase");
 });
 
 test("a failed project lookup does not hide a resumable run from another project", async () => {

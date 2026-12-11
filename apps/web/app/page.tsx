@@ -23,6 +23,30 @@ const modes: Array<{ id: Mode; title: string; description: string; icon: typeof 
 const blankDirection = { title: "", selling_point: "", premise: "", ending: "", core_conflict: "", world_boundaries: [], protagonist: { name: "", role: "", desire: "", cost: "" }, first_volume_goal: "", first_ten_chapter_promises: [], foreshadowing_directions: [], style_advice: "" };
 const lines = (value: unknown) => Array.isArray(value) ? value.join("\n") : String(value || "");
 
+async function loadProjectRuns(
+  project: Project,
+  load: (path: string, options?: RequestInit) => Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<Array<RunSummary & { updated_at?: string }>> {
+  const sources = [
+    { path: `/projects/${project.id}/auto-director/runs?limit=20&step_limit=1`, runMode: "FULL_AUTO" },
+    { path: `/projects/${project.id}/author-guided-volume/runs`, runMode: "AUTHOR_GUIDED_VOLUME" },
+  ];
+  const runs: Array<RunSummary & { updated_at?: string }> = [];
+  for (const source of sources) {
+    if (signal?.aborted) break;
+    try {
+      const result = await load(source.path, { signal });
+      if (Array.isArray(result)) {
+        runs.push(...result.map((run) => ({ ...run, run_mode: run.run_mode || source.runMode })));
+      }
+    } catch {
+      // One workflow's list can fail without hiding resumable runs from the other.
+    }
+  }
+  return runs;
+}
+
 async function findLatestActiveRunAcrossProjects(
   projects: Project[],
   loadRuns: (project: Project, signal?: AbortSignal) => Promise<Array<RunSummary & { updated_at?: string }>>,
@@ -108,9 +132,8 @@ export default function Home() {
   useEffect(() => {
     const controller = new AbortController();
     if (!projects.length) { setAutoProjectId(""); setActiveRunId(""); setActiveRunMode(""); setActiveRunHref(""); return; }
-    void findLatestActiveRunAcrossProjects(projects, async (project, signal) =>
-      await api(`/projects/${project.id}/auto-director/runs?limit=20&step_limit=1`, { signal }) as Array<RunSummary & { updated_at?: string }>,
-      controller.signal,
+    void findLatestActiveRunAcrossProjects(projects, (project, signal) =>
+      loadProjectRuns(project, api, signal), controller.signal,
     ).then((latest) => {
       if (controller.signal.aborted) return;
       setAutoProjectId(latest?.projectId || ""); setActiveRunId(latest?.id || ""); setActiveRunMode(latest?.run_mode || ""); setActiveRunHref(latest ? directorHref(latest.projectId, latest) : "");
