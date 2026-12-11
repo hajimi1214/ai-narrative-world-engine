@@ -258,7 +258,7 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
         <DeveloperData value={run.proposal} label="提案原始数据" />
       </SectionCard>
       <SectionCard title="角色选择模拟" description="使用已批准的场景提案检查角色下一步的候选行动。">
-        <div className="row"><select value={characterId} onChange={(event) => setCharacterId(event.target.value)} disabled={busy || sceneAction !== null}>{run.proposal.participants.map((id) => <option key={id} value={id}>{characterName(id)}</option>)}</select><button className="secondary" disabled={busy || sceneAction !== null || !characterId} onClick={() => simulate(false)}>{sceneActionLabel("simulate-rule", "规则模拟", "正在模拟…")}</button><button disabled={busy || sceneAction !== null || !characterId} onClick={() => simulate(true)}><Bot size={15} /> {sceneActionLabel("simulate-ai", "AI 模拟", "正在 AI 模拟…")}</button></div>
+        <div className="row"><select aria-label="选择要模拟的角色" value={characterId} onChange={(event) => setCharacterId(event.target.value)} disabled={busy || sceneAction !== null}>{run.proposal.participants.map((id) => <option key={id} value={id}>{characterName(id)}</option>)}</select><button className="secondary" disabled={busy || sceneAction !== null || !characterId} onClick={() => simulate(false)}>{sceneActionLabel("simulate-rule", "规则模拟", "正在模拟…")}</button><button disabled={busy || sceneAction !== null || !characterId} onClick={() => simulate(true)}><Bot size={15} /> {sceneActionLabel("simulate-ai", "AI 模拟", "正在 AI 模拟…")}</button></div>
         {characterRun && <DeveloperData value={characterRun} label="角色模拟数据" />}
       </SectionCard>
       <SectionCard title="场景排演" description="排演属于临时工作区；有效候选不会直接成为正式世界历史。">

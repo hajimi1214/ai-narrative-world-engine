@@ -170,6 +170,10 @@ test("scenario controls are disabled while an action is pending and show progres
   for (const label of ["正在推演", "正在模拟", "正在 AI 模拟", "正在批准", "正在拒绝", "正在创建排演", "正在创建 AI 排演", "正在排演", "正在裁定", "正在 AI 裁定"]) assert.ok(source.includes(label), label);
 });
 
+test("role simulation selector has an accessible name", () => {
+  assert.match(source, /<SectionCard title="角色选择模拟"[\s\S]*?<select[^>]*aria-label="选择要模拟的角色"/);
+});
+
 test("director hides old project context until current reads resolve and ignores late action results", () => {
   assert.equal(projectHelpersApi.isCurrentDirectorProject(2, 2, "project-b", "project-b"), true);
   assert.equal(projectHelpersApi.isCurrentDirectorProject(1, 2, "project-a", "project-b"), false);
