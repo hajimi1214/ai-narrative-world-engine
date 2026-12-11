@@ -7,6 +7,7 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "character-detail.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("character-detail.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const routeSource = fs.readFileSync(path.join(__dirname, "..", "..", "app", "projects", "[id]", "characters", "[characterId]", "page.tsx"), "utf8");
 
 function findFunction(name) {
   let found;
@@ -30,6 +31,13 @@ function findVariableInitializer(name) {
   return found;
 }
 
+const ownershipHelperCompiled = ts.transpileModule(
+  `${findFunction("isCharacterInProject").getText(sourceFile).replace(/^export\s+/, "")}\nexports.isCharacterInProject = isCharacterInProject;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const ownershipHelpers = {};
+vm.runInNewContext(ownershipHelperCompiled, { exports: ownershipHelpers });
+
 const lineItemsInitializer = findVariableInitializer("lineItems");
 const voiceProfileValueInitializer = findVariableInitializer("voiceProfileValue");
 const voiceProfileValueCompiled = ts.transpileModule(
@@ -50,12 +58,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createVoiceSaveHarness(shared, characterId, voiceDraft) {
+function createVoiceSaveHarness(shared, projectId, characterId, voiceDraft) {
   const exports = {};
   vm.runInNewContext(saveVoiceProfileCompiled, {
     exports,
+    projectId,
     characterId,
     voiceDraft,
+    characterBelongsToProject: true,
+    voiceDraftMatchesCurrentCharacter: true,
+    currentProjectId: shared.currentProjectId,
     currentCharacterId: shared.currentCharacterId,
     voiceSaveRequest: shared.voiceSaveRequest,
     voiceProfileValue: voiceHelpers.voiceProfileValue,
@@ -80,6 +92,7 @@ function createVoiceSaveHarness(shared, characterId, voiceDraft) {
 
 function createVoiceSaveState() {
   return {
+    currentProjectId: { current: "project-a" },
     currentCharacterId: { current: "character-a" },
     voiceSaveRequest: { current: 0 },
     savedSnapshot: "character-a-saved-profile",
@@ -96,6 +109,7 @@ function createVoiceSaveState() {
 }
 
 function switchVoiceSaveHarnessToCharacterB(shared) {
+  shared.currentProjectId.current = "project-b";
   shared.currentCharacterId.current = "character-b";
   shared.voiceSaveRequest.current += 1;
   shared.saving = false;
@@ -227,6 +241,48 @@ function createVoiceLeaveGuardHarness(options = {}) {
   };
 }
 
+test("project character route passes both project and character IDs", () => {
+  assert.match(routeSource, /<CharacterDetail projectId=\{params\.id\} characterId=\{params\.characterId\} \/>/);
+});
+
+test("character ownership accepts only an exact project and character match", () => {
+  const character = { id: "character-a", project_id: "project-a", name: "Synthetic character" };
+  assert.equal(ownershipHelpers.isCharacterInProject(character, "project-a", "character-a"), true);
+
+  for (const invalid of [
+    { ...character, project_id: "project-b" },
+    { id: "character-a", name: "Missing project" },
+    { project_id: "project-a", name: "Missing character" },
+    { ...character, id: "character-b" },
+    null,
+    undefined,
+    [],
+  ]) {
+    assert.equal(ownershipHelpers.isCharacterInProject(invalid, "project-a", "character-a"), false);
+  }
+  assert.equal(ownershipHelpers.isCharacterInProject(character, "", "character-a"), false);
+  assert.equal(ownershipHelpers.isCharacterInProject(character, "project-a", ""), false);
+});
+
+test("character detail isolates all query caches and delays dependent reads until ownership is verified", () => {
+  assert.match(source, /queryKey:\["character", projectId, characterId\]/);
+  assert.match(source, /queryKey:\["knowledge", projectId, characterId\]/);
+  assert.match(source, /queryKey:\["memories", projectId, characterId\]/);
+  const ownershipCheck = source.indexOf("const characterBelongsToProject = isCharacterInProject(data, projectId, characterId)");
+  const knowledgeQuery = source.indexOf("const knowledge = useQuery", ownershipCheck);
+  const memoriesQuery = source.indexOf("const memories = useQuery", ownershipCheck);
+  assert.ok(ownershipCheck >= 0 && knowledgeQuery > ownershipCheck && memoriesQuery > ownershipCheck);
+  assert.match(source.slice(knowledgeQuery, source.indexOf(";", knowledgeQuery)), /enabled: characterBelongsToProject/);
+  assert.match(source.slice(memoriesQuery, source.indexOf(";", memoriesQuery)), /enabled: characterBelongsToProject/);
+});
+
+test("mismatched character ownership uses a generic retry state before rendering entity details", () => {
+  assert.match(source, /if \(character\.isError \|\| !characterBelongsToProject\) return <ErrorState message="暂时无法读取人物数据。" retry=\{\(\) => void character\.refetch\(\)\} \/>/);
+  const guard = source.indexOf("if (character.isError || !characterBelongsToProject)");
+  const renderDetails = source.indexOf("<PageHeader title={data.name}");
+  assert.ok(guard >= 0 && renderDetails > guard, "unowned response must be rejected before rendering the character name");
+});
+
 test("voice editor exposes unsaved state and avoids redundant saves", () => {
   assert.match(source, /const voiceProfileValue = \(draft: VoiceDraft\)/);
   assert.match(source, /const voiceProfileSnapshot = \(draft: VoiceDraft\) => JSON\.stringify\(voiceProfileValue\(draft\)\)/);
@@ -250,12 +306,12 @@ test("a late character A save success cannot overwrite character B voice state",
   const draftA = { register: "A 的语域", diction: "A 的措辞", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
   const draftB = { register: "B 的语域", diction: "B 的措辞", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
 
-  const saveA = createVoiceSaveHarness(shared, "character-a", draftA);
+  const saveA = createVoiceSaveHarness(shared, "project-a", "character-a", draftA);
   const pendingA = saveA();
   assert.equal(shared.requests[0].path, "/characters/character-a", "save URL must capture the character id at request start");
 
   switchVoiceSaveHarnessToCharacterB(shared);
-  const saveB = createVoiceSaveHarness(shared, "character-b", draftB);
+  const saveB = createVoiceSaveHarness(shared, "project-b", "character-b", draftB);
   const pendingB = saveB();
   assert.equal(shared.requests[1].path, "/characters/character-b");
   assert.deepEqual(JSON.parse(shared.requests[1].options.body), {
@@ -270,7 +326,7 @@ test("a late character A save success cannot overwrite character B voice state",
   assert.equal(shared.message, "");
   assert.equal(shared.error, "");
   assert.equal(shared.saving, true, "the stale success must not clear character B's pending state");
-  assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "character-a"] }]), "the stale save should invalidate the character captured when it started");
+  assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "project-a", "character-a"] }]), "the stale save should invalidate the project and character captured when it started");
 
   shared.requests[1].resolve({ ok: true });
   await pendingB;
@@ -280,8 +336,8 @@ test("a late character A save success cannot overwrite character B voice state",
   assert.equal(shared.error, "");
   assert.equal(shared.saving, false);
   assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([
-    { queryKey: ["character", "character-a"] },
-    { queryKey: ["character", "character-b"] },
+    { queryKey: ["character", "project-a", "character-a"] },
+    { queryKey: ["character", "project-b", "character-b"] },
   ]));
 });
 
@@ -290,9 +346,9 @@ test("a late character A save failure cannot replace character B voice state", a
   const draftA = { register: "A 的旧设定", diction: "", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
   const draftB = { register: "B 的当前设定", diction: "", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
 
-  const pendingA = createVoiceSaveHarness(shared, "character-a", draftA)();
+  const pendingA = createVoiceSaveHarness(shared, "project-a", "character-a", draftA)();
   switchVoiceSaveHarnessToCharacterB(shared);
-  const pendingB = createVoiceSaveHarness(shared, "character-b", draftB)();
+  const pendingB = createVoiceSaveHarness(shared, "project-b", "character-b", draftB)();
 
   shared.requests[0].reject(new Error("character A save failed"));
   await pendingA;
@@ -313,7 +369,7 @@ test("a late character A save failure cannot replace character B voice state", a
   assert.equal(shared.message, "表达声线已保存。之后写作将把这些设定作为对白风格参考。");
   assert.equal(shared.error, "");
   assert.equal(shared.saving, false);
-  assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "character-b"] }]));
+  assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "project-b", "character-b"] }]));
 });
 
 test("unsaved voice changes block browser unload", () => {
@@ -392,7 +448,7 @@ test("successful voice save releases the unload guard", async () => {
   const cleanup = dirtyPage.runtime.guard();
   const shared = createVoiceSaveState();
   shared.savedSnapshot = initialSavedSnapshot;
-  const saving = createVoiceSaveHarness(shared, "character-a", draft)();
+  const saving = createVoiceSaveHarness(shared, "project-a", "character-a", draft)();
   assert.equal(shared.requests.length, 1);
 
   shared.requests[0].resolve({ ok: true });

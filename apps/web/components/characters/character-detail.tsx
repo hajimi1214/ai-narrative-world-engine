@@ -20,30 +20,42 @@ const voiceProfileValue = (draft: VoiceDraft) => Object.fromEntries(Object.entri
 }).filter(([, value]) => Array.isArray(value) ? value.length > 0 : Boolean(value)));
 const voiceProfileSnapshot = (draft: VoiceDraft) => JSON.stringify(voiceProfileValue(draft));
 
-export function CharacterDetail({ characterId }: { characterId: string }) {
+export function isCharacterInProject(item: unknown, projectId: string, characterId: string) {
+  if (!projectId.trim() || !characterId.trim() || !item || typeof item !== "object" || Array.isArray(item)) return false;
+  const character = item as Record<string, unknown>;
+  return typeof character.id === "string" && Boolean(character.id.trim()) && character.id === characterId
+    && typeof character.project_id === "string" && character.project_id === projectId;
+}
+
+export function CharacterDetail({ projectId, characterId }: { projectId: string; characterId: string }) {
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("overview");
   const [voiceDraft, setVoiceDraft] = useState<VoiceDraft>(emptyVoice);
   const [voiceSavedSnapshot, setVoiceSavedSnapshot] = useState(voiceProfileSnapshot(emptyVoice));
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState("");
   const [voiceError, setVoiceError] = useState("");
+  const currentProjectId = useRef(projectId);
   const currentCharacterId = useRef(characterId);
+  currentProjectId.current = projectId;
   currentCharacterId.current = characterId;
   const voiceDraftCharacterId = useRef(characterId);
+  const voiceDraftProjectId = useRef(projectId);
   const voiceSaveRequest = useRef(0);
   const queryClient = useQueryClient();
-  const character = useQuery({ queryKey:["character", characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
-  const knowledge = useQuery({ queryKey:["knowledge", characterId], queryFn:() => api(`/characters/${characterId}/knowledge`) as Promise<any[]> });
-  const memories = useQuery({ queryKey:["memories", characterId], queryFn:() => api(`/characters/${characterId}/memories`) as Promise<any[]> });
+  const character = useQuery({ queryKey:["character", projectId, characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
   const data = character.data;
+  const characterBelongsToProject = isCharacterInProject(data, projectId, characterId);
+  const knowledge = useQuery({ queryKey:["knowledge", projectId, characterId], queryFn:() => api(`/characters/${characterId}/knowledge`) as Promise<any[]>, enabled: characterBelongsToProject });
+  const memories = useQuery({ queryKey:["memories", projectId, characterId], queryFn:() => api(`/characters/${characterId}/memories`) as Promise<any[]>, enabled: characterBelongsToProject });
   useEffect(() => {
     voiceSaveRequest.current += 1;
     setVoiceSaving(false);
     setVoiceMessage(""); setVoiceError("");
     return () => { voiceSaveRequest.current += 1; };
-  }, [characterId]);
+  }, [projectId, characterId]);
   useEffect(() => {
-    if (!data) return;
+    if (!characterBelongsToProject) return;
+    voiceDraftProjectId.current = projectId;
     voiceDraftCharacterId.current = characterId;
     const profile = data.voice_profile || {};
     setVoiceDraft({
@@ -68,8 +80,9 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
       verbal_tics: lines(profile.verbal_tics),
       avoid: lines(profile.avoid),
     }));
-  }, [characterId, data]);
-  const voiceDirty = voiceDraftCharacterId.current === characterId
+  }, [projectId, characterId, data, characterBelongsToProject]);
+  const voiceDraftMatchesCurrentCharacter = voiceDraftProjectId.current === projectId && voiceDraftCharacterId.current === characterId;
+  const voiceDirty = voiceDraftMatchesCurrentCharacter
     && voiceProfileSnapshot(voiceDraft) !== voiceSavedSnapshot;
   useEffect(() => {
     if (!voiceDirty) return;
@@ -119,16 +132,20 @@ export function CharacterDetail({ characterId }: { characterId: string }) {
     };
   }, [voiceDirty]);
   if (character.isLoading) return <LoadingState />;
-  if (character.isError) return <ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} />;
+  if (character.isError || !characterBelongsToProject) return <ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} />;
+  if (tab === "voice" && !voiceDraftMatchesCurrentCharacter) return <LoadingState />;
   async function saveVoiceProfile() {
+    if (!characterBelongsToProject || !voiceDraftMatchesCurrentCharacter) return;
+    const requestProjectId = projectId;
     const requestCharacterId = characterId;
     const requestId = ++voiceSaveRequest.current;
-    const isCurrentRequest = () => requestId === voiceSaveRequest.current && requestCharacterId === currentCharacterId.current;
+    const isCurrentRequest = () => requestId === voiceSaveRequest.current
+      && requestProjectId === currentProjectId.current && requestCharacterId === currentCharacterId.current;
     setVoiceSaving(true); setVoiceMessage(""); setVoiceError("");
     const profile = voiceProfileValue(voiceDraft);
     try {
       await api(`/characters/${requestCharacterId}`, { method: "PATCH", body: JSON.stringify({ voice_profile: profile }) });
-      await queryClient.invalidateQueries({ queryKey: ["character", requestCharacterId] });
+      await queryClient.invalidateQueries({ queryKey: ["character", requestProjectId, requestCharacterId] });
       if (!isCurrentRequest()) return;
       setVoiceSavedSnapshot(JSON.stringify(profile));
       setVoiceMessage("表达声线已保存。之后写作将把这些设定作为对白风格参考。");
