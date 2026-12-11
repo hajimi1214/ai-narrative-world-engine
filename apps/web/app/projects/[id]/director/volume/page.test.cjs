@@ -74,7 +74,14 @@ const projectRequestEffectCompiled = ts.transpileModule(`exports.createCleanup =
 }).outputText;
 
 function createOperationHarness(initialProjectId = "project-a") {
-  const state = { busy: false, message: "", actionError: "", error: "" };
+  const state = {
+    busy: false,
+    message: "",
+    actionError: "",
+    error: "",
+    completionProposal: { id: "proposal-1", status: "PROPOSED" },
+    completionProposalUpdates: [],
+  };
   const requests = [];
   const operationLockRef = { current: null };
   const activeOperationRequest = { current: null };
@@ -95,6 +102,7 @@ function createOperationHarness(initialProjectId = "project-a") {
     setMessage(value) { state.message = value; },
     setActionError(value) { state.actionError = value; },
     setError(value) { state.error = value; },
+    setCompletionProposal(value) { state.completionProposalUpdates.push(value); state.completionProposal = value; },
     setOperationFailure(reason, fallback) { state.actionError = reason instanceof Error ? reason.message : fallback; },
     acquireOperationLockToken: helper.acquireOperationLockToken,
     releaseOperationLockToken: helper.releaseOperationLockToken,
@@ -115,6 +123,7 @@ function createOperationHarness(initialProjectId = "project-a") {
       requestedRunId: undefined,
       volume: { id: volumeId },
       run: { id: runId },
+      completionProposal: state.completionProposal,
       ApiError: class ApiError extends Error {},
     };
     vm.runInNewContext(operationHandlerCompiled, runtime);
@@ -411,4 +420,53 @@ test("a failure from the current project's action remains visible and releases i
   assert.equal(harness.state.busy, false);
   assert.equal(harness.operationLockRef.current, null, "the current request should release its own lock");
   assert.equal(harness.pollerRef.current.refreshes, 1);
+});
+
+test("a successful current-project action clears the old completion proposal", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const action = projectA.action("continue");
+
+  assert.equal(harness.state.completionProposal.id, "proposal-1", "the proposal remains while the operation is pending");
+  harness.requests[0].resolve({ ok: true });
+  assert.equal(await action, true);
+
+  assert.deepEqual(harness.state.completionProposalUpdates, [null]);
+  assert.equal(harness.state.completionProposal, null);
+});
+
+test("a successful current-project run action clears the old completion proposal", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const action = projectA.runAction("retry");
+
+  harness.requests[0].resolve({ ok: true });
+  await action;
+
+  assert.deepEqual(harness.state.completionProposalUpdates, [null]);
+  assert.equal(harness.state.completionProposal, null);
+});
+
+test("a failed current-project action preserves the existing completion proposal", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const action = projectA.action("continue");
+
+  harness.requests[0].reject(new Error("continue failed"));
+  assert.equal(await action, false);
+
+  assert.deepEqual(harness.state.completionProposalUpdates, []);
+  assert.deepEqual(harness.state.completionProposal, { id: "proposal-1", status: "PROPOSED" });
+});
+
+test("a failed current-project run action preserves the existing completion proposal", async () => {
+  const harness = createOperationHarness("project-a");
+  const projectA = harness.projectRuntime("project-a");
+  const action = projectA.runAction("retry");
+
+  harness.requests[0].reject(new Error("retry failed"));
+  await action;
+
+  assert.deepEqual(harness.state.completionProposalUpdates, []);
+  assert.deepEqual(harness.state.completionProposal, { id: "proposal-1", status: "PROPOSED" });
 });

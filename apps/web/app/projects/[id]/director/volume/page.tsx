@@ -248,6 +248,7 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
       await api(endpoint, { method: "POST", body: body ? JSON.stringify(body) : undefined });
       if (!isCurrentOperationRequest(request)) return false;
       const raisedBudget = path === "continue" && typeof body === "object" && body !== null && "operational_token_budget" in body;
+      setCompletionProposal(null);
       setMessage(raisedBudget ? "Token 预算已提高，任务将从保存的检查点继续。" : path === "pause" ? "当前运行已暂停。" : path === "continue" ? "任务将从保存的检查点继续。" : path === "seal" ? "本卷已封存，连续性快照已保存。" : path === "unseal" ? "本卷已解封。" : "操作已保存。");
       return true;
     } catch (reason) { if (isCurrentOperationRequest(request)) setOperationFailure(reason, "操作失败"); return false; }
@@ -272,6 +273,7 @@ export default function VolumeDirectorPage({ params, searchParams }: { params: {
     try {
       await api(`/projects/${projectId}/author-guided-volume/runs/${runId}/${path}`, { method: "POST" });
       if (!isCurrentOperationRequest(request)) return;
+      setCompletionProposal(null);
       setMessage(path === "retry" ? "已加入重试队列，任务将从保存的检查点继续。" : "运行已交由作者接管。可去章节工作台编辑已保存的正文。");
     } catch (reason) { if (isCurrentOperationRequest(request)) setOperationFailure(reason, "运行操作失败"); }
     finally {
