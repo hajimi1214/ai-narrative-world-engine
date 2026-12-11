@@ -138,6 +138,7 @@ function createReplayPage(status, cursor = 0, queue = [{ scene_id: "scene-1", se
     require(name) {
       if (name === "react/jsx-runtime") return jsxRuntime;
       if (name === "react") return { useState(initial) { const index = stateIndex++; state[index] ??= initial; return [state[index], (value) => { state[index] = value; }]; } };
+      if (name === "next/link") return { default: "a" };
       if (name === "@tanstack/react-query") return {
         useQuery: () => ({ data: { status, cursor, queue }, isLoading: false, isError: false, isFetching: false, refetch() {} }),
         useMutation: () => ({ mutate() {}, isPending: false }),
@@ -162,6 +163,14 @@ function renderedButtons(node, result = []) {
   if (!node || typeof node !== "object") return result;
   if (node.type === "button") result.push(node);
   renderedButtons(node.props?.children, result);
+  return result;
+}
+
+function renderedLinks(node, result = []) {
+  if (Array.isArray(node)) { for (const child of node) renderedLinks(child, result); return result; }
+  if (!node || typeof node !== "object") return result;
+  if (node.type === "a") result.push(node);
+  renderedLinks(node.props?.children, result);
   return result;
 }
 
@@ -289,10 +298,25 @@ test("successful adopt-history commit closes the dialog and invalidates the curr
 test("a completed replay explains its terminal state and hides the next-step action", () => {
   const page = createReplayPage("COMPLETED", 1);
 
-  assert.match(renderedText(page), /历史重演已完成，请返回历史改写列表查看状态。/);
+  assert.match(renderedText(page), /历史重演已完成。/);
+  const returnLink = renderedLinks(page).find((link) => renderedText(link).includes("返回历史改写列表"));
+  assert.ok(returnLink, "a completed replay should offer an accessible link back to the retcon list");
+  assert.equal(returnLink.props.href, "/projects/synthetic-project/retcon");
   assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
   assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("采用新的历史")), false,
     "a completed session must not imply a second adoption action");
+});
+
+test("non-completed replay states do not show a return-to-list completion link", () => {
+  for (const status of ["RUNNING", "BLOCKED", "ABORTED"]) {
+    const page = createReplayPage(status, status === "RUNNING" ? 0 : 1);
+
+    assert.equal(
+      renderedLinks(page).some((link) => renderedText(link).includes("返回历史改写列表")),
+      false,
+      `${status} replay should not show the completed-state return link`,
+    );
+  }
 });
 
 test("a blocked replay keeps its existing stopped-state explanation and hides the next-step action", () => {
