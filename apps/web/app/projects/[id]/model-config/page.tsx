@@ -66,10 +66,15 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
   const [loading, setLoading] = useState(true); const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null); const [saving, setSaving] = useState(false); const [message, setMessage] = useState(""); const [error, setError] = useState(""); const [connection, setConnection] = useState<"idle" | "checking" | "ready" | "missing" | "error">("idle"); const [connectionMessage, setConnectionMessage] = useState(""); const [connectionTestUsed, setConnectionTestUsed] = useState(false); const [providerCapConfirmed, setProviderCapConfirmed] = useState(false);
   const loadRequestSequence = useRef(0); const loadController = useRef<AbortController | null>(null); const currentProjectId = useRef(params.id);
   const memoryActionSequence = useRef(0); const memoryActionLock = useRef<{ projectId: string; loadRequestId: number; actionId: number } | null>(null);
+  const saveRequestSequence = useRef(0); const saveRequestLock = useRef<{ projectId: string; loadRequestId: number; requestId: number } | null>(null);
   currentProjectId.current = params.id;
   const load = () => {
     const projectId = params.id;
     const requestId = ++loadRequestSequence.current;
+    if (saveRequestLock.current) {
+      saveRequestLock.current = null;
+      setSaving(false);
+    }
     if (memoryActionLock.current) {
       memoryActionLock.current = null;
       memoryActionSequence.current += 1;
@@ -167,11 +172,24 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     setConfig((current) => ({ ...current, provider: "openai_compatible", base_url: current.base_url || "https://tokenrhythm.studio/v1", single_model_mode: true, shared_model: "deepseek-v4-pro", character_model: "deepseek-v4-pro", world_model: "deepseek-v4-pro", director_model: "deepseek-v4-pro", writer_model: "deepseek-v4-pro", critic_model: "deepseek-v4-pro", repair_model: "deepseek-v4-pro" }));
     setMessage("已将 DeepSeek 应用到角色、世界、导演、写作、审核和修复任务。");
   }
+  function isCurrentConfigSave(lock: NonNullable<typeof saveRequestLock.current>) {
+    return lock.requestId === saveRequestSequence.current
+      && isCurrentModelConfigLoad(lock.loadRequestId, loadRequestSequence.current, lock.projectId, currentProjectId.current);
+  }
   async function save(event: FormEvent) {
-    event.preventDefault(); setSaving(true); setError(""); setMessage("");
+    event.preventDefault();
+    const projectId = params.id;
+    const loadRequestId = loadRequestSequence.current;
+    const currentLock = saveRequestLock.current;
+    if (currentLock?.projectId === projectId && currentLock.loadRequestId === loadRequestId) return;
+    const lock = { projectId, loadRequestId, requestId: ++saveRequestSequence.current };
+    saveRequestLock.current = lock;
+    const isCurrentSave = () => isCurrentConfigSave(lock);
+    setSaving(true); setError(""); setMessage("");
     try {
       const payload = buildModelConfigWritePayload(config, generationKey, embeddingKey);
-      const result = await api(`/projects/${params.id}/model-config`, { method: "PUT", body: JSON.stringify(payload) }) as Config;
+      const result = await api(`/projects/${projectId}/model-config`, { method: "PUT", body: JSON.stringify(payload) }) as Config;
+      if (!isCurrentSave()) return;
       setConfig({ ...defaults, ...result, tidal_echo_workspace: config.tidal_echo_workspace }); setGenerationKey(""); setEmbeddingKey("");
       if (config.tidal_echo_workspace) {
         setMessage("配置已保存。密钥不会再次显示。");
@@ -180,8 +198,18 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         if (!connectionTestUsed) { setConnection("idle"); setConnectionMessage("配置已保存，尚未发送连接测试请求。"); }
         setMessage("配置已保存。密钥不会再次显示。");
       }
-      void api(`/projects/${params.id}/memory-embeddings/status`).then(setIndexStatus).catch(() => undefined);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败。"); } finally { setSaving(false); }
+      if (isCurrentSave()) {
+        void api(`/projects/${projectId}/memory-embeddings/status`).then((status) => {
+          if (isCurrentSave()) setIndexStatus(status);
+        }).catch(() => undefined);
+      }
+    } catch (reason) {
+      if (isCurrentSave()) setError(reason instanceof Error ? reason.message : "保存失败。");
+    } finally {
+      const current = isCurrentSave();
+      if (saveRequestLock.current === lock) saveRequestLock.current = null;
+      if (current) setSaving(false);
+    }
   }
   function beginMemoryAction() {
     const projectId = params.id;

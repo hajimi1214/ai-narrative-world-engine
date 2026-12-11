@@ -207,6 +207,8 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     loadedProjectId,
     memoryActionSequence: { current: 0 },
     memoryActionLock: { current: null },
+    saveRequestSequence: { current: 0 },
+    saveRequestLock: { current: null },
     defaults: { provider: "disabled", base_url: "", shared_model: "" },
     Error,
     AbortController,
@@ -227,7 +229,7 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     setLoadedProjectId(value) { state.loadedProjectId = value; runtime.loadedProjectId = value; },
     api(path, options) {
       const request = deferred();
-      requests.push({ path, signal: options?.signal, ...request });
+      requests.push({ path, options, signal: options?.signal, ...request });
       return request.promise;
     },
   };
@@ -702,6 +704,170 @@ test("a failed memory index action releases its lock and a fresh retry updates c
   assert.equal(harness.state.error, "");
   assert.equal(harness.state.indexStatus.marker, "retried-status");
   assert.equal(harness.state.saving, false);
+});
+
+function createModelConfigSaveHarness(options = {}) {
+  const harness = createModelConfigLoadHarness();
+  const { runtime, requests, state } = harness;
+  Object.assign(state, {
+    config: {
+      provider: "openai_compatible",
+      base_url: "https://project-a.example/v1",
+      writer_model: "synthetic-writer",
+      embedding_dimension: "768",
+      memory_semantic_min_similarity: "",
+      credentials: { GENERATION: { configured: true } },
+      tidal_echo_workspace: options.workspace ?? false,
+    },
+    generationKey: "synthetic-generation-token",
+    embeddingKey: "synthetic-embedding-token",
+    connection: "ready",
+    connectionMessage: "previous connection",
+    saving: false,
+    message: "previous message",
+    error: "previous error",
+  });
+  Object.assign(runtime, {
+    config: state.config,
+    generationKey: state.generationKey,
+    embeddingKey: state.embeddingKey,
+    connectionTestUsed: options.connectionTestUsed ?? false,
+    setGenerationKey(value) { state.generationKey = value; runtime.generationKey = value; },
+    setEmbeddingKey(value) { state.embeddingKey = value; runtime.embeddingKey = value; },
+    setConnectionTestUsed(value) { runtime.connectionTestUsed = value; },
+  });
+  const declarations = ["buildModelConfigWritePayload", "isCurrentConfigSave", "save"]
+    .map((name) => functionSource(name)).join("\n");
+  const compiled = ts.transpileModule(`const editableConfigFields = ${functionSource("editableConfigFields")};\n${declarations}\nexports.run = save;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  runtime.exports = {};
+  vm.runInNewContext(compiled, runtime);
+  const save = runtime.exports.run;
+  return { ...harness, submit: () => save({ preventDefault() {} }) };
+}
+
+function modelConfigSaveSnapshot(state) {
+  return JSON.parse(JSON.stringify({
+    ...modelConfigActionSnapshot(state),
+    generationKey: state.generationKey,
+    embeddingKey: state.embeddingKey,
+    connection: state.connection,
+    connectionMessage: state.connectionMessage,
+  }));
+}
+
+test("model-config save is single-flight and preserves current success behavior", async () => {
+  const harness = createModelConfigSaveHarness();
+  const pending = harness.submit();
+  const duplicate = harness.submit();
+  const put = harness.requests[0];
+  assert.equal(put.path, "/projects/project-a/model-config");
+  assert.equal(put.options.method, "PUT");
+  assert.equal(harness.requests.filter((request) => request.options?.method === "PUT").length, 1);
+  assert.deepEqual(JSON.parse(put.options.body), {
+    provider: "openai_compatible",
+    base_url: "https://project-a.example/v1",
+    writer_model: "synthetic-writer",
+    embedding_dimension: 768,
+    memory_semantic_min_similarity: null,
+    api_key: "synthetic-generation-token",
+    embedding_api_key: "synthetic-embedding-token",
+  });
+  put.resolve({ writer_model: "saved-writer", embedding_dimension: 768 });
+  await Promise.all([pending, duplicate]);
+  assert.deepEqual([harness.state.generationKey, harness.state.embeddingKey], ["", ""]);
+  assert.deepEqual([harness.state.connection, harness.state.connectionMessage], [
+    "idle", "配置已保存，尚未发送连接测试请求。",
+  ]);
+  assert.equal(harness.state.message, "配置已保存。密钥不会再次显示。");
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.saving, false);
+  assert.equal(harness.requests[1].path, "/projects/project-a/memory-embeddings/status");
+  harness.requests[1].resolve({ marker: "saved-index" });
+  await flushModelConfigLoad();
+  assert.equal(harness.state.indexStatus.marker, "saved-index");
+});
+
+test("current model-config save preserves an already tested connection", async () => {
+  const harness = createModelConfigSaveHarness({ connectionTestUsed: true });
+  const pending = harness.submit();
+  harness.requests[0].resolve({ writer_model: "saved-writer" });
+  await pending;
+  assert.deepEqual([harness.state.connection, harness.state.connectionMessage], ["ready", "previous connection"]);
+  harness.requests[1].resolve({ ready_count: 1 });
+  await flushModelConfigLoad();
+});
+
+test("a failed model-config save preserves editable values and permits one fresh retry", async () => {
+  const harness = createModelConfigSaveHarness();
+  const before = modelConfigSaveSnapshot(harness.state);
+  const failed = harness.submit();
+  harness.requests[0].reject(new Error("synthetic save failure"));
+  await failed;
+  assert.equal(harness.state.error, "synthetic save failure");
+  assert.equal(harness.state.saving, false);
+  assert.deepEqual([harness.state.config, harness.state.generationKey, harness.state.embeddingKey], [
+    before.config, before.generationKey, before.embeddingKey,
+  ]);
+  const retry = harness.submit();
+  const duplicate = harness.submit();
+  assert.equal(harness.requests.length, 2, "settling a failed save permits exactly one new PUT");
+  harness.requests[1].resolve({ writer_model: "retry-saved" });
+  await Promise.all([retry, duplicate]);
+  assert.equal(harness.state.error, "");
+  assert.equal(harness.state.message, "配置已保存。密钥不会再次显示。");
+  harness.requests[2].resolve({ ready_count: 2 });
+  await flushModelConfigLoad();
+});
+
+for (const outcome of ["success", "failure"]) {
+  test(`late A save ${outcome} cannot mutate the active A→B→A save`, async () => {
+    const harness = createModelConfigSaveHarness();
+    const staleSave = harness.submit();
+    await loadActionProject(harness, "project-b");
+    await loadActionProject(harness, "project-a");
+    const currentSave = harness.submit();
+    const currentPut = harness.requests.at(-1);
+    const currentLock = harness.runtime.saveRequestLock.current;
+    const pendingState = modelConfigSaveSnapshot(harness.state);
+    assert.equal(currentPut.path, "/projects/project-a/model-config");
+    assert.equal(currentPut.options.method, "PUT");
+
+    if (outcome === "success") harness.requests[0].resolve({ writer_model: "stale-project-a" });
+    else harness.requests[0].reject(new Error("stale project-a failure"));
+    await staleSave;
+    assert.deepEqual(modelConfigSaveSnapshot(harness.state), pendingState);
+    assert.equal(harness.runtime.saveRequestLock.current, currentLock, "old finally cannot release the newer save lock");
+    const duplicate = harness.submit();
+    assert.equal(harness.requests.at(-1), currentPut, "stale finally cannot unlock a duplicate current PUT");
+
+    currentPut.resolve({ writer_model: "current-project-saved" });
+    await Promise.all([currentSave, duplicate]);
+    assert.equal(harness.requests.at(-1).path, "/projects/project-a/memory-embeddings/status");
+    harness.requests.at(-1).resolve({ ready_count: 1 });
+    await flushModelConfigLoad();
+  });
+}
+
+test("a post-save memory-status response is ignored after the project leaves and returns", async () => {
+  const harness = createModelConfigSaveHarness();
+  const firstSave = harness.submit();
+  harness.requests[0].resolve({ writer_model: "first-saved" });
+  await firstSave;
+  const oldStatus = harness.requests[1];
+  assert.equal(oldStatus.path, "/projects/project-a/memory-embeddings/status");
+
+  await loadActionProject(harness, "project-b");
+  await loadActionProject(harness, "project-a");
+  const currentSave = harness.submit();
+  const currentPut = harness.requests.at(-1);
+  const currentState = modelConfigSaveSnapshot(harness.state);
+  oldStatus.resolve({ marker: "stale-project-a-index" });
+  await flushModelConfigLoad();
+  assert.deepEqual(modelConfigSaveSnapshot(harness.state), currentState);
+  currentPut.reject(new Error("current save failed"));
+  await currentSave;
 });
 
 test("model-config export project IDs are safe and fall back when empty", () => {
