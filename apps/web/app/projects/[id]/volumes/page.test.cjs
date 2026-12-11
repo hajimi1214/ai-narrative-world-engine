@@ -40,7 +40,8 @@ function jsxElements(root) {
 }
 
 function jsxAttribute(element, name) {
-  return element.openingElement.attributes.properties.find((attribute) =>
+  const opening = ts.isJsxSelfClosingElement(element) ? element : element.openingElement;
+  return opening.attributes.properties.find((attribute) =>
     ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name);
 }
 
@@ -227,6 +228,7 @@ function createVolumeSingleFlightHarness() {
     planErrors: [],
     confirmationVolumeIds: [],
     editingVolumeIds: [],
+    editedScopes: [],
     storageErrors: [],
     refreshes: 0,
     requests: [],
@@ -252,6 +254,7 @@ function createVolumeSingleFlightHarness() {
     setError(value) { state.errors.push(value); },
     setMessage(value) { state.messages.push(value); },
     setPlanError(value) { state.planErrors.push(value); },
+    setPlanDraftEditedScope(value) { state.editedScopes.push(value); },
     setPlanDraftStorageError(value) { state.storageErrors.push(value); },
     setSealConfirmationVolumeId(value) { state.confirmationVolumeIds.push(value); },
     setEditingVolumeId(value) { state.editingVolumeIds.push(value); },
@@ -285,7 +288,7 @@ function successorVolume(id = "volume-a", volumeNumber = 1) {
   };
 }
 
-function createVolumePlanLeaveGuardHarness({ storageFails = true, confirmResult = false } = {}) {
+function createVolumePlanLeaveGuardHarness({ storageFails = true, confirmResult = false, apiHandler } = {}) {
   const component = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement)
     && statement.name?.text === "VolumesPage");
   const boundary = component.body.statements.findIndex((statement) => ts.isVariableStatement(statement)
@@ -369,7 +372,10 @@ function createVolumePlanLeaveGuardHarness({ storageFails = true, confirmResult 
       return refs[index];
     },
     useEffect(callback) { effects.push(callback); },
-    api(endpoint, options) { requests.push({ endpoint, options }); return Promise.resolve({ ok: true }); },
+    api(endpoint, options) {
+      requests.push({ endpoint, options });
+      return apiHandler ? apiHandler(endpoint, options) : Promise.resolve({ ok: true });
+    },
     window: {
       location,
       history,
@@ -406,7 +412,8 @@ function createVolumePlanLeaveGuardHarness({ storageFails = true, confirmResult 
   };
   render();
   return {
-    state, params, volume, listeners, confirmCalls, historyCalls, requests, location,
+    state, params, volume, listeners, confirmCalls, historyCalls, requests, location, storage,
+    draftKey: draftModule.volumePlanDraftStorageKey(params.id, volume.id, volume.auto_cross_volume_checkpoint),
     render,
     open(nextVolume = volume) { actions.editSuccessorPlan(nextVolume); render({ persist: true }); },
     edit(patch) {
@@ -598,8 +605,10 @@ test("successful temporary storage releases the edited plan leave guard", () => 
 
 test("successful plan submission releases the leave guard", async () => {
   const page = createVolumePlanLeaveGuardHarness();
+  page.storage.set(page.draftKey, JSON.stringify({ goal: "合成旧卷目标", conflict: "合成旧冲突", closingState: '{"world.status":"resolved"}' }));
   page.open();
   page.edit({ goal: "待提交的合成卷目标" });
+  assert.equal(page.storage.has(page.draftKey), true, "the current unsaved plan should be stored before submission");
   assert.equal(page.unload().defaultPrevented, true);
 
   await page.submit();
@@ -607,7 +616,78 @@ test("successful plan submission releases the leave guard", async () => {
   assert.equal(page.requests.length, 2, "the fixture should exercise both the contract PATCH and original run continuation");
   assert.equal(page.state.editingVolumeId, null);
   assert.equal(page.state.planDraftStorageError, null);
+  assert.equal(page.storage.has(page.draftKey), false, "successful resume should clear the temporary plan draft");
   assert.equal(page.unload().defaultPrevented, false);
+});
+
+test("failed deferred plan save keeps the draft and releases pending state", async () => {
+  const request = deferred();
+  const page = createVolumePlanLeaveGuardHarness({
+    storageFails: false,
+    apiHandler: () => request.promise,
+  });
+  page.open();
+  page.edit({ goal: "等待保存失败的合成卷目标" });
+  const draftBefore = JSON.stringify(page.state.planDraft);
+  assert.equal(page.storage.get(page.draftKey), draftBefore);
+
+  const submission = page.submit();
+
+  assert.equal(page.state.busy, true, "the editor should be pending while the contract request is unresolved");
+  assert.equal(page.requests.length, 1, "only the contract PATCH should be pending");
+  request.reject(new Error("synthetic contract failure"));
+  await submission;
+
+  assert.equal(page.state.busy, false, "the failed request should release the pending state");
+  assert.equal(page.state.editingVolumeId, page.volume.id, "failure should keep the editor open");
+  assert.equal(JSON.stringify(page.state.planDraft), draftBefore, "failure should preserve the in-memory draft");
+  assert.equal(page.storage.get(page.draftKey), draftBefore, "failure should preserve the temporary draft");
+  assert.equal(page.state.error, "无法恢复原自动运行");
+});
+
+test("failed successor plan validation releases pending state without requests", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volume = successorVolume();
+  harness.planDraft.closingState = "{invalid json";
+  const draftBefore = JSON.stringify(harness.planDraft);
+  await harness.resumeSuccessorRun(volume, true);
+
+  assert.deepEqual(harness.state.busy, [true, false]);
+  assert.equal(JSON.stringify(harness.planDraft), draftBefore);
+  assert.equal(harness.state.planErrors.at(-1), "结束状态必须是有效的 JSON 对象。");
+  assert.equal(harness.state.requests.length, 0, "invalid draft input must not submit either request");
+  assert.equal(harness.volumeActionLock.current, null, "failed save must release the resume lock");
+});
+
+test("successor plan fields stay disabled and announce save-and-resume while pending", () => {
+  const form = jsxElements(sourceFile).find((element) => element.openingElement.tagName.getText(sourceFile) === "div"
+    && jsxAttribute(element, "className")?.getText(sourceFile).includes("successor-plan-form"));
+  assert.ok(form, "the successor plan editor should remain a bounded form group");
+
+  const textareas = [];
+  const collectTextareas = (node) => {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(sourceFile) === "textarea") textareas.push(node);
+    ts.forEachChild(node, collectTextareas);
+  };
+  collectTextareas(form);
+  assert.equal(textareas.length, 3, "all three successor plan fields should remain present");
+  for (const textarea of textareas) {
+    assert.equal(jsxAttribute(textarea, "disabled")?.initializer?.getText(sourceFile), "{busy}");
+  }
+
+  const buttons = jsxElements(form).filter((element) => element.openingElement.tagName.getText(sourceFile) === "button");
+  const save = buttons.find((element) => element.getText(sourceFile).includes("保存并从原检查点继续"));
+  const cancel = buttons.find((element) => element.getText(sourceFile).includes("取消"));
+  assert.ok(save && cancel, "save and cancel controls should remain available in the plan editor");
+  for (const button of [save, cancel]) {
+    assert.equal(jsxAttribute(button, "disabled")?.initializer?.getText(sourceFile), "{busy}");
+  }
+
+  assert.equal(jsxAttribute(form, "aria-busy")?.initializer?.getText(sourceFile), "{busy}");
+  const status = jsxElements(form).find((element) => jsxAttribute(element, "role")?.initializer?.getText(sourceFile) === '"status"');
+  assert.ok(status, "pending save and resume should expose a status announcement");
+  assert.match(status.getText(sourceFile), /正在.*(?:提交|保存)/);
+  assert.match(status.getText(sourceFile), /继续|恢复/);
 });
 
 test("explicitly cancelling plan editing releases the leave guard", () => {

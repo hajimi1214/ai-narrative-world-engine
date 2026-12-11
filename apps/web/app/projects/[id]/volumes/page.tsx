@@ -672,11 +672,12 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                       {volume.source_snapshot?.available && (
                         <>
                           {editingVolumeId === volume.id ? (
-                            <div className="form-grid successor-plan-form">
+                            <div className="form-grid successor-plan-form" aria-busy={busy}>
                               <label className="field full">
                                 <span>下一卷目标</span>
                                 <textarea
                                   value={planDraft.goal}
+                                  disabled={busy}
                                   onChange={(event) => {
                                     setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
@@ -690,6 +691,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                 <span>核心冲突</span>
                                 <textarea
                                   value={planDraft.conflict}
+                                  disabled={busy}
                                   onChange={(event) => {
                                     setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
@@ -703,6 +705,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                 <span>结束状态（JSON）</span>
                                 <textarea
                                   value={planDraft.closingState}
+                                  disabled={busy}
                                   onChange={(event) => {
                                     setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
@@ -725,6 +728,11 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                               {visiblePlanDraftStorageError && (
                                 <p className="field-error" role="alert">
                                   {visiblePlanDraftStorageError}
+                                </p>
+                              )}
+                              {busy && volumeActionLock.current?.action === "resume-save-plan" && (
+                                <p className="muted field full" role="status">
+                                  正在提交卷规划并恢复运行…
                                 </p>
                               )}
                               <div className="row field full">
