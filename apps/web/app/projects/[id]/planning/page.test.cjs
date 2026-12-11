@@ -46,6 +46,19 @@ const compiledStateHelpers = ts.transpileModule(
 const stateHelpers = {};
 vm.runInNewContext(compiledStateHelpers, { exports: stateHelpers, Object, JSON, String });
 
+function planningSearchFunction(name) {
+  const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === name);
+  assert.ok(declaration, `${name} should remain available for focused search tests`);
+  return declaration.getText(sourceFile);
+}
+
+const compiledPlanningSearch = ts.transpileModule(
+  `${planningSearchFunction("normalizePlanningSearch")}\n${planningSearchFunction("chapterMatchesPlanningNavigation")}\n${planningSearchFunction("filterPlanningNavigation")}\nexports.chapterMatchesPlanningNavigation = chapterMatchesPlanningNavigation; exports.filterPlanningNavigation = filterPlanningNavigation;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const planningSearchHelpers = {};
+vm.runInNewContext(compiledPlanningSearch, { exports: planningSearchHelpers, String });
+
 test("planning state text round-trips numeric, boolean, and nested JSON values without changing types", () => {
   const state = { count: 3, zero: 0, enabled: false, empty: null, nested: { pressure: 1.25 }, route: ["堤岸", { open: true }] };
   const parsed = stateHelpers.parseState(stateHelpers.stateText(state));
@@ -80,6 +93,66 @@ test("planning state parser keeps bare unquoted text as a string and ignores bla
 test("planning state editor labels explain JSON value syntax", () => {
   assert.match(source, /起点状态[^\"]*JSON/);
   assert.match(source, /终点状态[^\"]*JSON/);
+});
+
+test("planning navigation search matches chapter number, title, summary, and objective", () => {
+  const chapter = {
+    number: 12,
+    title: "Storm Warning",
+    summary: "潮汐警报互相矛盾",
+    objective: "找出旧防波堤的记录来源",
+    conflict: "",
+  };
+
+  for (const query of ["12", "第 12 章", "storm warn", "潮汐 警报", "旧防波堤"]) {
+    assert.equal(planningSearchHelpers.chapterMatchesPlanningNavigation(chapter, query), true, `query ${query} should match the chapter`);
+  }
+  assert.equal(planningSearchHelpers.chapterMatchesPlanningNavigation(chapter, "not present"), false);
+  assert.equal(planningSearchHelpers.chapterMatchesPlanningNavigation(chapter, "   "), true, "empty search keeps every chapter");
+});
+
+test("planning navigation search retains matching volume and story-arc ancestors", () => {
+  const volumes = [
+    { id: "volume-1", number: 1 },
+    { id: "volume-2", number: 2 },
+  ];
+  const arcs = [
+    { id: "arc-11", number: 11, volume_number: 1 },
+    { id: "arc-12", number: 12, volume_number: 1 },
+    { id: "arc-21", number: 21, volume_number: 2 },
+  ];
+  const chapters = [
+    { id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "开篇", summary: "风暴将至", objective: "建立调查", conflict: "" },
+    { id: "chapter-2", number: 2, volume_number: 1, arc_number: 12, title: "Storm Warning", summary: "警报矛盾", objective: "调查旧堤记录", conflict: "" },
+    { id: "chapter-3", number: 3, volume_number: 2, arc_number: 21, title: "回声", summary: "发现真相", objective: "完成选择", conflict: "" },
+  ];
+
+  const result = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "STORM");
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map((chapter) => chapter.id))), ["chapter-2"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.volumes.map((volume) => volume.id))), ["volume-1"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.arcs.map((arc) => arc.id))), ["arc-12"]);
+  assert.equal(result.hasMatches, true);
+});
+
+test("empty and unmatched planning searches preserve complete or empty navigation data", () => {
+  const volumes = [{ id: "volume-1", number: 1 }];
+  const arcs = [{ id: "arc-11", number: 11, volume_number: 1 }];
+  const chapters = [{ id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "开篇", summary: "风暴将至", objective: "建立调查", conflict: "" }];
+
+  const emptySearch = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "   ");
+  assert.deepEqual(JSON.parse(JSON.stringify(emptySearch)), {
+    chapters,
+    volumes,
+    arcs,
+    hasMatches: true,
+  });
+  const unmatchedSearch = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "不存在");
+  assert.deepEqual(JSON.parse(JSON.stringify(unmatchedSearch)), {
+    chapters: [],
+    volumes: [],
+    arcs: [],
+    hasMatches: false,
+  });
 });
 
 test("planning request guards reject older work after returning to the same project", () => {
@@ -249,11 +322,11 @@ test("generation and save errors are not wired to planning data reload", () => {
 
 test("planning volume tree exposes expanded state and controls a stable subtree", () => {
   assert.equal(sourceFile.parseDiagnostics.length, 0, "planning page TSX should parse");
-  assert.match(source, /const isOpen = Boolean\(open\[item\.number\]\)/);
+  assert.match(source, /const isOpen = Boolean\(normalizedNavigationSearch\) \|\| Boolean\(open\[item\.number\]\)/);
   assert.match(source, /const childrenId = `plan-volume-\$\{plan\.id\}-\$\{item\.number\}-children`/);
   assert.match(source, /aria-expanded=\{isOpen\} aria-controls=\{childrenId\}/);
   assert.match(source, /<div id=\{childrenId\} className="tree-children" style=\{\{ display: isOpen \? undefined : "none" \}\}/);
-  assert.match(source, /if \(selectNode\("volume", item\)\) setOpen\(\(current\) => \(\{ \.\.\.current, \[item\.number\]: !current\[item\.number\] \}\)\)/);
+  assert.match(source, /if \(selectNode\("volume", item\) && !normalizedNavigationSearch\) setOpen\(\(current\) => \(\{ \.\.\.current, \[item\.number\]: !current\[item\.number\] \}\)\)/);
 });
 
 test("selected chapter task links to its workbench only in chapter view", () => {
@@ -819,4 +892,86 @@ test("reverting to the saved snapshot during an in-flight PATCH queues a compens
 
   assert.equal(calls.statuses.at(-1), "saved");
   assert.deepEqual(calls.saved, [planningSnapshot(runtime.formRef.current, runtime.premiseRef.current)]);
+});
+
+function planningNavigationSource() {
+  const navigationStart = source.indexOf('<SectionCard title="规划导航"');
+  const editorStart = source.indexOf('<div className="planning-editor-stack">', navigationStart);
+  assert.ok(navigationStart >= 0 && editorStart > navigationStart, "the plan tree should remain bounded separately from the editor");
+  return source.slice(navigationStart, editorStart);
+}
+
+function planningNavigationSearchInput() {
+  const navigationStart = source.indexOf('<SectionCard title="规划导航"');
+  const editorStart = source.indexOf('<div className="planning-editor-stack">', navigationStart);
+  let searchInput;
+  const visit = (node) => {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(sourceFile) === "input"
+      && node.getText(sourceFile).includes('type="search"')
+      && node.getStart(sourceFile) >= navigationStart && node.getEnd() <= editorStart) {
+      searchInput = node;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(searchInput, "the planning navigation should expose its own search input");
+  return searchInput;
+}
+
+test("navigation search matches chapter number and text metadata while retaining matching ancestors", () => {
+  const navigation = planningNavigationSource();
+  assert.match(navigation, /<input[^>]*type="search"/);
+  for (const fieldName of ["number", "title", "summary", "objective"]) {
+    assert.match(source, new RegExp(`chapter(?:Item|Record|Candidate)?\\.${fieldName}\\b`), `${fieldName} should be searchable`);
+  }
+  assert.match(navigation, /filteredNavigation\.volumes\.map/, "matching chapters should remain grouped by their volume");
+  assert.match(navigation, /filteredNavigation\.arcs\.filter/, "matching chapters should retain their story-arc parent");
+  assert.match(navigation, /chapterList\(/, "the tree should render matching chapters within their parent arc");
+});
+
+test("navigation search leaves chapter selection and editor state untouched", () => {
+  const input = planningNavigationSearchInput();
+  const onChange = input.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onChange");
+  const expression = onChange?.initializer && ts.isJsxExpression(onChange.initializer) ? onChange.initializer.expression?.getText(sourceFile) : "";
+  assert.match(expression, /set\w+\(event\.target\.value\)/, "typing should update only the navigation query");
+  assert.doesNotMatch(expression, /setPlan|setChapter|setVolume|setArc|setView|selectNode|markSaved/);
+  const navigation = planningNavigationSource();
+  assert.match(navigation, /selectNode\("chapter", chapterItem\)/, "selecting a chapter should keep the existing editor selection flow");
+  const snapshot = planningStateHelper("currentSnapshot").initializer.getText(sourceFile);
+  assert.doesNotMatch(snapshot, /navigationSearch/, "navigation input must not enter the saved editor snapshot");
+  assert.match(source, /const dirty = currentSnapshot !== savedSnapshot\.current/, "search must not change the editor save status");
+  assert.match(source, /field\("本章摘要", chapter\.summary/);
+  assert.match(source, /saveChapter\(false\)/, "the existing chapter editor save action should remain available");
+});
+
+test("searching keeps matching volume and story-arc rows expanded", () => {
+  const navigation = planningNavigationSource();
+  let isOpenInitializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "isOpen") {
+      isOpenInitializer = node.initializer?.getText(sourceFile);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+
+  assert.ok(isOpenInitializer, "each volume should expose its expanded state");
+  assert.match(isOpenInitializer, /open\[item\.number\]/);
+  assert.match(isOpenInitializer, /navigationSearch|normalizedNavigationSearch|filteredNavigation/, "a non-empty search should expand the matching parent rows");
+  assert.match(navigation, /aria-expanded=\{isOpen\}/);
+});
+
+test("navigation search can clear unmatched queries and leaves the complete tree available when empty", () => {
+  const navigation = planningNavigationSource();
+  assert.match(navigation, /没有匹配/);
+  const input = planningNavigationSearchInput();
+  const onChange = input.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "onChange");
+  const expression = onChange?.initializer && ts.isJsxExpression(onChange.initializer) ? onChange.initializer.expression?.getText(sourceFile) : "";
+  const setter = expression.match(/\b(set\w+)\(/)?.[1];
+  assert.ok(setter, "the navigation search should have an isolated state setter");
+  assert.match(navigation, new RegExp(`${setter}\\(\\s*""\\s*\\)`), "the clear control should reset only the navigation search");
+  assert.match(navigation, /type="search"/);
+  assert.match(navigation, /filteredNavigation\.volumes\.map\(/, "an empty query should restore all volume nodes");
+  assert.match(navigation, /filteredNavigation\.arcs\.filter\(/, "an empty query should restore all story arcs");
+  assert.match(source, /chapterList\(item\.number, arcItem\.number\)/, "an empty query should restore all planned chapter nodes");
 });
