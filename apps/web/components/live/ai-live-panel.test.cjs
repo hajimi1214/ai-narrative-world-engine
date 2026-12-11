@@ -102,3 +102,39 @@ test("a running trace still keeps the activity aggregate active", () => {
 test("offline sync feedback includes consecutive failures without dropping retry guidance", () => {
   assert.match(source, /sync\.status === "offline" && <div className="ai-live-connection-note" role="status">暂时无法更新全部记录，已保留上次数据；已连续失败 \{sync\.failures\} 次。\{sync\.retryAt \? `将在 \$\{timeText\(sync\.retryAt\)\} 自动重试，也可点击刷新。` : "可点击刷新重试。"\}<\/div>/);
 });
+
+test("SSE reconnect feedback is announced politely only while recovering", () => {
+  const reconnectNotices = [];
+  const findReconnectNotice = (node) => {
+    if (ts.isJsxElement(node) && node.getText(sourceFile).includes("实时推送正在重连，记录通过定时同步继续更新。")) reconnectNotices.push(node);
+    ts.forEachChild(node, findReconnectNotice);
+  };
+  findReconnectNotice(sourceFile);
+  const reconnectNotice = reconnectNotices.sort((left, right) => left.getWidth() - right.getWidth())[0];
+
+  assert.ok(reconnectNotice, "the reconnect status message should remain in the panel JSX");
+  const attributes = reconnectNotice.openingElement.attributes.properties;
+  const statusRole = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "role");
+  const politeLiveRegion = attributes.find((attribute) => ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "aria-live");
+  assert.equal(statusRole?.initializer?.text, "status", "the reconnect message should expose status semantics");
+  assert.equal(politeLiveRegion?.initializer?.text, "polite", "the reconnect message should use polite announcements");
+
+  let conditionalContainer = reconnectNotice.parent;
+  while (conditionalContainer && !ts.isJsxExpression(conditionalContainer)) conditionalContainer = conditionalContainer.parent;
+  assert.ok(conditionalContainer && ts.isJsxExpression(conditionalContainer), "the reconnect notice should remain conditionally rendered in JSX");
+  const conditions = [];
+  const collectAndTerms = (node) => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+      collectAndTerms(node.left);
+      collectAndTerms(node.right);
+    } else {
+      conditions.push(node);
+    }
+  };
+  collectAndTerms(conditionalContainer.expression);
+  assert.deepEqual(conditions.map((condition) => condition.getText(sourceFile)), [
+    'streamState === "recovering"',
+    'sync.status !== "offline"',
+    reconnectNotice.getText(sourceFile),
+  ], "the status notice should render only for recovering streams that are not already offline");
+});

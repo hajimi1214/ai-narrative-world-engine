@@ -104,7 +104,7 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
           <button className="ai-live-refresh" onClick={refresh} disabled={sync.status === "syncing" || sync.status === "paused"} aria-label={sync.status === "offline" ? "立即重试同步创作记录" : "刷新创作记录"} title="刷新记录"><RefreshCw size={13} className={sync.status === "syncing" ? "ai-live-spin" : ""} aria-hidden="true" /></button>
         </div>
         {sync.status === "offline" && <div className="ai-live-connection-note" role="status">暂时无法更新全部记录，已保留上次数据；已连续失败 {sync.failures} 次。{sync.retryAt ? `将在 ${timeText(sync.retryAt)} 自动重试，也可点击刷新。` : "可点击刷新重试。"}</div>}
-        {streamState === "recovering" && sync.status !== "offline" && <div className="ai-live-connection-note">实时推送正在重连，记录通过定时同步继续更新。</div>}
+        {streamState === "recovering" && sync.status !== "offline" && <div className="ai-live-connection-note" role="status" aria-live="polite">实时推送正在重连，记录通过定时同步继续更新。</div>}
         {!collapsed && <div id={`${panelId}-records`} className="ai-live-list" aria-busy={!lastUpdatedAt && sync.status === "syncing"}>
           {autoRuns.map((run) => {
             const retryAt = recoveryState(run) === "WAITING_RETRY" ? recoveryTime(run.recovery?.next_retry_at) : undefined;
