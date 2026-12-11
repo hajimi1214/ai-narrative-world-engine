@@ -23,6 +23,11 @@ function storyPreview(value?: string) {
   return excerpt.length > 220 ? `${excerpt.slice(0, 220)}…` : excerpt;
 }
 
+function storyPreviewOmitsText(value?: string) {
+  const source = (value || "").replace(/\s+/g, " ").trim();
+  return Boolean(source) && storyPreview(source) !== source;
+}
+
 export function ProjectDashboard({ projectId }: { projectId: string }) {
   const query = useQuery({ queryKey:["project-control-room",projectId], queryFn:async () => {
     const snapshot = await api(`/projects/${projectId}/snapshot`) as any;
@@ -45,7 +50,7 @@ export function ProjectDashboard({ projectId }: { projectId: string }) {
   const emptyWorld = (data.active_characters || []).length === 0 && scenes.length === 0 && !arc;
   const seed = project.story_seed || "";
   return <main className="creative-hub">
-    <header className="hub-header"><div><p className="eyebrow">STORY CONTROL ROOM</p><h1>{project.name || "未命名世界"}</h1><p>{storyPreview(seed)}</p>{seed.length > 240 && <details className="story-source"><summary>查看已保存的完整设定 <span>{seed.length.toLocaleString("zh-CN")} 字</span></summary><div>{seed}</div></details>}</div><div className="hub-header-side"><StatusBadge value={displayStatus(project.status)} /><span>世界时间：{project.current_world_time || "尚未建立"}</span></div></header>
+    <header className="hub-header"><div><p className="eyebrow">STORY CONTROL ROOM</p><h1>{project.name || "未命名世界"}</h1><p>{storyPreview(seed)}</p>{storyPreviewOmitsText(seed) && <details className="story-source"><summary>查看已保存的完整设定 <span>{seed.length.toLocaleString("zh-CN")} 字</span></summary><div>{seed}</div></details>}</div><div className="hub-header-side"><StatusBadge value={displayStatus(project.status)} /><span>世界时间：{project.current_world_time || "尚未建立"}</span></div></header>
     <WorkflowOverview projectId={projectId} data={data} retry={() => void query.refetch()} />
     {emptyWorld ? <EmptyWorld projectId={projectId} data={data} /> : <RunningWorld projectId={projectId} data={data} scenes={scenes} arc={arc} />}
   </main>;

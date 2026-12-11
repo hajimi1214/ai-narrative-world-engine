@@ -7,6 +7,19 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "project-dashboard.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("project-dashboard.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const storyHelpers = new Map();
+for (const statement of sourceFile.statements) {
+  if (ts.isFunctionDeclaration(statement) && ["storyPreview", "storyPreviewOmitsText"].includes(statement.name?.text)) {
+    storyHelpers.set(statement.name.text, statement);
+  }
+}
+assert.equal(storyHelpers.size, 2, "story seed preview and omission detection should stay testable");
+const storyHelpersCompiled = ts.transpileModule(
+  [...storyHelpers.values()].map((declaration) => `${declaration.getText(sourceFile)}\nexports.${declaration.name.text} = ${declaration.name.text};`).join("\n"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const storyHelpersApi = {};
+vm.runInNewContext(storyHelpersCompiled, { exports: storyHelpersApi });
 let dashboardQueryFunction;
 const findDashboardQueryFunction = (node) => {
   if (ts.isPropertyAssignment(node) && node.name.getText(sourceFile) === "queryFn" && ts.isArrowFunction(node.initializer)) {
@@ -84,6 +97,45 @@ async function runDashboardQuery(failurePath) {
   vm.runInNewContext(queryCompiled, { exports, api, projectId: "synthetic-project" });
   return { data: await exports.queryFn(), calls };
 }
+
+test("a short multi-sentence story seed offers access to the saved text omitted by its preview", () => {
+  const seed = "第一句先交代城市。第二句補充人物动机。";
+  assert.equal(storyHelpersApi.storyPreview(seed), "第一句先交代城市。");
+  assert.equal(storyHelpersApi.storyPreviewOmitsText(seed), true);
+  assert.match(source, /storyPreviewOmitsText\(seed\) && <details className="story-source">/);
+});
+
+test("a fully visible single-sentence story seed does not add a redundant full-text disclosure", () => {
+  const seed = "这是完整显示的一句话设定。";
+  assert.equal(storyHelpersApi.storyPreview(seed), seed);
+  assert.equal(storyHelpersApi.storyPreviewOmitsText(seed), false);
+});
+
+test("a single-sentence seed longer than 220 characters offers the omitted saved text", () => {
+  const seed = `${"设".repeat(221)}。`;
+  const preview = storyHelpersApi.storyPreview(seed);
+  assert.equal(preview.length, 221, "the preview remains capped at 220 characters plus an ellipsis");
+  assert.ok(preview.endsWith("…"));
+  assert.equal(storyHelpersApi.storyPreviewOmitsText(seed), true);
+});
+
+test("the native details disclosure renders the original seed and has no request handler", () => {
+  let disclosure;
+  const findDisclosure = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "details"
+      && node.getText(sourceFile).includes("查看已保存的完整设定")) {
+      disclosure = node;
+      return;
+    }
+    ts.forEachChild(node, findDisclosure);
+  };
+  findDisclosure(sourceFile);
+
+  assert.ok(disclosure, "the omitted text should use a native details disclosure");
+  assert.match(disclosure.getText(sourceFile), /<summary>查看已保存的完整设定[\s\S]*?<\/summary><div>\{seed\}<\/div>/);
+  assert.doesNotMatch(disclosure.openingElement.attributes.getText(sourceFile), /onClick|onToggle|onChange/);
+  assert.doesNotMatch(storyHelpers.get("storyPreviewOmitsText").getText(sourceFile), /\bapi\s*\(|\bfetch\s*\(/);
+});
 
 test("chapter progress meter exposes its current value to assistive technology", () => {
   assert.equal(sourceFile.parseDiagnostics.length, 0, "dashboard TSX should parse");
