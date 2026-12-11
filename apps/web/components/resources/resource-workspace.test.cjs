@@ -15,6 +15,7 @@ let renderDeclaration;
 let adoptDeclaration;
 let resourceCreateLockHelper;
 let resourceItemsInitializer;
+let resourceTypesInitializer;
 const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterSelection") currentSelectionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterRender") currentRenderGuard = node;
@@ -25,6 +26,7 @@ const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "adopt") adoptDeclaration = node;
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "items"
     && node.initializer?.getText(sourceFile).includes("spec.itemTitle")) resourceItemsInitializer = node.initializer;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "types") resourceTypesInitializer = node.initializer;
   ts.forEachChild(node, visit);
 };
 visit(sourceFile);
@@ -36,6 +38,7 @@ assert.ok(renderDeclaration, "chapter render should stay testable through its re
 assert.ok(adoptDeclaration, "chapter adoption should stay testable through its real handler");
 assert.ok(resourceCreateLockHelper, "resource creation should expose its small single-flight lock helper");
 assert.ok(resourceItemsInitializer, "resource search should stay testable through its real filter expression");
+assert.ok(resourceTypesInitializer, "resource type options should stay testable through their real expression");
 const compiledGuard = ts.transpileModule(`${currentSelectionGuard.getText(sourceFile)}\nexports.guard = isCurrentChapterSelection;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -65,6 +68,12 @@ const compiledResourceSearch = ts.transpileModule(
 ).outputText;
 const resourceSearchExports = {};
 vm.runInNewContext(compiledResourceSearch, { exports: resourceSearchExports });
+const compiledResourceTypes = ts.transpileModule(
+  `exports.resourceTypes = (query, resource, term) => ${resourceTypesInitializer.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const resourceTypesExports = {};
+vm.runInNewContext(compiledResourceTypes, { exports: resourceTypesExports, Array, Set });
 
 function deferred() {
   let resolve;
@@ -220,6 +229,15 @@ const worldEntitySpec = {
 const syntheticWorldEntities = [
   { id: "entity-cn", name: "晨湾", entity_type: "CITY", active: true, profile: { description: "靠近旧海沟的风暴观测城" } },
   { id: "entity-en", name: "白港", entity_type: "LOCATION", active: false, profile: { description: "The Storm Archive is beneath the eastern breakwater." } },
+];
+const storyThreadSpec = {
+  itemTitle: (item) => item.title,
+  itemMeta: (item) => [item.type, `进度 ${Math.round((item.progress || 0) * 100)}%`],
+};
+const syntheticStoryThreads = [
+  { id: "thread-mystery-a", title: "潮汐警报", type: "MYSTERY", goal: "调查档案异常", progress: 0.25 },
+  { id: "thread-relationship", title: "潮汐守望者", type: "RELATIONSHIP", goal: "确认守望者的选择", progress: 0.5 },
+  { id: "thread-mystery-b", title: "档案线索", type: "MYSTERY", goal: "复核旧城区记录", progress: 0.75 },
 ];
 function filterResources(data, resource, search = "", filter = "全部", spec = worldEntitySpec) {
   return Array.from(resourceSearchExports.filterResources({ data }, resource, spec, search, filter, resourceTerm));
@@ -395,6 +413,41 @@ test("world entity name, type, and status remain searchable while other resource
 
 test("an empty world entity query still returns the complete collection", () => {
   assert.deepEqual(filterResources(syntheticWorldEntities, "world-entities", "").map((item) => item.id), ["entity-cn", "entity-en"]);
+});
+
+test("story thread type options come from the current data and include each type once", () => {
+  assert.deepEqual(
+    Array.from(resourceTypesExports.resourceTypes({ data: syntheticStoryThreads }, "story-threads", resourceTerm)),
+    ["全部", "MYSTERY", "RELATIONSHIP"],
+  );
+  assert.match(page, /resource === "story-threads" \? \["全部", \.\.\.Array\.from\(new Set\(\(query\.data \|\| \[\]\)\.map\(\(item:any\) => item\.type\)\)\)\]/,
+    "thread type options should use the loaded thread type values");
+});
+
+test("story thread type filtering keeps matching threads and all restores the full collection", () => {
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "", "MYSTERY", storyThreadSpec).map((item) => item.id),
+    ["thread-mystery-a", "thread-mystery-b"],
+  );
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "", "全部", storyThreadSpec).map((item) => item.id),
+    syntheticStoryThreads.map((item) => item.id),
+  );
+});
+
+test("story thread search and type filters are combined and unmatched results can be cleared", () => {
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "潮汐", "MYSTERY", storyThreadSpec).map((item) => item.id),
+    ["thread-mystery-a"],
+    "a thread must match both the search query and selected type",
+  );
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "档案", "RELATIONSHIP", storyThreadSpec),
+    [],
+    "a query and type with no overlap should return no threads even though source data exists",
+  );
+  assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
+  assert.match(page, /onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选/);
 });
 
 test("resource creation lock allows one request and can be reused after settlement", () => {
