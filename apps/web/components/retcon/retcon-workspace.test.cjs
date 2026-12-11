@@ -14,6 +14,23 @@ const compiled = ts.transpileModule(`exports.replaySessionHref = ${declaration.g
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
+const filterRetconRequestsDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "filterRetconRequests",
+);
+assert.ok(filterRetconRequestsDeclaration, "history-retcon request filtering should remain testable");
+const filterRetconRequestsCompiled = ts.transpileModule(
+  `exports.filterRetconRequests = ${filterRetconRequestsDeclaration.getText(sourceFile)}`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const requestFilterHelper = {};
+vm.runInNewContext(filterRetconRequestsCompiled, { exports: requestFilterHelper });
+
+function retconRequestSection() {
+  const start = source.indexOf('<SectionCard title="历史改写请求">');
+  const end = source.indexOf('<SectionCard title="已应用的历史修改">', start);
+  assert.ok(start >= 0 && end > start, "history-retcon requests should remain separate from applied history");
+  return source.slice(start, end);
+}
 
 function findButtonContaining(text) {
   let found;
@@ -331,6 +348,64 @@ test("missing replay session IDs show retry guidance without navigating", () => 
     assert.deepEqual(callbacks.events.successes, [], "an invalid replay response must not announce success");
     assert.deepEqual(callbacks.events.errors, ["无法开始历史重演：未收到有效会话 ID，请重试。"]);
   }
+});
+
+test("history-retcon requests filter by effective status and fall back to stored status", () => {
+  const requests = [
+    { id: "stale-request", status: "PENDING", effective_status: "STALE" },
+    { id: "pending-request", status: "PENDING" },
+    { id: "rolled-back-request", status: "APPLIED_PENDING_REPLAY", effective_status: "ROLLED_BACK" },
+  ];
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(requestFilterHelper.filterRetconRequests(requests, "STALE").map((item) => item.id))),
+    ["stale-request"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(requestFilterHelper.filterRetconRequests(requests, "PENDING").map((item) => item.id))),
+    ["pending-request"],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(requestFilterHelper.filterRetconRequests(requests, "ROLLED_BACK").map((item) => item.id))),
+    ["rolled-back-request"],
+  );
+});
+
+test("request status chips expose their selection and filter only the request list", () => {
+  const section = retconRequestSection();
+
+  assert.match(section, /role="group" aria-label="筛选历史改写请求状态"/);
+  assert.match(section, /requestStatuses\.map\(\(status\) => <button/);
+  assert.match(section, /aria-pressed=\{requestStatusFilter === status\}/);
+  assert.match(section, /onClick=\{\(\) => setRequestStatusFilter\(status\)\}/);
+  assert.match(source, /const visibleRequests = filterRetconRequests\(requestItems, requestStatusFilter\)/);
+  assert.match(section, /visibleRequests\.length > 0 \? visibleRequests\.map/);
+});
+
+test("a no-match request filter can be cleared to restore all requests", () => {
+  const requests = [
+    { id: "request-a", effective_status: "READY" },
+    { id: "request-b", effective_status: "STALE" },
+  ];
+  const section = retconRequestSection();
+
+  assert.deepEqual(requestFilterHelper.filterRetconRequests(requests, "UNKNOWN"), []);
+  assert.match(section, /没有匹配的历史改写请求/);
+  assert.match(section, /onClick=\{\(\) => setRequestStatusFilter\("all"\)\}>清除筛选/);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(requestFilterHelper.filterRetconRequests(requests, "all").map((item) => item.id))),
+    ["request-a", "request-b"],
+  );
+});
+
+test("request status filtering does not alter the applied-history list", () => {
+  const start = source.indexOf('<SectionCard title="已应用的历史修改">');
+  const end = source.indexOf("{open&&", start);
+  assert.ok(start >= 0 && end > start, "applied history should remain in a separate section");
+  const section = source.slice(start, end);
+
+  assert.match(section, /applications\.data\?\.length\?applications\.data\.map/);
+  assert.doesNotMatch(section, /visibleRequests|requestStatusFilter|filterRetconRequests/);
 });
 
 test("applied history read failures show a separate accessible error instead of an empty state", () => {
