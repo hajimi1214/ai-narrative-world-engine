@@ -143,6 +143,7 @@ function createPlanDraftPersistenceHarness({ fail = false, previous = "stored-be
   const state = {
     storage: previous,
     storageError: { scope: storageScope, message: "stale warning" },
+    editedScope: null,
     errors: [],
     writes: [],
   };
@@ -154,6 +155,7 @@ function createPlanDraftPersistenceHarness({ fail = false, previous = "stored-be
     planDraft: { goal: "new goal", conflict: "new conflict", closingState: "{}" },
     planDraftStorageScope: { current: { generation: 3 } },
     activePlanDraftStorageScope: storageScope,
+    setPlanDraftEditedScope(value) { state.editedScope = typeof value === "function" ? value(state.editedScope) : value; },
     setPlanDraftStorageError(value) {
       state.storageError = typeof value === "function" ? value(state.storageError) : value;
       state.errors.push(state.storageError);
@@ -283,6 +285,164 @@ function successorVolume(id = "volume-a", volumeNumber = 1) {
   };
 }
 
+function createVolumePlanLeaveGuardHarness({ storageFails = true, confirmResult = false } = {}) {
+  const component = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement)
+    && statement.name?.text === "VolumesPage");
+  const boundary = component.body.statements.findIndex((statement) => ts.isVariableStatement(statement)
+    && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "syncLabel"));
+  assert.ok(boundary > 0, "the volume plan lifecycle should remain testable without rendering JSX");
+  const statements = component.body.statements.slice(0, boundary);
+  const stateNames = statements.filter(ts.isVariableStatement).flatMap((statement) =>
+    [...statement.declarationList.declarations].filter((declaration) => ts.isArrayBindingPattern(declaration.name)
+      && declaration.initializer && ts.isCallExpression(declaration.initializer)
+      && declaration.initializer.expression.getText(sourceFile) === "useState")
+      .map((declaration) => declaration.name.elements[0].name.getText(sourceFile)));
+  const cancelButton = jsxElements(sourceFile).find((element) => element.openingElement.tagName.getText(sourceFile) === "button"
+    && jsxAttribute(element, "onClick")?.getText(sourceFile).includes("setEditingVolumeId(null)"));
+  assert.ok(cancelButton, "the plan editor should keep an explicit cancel action");
+  const cancelHandler = jsxAttribute(cancelButton, "onClick").initializer.expression.getText(sourceFile);
+  const setup = sourceFile.statements.filter((statement) => ts.isVariableStatement(statement)
+    || (ts.isFunctionDeclaration(statement) && statement !== component)).map((statement) => statement.getText(sourceFile));
+  const lifecycle = ts.transpileModule([
+    ...setup,
+    `exports.render = function(params) { ${statements.map((statement) => statement.getText(sourceFile)).join("\n")}
+      const volume = projectVolumes.find((item) => item.id === editingVolumeId);
+      return { editSuccessorPlan, resumeSuccessorRun, activePlanDraftStorageScope, cancelEditing: ${cancelHandler} };
+    };`,
+  ].join("\n"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  const draftModule = {};
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, "../../../volume-plan-draft.ts"), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText, { exports: draftModule });
+  const params = { id: "project-a" };
+  const volume = successorVolume();
+  const state = { volumes: [volume, successorVolume("volume-b", 2)], loadedProjectId: params.id, planDraftEditedScope: null };
+  const refs = [];
+  const storage = new Map();
+  const listeners = { window: new Map(), document: new Map() };
+  const confirmCalls = [];
+  const historyCalls = [];
+  const requests = [];
+  const location = new URL("http://localhost/projects/project-a/volumes");
+  const register = (target, type, listener) => {
+    const callbacks = listeners[target].get(type) || [];
+    listeners[target].set(type, [...callbacks, listener]);
+  };
+  const unregister = (target, type, listener) => {
+    listeners[target].set(type, (listeners[target].get(type) || []).filter((callback) => callback !== listener));
+  };
+  const dispatch = (target, type, event) => {
+    for (const listener of [...(listeners[target].get(type) || [])]) {
+      listener(event);
+      if (event.immediatePropagationStopped) break;
+    }
+  };
+  class MockElement {
+    constructor(anchor) { this.anchor = anchor; }
+    closest() { return this.anchor; }
+  }
+  const history = {
+    state: { page: "volumes" },
+    pushState(value, title, href) { historyCalls.push(href); location.href = new URL(href, location.href).href; this.state = value; },
+    replaceState(value, title, href) { historyCalls.push(href); location.href = new URL(href, location.href).href; this.state = value; },
+  };
+  let stateIndex = 0;
+  let refIndex = 0;
+  let effects = [];
+  let cleanup;
+  let actions;
+  const runtime = {
+    exports: {},
+    ...draftModule,
+    JSON,
+    URL,
+    Element: MockElement,
+    ApiError: class extends Error {},
+    useState(initial) {
+      const name = stateNames[stateIndex++];
+      if (!Object.hasOwn(state, name)) state[name] = typeof initial === "function" ? initial() : initial;
+      return [state[name], (value) => { state[name] = typeof value === "function" ? value(state[name]) : value; }];
+    },
+    useRef(initial) {
+      const index = refIndex++;
+      if (!refs[index]) refs[index] = { current: initial };
+      return refs[index];
+    },
+    useEffect(callback) { effects.push(callback); },
+    api(endpoint, options) { requests.push({ endpoint, options }); return Promise.resolve({ ok: true }); },
+    window: {
+      location,
+      history,
+      confirm(message) { confirmCalls.push(message); return confirmResult; },
+      addEventListener(type, listener) { register("window", type, listener); },
+      removeEventListener(type, listener) { unregister("window", type, listener); },
+      sessionStorage: {
+        getItem(key) { return storage.get(key) ?? null; },
+        setItem(key, value) { if (storageFails) throw new Error("synthetic storage unavailable"); storage.set(key, value); },
+        removeItem(key) { storage.delete(key); },
+      },
+    },
+    document: {
+      addEventListener(type, listener) { register("document", type, listener); },
+      removeEventListener(type, listener) { unregister("document", type, listener); },
+    },
+  };
+  vm.runInNewContext(lifecycle, runtime);
+  const render = ({ persist = false } = {}) => {
+    stateIndex = 0;
+    refIndex = 0;
+    effects = [];
+    actions = runtime.exports.render(params);
+    if (persist) {
+      const persistence = effects.find((effect) => effect.toString().includes("sessionStorage.setItem"));
+      assert.ok(persistence, "the harness should execute the real draft storage effect");
+      persistence();
+      return render();
+    }
+    cleanup?.();
+    const guard = effects.find((effect) => effect.toString().includes("beforeunload"));
+    assert.ok(guard, "unsaved volume plans should install a testable navigation guard effect");
+    cleanup = guard();
+  };
+  render();
+  return {
+    state, params, volume, listeners, confirmCalls, historyCalls, requests, location,
+    render,
+    open(nextVolume = volume) { actions.editSuccessorPlan(nextVolume); render({ persist: true }); },
+    edit(patch) {
+      state.planDraftEditedScope = actions.activePlanDraftStorageScope;
+      state.planDraft = { ...state.planDraft, ...patch };
+      render({ persist: true });
+    },
+    recoverStorage() { storageFails = false; render({ persist: true }); },
+    async submit() { await actions.resumeSuccessorRun(volume, true); render(); },
+    cancel() { actions.cancelEditing(); render(); },
+    unmount() { cleanup?.(); },
+    unload() {
+      const event = { defaultPrevented: false, returnValue: undefined, preventDefault() { this.defaultPrevented = true; } };
+      dispatch("window", "beforeunload", event);
+      return event;
+    },
+    click(href, overrides = {}) {
+      const anchor = { href, target: "", hasAttribute(name) { return name === "download" && Boolean(overrides.download); } };
+      const event = {
+        target: new MockElement(anchor), button: 0, defaultPrevented: false, immediatePropagationStopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopImmediatePropagation() { this.immediatePropagationStopped = true; },
+        ...overrides,
+      };
+      dispatch("document", "click", event);
+      return event;
+    },
+    back(href) {
+      location.href = href;
+      const event = { immediatePropagationStopped: false, stopImmediatePropagation() { this.immediatePropagationStopped = true; } };
+      dispatch("window", "popstate", event);
+      return event;
+    },
+  };
+}
+
 const chapterLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-evidence-links.ts"), "utf8");
 const chapterLinkCompiled = ts.transpileModule(chapterLinkSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -340,8 +500,163 @@ test("plan draft storage warnings are scoped to the current project and edited v
   assert.match(source, /generation: planDraftStorageScope\.current\.generation \+ 1/);
   assert.match(source, /const activePlanDraftStorageScope = `\$\{params\.id\}\\u0000\$\{editingVolumeId\}\\u0000\$\{planDraftStorageScope\.current\.generation\}`/);
   assert.match(source, /planDraftStorageError\?\.scope === activePlanDraftStorageScope/);
-  assert.match(source, /setPlanDraftStorageError\(null\);\s*setError\(""\)/);
+  assert.match(source, /setPlanDraftStorageError\(null\);\s*setPlanDraftEditedScope\(null\);\s*setError\(""\)/);
   assert.match(source, /function editSuccessorPlan\(volume: Volume\) \{\s*setPlanDraftStorageError\(null\)/);
+});
+
+test("a failed temporary write of unchanged server plan values does not block leaving", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+
+  assert.ok(page.state.planDraftStorageError, "the dependency failure must actually occur in this fixture");
+  assert.equal(page.unload().defaultPrevented, false);
+  assert.equal(page.click("http://localhost/projects/project-a/chapters").defaultPrevented, false);
+  assert.equal(page.confirmCalls.length, 0, "unmodified server values must not trigger a navigation prompt");
+});
+
+test("an edited plan with failed temporary storage requests browser unload confirmation", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ goal: "合成修改后的卷目标" });
+
+  const unload = page.unload();
+
+  assert.equal(unload.defaultPrevented, true);
+  assert.equal(unload.returnValue, "");
+  assert.equal(page.state.planDraft.goal, "合成修改后的卷目标");
+});
+
+test("rejecting internal navigation retains the unsaved plan and stops later route handlers", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ conflict: "合成未存冲突" });
+  const before = JSON.stringify(page.state.planDraft);
+  let routeChanges = 0;
+  const click = page.click("http://localhost/projects/project-a/chapters");
+  if (!click.immediatePropagationStopped) routeChanges += 1;
+
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.immediatePropagationStopped, true);
+  assert.equal(routeChanges, 0);
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(JSON.stringify(page.state.planDraft), before);
+  assert.equal(page.unload().defaultPrevented, true, "rejecting navigation must leave protection active");
+});
+
+test("accepting internal navigation allows the original route change", () => {
+  const page = createVolumePlanLeaveGuardHarness({ confirmResult: true });
+  page.open();
+  page.edit({ goal: "已明确允许离开的合成内容" });
+
+  const click = page.click("http://localhost/projects/project-a/chapters");
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(click.defaultPrevented, false);
+  assert.equal(click.immediatePropagationStopped, false);
+});
+
+test("rejecting browser back restores the plan editor URL and preserves edited text", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ closingState: '{"world.status":"synthetic-edited"}' });
+  const before = JSON.stringify(page.state.planDraft);
+
+  const event = page.back("http://localhost/projects/project-a/chapters");
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(event.immediatePropagationStopped, true);
+  assert.equal(page.location.href, "http://localhost/projects/project-a/volumes");
+  assert.equal(JSON.stringify(page.state.planDraft), before);
+});
+
+test("accepting browser back does not restore the plan editor URL", () => {
+  const page = createVolumePlanLeaveGuardHarness({ confirmResult: true });
+  page.open();
+  page.edit({ goal: "明确放弃离页保护的合成目标" });
+
+  const event = page.back("http://localhost/projects/project-a/chapters");
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(event.immediatePropagationStopped, false);
+  assert.equal(page.location.href, "http://localhost/projects/project-a/chapters");
+  assert.deepEqual(page.historyCalls, []);
+});
+
+test("successful temporary storage releases the edited plan leave guard", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ goal: "本机存储恢复前的合成目标" });
+  assert.equal(page.unload().defaultPrevented, true);
+
+  page.recoverStorage();
+
+  assert.equal(page.state.planDraftStorageError, null);
+  assert.equal(page.unload().defaultPrevented, false);
+  assert.equal(page.click("http://localhost/projects/project-a/chapters").defaultPrevented, false);
+  assert.equal(page.confirmCalls.length, 0);
+});
+
+test("successful plan submission releases the leave guard", async () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ goal: "待提交的合成卷目标" });
+  assert.equal(page.unload().defaultPrevented, true);
+
+  await page.submit();
+
+  assert.equal(page.requests.length, 2, "the fixture should exercise both the contract PATCH and original run continuation");
+  assert.equal(page.state.editingVolumeId, null);
+  assert.equal(page.state.planDraftStorageError, null);
+  assert.equal(page.unload().defaultPrevented, false);
+});
+
+test("explicitly cancelling plan editing releases the leave guard", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ goal: "明确取消的合成卷目标" });
+  assert.equal(page.unload().defaultPrevented, true);
+
+  page.cancel();
+
+  assert.equal(page.state.editingVolumeId, null);
+  assert.equal(page.state.planDraftStorageError, null);
+  assert.equal(page.unload().defaultPrevented, false);
+  assert.equal(page.requests.length, 0);
+});
+
+test("old plan storage failures cannot protect another project, volume, or returning scope", () => {
+  for (const dimension of ["project", "volume"]) {
+    const page = createVolumePlanLeaveGuardHarness();
+    page.open();
+    page.edit({ goal: "旧作用域合成目标" });
+    assert.equal(page.unload().defaultPrevented, true);
+
+    if (dimension === "project") page.params.id = "project-b";
+    else page.state.editingVolumeId = "volume-b";
+    page.render();
+    assert.equal(page.unload().defaultPrevented, false, `stale ${dimension} storage failure must not block the current page`);
+
+    if (dimension === "project") page.params.id = "project-a";
+    else page.state.editingVolumeId = "volume-a";
+    page.render();
+    assert.equal(page.unload().defaultPrevented, false, `a returning ${dimension} must not revive the old storage error generation`);
+    assert.equal(page.confirmCalls.length, 0);
+  }
+});
+
+test("unmount removes all unsaved plan navigation listeners", () => {
+  const page = createVolumePlanLeaveGuardHarness();
+  page.open();
+  page.edit({ goal: "卸载前的合成卷目标" });
+  assert.equal(page.unload().defaultPrevented, true);
+
+  page.unmount();
+
+  for (const callbacks of [...page.listeners.window.values(), ...page.listeners.document.values()]) {
+    assert.equal(callbacks.length, 0);
+  }
+  assert.equal(page.unload().defaultPrevented, false);
+  assert.equal(page.click("http://localhost/projects/project-a/chapters").defaultPrevented, false);
 });
 
 test("volume action ownership rejects stale projects and earlier generations of the same project", () => {

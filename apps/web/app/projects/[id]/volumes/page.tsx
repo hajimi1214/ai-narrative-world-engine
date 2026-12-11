@@ -135,6 +135,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   });
   const [planError, setPlanError] = useState("");
   const [planDraftStorageError, setPlanDraftStorageError] = useState<{ scope: string; message: string } | null>(null);
+  const [planDraftEditedScope, setPlanDraftEditedScope] = useState<string | null>(null);
   const restoredDraftRef = useRef(false);
   const planDraftStorageScope = useRef({ projectId: params.id, volumeId: editingVolumeId, generation: 0 });
   if (planDraftStorageScope.current.projectId !== params.id || planDraftStorageScope.current.volumeId !== editingVolumeId) {
@@ -158,6 +159,9 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const visiblePlanDraftStorageError = planDraftStorageError?.scope === activePlanDraftStorageScope
     ? planDraftStorageError.message
     : null;
+  const protectPlanDraftLeave = Boolean(editingVolumeId)
+    && planDraftEditedScope === activePlanDraftStorageScope
+    && Boolean(visiblePlanDraftStorageError);
   useEffect(() => {
     let cancelled = false;
     const projectId = params.id;
@@ -171,6 +175,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setPlanDraft({ goal: "", conflict: "", closingState: "{}" });
     setPlanError("");
     setPlanDraftStorageError(null);
+    setPlanDraftEditedScope(null);
     setError("");
     setMessage("");
     setBusy(false);
@@ -238,6 +243,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     try {
       window.sessionStorage.setItem(key, JSON.stringify(planDraft));
       setPlanDraftStorageError((current) => current?.scope === storageScope ? null : current);
+      setPlanDraftEditedScope((current) => current === storageScope ? null : current);
     } catch {
       setPlanDraftStorageError({
         scope: storageScope,
@@ -245,6 +251,59 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       });
     }
   }, [editingVolumeId, params.id, planDraft, projectVolumes]);
+  useEffect(() => {
+    if (!protectPlanDraftLeave) return;
+
+    const storageScope = planDraftStorageScope.current;
+    const confirmMessage = "卷规划临时保存失败，离开后可能丢失刚才的修改。仍要离开吗？";
+    let currentLocation = window.location.href;
+    let currentHistoryState = window.history.state;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (planDraftStorageScope.current !== storageScope) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const guardHistoryNavigation = (event: PopStateEvent) => {
+      if (event.defaultPrevented || planDraftStorageScope.current !== storageScope) return;
+      const previous = new URL(currentLocation);
+      const destination = new URL(window.location.href);
+      const samePathAndSearch = destination.pathname === previous.pathname && destination.search === previous.search;
+      if (samePathAndSearch || window.confirm(confirmMessage)) {
+        currentLocation = window.location.href;
+        currentHistoryState = window.history.state;
+        return;
+      }
+
+      event.stopImmediatePropagation();
+      window.history.pushState(currentHistoryState, "", currentLocation);
+    };
+    const guardInternalNavigation = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
+        || planDraftStorageScope.current !== storageScope) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || link.hasAttribute("download") || (link.target && link.target.toLowerCase() !== "_self")) return;
+
+      const destination = new URL(link.href, window.location.href);
+      const currentPathAndSearch = `${window.location.pathname}${window.location.search}`;
+      const destinationPathAndSearch = `${destination.pathname}${destination.search}`;
+      if (destination.origin !== window.location.origin || destinationPathAndSearch === currentPathAndSearch) return;
+      if (window.confirm(confirmMessage)) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+
+    window.addEventListener("beforeunload", beforeUnload);
+    window.addEventListener("popstate", guardHistoryNavigation, true);
+    document.addEventListener("click", guardInternalNavigation, true);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      window.removeEventListener("popstate", guardHistoryNavigation, true);
+      document.removeEventListener("click", guardInternalNavigation, true);
+    };
+  }, [protectPlanDraftLeave, activePlanDraftStorageScope]);
   function showActionError(reason: unknown, fallback: string) {
     setError(reason instanceof ApiError ? reason.message : fallback);
   }
@@ -320,6 +379,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   }
   function editSuccessorPlan(volume: Volume) {
     setPlanDraftStorageError(null);
+    setPlanDraftEditedScope(null);
     setEditingVolumeId(volume.id);
     setPlanError("");
     const initialDraft = {
@@ -386,6 +446,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       );
       if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
       setPlanDraftStorageError(null);
+      setPlanDraftEditedScope(null);
       setEditingVolumeId(null);
       setMessage(
         `第 ${volume.volume_number} 卷规划已${savePlan ? "保存并" : ""}从原运行检查点继续，剩余预算沿用。`,
@@ -616,36 +677,39 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                 <span>下一卷目标</span>
                                 <textarea
                                   value={planDraft.goal}
-                                  onChange={(event) =>
+                                  onChange={(event) => {
+                                    setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
                                       ...planDraft,
                                       goal: event.target.value,
-                                    })
-                                  }
+                                    });
+                                  }}
                                 />
                               </label>
                               <label className="field full">
                                 <span>核心冲突</span>
                                 <textarea
                                   value={planDraft.conflict}
-                                  onChange={(event) =>
+                                  onChange={(event) => {
+                                    setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
                                       ...planDraft,
                                       conflict: event.target.value,
-                                    })
-                                  }
+                                    });
+                                  }}
                                 />
                               </label>
                               <label className="field full">
                                 <span>结束状态（JSON）</span>
                                 <textarea
                                   value={planDraft.closingState}
-                                  onChange={(event) =>
+                                  onChange={(event) => {
+                                    setPlanDraftEditedScope(activePlanDraftStorageScope);
                                     setPlanDraft({
                                       ...planDraft,
                                       closingState: event.target.value,
-                                    })
-                                  }
+                                    });
+                                  }}
                                   spellCheck={false}
                                   aria-describedby={`closing-state-help-${volume.id}`}
                                 />
@@ -681,6 +745,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                                       try { window.sessionStorage.removeItem(key); } catch { /* Best effort cleanup. */ }
                                     }
                                     setPlanDraftStorageError(null);
+                                    setPlanDraftEditedScope(null);
                                     setEditingVolumeId(null);
                                   }}
                                   disabled={busy}
