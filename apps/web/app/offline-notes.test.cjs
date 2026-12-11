@@ -347,6 +347,7 @@ function createImportPageHarness(options = {}) {
   const downloads = [];
   const blobsByUrl = new Map();
   let nextBlobUrl = 1;
+  const failReads = options.failReads ?? false;
   class TestURL extends URL {}
   TestURL.createObjectURL = (blob) => {
     const url = `blob:offline-note-${nextBlobUrl++}`;
@@ -438,7 +439,10 @@ function createImportPageHarness(options = {}) {
     window: {
       confirm: () => true,
       localStorage: {
-        getItem(key) { return storage.get(key) ?? null; },
+        getItem(key) {
+          if (failReads) throw new Error("synthetic localStorage read failure");
+          return storage.get(key) ?? null;
+        },
         setItem(key, value) {
           if (failWrites) throw new Error("synthetic localStorage write failure");
           writes.push({ key, value }); storage.set(key, value);
@@ -509,6 +513,7 @@ function createImportPageHarness(options = {}) {
     dispatchWindow(type, event) { dispatch("window", type, event); },
     dispatchDocument(type, event) { dispatch("document", type, event); },
     addDocumentListener(type, listener) { addListener("document", type, listener); },
+    dispose() { for (const effect of effects) effect.cleanup?.(); },
   };
 }
 
@@ -583,6 +588,162 @@ function visibleText(node) {
   if (typeof node === "string" || typeof node === "number") return String(node);
   return visibleText(node.props?.children);
 }
+
+function saveShortcutEvent(options = {}) {
+  return {
+    key: options.key ?? "s",
+    ctrlKey: options.ctrlKey ?? false,
+    metaKey: options.metaKey ?? false,
+    altKey: options.altKey ?? false,
+    shiftKey: options.shiftKey ?? false,
+    repeat: options.repeat ?? false,
+    defaultPrevented: options.defaultPrevented ?? false,
+    preventCalls: 0,
+    preventDefault() { this.defaultPrevented = true; this.preventCalls += 1; },
+  };
+}
+
+async function loadOfflineNotePage(page, projectId) {
+  page.render(projectId);
+  await Promise.resolve();
+  return page.render(projectId);
+}
+
+test("Ctrl+S and Meta+S prevent browser save and store the latest note title and body", async () => {
+  const page = createImportPageHarness();
+  let tree = await loadOfflineNotePage(page, "project-A");
+  const titleInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题");
+  titleInput.props.onChange({ target: { value: "最新标题" } });
+  tree = page.render("project-A");
+  const bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "最新正文\n\n第二段" } });
+  tree = page.render("project-A");
+  const saveButton = findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机"));
+  assert.equal(saveButton.props["aria-keyshortcuts"], "Control+S Meta+S");
+
+  const writesBeforeShortcuts = page.writes.length;
+  const ctrlSave = saveShortcutEvent({ ctrlKey: true });
+  page.dispatchWindow("keydown", ctrlSave);
+  const metaSave = saveShortcutEvent({ metaKey: true });
+  page.dispatchWindow("keydown", metaSave);
+
+  assert.equal(ctrlSave.preventCalls, 1, "Ctrl+S must prevent the browser's page-save action");
+  assert.equal(metaSave.preventCalls, 1, "Meta+S must prevent the browser's page-save action");
+  assert.equal(page.writes.length, writesBeforeShortcuts + 2, "each supported shortcut should use the existing local save path");
+  assert.deepEqual(JSON.parse(JSON.stringify(api.parseOfflineNote(page.storageValue(api.offlineNoteKey("project-A"))))), {
+    title: "最新标题",
+    body: "最新正文\n\n第二段",
+    saved_at: JSON.parse(page.writes.at(-1).value).saved_at,
+  });
+});
+
+test("save shortcut ignores repeats, modified combinations, and an already handled event", async () => {
+  const page = createImportPageHarness();
+  await loadOfflineNotePage(page, "project-A");
+  const ignoredEvents = [
+    saveShortcutEvent({ key: "s" }),
+    saveShortcutEvent({ ctrlKey: true, shiftKey: true }),
+    saveShortcutEvent({ ctrlKey: true, altKey: true }),
+    saveShortcutEvent({ ctrlKey: true, defaultPrevented: true }),
+  ];
+  const repeatedEvent = saveShortcutEvent({ ctrlKey: true, repeat: true });
+  const writesBeforeShortcuts = page.writes.length;
+
+  for (const event of ignoredEvents) page.dispatchWindow("keydown", event);
+  page.dispatchWindow("keydown", repeatedEvent);
+
+  assert.equal(ignoredEvents.reduce((count, event) => count + event.preventCalls, 0), 0, "unsupported or already handled keys must pass through untouched");
+  assert.equal(repeatedEvent.preventCalls, 1, "a repeated save key still suppresses the browser default");
+  assert.equal(page.writes.length, writesBeforeShortcuts, "ignored key events must not save");
+});
+
+test("save shortcut listener follows the project lifecycle and honors the shared disabled state", () => {
+  const pageComponent = pageSourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "OfflineNotesPage");
+  assert.ok(pageComponent, "the offline note page should own its keyboard shortcut listener");
+
+  let shortcutEffect;
+  const findShortcutEffect = (node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+      && ts.isArrowFunction(node.arguments[0]) && node.arguments[0].getText(pageSourceFile).includes('addEventListener("keydown"')) {
+      shortcutEffect = node;
+      return;
+    }
+    ts.forEachChild(node, findShortcutEffect);
+  };
+  findShortcutEffect(pageComponent);
+
+  assert.ok(shortcutEffect, "the save shortcut should be installed in a React effect");
+  assert.equal(shortcutEffect.arguments[1]?.getText(pageSourceFile), "[params.id]", "project changes must recreate the shortcut handler");
+  const effectSource = shortcutEffect.arguments[0].getText(pageSourceFile);
+  assert.match(effectSource, /window\.addEventListener\("keydown", handleSaveShortcut\)/);
+  assert.match(effectSource, /return\s*\(\)\s*=>\s*window\.removeEventListener\("keydown", handleSaveShortcut\)/, "unmount cleanup must remove the same handler");
+  assert.match(pageSource, /saveShortcut\.current\.fieldsDisabled\) saveShortcut\.current\.save\(\)/, "the shortcut must honor the same save-disabled gate as the button");
+});
+
+test("save shortcut does not replace unavailable, corrupt, or currently importing note data", async () => {
+  const corruptRaw = "{corrupt original note";
+  const cases = [
+    { label: "unavailable storage", options: { failReads: true }, expectedRaw: null },
+    { label: "corrupt note", options: { initialStorage: { [api.offlineNoteKey("project-A")]: corruptRaw } }, expectedRaw: corruptRaw },
+  ];
+
+  for (const { label, options, expectedRaw } of cases) {
+    const page = createImportPageHarness(options);
+    await loadOfflineNotePage(page, "project-A");
+    const event = saveShortcutEvent({ ctrlKey: true });
+    page.dispatchWindow("keydown", event);
+
+    assert.equal(event.preventCalls, 1, `${label} should still suppress the browser default`);
+    assert.equal(page.writes.length, 0, `${label} must not run the page save action`);
+    assert.equal(page.storageValue(api.offlineNoteKey("project-A")), expectedRaw, `${label} must remain unchanged`);
+    page.dispose();
+  }
+
+  const page = createImportPageHarness();
+  const tree = await loadOfflineNotePage(page, "project-A");
+  await importFrom(page, tree, "pending.txt");
+  page.render("project-A");
+  assert.equal(page.imports.length, 1, "the synthetic file import should be waiting on validation");
+  const event = saveShortcutEvent({ metaKey: true });
+  page.dispatchWindow("keydown", event);
+
+  assert.equal(event.preventCalls, 1, "the shortcut remains handled during an import");
+  assert.equal(page.writes.length, 0, "an in-progress import disables saving until validation completes");
+  page.dispose();
+});
+
+test("project changes replace the save shortcut handler and unmount removes it", async () => {
+  const projectAKey = api.offlineNoteKey("project-A");
+  const projectBKey = api.offlineNoteKey("project-B");
+  const projectA = { title: "项目 A", body: "A 的便笺" };
+  const projectB = { title: "项目 B", body: "B 的便笺" };
+  const page = createImportPageHarness({ initialStorage: {
+    [projectAKey]: api.serializeOfflineNote(projectA, "2026-12-10T01:02:03.000Z"),
+    [projectBKey]: api.serializeOfflineNote(projectB, "2026-12-10T02:02:03.000Z"),
+  } });
+  await loadOfflineNotePage(page, "project-A");
+  assert.equal(page.listeners.window.get("keydown")?.length, 1);
+
+  page.render("project-B");
+  assert.equal(page.listeners.window.get("keydown")?.length, 0, "project cleanup must remove the old project's shortcut listener");
+  await Promise.resolve();
+  page.render("project-B");
+  assert.equal(page.listeners.window.get("keydown")?.length, 1, "the loaded project installs its own shortcut listener");
+  const writesBeforeSave = page.writes.length;
+  const event = saveShortcutEvent({ ctrlKey: true });
+  page.dispatchWindow("keydown", event);
+
+  assert.equal(page.writes.length, writesBeforeSave + 1, "the current project's shortcut should save exactly once");
+  assert.equal(api.parseOfflineNote(page.storageValue(projectAKey)).title, projectA.title, "the stale project handler must not overwrite project A");
+  assert.equal(api.parseOfflineNote(page.storageValue(projectBKey)).title, projectB.title, "the current shortcut saves project B");
+
+  page.dispose();
+  assert.equal(page.listeners.window.get("keydown")?.length, 0, "unmount cleanup must remove the active shortcut listener");
+  const writesAfterUnmount = page.writes.length;
+  page.dispatchWindow("keydown", saveShortcutEvent({ metaKey: true }));
+  assert.equal(page.writes.length, writesAfterUnmount, "an unmounted page cannot save from a stale keyboard handler");
+});
 
 test("an A import cannot overwrite notes after switching A→B→A while reading", async () => {
   const page = createImportPageHarness();

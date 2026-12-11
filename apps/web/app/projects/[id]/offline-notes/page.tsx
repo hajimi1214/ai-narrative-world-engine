@@ -271,6 +271,20 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     persist({ title, body }, true);
   }
 
+  const saveShortcut = useRef({ save, fieldsDisabled });
+  saveShortcut.current = { save, fieldsDisabled };
+  useEffect(() => {
+    const handleSaveShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey
+        || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
+
+      event.preventDefault();
+      if (!saveShortcut.current.fieldsDisabled) saveShortcut.current.save();
+    };
+    window.addEventListener("keydown", handleSaveShortcut);
+    return () => window.removeEventListener("keydown", handleSaveShortcut);
+  }, [params.id]);
+
   function projectIdChanged() { return params.id !== currentProjectId.current; }
 
   return <main className="stack">
@@ -305,7 +319,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         <div className="row">
           <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
           <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
-          <button type="button" onClick={save} disabled={fieldsDisabled}><Save size={15} />立即保存到本机</button>
+          <button type="button" onClick={save} disabled={fieldsDisabled} title="快捷键：Ctrl+S / ⌘S" aria-keyshortcuts="Control+S Meta+S"><Save size={15} />立即保存到本机</button>
           <span className="muted" role="status">{!projectLoaded ? "正在读取…" : dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
       </div>
