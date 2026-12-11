@@ -70,6 +70,24 @@ function isPageDraft(value: unknown): value is PageDraftSaveState["draft"] {
     });
 }
 
+function pageDraftRecoveryOrder(localDraft: PageDraftSaveState["draft"] | null, serverDraft: PageDraftSaveState["draft"] | null) {
+  const candidates = [localDraft, serverDraft]
+    .map((draft, index) => ({ draft, index, savedAt: draft ? Date.parse(draft.saved_at) : Number.NaN }))
+    .filter((candidate): candidate is { draft: PageDraftSaveState["draft"]; index: number; savedAt: number } => candidate.draft !== null);
+
+  candidates.sort((left, right) => {
+    const leftHasTimestamp = Number.isFinite(left.savedAt);
+    const rightHasTimestamp = Number.isFinite(right.savedAt);
+    if (leftHasTimestamp !== rightHasTimestamp) return leftHasTimestamp ? -1 : 1;
+    if (leftHasTimestamp && rightHasTimestamp && left.savedAt !== right.savedAt) {
+      return left.savedAt > right.savedAt ? -1 : 1;
+    }
+    return left.index - right.index;
+  });
+
+  return candidates.map(({ draft }) => draft);
+}
+
 export function readLocalPageDraft(key: string, storage?: Pick<Storage, "getItem">): string | null {
   try {
     return (storage ?? window.localStorage).getItem(key);
@@ -230,24 +248,21 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const key = draftKey();
-      const localDraft = readLocalPageDraft(key);
-      const serverDraft = project?.autonomy_settings?.page_drafts?.[pathname];
-      const serverRaw = serverDraft ? JSON.stringify(serverDraft) : null;
-      const candidates = [localDraft, serverRaw];
-      for (let index = 0; index < candidates.length; index += 1) {
-        const raw = candidates[index];
-        if (!raw) continue;
-        let parsed: unknown;
+      const localRaw = readLocalPageDraft(key);
+      const localServerDraft = project?.autonomy_settings?.page_drafts?.[pathname];
+      let localDraft: PageDraftSaveState["draft"] | null = null;
+      let serverDraft: PageDraftSaveState["draft"] | null = null;
+      if (localRaw) {
         try {
-          parsed = JSON.parse(raw);
+          const parsed: unknown = JSON.parse(localRaw);
+          if (isPageDraft(parsed)) localDraft = parsed;
+          else removeLocalPageDraft(key);
         } catch {
-          if (index === 0) removeLocalPageDraft(key);
-          continue;
+          removeLocalPageDraft(key);
         }
-        if (!isPageDraft(parsed)) {
-          if (index === 0) removeLocalPageDraft(key);
-          continue;
-        }
+      }
+      if (isPageDraft(localServerDraft)) serverDraft = localServerDraft;
+      for (const parsed of pageDraftRecoveryOrder(localDraft, serverDraft)) {
         try {
           const saved = new Map(parsed.values.map((item) => [item.key, item]));
           editableFields().forEach((field, fieldIndex) => {

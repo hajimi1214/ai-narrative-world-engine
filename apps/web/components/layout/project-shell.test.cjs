@@ -152,13 +152,14 @@ test("page draft recovery falls back safely when browser storage is unavailable"
   assert.doesNotThrow(() => pageDraftStorageHelper.removeLocalPageDraft("draft-key", { removeItem() { throw new Error("storage denied"); } }));
   assert.equal(pageDraftDeniedStorageHelper.readLocalPageDraft("draft-key"), null);
   assert.doesNotThrow(() => pageDraftDeniedStorageHelper.removeLocalPageDraft("draft-key"));
-  assert.match(source, /const localDraft = readLocalPageDraft\(key\)/);
+  assert.match(source, /const localRaw = readLocalPageDraft\(key\)/);
   assert.match(source, /setCollapsed\(readLocalPageDraft\("nwe-sidebar-collapsed"\) === "true"\)/);
   assert.match(source, /function toggle\(\) \{ const next = !collapsed; setCollapsed\(next\); try \{ localStorage\.setItem\("nwe-sidebar-collapsed", String\(next\)\); \} catch \{/);
-  assert.match(source, /const serverDraft = project\?\.autonomy_settings\?\.page_drafts\?\.\[pathname\]/);
-  assert.match(source, /const candidates = \[localDraft, serverRaw\]/);
-  assert.match(source, /for \(let index = 0; index < candidates\.length; index \+= 1\)/);
-  assert.match(source, /if \(index === 0\) removeLocalPageDraft\(key\)/);
+  assert.match(source, /const localServerDraft = project\?\.autonomy_settings\?\.page_drafts\?\.\[pathname\]/);
+  assert.match(source, /if \(isPageDraft\(parsed\)\) localDraft = parsed/);
+  assert.match(source, /else removeLocalPageDraft\(key\)/);
+  assert.match(source, /pageDraftRecoveryOrder\(localDraft, serverDraft\)/);
+  assert.match(source, /if \(isPageDraft\(localServerDraft\)\) serverDraft = localServerDraft/);
 });
 
 test("nested routes select only the longest matching sidebar destination", () => {
@@ -265,7 +266,10 @@ const findPageDraftRecoveryEffect = (node) => {
 };
 findPageDraftRecoveryEffect(sourceFile);
 assert.ok(pageDraftRecoveryEffect && ts.isArrowFunction(pageDraftRecoveryEffect), "page draft recovery effect should remain testable");
-const pageDraftRecoveryCompiled = ts.transpileModule(`exports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
+const pageDraftRecoveryOrderDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "pageDraftRecoveryOrder");
+assert.ok(pageDraftRecoveryOrderDeclaration, "page draft source priority should remain independently testable");
+const pageDraftRecoveryCompiled = ts.transpileModule(`${pageDraftRecoveryOrderDeclaration.getText(sourceFile)}\nexports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
@@ -330,6 +334,57 @@ test("invalid local page drafts are removed and recovery continues with the serv
     assert.equal(harness.field.value, "server draft", `server draft should recover after local data ${localRaw}`);
     assert.deepEqual(harness.removedKeys, ["nwe-page-draft:project-a:/planning"]);
   }
+});
+
+function pageRecoveryDraft(savedAt, value) {
+  return { version: 1, saved_at: savedAt, values: [{ key: "0:TEXTAREA:value", value }] };
+}
+
+test("page draft recovery prefers the newer local copy", () => {
+  const localDraft = pageRecoveryDraft("2026-12-11T01:00:00.000Z", "newer local draft");
+  const serverDraft = pageRecoveryDraft("2026-12-11T00:00:00.000Z", "older server draft");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(harness.field.value, "newer local draft");
+});
+
+test("page draft recovery prefers the newer server copy", () => {
+  const localDraft = pageRecoveryDraft("2026-12-11T00:00:00.000Z", "older local draft");
+  const serverDraft = pageRecoveryDraft("2026-12-11T01:00:00.000Z", "newer server draft");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(harness.field.value, "newer server draft");
+});
+
+test("page draft recovery prefers the local copy when timestamps are equal", () => {
+  const savedAt = "2026-12-11T01:00:00.000Z";
+  const localDraft = pageRecoveryDraft(savedAt, "local draft on timestamp tie");
+  const serverDraft = pageRecoveryDraft(savedAt, "server draft on timestamp tie");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(harness.field.value, "local draft on timestamp tie");
+});
+
+test("page draft recovery prefers the only copy with a valid timestamp", () => {
+  const validTimestamp = "2026-12-11T01:00:00.000Z";
+  const invalidTimestamp = "not-a-date";
+  const cases = [
+    [pageRecoveryDraft(invalidTimestamp, "invalid local draft"), pageRecoveryDraft(validTimestamp, "valid server draft"), "valid server draft"],
+    [pageRecoveryDraft(validTimestamp, "valid local draft"), pageRecoveryDraft(invalidTimestamp, "invalid server draft"), "valid local draft"],
+  ];
+
+  for (const [localDraft, serverDraft, expectedValue] of cases) {
+    const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+    assert.equal(harness.field.value, expectedValue);
+  }
+});
+
+test("page draft recovery falls back to the local copy when both timestamps are invalid", () => {
+  const localDraft = pageRecoveryDraft("invalid local date", "local draft with invalid timestamp");
+  const serverDraft = pageRecoveryDraft("also invalid", "server draft with invalid timestamp");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(harness.field.value, "local draft with invalid timestamp");
 });
 
 test("valid local page draft is retained when applying it to the DOM throws", () => {
