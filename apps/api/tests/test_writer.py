@@ -918,6 +918,11 @@ def test_grounding_rejects_pov_mismatch(writer_project, session):
     assert WriterGroundingValidator().validate(grounded(context, pov_character_id=None), context)["issues"][0]["code"] == "WRITER_POV_MISMATCH"
 
 
+def test_parser_accepts_single_bare_json_object():
+    raw = response(scene_ids=["scene"])
+    assert WriterProjectionService._parse(raw)["prose"] == "The hall remains quiet."
+
+
 def test_parser_accepts_single_markdown_json_wrapper():
     raw = response(scene_ids=["scene"])
     parsed = WriterProjectionService._parse(f"```json\n{raw}\n```")
@@ -928,6 +933,23 @@ def test_parser_accepts_single_json_object_with_provider_preamble():
     raw = response(scene_ids=["scene"])
     parsed = WriterProjectionService._parse(f"Here is the chapter JSON:\n{raw}\nDone.")
     assert parsed["prose"] == "The hall remains quiet."
+
+
+@pytest.mark.parametrize(
+    "prefix,suffix",
+    [("[", "]"), ('{"wrapper": ', "")],
+    ids=["top-level-array", "unclosed-outer-object"],
+)
+def test_parser_rejects_non_object_or_incomplete_json_envelopes(prefix, suffix):
+    raw = response(scene_ids=["scene"])
+    with pytest.raises(ValueError, match="MODEL_OUTPUT_INVALID"):
+        WriterProjectionService._parse(f"{prefix}{raw}{suffix}")
+
+
+def test_parser_rejects_multiple_json_objects():
+    raw = response(scene_ids=["scene"])
+    with pytest.raises(ValueError, match="MODEL_OUTPUT_INVALID"):
+        WriterProjectionService._parse(f"{raw}\n{raw}")
 
 
 def test_parser_rejects_duplicate_object_keys():

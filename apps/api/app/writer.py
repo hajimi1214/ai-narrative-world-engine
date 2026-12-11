@@ -1089,6 +1089,15 @@ class WriterProjectionService:
             decoder = json.JSONDecoder(object_pairs_hook=reject_duplicate_keys)
             objects: list[dict[str, Any]] = []
             skip_until = 0
+            # An explicit JSON envelope must not be rescued by decoding its children.
+            if raw.startswith(("{", "[")):
+                try:
+                    candidate, skip_until = decoder.raw_decode(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("MODEL_OUTPUT_INVALID") from exc
+                if not isinstance(candidate, dict):
+                    raise ValueError("MODEL_OUTPUT_INVALID")
+                objects.append(candidate)
             for index, character in enumerate(raw):
                 if index < skip_until or character != "{":
                     continue
