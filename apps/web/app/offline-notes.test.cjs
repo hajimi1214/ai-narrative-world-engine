@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "offline-notes.ts"), "utf8");
-const pageSource = fs.readFileSync(path.join(__dirname, "projects", "[id]", "offline-notes", "page.tsx"), "utf8");
+const pageSource = fs.readFileSync(path.join(__dirname, "..", "components", "chapters", "offline-note-editor.tsx"), "utf8");
 const pageSourceFile = ts.createSourceFile("page.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const exportFilenameDeclaration = pageSourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "offlineNoteExportFilename",
@@ -53,9 +53,11 @@ function createLocalNoteLoader(getItem) {
     compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const context = {
+    defaultTitle: "写作便笺",
     currentProjectId: { current: "project-1" },
     storageBaseline: { current: null },
     externalConflictProject: { current: null },
+    selectedSearch: { current: null },
     clearPendingAutosave() {},
     offlineNoteKey: api.offlineNoteKey,
     parseOfflineNote: api.parseOfflineNote,
@@ -63,6 +65,9 @@ function createLocalNoteLoader(getItem) {
     setLoadedProjectId(value) { calls.loadedProjectIds.push(value); },
     setTitle(value) { calls.titles.push(value); },
     setBody(value) { calls.bodies.push(value); },
+    setComparisonBaseline() {},
+    setRevisionDiffOpen() {},
+    setUndoReplacement() {},
     setSavedAt(value) { calls.savedAts.push(value); },
     setDirty(value) { calls.dirty.push(value); },
     setCorruptRaw(value) { calls.corruptRaw.push(value); },
@@ -499,7 +504,7 @@ function createImportPageHarness(options = {}) {
     if (specifier === "react") return React;
     if (specifier === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol("Fragment") };
     if (specifier === "lucide-react") return { Download: "Download", FileUp: "FileUp", RefreshCw: "RefreshCw", Save: "Save" };
-    if (specifier === "../../../offline-notes") return {
+    if (specifier === "../../app/offline-notes") return {
       offlineNoteCharacterCount: api.offlineNoteCharacterCount,
       offlineNoteKey: api.offlineNoteKey,
       offlineNoteText: api.offlineNoteText,
@@ -511,7 +516,8 @@ function createImportPageHarness(options = {}) {
       },
       serializeOfflineNote: api.serializeOfflineNote,
     };
-    if (specifier === "../../../../components/ui/primitives") return { PageHeader: "PageHeader", SectionCard: "SectionCard" };
+    if (specifier === "../../app/draft-diff") return { compareDraftLines: () => [] };
+    if (specifier === "../ui/primitives") return { PageHeader: "PageHeader", SectionCard: "SectionCard" };
     throw new Error(`unexpected page import: ${specifier}`);
   };
   const compiled = ts.transpileModule(pageSource, {
