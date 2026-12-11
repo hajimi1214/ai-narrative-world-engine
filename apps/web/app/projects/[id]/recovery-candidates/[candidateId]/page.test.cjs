@@ -170,11 +170,85 @@ async function flushPromises() {
 
 test("candidate detail distinguishes loading, failure with retry, and loaded content", () => {
   assert.match(source, /status: "loading" \| "failed" \| "ready"/);
-  assert.match(source, /if \(state\.status === "loading"\) return <main className="stack"><LoadingState \/>/);
+  assert.match(source, /if \(state\.status === "loading"\) return <main className="stack">\{backToRecoveryCenter\}<LoadingState \/>/);
   assert.match(source, /currentAction && <p role="status">\{pendingActionLabels\[currentAction\]/);
-  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button><\/p>\}<ErrorState message=\{state\.error \|\| [^}]+\} retry=\{aiRepairNeedsReconciliation \? undefined : \(\) => void load\(\)\} \/><\/main>;/);
+  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。/);
   assert.match(source, /setLoadState\(\{ routeKey: requestRouteKey, status: "ready" \}\)/);
   assert.match(source, /setLoadState\(\{ routeKey: requestRouteKey, status: "failed", error:/);
+});
+
+test("candidate detail links back to the current project's recovery center in every page state", () => {
+  const component = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "RecoveryCandidateDetail");
+  assert.ok(component, "the recovery candidate detail component should remain identifiable");
+
+  const backLinks = [];
+  const visitLinks = (node) => {
+    if (ts.isJsxElement(node)
+      && node.openingElement.tagName.getText(sourceFile) === "Link"
+      && node.getText(sourceFile).includes("返回恢复中心")) {
+      backLinks.push(node);
+    }
+    ts.forEachChild(node, visitLinks);
+  };
+  visitLinks(component);
+  assert.ok(backLinks.length > 0, "the detail page should expose a return link");
+
+  const sharedLinkNames = new Set();
+  for (const link of backLinks) {
+    let hrefExpression;
+    for (const attribute of link.openingElement.attributes.properties) {
+      if (ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "href"
+        && attribute.initializer && ts.isJsxExpression(attribute.initializer)) {
+        hrefExpression = attribute.initializer.expression;
+        break;
+      }
+    }
+    assert.ok(hrefExpression, "the return link should have a route expression");
+    assert.equal(
+      hrefExpression.getText(sourceFile),
+      "`/projects/${params.id}/recovery-candidates`",
+      "the list destination must retain the current project id",
+    );
+
+    let parent = link.parent;
+    while (parent && !ts.isVariableDeclaration(parent)) parent = parent.parent;
+    if (parent && ts.isIdentifier(parent.name)) sharedLinkNames.add(parent.name.text);
+  }
+
+  const pageStateReturns = [];
+  const visitReturns = (node) => {
+    if (ts.isReturnStatement(node) && node.expression
+      && (ts.isJsxElement(node.expression) || ts.isJsxFragment(node.expression))) {
+      pageStateReturns.push(node.expression);
+    }
+    ts.forEachChild(node, visitReturns);
+  };
+  visitReturns(component);
+
+  const includesBackLink = (root) => {
+    let found = false;
+    const visit = (node) => {
+      if (found) return;
+      if (ts.isJsxElement(node)
+        && node.openingElement.tagName.getText(sourceFile) === "Link"
+        && node.getText(sourceFile).includes("返回恢复中心")) {
+        found = true;
+        return;
+      }
+      if (ts.isIdentifier(node) && sharedLinkNames.has(node.text)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(root);
+    return found;
+  };
+  assert.ok(pageStateReturns.length >= 3, "loading, failed, and ready states should return page content");
+  for (const [index, page] of pageStateReturns.entries()) {
+    assert.equal(includesBackLink(page), true, `page return state ${index + 1} should include the recovery-center link`);
+  }
 });
 
 test("project or candidate changes and stale requests cannot publish old detail", () => {
@@ -390,7 +464,7 @@ test("candidate detail cleanup aborts its in-flight reads", async () => {
 });
 
 test("failed reconciliation keeps the AI repair gate and exposes another refresh attempt", async (t) => {
-  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button><\/p>\}/);
+  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button><\/p>\}/);
   assert.match(source, /retry=\{aiRepairNeedsReconciliation \? undefined : \(\) => void load\(\)\}/,
     "the candidate error retry cannot bypass the dedicated reconciliation action");
 
