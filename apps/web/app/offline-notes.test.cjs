@@ -399,10 +399,12 @@ function createImportPageHarness(options = {}) {
   const downloads = [];
   const selections = [];
   let bodyFocusCount = 0;
+  let searchFocusCount = 0;
   const bodyEditor = {
     focus() { bodyFocusCount += 1; },
     setSelectionRange(start, end) { selections.push({ start, end }); },
   };
+  const searchField = { focus() { searchFocusCount += 1; } };
   const timers = new Map();
   const blobsByUrl = new Map();
   let nextBlobUrl = 1;
@@ -572,6 +574,8 @@ function createImportPageHarness(options = {}) {
     const tree = Page({ params: { id: projectId } });
     const body = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
     if (body?.props.ref) body.props.ref.current = bodyEditor;
+    const search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+    if (search?.props.ref) search.props.ref.current = searchField;
     return tree;
   }
 
@@ -580,6 +584,7 @@ function createImportPageHarness(options = {}) {
     downloads,
     selections,
     bodyFocusCount() { return bodyFocusCount; },
+    searchFocusCount() { return searchFocusCount; },
     render,
     writes,
     listeners,
@@ -764,6 +769,79 @@ test("offline note search cycles focus and selection, resets on edits, and never
   queryInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
   assert.equal(queryInput.props.value, "", "switching projects clears the query");
   assert.match(visibleText(tree), /仅在当前便笺正文中查找/);
+});
+
+test("Ctrl+F and Meta+F prevent browser find and focus the note search input", async () => {
+  const page = createImportPageHarness();
+  const tree = await loadOfflineNotePage(page, "project-A");
+  const search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  assert.equal(search.props["aria-keyshortcuts"], "Control+F Meta+F");
+  assert.match(search.props.title, /Ctrl\+F.*⌘F/);
+  const events = [
+    saveShortcutEvent({ key: "f", ctrlKey: true }),
+    saveShortcutEvent({ key: "F", metaKey: true }),
+  ];
+
+  for (const [index, event] of events.entries()) {
+    page.dispatchWindow("keydown", event);
+    assert.equal(event.preventCalls, 1, "a supported find shortcut prevents browser find");
+    assert.equal(page.searchFocusCount(), index + 1, "each shortcut focuses the search input exactly once");
+  }
+
+  assert.equal(page.bodyFocusCount(), 0, "the shortcut must focus search rather than the body editor");
+  assert.equal(page.writes.length, 0, "finding text must not save the note");
+  page.dispose();
+});
+
+test("find shortcut leaves unmodified, Alt, Shift, and already handled events untouched", async () => {
+  const page = createImportPageHarness();
+  await loadOfflineNotePage(page, "project-A");
+  const ignoredEvents = [
+    saveShortcutEvent({ key: "f" }),
+    saveShortcutEvent({ key: "f", ctrlKey: true, altKey: true }),
+    saveShortcutEvent({ key: "f", metaKey: true, shiftKey: true }),
+    saveShortcutEvent({ key: "f", ctrlKey: true, defaultPrevented: true }),
+    saveShortcutEvent({ key: "f", metaKey: true, defaultPrevented: true }),
+  ];
+
+  for (const event of ignoredEvents) {
+    page.dispatchWindow("keydown", event);
+    assert.equal(event.preventCalls, 0, "unsupported or already handled find events must pass through");
+  }
+
+  assert.equal(page.searchFocusCount(), 0, "ignored events must not move focus");
+  assert.equal(page.writes.length, 0, "ignored find events must not save the note");
+  page.dispose();
+});
+
+test("find shortcut preserves browser find while loading, storage is unavailable, or importing", async () => {
+  for (const state of ["loading", "unavailable", "importing"]) {
+    const page = createImportPageHarness({ failReads: state === "unavailable" });
+    let tree;
+    if (state === "loading") {
+      tree = page.render("project-A");
+      await Promise.resolve();
+    } else {
+      tree = await loadOfflineNotePage(page, "project-A");
+      if (state === "importing") {
+        await importFrom(page, tree, "pending.txt");
+        tree = page.render("project-A");
+      }
+    }
+    const search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+    assert.equal(search.props.disabled, true, `${state} must disable the search field`);
+    assert.equal(page.listeners.window.get("keydown")?.length, 1, `${state} must exercise an installed shortcut listener`);
+
+    for (const modifier of ["ctrlKey", "metaKey"]) {
+      const event = saveShortcutEvent({ key: "f", [modifier]: true });
+      page.dispatchWindow("keydown", event);
+      assert.equal(event.preventCalls, 0, `${state} must leave browser find available for ${modifier}`);
+    }
+
+    assert.equal(page.searchFocusCount(), 0, `${state} must not focus the disabled search field`);
+    assert.equal(page.writes.length, 0, `${state} must not save from a find shortcut`);
+    page.dispose();
+  }
 });
 
 test("Ctrl+S and Meta+S prevent browser save and store the latest note title and body", async () => {

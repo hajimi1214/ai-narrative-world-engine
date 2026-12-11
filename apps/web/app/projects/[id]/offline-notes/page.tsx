@@ -44,6 +44,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [searchQuery, setSearchQuery] = useState("");
   const [searchIndex, setSearchIndex] = useState(-1);
   const bodyInput = useRef<HTMLTextAreaElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const importInput = useRef<HTMLInputElement>(null);
   const importRequestSequence = useRef(0);
   const autosaveTimer = useRef<number | null>(null);
@@ -385,6 +386,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   saveShortcut.current = { save, fieldsDisabled };
   useEffect(() => {
     const handleSaveShortcut = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && !event.altKey && !event.shiftKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && !saveShortcut.current.fieldsDisabled) {
+        event.preventDefault();
+        searchInput.current?.focus();
+        return;
+      }
       if (event.defaultPrevented || event.altKey || event.shiftKey
         || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
 
@@ -428,7 +434,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
           <label className="field full">
             <span>正文查找</span>
-            <input type="search" aria-label="正文查找" aria-controls="offline-note-body" value={projectLoaded ? searchQuery : ""} onChange={(event) => setSearchQuery(event.target.value)} disabled={fieldsDisabled} placeholder="输入要定位的词句，英文不区分大小写" />
+            <input ref={searchInput} type="search" aria-label="正文查找" aria-controls="offline-note-body" aria-keyshortcuts="Control+F Meta+F" title="快捷键：Ctrl+F / ⌘F" value={projectLoaded ? searchQuery : ""} onChange={(event) => setSearchQuery(event.target.value)} disabled={fieldsDisabled} placeholder="输入要定位的词句，英文不区分大小写" />
           </label>
           <div className="field full">
             <div className="row">
