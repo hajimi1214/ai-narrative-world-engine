@@ -2783,6 +2783,74 @@ def test_auto_cross_volume_plan_recovery_resumes_same_run_and_budget(monkeypatch
         assert db.scalar(select(ChapterPlanningWindow).where(ChapterPlanningWindow.volume_id == successor.id)).source_volume_snapshot_id == source_snapshot_id
 
 
+def test_disabling_auto_cross_volume_after_seal_keeps_source_volume_blocked(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    _trust_seeded_chapters_for_volume_lifecycle(monkeypatch)
+    run_id = _prepare_auto_cross_boundary(
+        Session, project_id, processed=2, chapter_budget=5, tokens_used=41, include_next_plan=False,
+    )
+    from app.author_guided_volume import AuthorGuidedVolumeService
+
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        source_volume_id = run.context["volume_id"]
+        AuthorGuidedVolumeService().advance_run(db, run)
+        db.commit()
+        source_volume = db.get(VolumeContract, source_volume_id)
+        snapshot_id = source_volume.sealed_snapshot_id
+        original_window_id = run.context["window_id"]
+        successor = db.scalar(select(VolumeContract).where(
+            VolumeContract.project_id == project_id,
+            VolumeContract.volume_number == 2,
+        ))
+        successor_id = successor.id
+
+    setting = client.patch(
+        f"/projects/{project_id}/book-contract/automation",
+        json={"auto_cross_volume": False},
+    )
+    assert setting.status_code == 200, setting.text
+    assert setting.json()["auto_cross_volume"] is False
+
+    updated = client.patch(f"/projects/{project_id}/volumes/{successor_id}/contract", json={
+        "volume_goal": "追查旧档案背后的失踪名单",
+        "core_conflict": "档案管理局封锁原始记录并追捕调查者",
+        "target_closing_state": {"project": {"name": "作者卷级测试"}},
+        "author_note": "补齐自动跨卷规划",
+    })
+    assert updated.status_code == 200, updated.text
+
+    resumed = client.post(f"/projects/{project_id}/author-guided-volume/runs/{run_id}/continue")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "RUNNING"
+
+    from app.auto_director import AutoDirectorOrchestrator
+    authoring_calls = []
+
+    def unexpected_authoring(self, run):
+        authoring_calls.append(run.id)
+
+    monkeypatch.setattr(AutoDirectorOrchestrator, "advance_to_pause", unexpected_authoring)
+    assert AutoDirectorWorker(Session, poll_seconds=0).run_once() is True
+
+    with Session() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        source_volume = db.get(VolumeContract, source_volume_id)
+        snapshot = db.get(VolumeContinuitySnapshot, snapshot_id)
+        source_windows = db.scalars(select(ChapterPlanningWindow).where(
+            ChapterPlanningWindow.volume_id == source_volume_id,
+        )).all()
+        assert run.status == AutoDirectorRunStatus.BLOCKED
+        assert run.pause_reason == "AUTO_CROSS_VOLUME_DISABLED_AFTER_SEAL"
+        assert "重新开启作品自动跨卷" in run.next_action
+        assert run.context["auto_cross_volume_checkpoint"]["source_snapshot_id"] == snapshot_id
+        assert run.context["auto_cross_volume_checkpoint"]["next_volume_id"] == successor_id
+        assert source_volume.status == VolumeContractStatus.SEALED
+        assert source_volume.sealed_snapshot_id == snapshot.id == snapshot_id
+        assert [window.id for window in source_windows] == [original_window_id]
+        assert authoring_calls == []
+
+
 def test_auto_cross_volume_transition_is_idempotent(monkeypatch):
     client, Session, project_id = _setup(monkeypatch)
     _trust_seeded_chapters_for_volume_lifecycle(monkeypatch)

@@ -1712,6 +1712,23 @@ class AuthorGuidedVolumeService:
             current_budget = int((contract.length_policy or {}).get("operational_run_chapter_budget") or request.get("operational_run_chapter_budget") or request.get("window_size") or self.WINDOW_SIZE)
             if self._transition_auto_cross_volume(db, run, project, contract, volume, request, context, current_budget):
                 return run
+            checkpoint = context.get("auto_cross_volume_checkpoint") or {}
+            if (
+                volume.status == VolumeContractStatus.SEALED
+                and checkpoint.get("status") == "AWAITING_AUTHOR_PLAN"
+                and checkpoint.get("run_id") == run.id
+                and checkpoint.get("source_volume_id") == volume.id
+            ):
+                run.status = AutoDirectorRunStatus.BLOCKED
+                run.current_stage = AutoDirectorStage.BLOCKED
+                run.pause_reason = "AUTO_CROSS_VOLUME_DISABLED_AFTER_SEAL"
+                run.next_action = "当前卷已封存且自动跨卷已关闭；请重新开启作品自动跨卷设置后，从原运行检查点继续。"
+                run.context = {
+                    **context,
+                    "window_complete": True,
+                    "auto_cross_volume_blocked": run.pause_reason,
+                }
+                return run
         if context.get("window_complete") and context.get("execute_window") and context.get("window_id"):
             previous = db.get(ChapterPlanningWindow, context["window_id"])
             if previous and previous.status != ChapterWindowStatus.COMPLETED:
