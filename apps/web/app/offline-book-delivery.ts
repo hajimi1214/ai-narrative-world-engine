@@ -23,6 +23,8 @@ export type OfflineBookDeliveryChapterCheck = {
   title: string;
   has_body: boolean;
   saved_character_count: number;
+  han_character_count: number;
+  length_reference_status: "BELOW_REFERENCE" | "WITHIN_REFERENCE" | "ABOVE_REFERENCE";
   saved_at: string | null;
 };
 
@@ -38,6 +40,13 @@ export type OfflineBookDeliveryCheck = {
   saved_character_count: number;
   total_saved_character_count: number;
   count_method: "Unicode code points (offlineNoteCharacterCount)";
+  total_han_character_count: number;
+  han_count_method: string;
+  chapter_length_reference: {
+    min_han_characters: 2500;
+    max_han_characters: 3500;
+    advisory_only: true;
+  };
   literary_quality_status: "NOT_ASSESSED";
   quality_approval: "NOT_GRANTED";
   formal_quality_approval: "NOT_GRANTED";
@@ -50,6 +59,8 @@ const deliveryFileNames: OfflineBookDeliveryFileName[] = [
   "book.json",
   "delivery-check.json",
 ];
+
+const hanCharacterPattern = new RegExp("[\\p{Unified_Ideograph}\\uF900-\\uFAFF\\u{2F800}-\\u{2FA1F}]", "gu");
 
 function writeUint16(value: number) {
   const bytes = new Uint8Array(2);
@@ -93,13 +104,18 @@ function hasExpectedDeliveryFiles(files: OfflineBookDeliveryFile[]) {
 }
 
 function buildDeliveryCheck(book: OfflineBookBackup): OfflineBookDeliveryCheck {
-  const chapters = book.chapters.map((chapter) => ({
-    number: chapter.number,
-    title: chapter.title,
-    has_body: chapter.body.trim().length > 0,
-    saved_character_count: offlineNoteCharacterCount(chapter.body),
-    saved_at: chapter.saved_at,
-  }));
+  const chapters: OfflineBookDeliveryChapterCheck[] = book.chapters.map((chapter) => {
+    const hanCharacterCount = (chapter.body.match(hanCharacterPattern) ?? []).length;
+    return {
+      number: chapter.number,
+      title: chapter.title,
+      has_body: chapter.body.trim().length > 0,
+      saved_character_count: offlineNoteCharacterCount(chapter.body),
+      han_character_count: hanCharacterCount,
+      length_reference_status: hanCharacterCount < 2500 ? "BELOW_REFERENCE" : hanCharacterCount > 3500 ? "ABOVE_REFERENCE" : "WITHIN_REFERENCE",
+      saved_at: chapter.saved_at,
+    };
+  });
   const missingChapters = chapters.filter((chapter) => !chapter.has_body).map((chapter) => chapter.number);
   const savedCharacterCount = chapters.reduce((total, chapter) => total + chapter.saved_character_count, 0);
   return {
@@ -114,10 +130,17 @@ function buildDeliveryCheck(book: OfflineBookBackup): OfflineBookDeliveryCheck {
     saved_character_count: savedCharacterCount,
     total_saved_character_count: savedCharacterCount,
     count_method: "Unicode code points (offlineNoteCharacterCount)",
+    total_han_character_count: chapters.reduce((total, chapter) => total + chapter.han_character_count, 0),
+    han_count_method: "Unicode Unified_Ideograph + CJK compatibility ranges U+F900–U+FAFF, U+2F800–U+2FA1F",
+    chapter_length_reference: {
+      min_han_characters: 2500,
+      max_han_characters: 3500,
+      advisory_only: true,
+    },
     literary_quality_status: "NOT_ASSESSED",
     quality_approval: "NOT_GRANTED",
     formal_quality_approval: "NOT_GRANTED",
-    notice: "此报告只检查已保存本机稿的结构完整性，不代表文学审校、正式质量批准或完整小说交付。",
+    notice: "此报告只检查已保存本机稿的结构完整性，不代表文学审校、正式质量批准或完整小说交付。每章约2,500–3,500汉字仅作篇幅参考。",
   };
 }
 
@@ -136,7 +159,10 @@ export function buildOfflineBookDelivery(book: OfflineBookBackup) {
 
 export function createOfflineBookDeliveryZip(files: OfflineBookDeliveryFile[]) {
   if (!hasExpectedDeliveryFiles(files)) throw new Error("本机交付包文件清单无效。");
+  return createStoredZip(files);
+}
 
+export function createStoredZip(files: { name: string; content: string }[]) {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];

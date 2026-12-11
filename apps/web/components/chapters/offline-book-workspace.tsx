@@ -6,6 +6,7 @@ import OfflineNotesPage from "./offline-note-editor";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
 import { offlineBookChapterId, offlineBookMarkdown, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
 import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookDeliveryFilename } from "../../app/offline-book-delivery";
+import { buildOfflineBookEpub, offlineBookEpubFilename } from "../../app/offline-book-epub";
 import { SectionCard } from "../ui/primitives";
 
 function createRestoredBookId() {
@@ -180,6 +181,27 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     }
   }
 
+  function downloadEpub() {
+    try {
+      const book = readOfflineBook(window.localStorage, bookId);
+      const epub = buildOfflineBookEpub(book, `urn:nwe:offline-book:${bookId}`);
+      const blob = new Blob([epub], { type: "application/epub+zip" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = offlineBookEpubFilename(book.title);
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setError("");
+      setMessage("已下载本机保存稿 EPUB 阅读候选；仅包含已保存内容，尚未进行文学审校或质量批准。");
+    } catch {
+      setError("EPUB 阅读版导出失败；本机原稿未更改。请检查本机存储后重试。");
+      setMessage("");
+    }
+  }
+
   async function importBook(file: File, input: HTMLInputElement) {
     if (importInFlight.current) return;
     importInFlight.current = true;
@@ -239,6 +261,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
         <button type="button" className="secondary" onClick={() => downloadBook("md")}><Download size={15} />整书 Markdown</button>
         <button type="button" className="secondary" onClick={() => downloadBook("txt")}><Download size={15} />整书 TXT</button>
         <button type="button" className="secondary" onClick={downloadDeliveryPackage}><Download size={15} />下载本机保存稿 ZIP</button>
+        <button type="button" className="secondary" onClick={downloadEpub}><Download size={15} />下载 EPUB 阅读版</button>
         <input ref={importInput} type="file" accept=".json,application/json" aria-label="恢复整书 JSON 备份" hidden disabled={importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importBook(file, input); }} />
         <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={importing} aria-busy={importing}><FileUp size={15} />{importing ? "正在恢复副本…" : "从 JSON 恢复独立副本"}</button>
       </div>

@@ -12,6 +12,7 @@ const pageSource = fs.readFileSync(pagePath, "utf8");
 const notesSource = fs.readFileSync(path.join(__dirname, "../../app/offline-notes.ts"), "utf8");
 const bookSource = fs.readFileSync(path.join(__dirname, "../../app/offline-book.ts"), "utf8");
 const deliverySource = fs.readFileSync(path.join(__dirname, "../../app/offline-book-delivery.ts"), "utf8");
+const epubSource = fs.readFileSync(path.join(__dirname, "../../app/offline-book-epub.ts"), "utf8");
 
 function compileModule(source, filename, imports = {}, globals = {}) {
   const exports = {};
@@ -52,6 +53,10 @@ const book = compileModule(bookSource, "offline-book.ts", { "./offline-notes": n
 const delivery = compileModule(deliverySource, "offline-book-delivery.ts", {
   "./offline-book": book,
   "./offline-notes": notes,
+});
+const epub = compileModule(epubSource, "offline-book-epub.ts", {
+  "./offline-book": book,
+  "./offline-book-delivery": delivery,
 });
 const localChapterId = book.offlineBookChapterId("local", 1);
 const workingCopy = {
@@ -128,6 +133,7 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     "../../app/offline-notes": { offlineNoteCharacterCount: notes.offlineNoteCharacterCount },
     "../../app/offline-book": book,
     "../../app/offline-book-delivery": delivery,
+    "../../app/offline-book-epub": epub,
     "../ui/primitives": { SectionCard: "SectionCard" },
   };
   function walk(node, callback) {
@@ -374,6 +380,15 @@ test("ZIP download packages only freshly read saved chapters and title, then rel
   const check = JSON.parse(files["delivery-check.json"]);
   assert.equal(check.status, "INCOMPLETE");
   assert.deepEqual(check.missing_chapters, Array.from({ length: 10 }, (_, index) => index + 3));
+  assert.equal(check.total_han_character_count, 3, "Han counts must use freshly read saved bodies, not titles or unsaved prose");
+  assert.equal(check.chapters[0].han_character_count, 3);
+  assert.equal(check.chapters[1].han_character_count, 0);
+  assert.equal(check.saved_character_count, 8, "the original code-point count must still include emoji and combining marks");
+  assert.equal(check.chapters[0].length_reference_status, "BELOW_REFERENCE");
+  assert.equal(check.chapter_length_reference.advisory_only, true);
+  assert.equal(check.check_type, "STRUCTURE_ONLY");
+  assert.equal(check.literary_quality_status, "NOT_ASSESSED");
+  assert.equal(check.quality_approval, "NOT_GRANTED");
   assert.equal(check.formal_quality_approval, "NOT_GRANTED");
   assert.deepEqual(Array.from(harness.storage.entries()), storageBeforeDownload);
   assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
@@ -385,6 +400,66 @@ test("ZIP download packages only freshly read saved chapters and title, then rel
   assert.equal(harness.objectUrls.size, 0);
   tree = harness.render();
   assert.match(harness.text(tree), /结构检查发现缺少第 3、4、5、6、7、8、9、10、11、12 章/);
+  harness.cleanup();
+});
+
+test("EPUB download builds a reader file from freshly read saved work and releases its object URL", async () => {
+  const firstKey = notes.offlineNoteKey(localChapterId);
+  const secondKey = notes.offlineNoteKey(book.offlineBookChapterId("local", 2));
+  const savedTitle = "EPUB Book";
+  const savedBody = "已保存的合成正文 <&>\n下一行";
+  const harness = createWorkspaceHarness({
+    [book.offlineBookMetadataKey("local")]: JSON.stringify({ schema_version: "offline-book-metadata.v1", title: savedTitle }),
+    [firstKey]: notes.serializeOfflineNote({ title: "已保存第一章", body: savedBody }, workingCopy.exported_at),
+    [secondKey]: notes.serializeOfflineNote({ title: "已保存第二章", body: "第二章合成正文。" }, workingCopy.exported_at),
+  });
+  harness.render();
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名")
+    .props.onChange({ target: { value: "尚未保存的书名" } });
+  tree = harness.render();
+  const editor = harness.find(tree, (node) => node.type === "OfflineNotesPage");
+  const storageBeforeDownload = Array.from(harness.storage.entries());
+  const button = harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载 EPUB 阅读版");
+  assert.ok(button, "the author must have an explicit EPUB download action");
+  button.props.onClick();
+
+  assert.equal(harness.downloads.length, 1);
+  const download = harness.downloads[0];
+  assert.equal(download.blob.type, "application/epub+zip");
+  assert.equal(download.filename, "EPUB-Book-local-saved-manuscript.epub");
+  const files = readStoredZipFiles(await download.blob.arrayBuffer());
+  assert.equal(files.mimetype, "application/epub+zip");
+  assert.match(files["EPUB/title.xhtml"], /EPUB Book/);
+  assert.match(files["EPUB/chapter-01.xhtml"], /已保存的合成正文 &lt;&amp;&gt;/);
+  assert.match(files["EPUB/chapter-01.xhtml"], /下一行/);
+  assert.equal(Object.values(files).some((content) => content.includes(editor.props.simulatedUnsavedText)), false);
+  assert.equal(Object.values(files).some((content) => content.includes("尚未保存的书名")), false);
+  assert.deepEqual(Array.from(harness.storage.entries()), storageBeforeDownload, "EPUB generation must not alter local source values");
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.equal(harness.objectUrls.get(download.url), download.blob, "the EPUB URL must remain valid while click dispatches");
+  assert.equal(harness.timers.length, 1);
+  harness.timers[0].callback();
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove", "revoke"]);
+  assert.equal(harness.objectUrls.size, 0);
+  tree = harness.render();
+  assert.match(harness.text(tree), /已下载本机保存稿 EPUB 阅读候选/);
+  harness.cleanup();
+});
+
+test("EPUB download failure shows a generic message and does not leak storage errors", () => {
+  const harness = createWorkspaceHarness();
+  harness.render();
+  const tree = harness.render();
+  harness.localStorage.getItem = () => { throw new Error("PRIVATE_EPUB_STORAGE_FAILURE"); };
+  harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载 EPUB 阅读版").props.onClick();
+  const updated = harness.render();
+  assert.equal(harness.downloads.length, 0);
+  assert.equal(harness.urlEvents.length, 0);
+  const alert = harness.find(updated, (node) => node.props?.role === "alert");
+  assert.ok(alert);
+  assert.match(harness.text(alert), /EPUB 阅读版导出失败；本机原稿未更改/);
+  assert.doesNotMatch(harness.text(updated), /PRIVATE_EPUB_STORAGE_FAILURE/);
   harness.cleanup();
 });
 

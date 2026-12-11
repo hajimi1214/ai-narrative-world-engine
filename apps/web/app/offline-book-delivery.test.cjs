@@ -149,6 +149,13 @@ test("delivery package includes exactly the four promised files using the suppli
   assert.equal(deliveryCheck.count_method, "Unicode code points (offlineNoteCharacterCount)");
   assert.equal(deliveryCheck.saved_character_count, 7, "count must use code points, including combining marks and line breaks");
   assert.equal(deliveryCheck.total_saved_character_count, 7);
+  assert.equal(deliveryCheck.total_han_character_count, 1);
+  assert.equal(deliveryCheck.han_count_method, "Unicode Unified_Ideograph + CJK compatibility ranges U+F900–U+FAFF, U+2F800–U+2FA1F");
+  assert.deepEqual(plain(deliveryCheck.chapter_length_reference), {
+    min_han_characters: 2500,
+    max_han_characters: 3500,
+    advisory_only: true,
+  });
   assert.equal(deliveryCheck.planned_chapter_count, 12);
   assert.equal(deliveryCheck.chapters.length, 12);
   assert.deepEqual(plain(deliveryCheck.chapters), source.chapters.map((chapter) => ({
@@ -156,6 +163,8 @@ test("delivery package includes exactly the four promised files using the suppli
     title: chapter.title,
     has_body: chapter.body.trim().length > 0,
     saved_character_count: notes.offlineNoteCharacterCount(chapter.body),
+    han_character_count: chapter.number === 1 ? 1 : 0,
+    length_reference_status: "BELOW_REFERENCE",
     saved_at: chapter.saved_at,
   })));
   assert.deepEqual(plain(deliveryCheck.missing_chapters), Array.from({ length: 10 }, (_, index) => index + 3));
@@ -174,6 +183,8 @@ test("missing or whitespace-only saved chapters are reported without implying qu
   assert.equal(deliveryCheck.saved_character_count, 4, "spaces and line breaks remain saved code points");
   assert.equal(deliveryCheck.chapters[0].has_body, false);
   assert.equal(deliveryCheck.chapters[0].saved_character_count, 4);
+  assert.equal(deliveryCheck.chapters[0].han_character_count, 0);
+  assert.equal(deliveryCheck.chapters[0].length_reference_status, "BELOW_REFERENCE");
   assert.equal(deliveryCheck.chapters.length, 12);
   assert.equal(deliveryCheck.missing_chapter_count, 12);
   assert.deepEqual(
@@ -181,6 +192,47 @@ test("missing or whitespace-only saved chapters are reported without implying qu
     Array.from({ length: 12 }, (_, index) => index + 1),
     "empty and whitespace-only chapters must remain visible in the missing-chapter list",
   );
+});
+
+test("Han counts include unified and compatibility ideographs but exclude other saved code points", () => {
+  const source = backupFixture(false);
+  source.chapters[0].body = "字\u3400\u{20000}\uF900\u{2F800}🌊e\u0301\n \u3000，。あカ123\uFE0F\u{E0100}";
+  source.chapters[0].saved_at = savedAt;
+  source.chapters[1].body = "🌊e\u0301\n \u3000，。あカ123\uFE0F\u{E0100}";
+  source.chapters[1].saved_at = savedAt;
+  const { deliveryCheck } = delivery.buildOfflineBookDelivery(source);
+  assert.equal(deliveryCheck.chapters[0].han_character_count, 5);
+  assert.equal(deliveryCheck.chapters[1].han_character_count, 0);
+  assert.equal(deliveryCheck.chapters[1].has_body, true, "non-Han prose must not become a missing chapter");
+  assert.equal(deliveryCheck.total_han_character_count, 5);
+  assert.equal(deliveryCheck.saved_character_count, Array.from(source.chapters[0].body + source.chapters[1].body).length);
+  assert.deepEqual(plain(deliveryCheck.missing_chapters), Array.from({ length: 10 }, (_, index) => index + 3));
+});
+
+test("chapter length reference includes 2500 and 3500 Han characters without changing structural or quality status", () => {
+  const source = backupFixture(false);
+  const lengths = [2499, 2500, 3500, 3501];
+  source.chapters = source.chapters.map((chapter, index) => ({
+    ...chapter,
+    body: index < lengths.length ? "字".repeat(lengths[index]) + "🌊 Latin 123。" : "🙂",
+    saved_at: savedAt,
+  }));
+  const { deliveryCheck } = delivery.buildOfflineBookDelivery(source);
+  assert.deepEqual(plain(deliveryCheck.chapters.slice(0, 4).map((chapter) => ({
+    count: chapter.han_character_count,
+    status: chapter.length_reference_status,
+  }))), [
+    { count: 2499, status: "BELOW_REFERENCE" },
+    { count: 2500, status: "WITHIN_REFERENCE" },
+    { count: 3500, status: "WITHIN_REFERENCE" },
+    { count: 3501, status: "ABOVE_REFERENCE" },
+  ]);
+  assert.equal(deliveryCheck.total_han_character_count, 12000);
+  assert.equal(deliveryCheck.status, "READY_FOR_STRUCTURAL_HANDOFF");
+  assert.equal(deliveryCheck.check_type, "STRUCTURE_ONLY");
+  assert.equal(deliveryCheck.literary_quality_status, "NOT_ASSESSED");
+  assert.equal(deliveryCheck.quality_approval, "NOT_GRANTED");
+  assert.equal(deliveryCheck.formal_quality_approval, "NOT_GRANTED");
 });
 
 test("twelve non-empty saved chapters permit only a structural handoff, never quality approval", () => {
@@ -213,8 +265,12 @@ test("an empty twelve-chapter template remains incomplete with a zero saved char
   const { deliveryCheck } = delivery.buildOfflineBookDelivery(backupFixture(false));
   assert.equal(deliveryCheck.status, "INCOMPLETE");
   assert.equal(deliveryCheck.saved_character_count, 0);
+  assert.equal(deliveryCheck.total_han_character_count, 0);
   assert.equal(deliveryCheck.chapters.length, 12);
-  assert.ok(deliveryCheck.chapters.every((chapter) => chapter.has_body === false && chapter.saved_character_count === 0));
+  assert.ok(deliveryCheck.chapters.every((chapter) => chapter.has_body === false
+    && chapter.saved_character_count === 0
+    && chapter.han_character_count === 0
+    && chapter.length_reference_status === "BELOW_REFERENCE"));
   assert.deepEqual(plain(deliveryCheck.missing_chapters), Array.from({ length: 12 }, (_, index) => index + 1));
   assert.equal(deliveryCheck.formal_quality_approval, "NOT_GRANTED");
 });
