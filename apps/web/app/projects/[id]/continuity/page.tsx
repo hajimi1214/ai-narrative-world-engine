@@ -50,6 +50,9 @@ function filterTimelineEvents(items: any[], query: string, chapterBySceneId: Map
   ].some((value) => value !== null && value !== undefined && String(value).toLocaleLowerCase().includes(normalizedQuery)));
 }
 function isCurrentSnapshotRequest(requestId: number, currentRequestId: number) { return requestId === currentRequestId; }
+function safeContinuityProjectId(projectId: string) {
+  return projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+}
 function isValidContinuitySnapshot(value: unknown): value is Record<string, any> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value)
     && typeof (value as Record<string, unknown>).id === "string"
@@ -215,7 +218,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = `narrative-ledger-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.href = url; anchor.download = `narrative-ledger-${safeContinuityProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("整书时间线与伏笔账本已下载。时间字段摘要只统计活动的场景发生/状态变化事件；RETCON 与 REPLAY 事件单列为不适用。字段覆盖不代表场景数量、时间顺序或整书连续性通过；两组记录来自独立读取，也不代表同一数据库快照。");
@@ -244,7 +247,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = `story-bible-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.href = url; anchor.download = `story-bible-${safeContinuityProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("人物与世界设定集已下载，请保存在本地受控位置；其中可能含人物秘密等作者设定。");

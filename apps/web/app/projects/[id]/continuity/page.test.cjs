@@ -12,11 +12,13 @@ const declaration = sourceFile.statements.find((statement) => ts.isFunctionDecla
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
 const timelineChapterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "timelineEventChapterNumber");
 const timelineFilterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterTimelineEvents");
+const safeProjectIdDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "safeContinuityProjectId");
 assert.ok(declaration, "snapshot request currentness should stay testable");
 assert.ok(filterDeclaration, "unresolved foreshadowing filtering should stay testable");
 assert.ok(timelineChapterDeclaration, "timeline event source chapters should stay testable");
 assert.ok(timelineFilterDeclaration, "timeline event filtering should stay testable");
-const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\n${timelineFilterDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;\nexports.filterTimelineEvents = filterTimelineEvents;`, {
+assert.ok(safeProjectIdDeclaration, "continuity export filenames should share a testable project-id sanitizer");
+const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\n${timelineFilterDeclaration.getText(sourceFile)}\n${safeProjectIdDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;\nexports.filterTimelineEvents = filterTimelineEvents;\nexports.safeContinuityProjectId = safeContinuityProjectId;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -705,6 +707,8 @@ function createExportRuntime(name) {
     currentProjectId: { current: "project-a" },
     volumeListRequestSequence: { current: 0 },
     exportRequestSequence: { current: 0 },
+    safeContinuityProjectId: helper.safeContinuityProjectId,
+    Date: class { toISOString() { return "2026-12-11T12:00:00.000Z"; } },
     setExporting(value) { state.exporting.push(value); },
     setError(value) { state.errors.push({ projectId: runtime.currentProjectId.current, value }); },
     setMessage(value) { state.messages.push({ projectId: runtime.currentProjectId.current, value }); },
@@ -767,6 +771,46 @@ async function flushExportHandlers() {
 }
 
 for (const exportName of ["downloadNarrativeLedger", "downloadStoryBible"]) {
+  test(`${exportName} includes a sanitized project id in same-day export filenames without changing the JSON payload`, async () => {
+    const harness = createExportRuntime(exportName);
+    const firstExport = harness.export();
+    resolveExportRequests(harness.requests, "project-a", exportName);
+    await firstExport;
+
+    harness.runtime.params.id = "book/a";
+    harness.runtime.currentProjectId.current = "book/a";
+    harness.switchProjectEffect();
+    const secondExport = harness.export();
+    resolveExportRequests(harness.requests, "book/a", exportName);
+    await secondExport;
+
+    const prefix = exportName === "downloadNarrativeLedger" ? "narrative-ledger" : "story-bible";
+    assert.deepEqual(harness.state.downloads.map(({ filename }) => filename), [
+      `${prefix}-project-a-2026-12-11.json`,
+      `${prefix}-book-a-2026-12-11.json`,
+    ]);
+    assert.notEqual(harness.state.downloads[0].filename, harness.state.downloads[1].filename,
+      "same-day exports for different projects should remain distinguishable");
+
+    const firstPayload = JSON.parse(harness.state.createdUrls[0].blob.parts[0]);
+    const secondPayload = JSON.parse(harness.state.createdUrls[1].blob.parts[0]);
+    assert.equal(firstPayload.projectId, "project-a");
+    assert.equal(secondPayload.projectId, "book/a", "filename sanitization must not alter the exported project id");
+    if (exportName === "downloadNarrativeLedger") {
+      assert.deepEqual(firstPayload.events, []);
+      assert.deepEqual(firstPayload.entries, []);
+      assert.deepEqual(secondPayload.events, []);
+      assert.deepEqual(secondPayload.entries, []);
+    } else {
+      for (const payload of [firstPayload, secondPayload]) {
+        assert.deepEqual(payload.characters, []);
+        assert.deepEqual(payload.worldEntities, []);
+        assert.deepEqual(payload.canonFacts, []);
+        assert.deepEqual(payload.storyThreads, []);
+      }
+    }
+  });
+
   test(`${exportName} drops late success from the previous project while the current export can finish`, async () => {
     const harness = createExportRuntime(exportName);
     const oldExport = harness.export();
