@@ -325,6 +325,101 @@ function planningFunction(name) {
   return found.getText(sourceFile);
 }
 
+function macroFieldDisabledExpression() {
+  let disabledExpression;
+  const visit = (node) => {
+    if ((ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node))
+      && node.tagName.getText(sourceFile) === "textarea") {
+      const value = node.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute)
+        && attribute.name.getText(sourceFile) === "value");
+      const valueExpression = value?.initializer && ts.isJsxExpression(value.initializer) ? value.initializer.expression : undefined;
+      if (valueExpression?.getText(sourceFile) === 'plan.macro_plan?.[key] || ""') {
+        const disabled = node.attributes.properties.find((attribute) => ts.isJsxAttribute(attribute)
+          && attribute.name.getText(sourceFile) === "disabled");
+        disabledExpression = disabled?.initializer && ts.isJsxExpression(disabled.initializer) ? disabled.initializer.expression : undefined;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(disabledExpression, "every macro field should be rendered by a textarea with a testable disabled gate");
+  return disabledExpression.getText(sourceFile);
+}
+
+const macroDisabledExpression = macroFieldDisabledExpression();
+const macroFieldDisabledCompiled = ts.transpileModule(
+  `exports.isDisabled = (busy, plan) => (${macroDisabledExpression});`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const macroFieldDisabledHelper = {};
+vm.runInNewContext(macroFieldDisabledCompiled, { exports: macroFieldDisabledHelper });
+
+const macroFieldCount = (() => {
+  const macroGroupsDeclaration = planningStateHelper("macroGroups");
+  const groups = macroGroupsDeclaration.initializer;
+  assert.ok(ts.isArrayLiteralExpression(groups), "the macro editor should keep an explicit list of field groups");
+  return groups.elements.reduce((total, group) => {
+    if (!ts.isObjectLiteralExpression(group)) return total;
+    const fields = group.properties.find((property) => ts.isPropertyAssignment(property)
+      && property.name.getText(sourceFile) === "fields")?.initializer;
+    return total + (fields && ts.isArrayLiteralExpression(fields) ? fields.elements.length : 0);
+  }, 0);
+})();
+
+const compiledMacroSave = ts.transpileModule(`exports.saveMacro = ${planningFunction("saveMacro")};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function createMacroSaveHarness(status) {
+  const calls = { api: [], busy: [], errors: [], messages: [], saved: [] };
+  const plan = { id: "plan-a", status, macro_plan: { core_conflict: "合成冲突" } };
+  const exports = {};
+  vm.runInNewContext(compiledMacroSave, {
+    exports,
+    params: { id: "project-a" },
+    planningLoadRequest: { current: 0 },
+    currentProjectId: { current: "project-a" },
+    isCurrentPlanningLoad: guardExports.isCurrentPlanningLoad,
+    plan,
+    setBusy(value) { calls.busy.push(value); },
+    setError(value) { calls.errors.push(value); },
+    api(path, options) { calls.api.push({ path, options }); return Promise.resolve({}); },
+    savedMacroPlan: { current: {} },
+    markSaved(value) { calls.saved.push(value); },
+    planningEditorSnapshot(...values) { return JSON.stringify(values); },
+    setMessage(value) { calls.messages.push(value); },
+    Promise,
+    JSON,
+  });
+  return { calls, saveMacro: exports.saveMacro };
+}
+
+test("approved macro fields and save control stay read-only while editable plans remain enabled", () => {
+  assert.ok(macroFieldCount > 0, "the macro editor should expose its grouped story fields");
+  assert.match(macroDisabledExpression, /busy\s*\|\|\s*plan\.status === "APPROVED"/);
+  assert.equal(macroFieldDisabledHelper.isDisabled(false, { status: "APPROVED" }), true);
+  assert.equal(macroFieldDisabledHelper.isDisabled(false, { status: "DRAFT" }), false);
+  assert.equal(macroFieldDisabledHelper.isDisabled(true, { status: "DRAFT" }), true);
+
+  assert.match(source, /plan\.status === "APPROVED" && <p className="muted" role="note">此整本规划已审批，不能直接修改。<\/p>/);
+  assert.match(source, /已审批的整本规划为只读。/);
+  assert.match(source, /<button onClick=\{\(\) => void saveMacro\(\)\} disabled=\{busy \|\| plan\.status === "APPROVED"\}><Save size=\{15\} \/>保存整本规划<\/button>/);
+});
+
+test("APPROVED saveMacro sends no PATCH and a draft plan remains saveable", async () => {
+  const approved = createMacroSaveHarness("APPROVED");
+  await approved.saveMacro();
+  assert.deepEqual(approved.calls.api, [], "the handler must not send a PATCH for an approved plan");
+  assert.deepEqual(approved.calls.busy, [], "a blocked approved save must not enter pending state");
+
+  const draft = createMacroSaveHarness("DRAFT");
+  await draft.saveMacro();
+  assert.equal(draft.calls.api.length, 1);
+  assert.equal(draft.calls.api[0].path, "/projects/project-a/planning/plans/plan-a");
+  assert.equal(draft.calls.api[0].options.method, "PATCH");
+  assert.deepEqual(JSON.parse(draft.calls.api[0].options.body), { macro_plan: { core_conflict: "合成冲突" } });
+});
+
 const planExportSource = fs.readFileSync(path.join(__dirname, "../../../planning-export.ts"), "utf8");
 const planExportHelpers = {};
 vm.runInNewContext(ts.transpileModule(planExportSource, {
