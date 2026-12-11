@@ -8,6 +8,11 @@ const ts = require("typescript");
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sceneLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-scene-links.ts"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const compiledSceneLinks = ts.transpileModule(sceneLinkSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const sceneLinks = {};
+vm.runInNewContext(compiledSceneLinks, { exports: sceneLinks });
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentSnapshotRequest");
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
 const timelineChapterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "timelineEventChapterNumber");
@@ -652,6 +657,31 @@ test("project coverage UI displays non-verifiable, complete, incomplete, and ret
   assert.match(source, /场景 \{event\.scene_id \|\| "未知"\} · 序号 \{event\.sequence \?\? "未知"\}\.\{event\.ordinal \?\? "未知"\}/);
   assert.match(source, /未设有效世界时间/);
   assert.doesNotMatch(source.slice(source.indexOf('title="项目时间线世界时间覆盖"'), source.indexOf("</SectionCard>", source.indexOf('title="项目时间线世界时间覆盖"'))), /event\.(world_time|before_value|after_value|structured_payload)/, "missing-time rows must not infer time or display state/prose payloads");
+});
+
+function missingWorldTimeRowsSource() {
+  const start = source.indexOf('activeWorldTime.summary?.status === "INCOMPLETE"');
+  const end = source.indexOf("\n    </SectionCard>", start);
+  assert.ok(start >= 0 && end > start, "missing world-time rows should remain in the coverage summary");
+  return source.slice(start, end);
+}
+
+test("missing world-time events link valid scene ids to the in-page scene focus", () => {
+  const section = missingWorldTimeRowsSource();
+  const href = sceneLinks.continuitySceneHref("tidal-echo", " scene:1 ");
+
+  assert.equal(href, "/projects/tidal-echo/continuity?scene_id=scene%3A1");
+  assert.match(section, /const sceneHref = continuitySceneHref\(params\.id, event\.scene_id\)/);
+  assert.match(section, /sceneHref \? <> · <Link href=\{sceneHref\}>定位场景事件<\/Link><\/> : null/);
+});
+
+test("invalid scene ids preserve the missing-time details without an unusable link", () => {
+  const section = missingWorldTimeRowsSource();
+
+  assert.equal(sceneLinks.continuitySceneHref("tidal-echo", "bad scene id"), null);
+  assert.equal(sceneLinks.continuitySceneHref("tidal-echo", undefined), null);
+  assert.match(section, /场景 \{event\.scene_id \|\| "未知"\} · 序号 \{event\.sequence \?\? "未知"\}\.\{event\.ordinal \?\? "未知"\}/);
+  assert.match(section, /sceneHref \? <> · <Link href=\{sceneHref\}>定位场景事件<\/Link><\/> : null/);
 });
 
 function namedFunctionSource(name) {
