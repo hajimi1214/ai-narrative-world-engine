@@ -113,13 +113,13 @@ test("planning navigation search matches chapter number, title, summary, and obj
 
 test("planning navigation search retains matching volume and story-arc ancestors", () => {
   const volumes = [
-    { id: "volume-1", number: 1 },
-    { id: "volume-2", number: 2 },
+    { id: "volume-1", number: 1, title: "第一卷" },
+    { id: "volume-2", number: 2, title: "第二卷" },
   ];
   const arcs = [
-    { id: "arc-11", number: 11, volume_number: 1 },
-    { id: "arc-12", number: 12, volume_number: 1 },
-    { id: "arc-21", number: 21, volume_number: 2 },
+    { id: "arc-11", number: 11, volume_number: 1, title: "第一弧" },
+    { id: "arc-12", number: 12, volume_number: 1, title: "第二弧" },
+    { id: "arc-21", number: 21, volume_number: 2, title: "第三弧" },
   ];
   const chapters = [
     { id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "开篇", summary: "风暴将至", objective: "建立调查", conflict: "" },
@@ -134,9 +134,58 @@ test("planning navigation search retains matching volume and story-arc ancestors
   assert.equal(result.hasMatches, true);
 });
 
+test("planning navigation search by volume title reveals every chapter in that volume", () => {
+  const volumes = [
+    { id: "volume-1", number: 1, title: "潮汐之城" },
+    { id: "volume-2", number: 2, title: "远海回声" },
+  ];
+  const arcs = [
+    { id: "arc-11", number: 11, volume_number: 1, title: "警报" },
+    { id: "arc-12", number: 12, volume_number: 1, title: "旧港" },
+    { id: "arc-21", number: 21, volume_number: 2, title: "风暴" },
+  ];
+  const chapters = [
+    { id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "三次警报", summary: "", objective: "", conflict: "" },
+    { id: "chapter-2", number: 2, volume_number: 1, arc_number: 12, title: "旧港记录", summary: "", objective: "", conflict: "" },
+    { id: "chapter-3", number: 3, volume_number: 2, arc_number: 21, title: "远海观测", summary: "", objective: "", conflict: "" },
+  ];
+
+  const result = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "潮汐之城");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map((chapter) => chapter.id))), ["chapter-1", "chapter-2"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.volumes.map((volume) => volume.id))), ["volume-1"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.arcs.map((arc) => arc.id))), ["arc-11", "arc-12"]);
+  assert.equal(result.hasMatches, true);
+});
+
+test("planning navigation search by story-arc title reveals every chapter in that arc", () => {
+  const volumes = [
+    { id: "volume-1", number: 1, title: "潮汐之城" },
+    { id: "volume-2", number: 2, title: "远海回声" },
+  ];
+  const arcs = [
+    { id: "arc-11", number: 11, volume_number: 1, title: "警报背后的旧记录" },
+    { id: "arc-12", number: 12, volume_number: 1, title: "旧港追查" },
+    { id: "arc-21", number: 11, volume_number: 2, title: "另一座城市" },
+  ];
+  const chapters = [
+    { id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "第一次警报", summary: "", objective: "", conflict: "" },
+    { id: "chapter-2", number: 2, volume_number: 1, arc_number: 11, title: "档案馆", summary: "", objective: "", conflict: "" },
+    { id: "chapter-3", number: 3, volume_number: 1, arc_number: 12, title: "另一条线索", summary: "", objective: "", conflict: "" },
+    { id: "chapter-4", number: 4, volume_number: 2, arc_number: 11, title: "异城回声", summary: "", objective: "", conflict: "" },
+  ];
+
+  const result = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "旧记录");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map((chapter) => chapter.id))), ["chapter-1", "chapter-2"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.volumes.map((volume) => volume.id))), ["volume-1"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.arcs.map((arc) => arc.id))), ["arc-11"]);
+  assert.equal(result.hasMatches, true);
+});
+
 test("empty and unmatched planning searches preserve complete or empty navigation data", () => {
-  const volumes = [{ id: "volume-1", number: 1 }];
-  const arcs = [{ id: "arc-11", number: 11, volume_number: 1 }];
+  const volumes = [{ id: "volume-1", number: 1, title: "第一卷" }];
+  const arcs = [{ id: "arc-11", number: 11, volume_number: 1, title: "第一弧" }];
   const chapters = [{ id: "chapter-1", number: 1, volume_number: 1, arc_number: 11, title: "开篇", summary: "风暴将至", objective: "建立调查", conflict: "" }];
 
   const emptySearch = planningSearchHelpers.filterPlanningNavigation(chapters, volumes, arcs, "   ");

@@ -55,14 +55,25 @@ function chapterMatchesPlanningNavigation(chapter: Chapter, query: string) {
 }
 function filterPlanningNavigation(chapters: Chapter[], volumes: Volume[], arcs: Arc[], query: string) {
   const normalizedQuery = normalizePlanningSearch(query);
+  const matchingVolumeNumbers = new Set(normalizedQuery
+    ? volumes.filter((volume) => normalizePlanningSearch(volume.title).includes(normalizedQuery)).map((volume) => volume.number)
+    : []);
+  const matchingArcKeys = new Set(normalizedQuery
+    ? arcs.filter((arc) => normalizePlanningSearch(arc.title).includes(normalizedQuery)).map((arc) => `${arc.volume_number}:${arc.number}`)
+    : []);
   const visibleChapters = normalizedQuery
-    ? chapters.filter((chapter) => chapterMatchesPlanningNavigation(chapter, normalizedQuery))
+    ? chapters.filter((chapter) => chapterMatchesPlanningNavigation(chapter, normalizedQuery)
+      || matchingVolumeNumbers.has(chapter.volume_number)
+      || matchingArcKeys.has(`${chapter.volume_number}:${chapter.arc_number}`))
     : chapters;
   const visibleVolumes = normalizedQuery
-    ? volumes.filter((volume) => visibleChapters.some((chapter) => chapter.volume_number === volume.number))
+    ? volumes.filter((volume) => matchingVolumeNumbers.has(volume.number)
+      || visibleChapters.some((chapter) => chapter.volume_number === volume.number))
     : volumes;
   const visibleArcs = normalizedQuery
-    ? arcs.filter((arc) => visibleChapters.some((chapter) => chapter.volume_number === arc.volume_number && chapter.arc_number === arc.number))
+    ? arcs.filter((arc) => matchingVolumeNumbers.has(arc.volume_number)
+      || matchingArcKeys.has(`${arc.volume_number}:${arc.number}`)
+      || visibleChapters.some((chapter) => chapter.volume_number === arc.volume_number && chapter.arc_number === arc.number))
     : arcs;
   return { chapters: visibleChapters, volumes: visibleVolumes, arcs: visibleArcs, hasMatches: visibleVolumes.length > 0 };
 }
