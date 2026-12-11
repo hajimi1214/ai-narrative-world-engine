@@ -18,6 +18,40 @@ const compiled = ts.transpileModule(`${helperDeclarations.map((declaration) => d
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper, Object, Array });
 
+function variableInitializer(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      initializer = node.initializer;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `${name} should remain available for focused tests`);
+  return initializer;
+}
+
+const copyEntityIdInitializer = variableInitializer("copyEntityId");
+const compiledCopyEntityId = ts.transpileModule(
+  `exports.copyEntityId = ${copyEntityIdInitializer.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+function createCopyHarness(navigatorValue) {
+  const feedback = [];
+  const request = { current: 0 };
+  const exports = {};
+  vm.runInNewContext(compiledCopyEntityId, {
+    exports,
+    navigator: navigatorValue,
+    copyRequest: request,
+    projectId: "project-a",
+    entityId: "entity-7c4a",
+    setCopyFeedback(value) { feedback.push(JSON.parse(JSON.stringify(value))); },
+  });
+  return { copyEntityId: exports.copyEntityId, feedback, request };
+}
+
 test("string entity profiles stay whole descriptions instead of becoming indexed characters", () => {
   const description = "潮汐站建在旧防波堤下。🌊\n夜间只开放东侧入口。";
   const result = helper.entityProfilePresentation(description);
@@ -47,18 +81,74 @@ test("nested profile values render as readable JSON while scalars, null and miss
 
 test("entity details route profiles through the renderer", () => {
   assert.match(source, /const profile = entityProfilePresentation\(item\.profile\)/);
-  assert.match(source, /profile\.description \? <p>\{profile\.description\}<\/p>/);
-  assert.match(source, /profile\.entries\.map\(\(\[key,value\]\)/);
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>/);
+  assert.match(source, /profile\.entries\.map\(\(\[key,\s*value\]\)/);
   assert.match(source, /const presentation = formatEntityProfileValue\(value\)/);
   assert.match(source, /<pre style=\{\{ margin: 0, maxWidth: "100%", whiteSpace: "pre-wrap", overflowWrap: "anywhere"/);
-  assert.match(source, /presentation\.structured \? <pre/);
+  assert.match(source, /presentation\.structured\s*\?\s*<pre/);
   assert.doesNotMatch(source, /Object\.entries\(item\.profile\s*\|\|\s*\{\}\)/);
 });
 
 test("empty entity profiles show an accessible empty state while populated profiles keep their existing paths", () => {
-  assert.match(source, /profile\.description\s*\?\s*<p>\{profile\.description\}<\/p>\s*:\s*profile\.entries\.length\s*\?\s*<div className="key-value-grid">/);
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>[\s\S]*?:\s*profile\.entries\.length[\s\S]*?\?\s*<div className="key-value-grid">/);
   assert.match(source, /<p className="muted" role="status">暂无实体资料。<\/p>/);
-  assert.match(source, /profile\.entries\.map\(\(\[key,value\]\)/, "object profile entries should remain rendered");
+  assert.match(source, /profile\.entries\.map\(\(\[key,\s*value\]\)/, "object profile entries should remain rendered");
+  assert.equal(helper.entityProfilePresentation(" \n\t").description, " \n\t", "the source description should remain unchanged for any populated text");
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>/,
+    "whitespace-only descriptions should use the empty state while nonblank text stays untrimmed for display");
+});
+
+test("a valid owned entity exposes its exact ID and an accessible copy action", () => {
+  const guardPosition = source.indexOf("if (!isEntityInProject(item, projectId, entityId))");
+  const loadedMarkup = source.slice(guardPosition);
+  assert.ok(guardPosition >= 0, "the project ownership guard should remain in place");
+  assert.match(loadedMarkup, /<input aria-label="实体 ID" type="text" readOnly value=\{item\.id\}/,
+    "the entity ID should remain visible and selectable");
+  assert.match(loadedMarkup, /<button type="button" className="secondary" onClick=\{\(\) => void copyEntityId\(item\.id\)\}[^>]*>[\s\S]*?visibleCopyStatus === "copying" \? "正在复制…" : "复制实体 ID"[\s\S]*?<\/button>/,
+    "the action should copy only the currently validated entity ID");
+  assert.match(loadedMarkup, /visibleCopyStatus === "copied" && <p[^>]*role="status"[^>]*>实体 ID 已复制。/,
+    "copy success should be announced as a status");
+
+  const item = { id: "entity-7c4a", project_id: "project-a" };
+  assert.equal(helper.isEntityInProject(item, "project-a", item.id), true);
+});
+
+test("copy writes the exact entity ID and reports an accessible success", async () => {
+  const writes = [];
+  const harness = createCopyHarness({ clipboard: { writeText: async (value) => writes.push(value) } });
+  await harness.copyEntityId("entity-7c4a");
+
+  assert.deepEqual(writes, ["entity-7c4a"]);
+  assert.deepEqual(harness.feedback.map((entry) => entry.status), ["copying", "copied"]);
+  assert.deepEqual(harness.feedback.at(-1), { projectId: "project-a", entityId: "entity-7c4a", status: "copied" });
+});
+
+test("unavailable or rejecting clipboard reports failure while the ID stays selectable", async () => {
+  const unavailable = createCopyHarness({});
+  await unavailable.copyEntityId("entity-7c4a");
+  const rejected = createCopyHarness({ clipboard: { writeText: async () => { throw new Error("synthetic denied"); } } });
+  await rejected.copyEntityId("entity-7c4a");
+
+  assert.equal(unavailable.feedback.at(-1).status, "failed", "missing clipboard support should report failure");
+  assert.equal(rejected.feedback.at(-1).status, "failed", "rejected writes should report failure");
+  assert.match(source, /visibleCopyStatus === "failed" && <p className="field-error" role="alert">复制失败，请手动选择实体 ID 后复制。/);
+  assert.match(source, /aria-label="实体 ID" type="text" readOnly value=\{item\.id\}/,
+    "the read-only ID control should remain visible after either failure path");
+});
+
+test("a clipboard completion from an obsolete entity scope cannot overwrite current feedback", async () => {
+  let resolveWrite;
+  const harness = createCopyHarness({ clipboard: { writeText: () => new Promise((resolve) => { resolveWrite = resolve; }) } });
+  const pending = harness.copyEntityId("entity-7c4a");
+
+  harness.request.current += 1;
+  resolveWrite();
+  await pending;
+
+  assert.deepEqual(harness.feedback.map((entry) => entry.status), ["copying"],
+    "a late completion after entity change or unmount must not publish success or failure feedback");
+  assert.match(source, /copyFeedback\?\.projectId === projectId && copyFeedback\.entityId === entityId/,
+    "rendered feedback must stay scoped to the current project and entity");
 });
 
 test("the project entity route passes both route identifiers to the detail component", () => {
@@ -108,9 +198,12 @@ test("entity details link back to the current project's world encyclopedia in ev
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "backLink") {
       backLink = node.initializer;
     }
-    if (ts.isReturnStatement(node) && node.expression && ts.isJsxElement(node.expression)
-      && node.expression.openingElement.tagName.getText(sourceFile) === "main") {
-      pageReturns.push(node.expression);
+    const expression = node.expression && ts.isParenthesizedExpression(node.expression)
+      ? node.expression.expression
+      : node.expression;
+    if (ts.isReturnStatement(node) && expression && ts.isJsxElement(expression)
+      && expression.openingElement.tagName.getText(sourceFile) === "main") {
+      pageReturns.push(expression);
     }
     ts.forEachChild(node, visit);
   };
@@ -125,6 +218,12 @@ test("entity details link back to the current project's world encyclopedia in ev
   assert.ok(backLink.getText(sourceFile).includes("返回世界百科"), "the return link should be clearly labeled");
 
   assert.equal(pageReturns.length, 4, "loading, query failure, ownership failure, and loaded states should return page content");
+  for (const [index, page] of pageReturns.slice(0, 3).entries()) {
+    assert.doesNotMatch(page.getText(sourceFile), /实体 ID|复制实体 ID/,
+      `loading, query failure, and ownership failure state ${index + 1} must not expose ID controls`);
+  }
+  assert.match(pageReturns[3].getText(sourceFile), /实体 ID|复制实体 ID/,
+    "only the validated loaded entity state should expose ID controls");
   for (const [index, page] of pageReturns.entries()) {
     let includesBackLink = false;
     const findBackLinkUse = (node) => {
