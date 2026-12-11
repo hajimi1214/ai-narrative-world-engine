@@ -348,6 +348,126 @@ test("project-run effect cleanup invalidates pending start and reconciliation re
   assert.match(cleanup, /reconcileController\.current\?\.abort\(\)/);
 });
 
+function projectSettingsEffect() {
+  const effect = findNodes(sourceFile, (node) =>
+    ts.isCallExpression(node)
+    && ts.isIdentifier(node.expression)
+    && node.expression.text === "useEffect"
+    && node.arguments[0]?.getText(sourceFile).includes("projectSettingsRequestSequence"),
+  )[0];
+  assert.ok(effect, "project settings loading effect should remain identifiable");
+  return effect.arguments[0];
+}
+
+function createProjectSettingsHarness() {
+  const state = {
+    start: { inspiration: "default inspiration", target_words_per_chapter: 2800 },
+    starts: [],
+  };
+  const requests = [];
+  const runtime = {
+    params: { id: "project-a" },
+    currentProjectId: { current: "project-a" },
+    projectSettingsRequestSequence: { current: 0 },
+    projectSettingsController: { current: null },
+    api(path, options) {
+      const projectId = path.split("/").pop();
+      const deferred = createDeferred();
+      requests.push({ projectId, deferred, options });
+      return deferred.promise;
+    },
+    setStart(update) {
+      state.start = typeof update === "function" ? update(state.start) : update;
+      state.starts.push(state.start);
+    },
+    AbortController,
+  };
+  const effectSource = projectSettingsEffect().getText(sourceFile);
+  const compiled = ts.transpileModule(`exports.effect = ${effectSource};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  runtime.exports = {};
+  vm.runInNewContext(compiled, runtime);
+  runtime.effect = runtime.exports.effect;
+
+  function runFor(projectId) {
+    runtime.params.id = projectId;
+    runtime.currentProjectId.current = projectId;
+    return runtime.effect();
+  }
+
+  return { state, requests, runtime, runFor };
+}
+
+test("late project settings success from A cannot overwrite the current B form", async () => {
+  const harness = createProjectSettingsHarness();
+  const cleanupA = harness.runFor("project-a");
+  cleanupA();
+  const cleanupB = harness.runFor("project-b");
+
+  harness.requests[0].deferred.resolve({ story_seed: "stale A seed", target_chapter_words: 111 });
+  await Promise.resolve();
+
+  assert.deepEqual(harness.state.start, {
+    inspiration: "default inspiration",
+    target_words_per_chapter: 2800,
+  });
+  assert.equal(harness.state.starts.length, 0, "an old project response must not update form state");
+
+  cleanupB();
+});
+
+test("A to B to A does not let the first A generation win after returning to A", async () => {
+  const harness = createProjectSettingsHarness();
+  const cleanupA1 = harness.runFor("project-a");
+  cleanupA1();
+  const cleanupB = harness.runFor("project-b");
+  cleanupB();
+  const cleanupA2 = harness.runFor("project-a");
+
+  harness.requests[0].deferred.resolve({ story_seed: "old A generation", target_chapter_words: 101 });
+  await Promise.resolve();
+
+  assert.deepEqual(harness.state.start, {
+    inspiration: "default inspiration",
+    target_words_per_chapter: 2800,
+  });
+  assert.equal(harness.state.starts.length, 0, "returning to the same project must not revive its old request generation");
+
+  cleanupA2();
+});
+
+test("the latest current project settings response still populates the form", async () => {
+  const harness = createProjectSettingsHarness();
+  const cleanup = harness.runFor("project-b");
+  harness.requests[0].deferred.resolve({ story_seed: "current B seed", target_chapter_words: 4321 });
+  await Promise.resolve();
+
+  assert.equal(harness.state.start.inspiration, "current B seed");
+  assert.equal(harness.state.start.target_words_per_chapter, 4321);
+  assert.equal(harness.state.starts.length, 1);
+  cleanup();
+});
+
+test("stale project settings rejection and cleanup do not mutate current form state", async () => {
+  const harness = createProjectSettingsHarness();
+  const cleanupA = harness.runFor("project-a");
+  cleanupA();
+  const cleanupB = harness.runFor("project-b");
+
+  harness.requests[0].deferred.reject(new Error("stale A failure"));
+  await Promise.resolve();
+  cleanupB();
+  await Promise.resolve();
+
+  assert.deepEqual(harness.state.start, {
+    inspiration: "default inspiration",
+    target_words_per_chapter: 2800,
+  });
+  assert.equal(harness.state.starts.length, 0, "stale failure/finally must not mutate the current form");
+  cleanupB();
+});
+
 const chapterDetailEffect = findNodes(sourceFile, (node) =>
   ts.isCallExpression(node)
   && ts.isIdentifier(node.expression)

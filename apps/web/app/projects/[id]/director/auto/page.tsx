@@ -26,7 +26,7 @@ const labels: Record<string, string> = { IDEA: "灵感", FRAMING: "方向评分"
 export default function AutoDirectorPage({ params, searchParams }: { params: { id: string }; searchParams?: { run_id?: string | string[] } }) {
   const router = useRouter();
   const requestedRunId = typeof searchParams?.run_id === "string" ? searchParams.run_id : searchParams?.run_id?.[0];
-  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [startOutcomeUnknown, setStartOutcomeUnknown] = useState(false); const [reconcilingStart, setReconcilingStart] = useState(false); const [unknownStartKey, setUnknownStartKey] = useState<string | null>(null); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const currentProjectId = useRef(params.id); currentProjectId.current = params.id; const startRequestSequence = useRef(0); const reconcileRequestSequence = useRef(0); const reconcileController = useRef<AbortController | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
+  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [startOutcomeUnknown, setStartOutcomeUnknown] = useState(false); const [reconcilingStart, setReconcilingStart] = useState(false); const [unknownStartKey, setUnknownStartKey] = useState<string | null>(null); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const currentProjectId = useRef(params.id); currentProjectId.current = params.id; const startRequestSequence = useRef(0); const reconcileRequestSequence = useRef(0); const reconcileController = useRef<AbortController | null>(null); const projectSettingsRequestSequence = useRef(0); const projectSettingsController = useRef<AbortController | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
   const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [qualityLoading, setQualityLoading] = useState(false);
@@ -80,7 +80,33 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     visibility(); document.addEventListener("visibilitychange", visibility);
     return () => { poller.dispose(); if (pollerRef.current === poller) pollerRef.current = null; document.removeEventListener("visibilitychange", visibility); startRequestSequence.current += 1; reconcileRequestSequence.current += 1; reconcileController.current?.abort(); reconcileController.current = null; };
   }, [params.id, requestedRunId]);
-  useEffect(() => { void api(`/projects/${params.id}`).then((project: any) => setStart((current) => ({ ...current, inspiration: project.story_seed || current.inspiration, target_words_per_chapter: project.target_chapter_words || current.target_words_per_chapter }))).catch(() => undefined); }, [params.id]);
+  useEffect(() => {
+    const projectId = params.id;
+    const requestId = ++projectSettingsRequestSequence.current;
+    projectSettingsController.current?.abort();
+    const controller = new AbortController();
+    projectSettingsController.current = controller;
+    const isCurrentRequest = () => !controller.signal.aborted
+      && requestId === projectSettingsRequestSequence.current
+      && projectId === currentProjectId.current;
+
+    void api(`/projects/${projectId}`, { signal: controller.signal })
+      .then((project: any) => {
+        if (!isCurrentRequest()) return;
+        setStart((current) => ({
+          ...current,
+          inspiration: project.story_seed || current.inspiration,
+          target_words_per_chapter: project.target_chapter_words || current.target_words_per_chapter,
+        }));
+      })
+      .catch(() => undefined);
+
+    return () => {
+      controller.abort();
+      if (projectSettingsController.current === controller) projectSettingsController.current = null;
+      if (projectSettingsRequestSequence.current === requestId) projectSettingsRequestSequence.current += 1;
+    };
+  }, [params.id]);
   useEffect(() => { if (run?.pause_reason === "TOKEN_BUDGET_EXCEEDED") setTokenBudgetIncrease(""); }, [run?.id, run?.pause_reason]);
   const displayedChapter = run?.status === "COMPLETED" ? (run.context?.last_adopted_chapter_number || run.context?.current_chapter_number || 1) : (run?.context?.current_chapter_number || 1);
   const draftTargetChapterId = run?.status === "COMPLETED" ? run.context?.last_adopted_chapter_id : run?.current_chapter_id;
