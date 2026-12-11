@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
+const errorStateSource = fs.readFileSync(path.join(__dirname, "../../../../components/ui/primitives.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["safeSafetyProjectId", "visibleSnapshots", "snapshotTypeLabel", "isCurrentSafetyRequest"].includes(statement.name?.text));
 assert.equal(declarations.length, 4, "project filename safety, snapshot visibility, type labels, and request ownership helpers should stay testable");
@@ -40,6 +41,32 @@ const pageComponent = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "SafetyPage");
 assert.ok(pageComponent, "safety actions should stay testable through the real page handlers");
 
+let errorStateNode;
+const findErrorState = (node) => {
+  if ((ts.isJsxSelfClosingElement(node) || ts.isJsxElement(node))
+    && node.tagName?.getText(sourceFile) === "ErrorState") {
+    errorStateNode = ts.isJsxSelfClosingElement(node) ? node : node.openingElement;
+    return;
+  }
+  ts.forEachChild(node, findErrorState);
+};
+findErrorState(pageComponent);
+assert.ok(errorStateNode, "the safety page should keep its ErrorState retry control");
+const errorStateAttributes = errorStateNode.attributes.properties;
+const errorStateAttribute = (name) => errorStateAttributes.find((attribute) =>
+  ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name,
+);
+const retryExpression = errorStateAttribute("retry")?.initializer?.expression;
+const retryLabelExpression = errorStateAttribute("retryLabel")?.initializer?.expression;
+assert.ok(retryExpression, "the retry callback should remain directly testable");
+assert.ok(retryLabelExpression, "the retry label should match its operation");
+const retryHelperSource = ts.transpileModule(`
+  exports.createRetry = (errorRetryAction, download, load) => (${retryExpression.getText(sourceFile)});
+  exports.retryLabel = (errorRetryAction) => (${retryLabelExpression.getText(sourceFile)});
+`, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+const retryHelper = {};
+vm.runInNewContext(retryHelperSource, { exports: retryHelper });
+
 function componentInitializer(name) {
   let initializer;
   const visit = (node) => {
@@ -73,12 +100,13 @@ function deferred() {
 }
 
 function createActionHarness(projectId = "project-a") {
-  const state = { projectId, actionId: 0, lock: null, requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
+  const state = { projectId, actionId: 0, lock: null, errorRetryAction: "load", requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
   const actionLock = { current: null };
   const actionSequence = { current: 0 };
   const currentProjectId = { current: projectId };
   const params = { id: projectId };
   const exports = {};
+  const load = async () => { state.loads += 1; };
   vm.runInNewContext(actionCode, {
     exports,
     params,
@@ -91,7 +119,8 @@ function createActionHarness(projectId = "project-a") {
     setActiveAction(value) { state.active.push(value); },
     setError(value) { state.errors.push(value); },
     setMessage(value) { state.messages.push(value); },
-    async load() { state.loads += 1; },
+    setErrorRetryAction(value) { state.errorRetryAction = value; },
+    load,
     api(path, options) {
       const request = deferred();
       state.requests.push({ path, options, ...request });
@@ -130,9 +159,73 @@ function createActionHarness(projectId = "project-a") {
     actionLock,
     actionSequence,
     currentProjectId,
+    load,
     ...exports.actions,
   };
 }
+
+test("safety errors route retry to loading or download with an accurate label", () => {
+  const calls = [];
+  const download = () => calls.push("download");
+  const load = () => calls.push("load");
+
+  retryHelper.createRetry("load", download, load)();
+  assert.equal(retryHelper.retryLabel("load"), "重新加载");
+  retryHelper.createRetry("download", download, load)();
+  assert.equal(retryHelper.retryLabel("download"), "重新下载");
+  assert.deepEqual(calls, ["load", "download"]);
+  assert.match(errorStateSource, /retryLabel = "重新加载"/);
+  assert.match(errorStateSource, /\{retryLabel\}<\/button>/);
+});
+
+test("a failed backup download retry starts another export GET", async () => {
+  const harness = createActionHarness();
+  const failedDownload = harness.download();
+  assert.equal(harness.state.fetches.length, 1);
+  harness.state.fetches[0].reject(new Error("temporary export failure"));
+  await failedDownload;
+
+  assert.equal(harness.state.errorRetryAction, "download");
+  const retry = retryHelper.createRetry(harness.state.errorRetryAction, harness.download, harness.load);
+  assert.equal(retryHelper.retryLabel(harness.state.errorRetryAction), "重新下载");
+  retry();
+  assert.equal(harness.state.fetches.length, 2, "the retry control should repeat the backup GET");
+  harness.state.fetches[1].resolve({ ok: true, async blob() { return "backup"; } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.downloads, 1);
+});
+
+test("checkpoint POST failures retry by refreshing status without creating another snapshot", async () => {
+  const harness = createActionHarness();
+  const failedCheckpoint = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 1);
+  harness.state.requests[0].reject(new Error("response lost after submit"));
+  await failedCheckpoint;
+
+  assert.match(harness.state.errors.at(-1), /刷新快照确认请求是否已完成，避免重复记录恢复点/);
+  assert.equal(harness.state.errorRetryAction, "load");
+  retryHelper.createRetry(harness.state.errorRetryAction, harness.download, harness.load)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.loads, 1);
+  assert.equal(harness.state.requests.length, 1, "retrying must not send a duplicate checkpoint POST");
+});
+
+test("import POST failures retry by reloading and advise checking for a created copy", async () => {
+  const harness = createActionHarness();
+  const file = { text: () => Promise.resolve(JSON.stringify({ project_name: "synthetic backup" })) };
+  const failedImport = harness.importBackup({ target: { files: [file], value: "backup.json" } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.requests.length, 1);
+  harness.state.requests[0].reject(new Error("response lost after import"));
+  await failedImport;
+
+  assert.match(harness.state.errors.at(-1), /检查小说库是否已出现恢复副本，确认后再决定是否重新导入/);
+  assert.equal(harness.state.errorRetryAction, "load");
+  retryHelper.createRetry(harness.state.errorRetryAction, harness.download, harness.load)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.loads, 1);
+  assert.equal(harness.state.requests.length, 1, "retrying must not send a duplicate import POST");
+});
 
 test("recovery point list shows eight by default and expands without reordering", () => {
   const snapshots = Array.from({ length: 9 }, (_, index) => ({ id: String(index + 1) }));
@@ -220,7 +313,7 @@ test("late safety status requests and actions cannot publish across a project sw
   assert.match(source, /if \(isCurrentAction\(\)\) setMessage\("备份已下载到本机/);
   assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("当前作品状态已记为恢复点/);
   assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("恢复副本已创建/);
-  assert.match(source, /if \(isCurrentAction\(\)\) setError\(reason instanceof ApiError \? reason\.message : "导入失败/);
+  assert.match(source, /if \(isCurrentAction\(\)\) setError\(`\$\{reason instanceof ApiError \? reason\.message : "导入失败/);
   assert.match(source, /finally \{\s*const current = isCurrentAction\(\); releaseAction\(lock\);\s*if \(current\) \{ setBusy\(false\); setActiveAction\(null\); \}[^}]*\}/g);
 });
 
@@ -358,8 +451,8 @@ test("safety actions expose one accessible status message for the active operati
 
 test("success feedback is announced as status only when a message exists", () => {
   assert.match(source, /\{message && <div role="status" className="success-state"><CheckCircle2 size=\{16\} \/>\{message\}<\/div>\}/);
-  assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => void load\(\)\} \/>\}/,
-    "errors should keep their existing error presentation");
+  assert.match(source, /\{error && <ErrorState message=\{error\} retryLabel=\{errorRetryAction === "download" \? "重新下载" : "重新加载"\} retry=\{errorRetryAction === "download" \? \(\) => void download\(\) : \(\) => void load\(\)\} \/>\}/,
+    "errors should keep the shared presentation and route retries to the failed safe action");
 });
 
 test("failed safety reads keep recovery point values unknown instead of showing a false empty state", () => {
