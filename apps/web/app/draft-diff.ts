@@ -12,11 +12,12 @@ export function compareDraftLines(oldText: string, newText: string, maxCells = 1
   while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) { oldEnd -= 1; newEnd -= 1; }
   const oldChanged = oldLines.slice(start, oldEnd);
   const newChanged = newLines.slice(start, newEnd);
-  if (oldChanged.length * newChanged.length > maxCells) return [
-    { kind: "removed", text: `旧版共 ${oldLines.length} 行` },
-    { kind: "added", text: `当前工作稿共 ${newLines.length} 行；章节过长，按行数摘要对比` },
-  ];
   const changes: DraftChange[] = start ? [{ kind: "same", text: oldLines.slice(0, start).join("\n") }] : [];
+  if (oldChanged.length * newChanged.length > maxCells) {
+    changes.push({ kind: "removed", text: oldChanged.join("\n") }, { kind: "added", text: newChanged.join("\n") });
+    if (oldEnd < oldLines.length) changes.push({ kind: "same", text: oldLines.slice(oldEnd).join("\n") });
+    return changes;
+  }
   if (!oldChanged.length && newChanged.length) changes.push({ kind: "added", text: newChanged.join("\n") });
   else if (!newChanged.length && oldChanged.length) changes.push({ kind: "removed", text: oldChanged.join("\n") });
   if (!oldChanged.length || !newChanged.length) {

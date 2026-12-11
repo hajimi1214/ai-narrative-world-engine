@@ -16,9 +16,9 @@ test("diff identifies preserved, removed and restored Chinese lines", () => {
 test("diff normalizes CRLF and keeps identical text unchanged", () => {
   assert.equal(api.compareDraftLines("甲\r\n乙\r\n", "甲\n乙\n").every((line) => line.kind === "same"), true);
 });
-test("very long chapters use a bounded summary instead of quadratic alignment", () => {
+test("large changed middles fall back to complete removed and added blocks", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines("甲\n乙", "丙\n丁", 2))), [
-    { kind: "removed", text: "旧版共 2 行" }, { kind: "added", text: "当前工作稿共 2 行；章节过长，按行数摘要对比" },
+    { kind: "removed", text: "甲\n乙" }, { kind: "added", text: "丙\n丁" },
   ]);
 });
 test("a local revision in a long chapter retains the changed sentence and both sides of context", () => {
@@ -50,11 +50,41 @@ test("long-chapter insertions and deletions preserve empty lines and reconstruct
     }
   }
 });
-test("a large rewritten middle still falls back to the bounded summary", () => {
-  const oldText = ["共同开头", ...Array.from({ length: 460 }, (_, index) => `旧段 ${index}`), "共同结尾"].join("\n");
-  const newText = ["共同开头", ...Array.from({ length: 460 }, (_, index) => `新段 ${index}`), "共同结尾"].join("\n");
+test("a large rewritten middle retains the complete text and shared context", () => {
+  const oldMiddle = Array.from({ length: 460 }, (_, index) => `旧段 ${index}`).join("\n");
+  const newMiddle = Array.from({ length: 460 }, (_, index) => `新段 ${index}`).join("\n");
+  const oldText = ["共同开头", oldMiddle, "共同结尾"].join("\n");
+  const newText = ["共同开头", newMiddle, "共同结尾"].join("\n");
   assert.deepEqual(JSON.parse(JSON.stringify(api.compareDraftLines(oldText, newText))), [
-    { kind: "removed", text: "旧版共 462 行" },
-    { kind: "added", text: "当前工作稿共 462 行；章节过长，按行数摘要对比" },
+    { kind: "same", text: "共同开头" },
+    { kind: "removed", text: oldMiddle },
+    { kind: "added", text: newMiddle },
+    { kind: "same", text: "共同结尾" },
   ]);
+});
+test("fallback reconstructs Unicode and blank lines after CRLF normalization without allocating an LCS matrix", () => {
+  const guardedApi = {};
+  vm.runInNewContext(code, {
+    exports: guardedApi,
+    Uint32Array: class ThrowingUint32Array {
+      constructor() { throw new Error("LCS matrix must not be allocated for fallback inputs"); }
+    },
+    Math,
+  });
+  const prefix = "序章🌊\n\n共同前缀第二行";
+  const suffix = "共同后缀第一行\n\n尾声✨";
+  const oldMiddle = ["旧段落甲", "", "旧段落乙🙂"];
+  const newMiddle = ["新段落甲🌱", "", "新段落乙💡"];
+  const oldText = `${prefix}\r\n${oldMiddle.join("\r\n")}\r\n${suffix}`;
+  const newText = `${prefix}\n${newMiddle.join("\n")}\n${suffix}`;
+  const changes = JSON.parse(JSON.stringify(guardedApi.compareDraftLines(oldText, newText, 1)));
+
+  assert.deepEqual(changes, [
+    { kind: "same", text: prefix },
+    { kind: "removed", text: oldMiddle.join("\n") },
+    { kind: "added", text: newMiddle.join("\n") },
+    { kind: "same", text: suffix },
+  ]);
+  assert.equal(changes.filter((change) => change.kind !== "added").map((change) => change.text).join("\n"), oldText.replace(/\r\n?/g, "\n"));
+  assert.equal(changes.filter((change) => change.kind !== "removed").map((change) => change.text).join("\n"), newText.replace(/\r\n?/g, "\n"));
 });
