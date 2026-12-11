@@ -463,6 +463,8 @@ function createProjectSettingsHarness() {
   const state = {
     start: { inspiration: "default inspiration", target_words_per_chapter: 2800 },
     starts: [],
+    projectSettingsError: null,
+    projectSettingsLoading: false,
   };
   const requests = [];
   const runtime = {
@@ -470,6 +472,7 @@ function createProjectSettingsHarness() {
     currentProjectId: { current: "project-a" },
     projectSettingsRequestSequence: { current: 0 },
     projectSettingsController: { current: null },
+    projectSettingsEdited: { current: { projectId: "project-a", inspiration: false, targetWords: false } },
     api(path, options) {
       const projectId = path.split("/").pop();
       const deferred = createDeferred();
@@ -480,6 +483,8 @@ function createProjectSettingsHarness() {
       state.start = typeof update === "function" ? update(state.start) : update;
       state.starts.push(state.start);
     },
+    setProjectSettingsError(value) { state.projectSettingsError = value; },
+    setProjectSettingsLoading(value) { state.projectSettingsLoading = value; },
     AbortController,
   };
   const effectSource = projectSettingsEffect().getText(sourceFile);
@@ -541,12 +546,58 @@ test("the latest current project settings response still populates the form", as
   const harness = createProjectSettingsHarness();
   const cleanup = harness.runFor("project-b");
   harness.requests[0].deferred.resolve({ story_seed: "current B seed", target_chapter_words: 4321 });
-  await Promise.resolve();
+  await new Promise(setImmediate);
 
   assert.equal(harness.state.start.inspiration, "current B seed");
   assert.equal(harness.state.start.target_words_per_chapter, 4321);
   assert.equal(harness.state.starts.length, 1);
+  assert.equal(harness.state.projectSettingsError, null, "a successful load should clear the scoped settings error");
+  assert.equal(harness.state.projectSettingsLoading, false, "a successful load should release its loading state");
   cleanup();
+});
+
+test("current project settings failure shows a safe error and a retry control", async () => {
+  const harness = createProjectSettingsHarness();
+  const cleanup = harness.runFor("project-a");
+  assert.equal(harness.state.projectSettingsLoading, true);
+  harness.requests[0].deferred.reject(new Error("private project error detail"));
+  await new Promise(setImmediate);
+
+  assert.equal(harness.state.projectSettingsError.projectId, "project-a");
+  assert.equal(harness.state.projectSettingsError.message, "暂时无法读取已保存的项目设定。你可以手动填写，或重试读取。");
+  assert.equal(harness.state.projectSettingsLoading, false);
+  assert.doesNotMatch(harness.state.projectSettingsError.message, /private project error detail/);
+  assert.match(page, /visibleProjectSettingsError && <p className="run-recovery" role="alert">\{visibleProjectSettingsError\}/,
+    "the current project settings failure should be visible as an accessible alert");
+  assert.match(page, /重试读取设定/);
+  assert.match(page, /onClick=\{\(\) => setProjectSettingsRetry\(\(value\) => value \+ 1\)\}/,
+    "retry should advance the settings read generation, without starting a writer run");
+  assert.match(page, /disabled=\{projectSettingsLoading\}/);
+  cleanup();
+});
+
+test("retry clears the error and populates untouched fields while preserving hand-edited fields", async () => {
+  const harness = createProjectSettingsHarness();
+  harness.state.start = { inspiration: "作者已填写的灵感", target_words_per_chapter: 3600 };
+  harness.runtime.projectSettingsEdited.current = { projectId: "project-a", inspiration: true, targetWords: true };
+  const failedCleanup = harness.runFor("project-a");
+  harness.requests[0].deferred.reject(new Error("synthetic settings read failure"));
+  await new Promise(setImmediate);
+  assert.ok(harness.state.projectSettingsError, "the failed read should expose its recovery alert");
+
+  failedCleanup();
+  const retryCleanup = harness.runFor("project-a");
+  assert.equal(harness.state.projectSettingsError, null, "starting a retry should clear the prior alert");
+  assert.equal(harness.state.projectSettingsLoading, true);
+  assert.equal(harness.requests.length, 2, "retry should make a fresh project settings GET");
+  assert.equal(harness.requests[1].projectId, "project-a");
+  harness.requests[1].deferred.resolve({ story_seed: "server seed", target_chapter_words: 4800 });
+  await new Promise(setImmediate);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.state.start)), { inspiration: "作者已填写的灵感", target_words_per_chapter: 3600 });
+  assert.equal(harness.state.projectSettingsError, null);
+  assert.equal(harness.state.projectSettingsLoading, false);
+  retryCleanup();
 });
 
 test("stale project settings rejection and cleanup do not mutate current form state", async () => {
@@ -554,18 +605,28 @@ test("stale project settings rejection and cleanup do not mutate current form st
   const cleanupA = harness.runFor("project-a");
   cleanupA();
   const cleanupB = harness.runFor("project-b");
+  const currentError = { projectId: "project-b", message: "current project settings failure" };
+  harness.state.projectSettingsError = currentError;
 
   harness.requests[0].deferred.reject(new Error("stale A failure"));
-  await Promise.resolve();
+  await new Promise(setImmediate);
   cleanupB();
-  await Promise.resolve();
+  await new Promise(setImmediate);
 
   assert.deepEqual(harness.state.start, {
     inspiration: "default inspiration",
     target_words_per_chapter: 2800,
   });
+  assert.equal(harness.state.projectSettingsError, currentError,
+    "a late failure from A must not clear or replace the current B error");
   assert.equal(harness.state.starts.length, 0, "stale failure/finally must not mutate the current form");
-  cleanupB();
+});
+
+test("starter field handlers mark only the fields the author edits", () => {
+  assert.match(page, /projectSettingsEdited\.current\.inspiration = true; setStart\(\{ \.\.\.start, inspiration: event\.target\.value \}\)/,
+    "manual inspiration must be protected from a later settings response");
+  assert.match(page, /projectSettingsEdited\.current\.targetWords = true; setStart\(\{ \.\.\.start, target_words_per_chapter: Number\(event\.target\.value\) \}\)/,
+    "manual chapter word target must be protected from a later settings response");
 });
 
 const chapterDetailEffect = findNodes(sourceFile, (node) =>
