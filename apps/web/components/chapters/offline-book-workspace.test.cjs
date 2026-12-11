@@ -11,6 +11,7 @@ const componentSource = fs.readFileSync(componentPath, "utf8");
 const pageSource = fs.readFileSync(pagePath, "utf8");
 const notesSource = fs.readFileSync(path.join(__dirname, "../../app/offline-notes.ts"), "utf8");
 const bookSource = fs.readFileSync(path.join(__dirname, "../../app/offline-book.ts"), "utf8");
+const deliverySource = fs.readFileSync(path.join(__dirname, "../../app/offline-book-delivery.ts"), "utf8");
 
 function compileModule(source, filename, imports = {}, globals = {}) {
   const exports = {};
@@ -48,6 +49,10 @@ function compilePlainModule(source, filename) {
 
 const notes = compilePlainModule(notesSource, "offline-notes.ts");
 const book = compileModule(bookSource, "offline-book.ts", { "./offline-notes": notes });
+const delivery = compileModule(deliverySource, "offline-book-delivery.ts", {
+  "./offline-book": book,
+  "./offline-notes": notes,
+});
 const localChapterId = book.offlineBookChapterId("local", 1);
 const workingCopy = {
   schema_version: "offline-book.v1",
@@ -64,6 +69,9 @@ const workingCopy = {
 function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID: () => "synthetic-copy-id" }) {
   const storage = new Map(Object.entries(initialStorage));
   const downloads = [];
+  const objectUrls = new Map();
+  const urlEvents = [];
+  const timers = [];
   const listeners = new Map();
   const hookSlots = [];
   let hookIndex = 0;
@@ -83,7 +91,7 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     location: { href: "https://local.test/offline-writing?book=local&chapter=1", origin: "https://local.test" },
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name, callback) { if (listeners.get(name) === callback) listeners.delete(name); },
-    setTimeout() { return ++nextId; },
+    setTimeout(callback, delay) { timers.push({ callback, delay }); return ++nextId; },
   };
 
   function useState(initial) {
@@ -119,6 +127,7 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     "./offline-note-editor": { default: OfflineNotesPage },
     "../../app/offline-notes": { offlineNoteCharacterCount: notes.offlineNoteCharacterCount },
     "../../app/offline-book": book,
+    "../../app/offline-book-delivery": delivery,
     "../ui/primitives": { SectionCard: "SectionCard" },
   };
   function walk(node, callback) {
@@ -142,26 +151,42 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     createElement(tag) {
       assert.equal(tag, "a");
       const anchor = {
-        click() { downloads.push({ filename: this.download, blob: this.blob }); },
-        remove() {},
+        click() {
+          downloads.push({ filename: this.download, blob: objectUrls.get(this.href), url: this.href });
+          urlEvents.push({ type: "click", url: this.href });
+        },
+        remove() { urlEvents.push({ type: "remove", url: this.href }); },
       };
       anchors.push(anchor);
       return anchor;
     },
-    body: { appendChild(anchor) { anchor.blob = currentBlob; } },
+    body: { appendChild() {} },
   };
-  let currentBlob;
   class TestBlob {
-    constructor(parts, options) { this.parts = parts; this.type = options.type; currentBlob = this; }
-    async text() { return this.parts.join(""); }
+    constructor(parts, options) {
+      this.type = options.type;
+      this.bytes = Buffer.concat(parts.map((part) => ArrayBuffer.isView(part)
+        ? Buffer.from(part.buffer, part.byteOffset, part.byteLength)
+        : Buffer.from(part)));
+    }
+    async text() { return this.bytes.toString("utf8"); }
+    async arrayBuffer() { return this.bytes.buffer.slice(this.bytes.byteOffset, this.bytes.byteOffset + this.bytes.byteLength); }
   }
   const documentListeners = new Map();
   document.addEventListener = (name, callback) => documentListeners.set(name, callback);
   document.removeEventListener = (name, callback) => { if (documentListeners.get(name) === callback) documentListeners.delete(name); };
 
   class TestURL extends URL {}
-  TestURL.createObjectURL = () => "blob:synthetic";
-  TestURL.revokeObjectURL = () => {};
+  TestURL.createObjectURL = (blob) => {
+    const url = `blob:synthetic-${objectUrls.size + 1}`;
+    objectUrls.set(url, blob);
+    urlEvents.push({ type: "create", url });
+    return url;
+  };
+  TestURL.revokeObjectURL = (url) => {
+    objectUrls.delete(url);
+    urlEvents.push({ type: "revoke", url });
+  };
   const compiled = compileModule(componentSource, componentPath, imports, {
     window,
     document,
@@ -195,6 +220,9 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
   return {
     anchors,
     downloads,
+    objectUrls,
+    urlEvents,
+    timers,
     listeners,
     localStorage,
     render,
@@ -215,13 +243,30 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     dispatchDocument(name, event) { documentListeners.get(name)?.(event); },
     dispatchWindow(name, event) { listeners.get(name)?.(event); },
     window,
-    urls: {
-      createObjectURL() { return "blob:synthetic"; },
-      revokeObjectURL() {},
-    },
+    urls: TestURL,
     crypto: { randomUUID: () => "synthetic-copy-id" },
     cleanup() { for (const effect of effects) effect?.cleanup?.(); },
   };
+}
+
+function readStoredZipFiles(arrayBuffer) {
+  const bytes = Buffer.from(arrayBuffer);
+  const files = {};
+  let offset = 0;
+  while (bytes.readUInt32LE(offset) === 0x04034b50) {
+    assert.equal(bytes.readUInt16LE(offset + 8), 0, "download entries must use ZIP Store");
+    const size = bytes.readUInt32LE(offset + 18);
+    const nameLength = bytes.readUInt16LE(offset + 26);
+    const extraLength = bytes.readUInt16LE(offset + 28);
+    const nameStart = offset + 30;
+    const bodyStart = nameStart + nameLength + extraLength;
+    const name = bytes.toString("utf8", nameStart, nameStart + nameLength);
+    assert.equal(Object.hasOwn(files, name), false, "archive filenames must be unique");
+    files[name] = bytes.toString("utf8", bodyStart, bodyStart + size);
+    offset = bodyStart + size;
+  }
+  assert.equal(bytes.readUInt32LE(offset), 0x02014b50, "download must contain a ZIP central directory");
+  return files;
 }
 
 test("local route validates book/chapter and is independent of project-shell and API modules", () => {
@@ -284,6 +329,102 @@ test("whole-book export uses the saved local snapshot and labels it as working p
   assert.equal(exported.chapters.length, 12);
   assert.equal(exported.schema_version, "offline-book.v1");
   assert.match(harness.downloads[0].filename, /^local-book-local-\d{17}\.json$/);
+});
+
+test("ZIP download packages only freshly read saved chapters and title, then releases its object URL", async () => {
+  const firstKey = notes.offlineNoteKey(localChapterId);
+  const secondKey = notes.offlineNoteKey(book.offlineBookChapterId("local", 2));
+  const savedTitle = "../Synthetic:潮🌊/Book*?";
+  const metadata = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: savedTitle });
+  const harness = createWorkspaceHarness({
+    [book.offlineBookMetadataKey("local")]: metadata,
+    [firstKey]: notes.serializeOfflineNote({ title: "合成一🌊", body: "早先已保存" }, workingCopy.exported_at),
+    [secondKey]: notes.serializeOfflineNote({ title: "合成二", body: "🙂" }, workingCopy.exported_at),
+  });
+  harness.render();
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名")
+    .props.onChange({ target: { value: "尚未保存的书名" } });
+  tree = harness.render();
+  const editor = harness.find(tree, (node) => node.type === "OfflineNotesPage");
+  const savedBody = "保存🌊\n字e\u0301";
+  harness.localStorage.setItem(firstKey, notes.serializeOfflineNote({ title: "合成一🌊", body: savedBody }, workingCopy.exported_at));
+  const storageBeforeDownload = Array.from(harness.storage.entries());
+  const button = harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP");
+  assert.ok(button, "the author must have an explicit package download action");
+  button.props.onClick();
+
+  assert.equal(harness.downloads.length, 1);
+  const download = harness.downloads[0];
+  assert.equal(download.blob.type, "application/zip");
+  assert.equal(download.filename, "Synthetic-Book-local-saved-manuscript-package.zip");
+  assert.doesNotMatch(download.filename, /[\\/:*?"<>|\u0000-\u001f]/);
+  const files = readStoredZipFiles(await download.blob.arrayBuffer());
+  assert.deepEqual(Object.keys(files), ["manuscript.txt", "manuscript.md", "book.json", "delivery-check.json"]);
+  const backup = book.parseOfflineBook(files["book.json"]);
+  assert.equal(backup.title, savedTitle);
+  assert.equal(backup.chapters[0].title, "合成一🌊");
+  assert.equal(backup.chapters[0].body, savedBody);
+  assert.equal(backup.chapters[0].saved_at, workingCopy.exported_at);
+  assert.equal(backup.chapters[1].body, "🙂");
+  assert.equal(files["manuscript.txt"], book.offlineBookText(backup));
+  assert.equal(files["manuscript.md"], book.offlineBookMarkdown(backup));
+  assert.ok(Object.values(files).every((content) => !content.includes(editor.props.simulatedUnsavedText)));
+  assert.ok(Object.values(files).every((content) => !content.includes("尚未保存的书名")));
+  const check = JSON.parse(files["delivery-check.json"]);
+  assert.equal(check.status, "INCOMPLETE");
+  assert.deepEqual(check.missing_chapters, Array.from({ length: 10 }, (_, index) => index + 3));
+  assert.equal(check.formal_quality_approval, "NOT_GRANTED");
+  assert.deepEqual(Array.from(harness.storage.entries()), storageBeforeDownload);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.equal(harness.objectUrls.get(download.url), download.blob, "the URL must remain valid while the click is dispatched");
+  assert.equal(harness.timers.length, 1);
+  assert.equal(harness.timers[0].delay, 1000);
+  harness.timers[0].callback();
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove", "revoke"]);
+  assert.equal(harness.objectUrls.size, 0);
+  tree = harness.render();
+  assert.match(harness.text(tree), /结构检查发现缺少第 3、4、5、6、7、8、9、10、11、12 章/);
+  harness.cleanup();
+});
+
+test("corrupt saved storage blocks ZIP download and preserves raw data and the unsaved editor", () => {
+  for (const corruptKey of [notes.offlineNoteKey(localChapterId), book.offlineBookMetadataKey("local")]) {
+    const corruptRaw = "{PRIVATE_SYNTHETIC_CORRUPT_STORAGE";
+    const harness = createWorkspaceHarness({ [corruptKey]: corruptRaw });
+    harness.render();
+    const tree = harness.render();
+    const editor = harness.find(tree, (node) => node.type === "OfflineNotesPage");
+    const before = Array.from(harness.storage.entries());
+    harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP").props.onClick();
+    const updated = harness.render();
+    assert.equal(harness.downloads.length, 0);
+    assert.equal(harness.anchors.length, 0);
+    assert.equal(harness.urlEvents.length, 0);
+    assert.deepEqual(Array.from(harness.storage.entries()), before);
+    assert.equal(harness.find(updated, (node) => node.type === "OfflineNotesPage").props.simulatedUnsavedText, editor.props.simulatedUnsavedText);
+    assert.ok(harness.collect(updated, (node) => node.props?.role === "alert")
+      .some((node) => /ZIP 导出失败，已有内容未更改/.test(harness.text(node))));
+    assert.doesNotMatch(harness.text(updated), /PRIVATE_SYNTHETIC_CORRUPT_STORAGE/);
+    harness.cleanup();
+  }
+});
+
+test("unavailable local storage prevents a ZIP download without writing or deleting chapters", () => {
+  const chapterKey = notes.offlineNoteKey(localChapterId);
+  const raw = notes.serializeOfflineNote({ title: "合成章", body: "保留🌊" }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [chapterKey]: raw });
+  harness.render();
+  const tree = harness.render();
+  harness.localStorage.getItem = () => { throw new Error("PRIVATE_SYNTHETIC_STORAGE_FAILURE"); };
+  harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP").props.onClick();
+  const updated = harness.render();
+  assert.equal(harness.downloads.length, 0);
+  assert.equal(harness.urlEvents.length, 0);
+  assert.equal(harness.storage.get(chapterKey), raw);
+  assert.match(harness.text(updated), /ZIP 导出失败，已有内容未更改/);
+  assert.doesNotMatch(harness.text(updated), /PRIVATE_SYNTHETIC_STORAGE_FAILURE/);
+  harness.cleanup();
 });
 
 test("backup import writes a new copy and offers an explicit link without replacing the source book", async () => {
