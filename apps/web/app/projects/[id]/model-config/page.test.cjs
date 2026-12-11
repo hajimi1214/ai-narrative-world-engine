@@ -703,3 +703,132 @@ test("a failed memory index action releases its lock and a fresh retry updates c
   assert.equal(harness.state.indexStatus.marker, "retried-status");
   assert.equal(harness.state.saving, false);
 });
+
+test("model-config export project IDs are safe and fall back when empty", () => {
+  const safeProjectId = compileNamedFunction("safeModelConfigProjectId");
+
+  assert.equal(safeProjectId("my project/海岸"), "my-project");
+  assert.equal(safeProjectId("../潮汐回声?"), "project");
+  assert.equal(safeProjectId(""), "project");
+});
+
+test("model-config evidence exports include the safe project ID without changing request or JSON data", async () => {
+  const telemetry = { summary: { calls: 2 }, recent: [{ id: "synthetic-call" }] };
+  const traces = [{ id: "synthetic-trace" }];
+  const spendSummary = {
+    schema_version: "tidal-echo-spend-summary.v1",
+    available: false,
+    token_usage_summary: {
+      completeness: "NOT_RECORDED",
+      scope: "recorder_reported_known_recorded_subtotal_only",
+      usage_records: 0,
+      unknown_usage_calls: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+    },
+  };
+  const evaluation = {
+    status: "READY",
+    summary: { chapters: 2 },
+    continuity: { timeline_errors: [], quality_errors: [] },
+  };
+  const report = { marker: "synthetic-real-model-report", telemetry, traces, spendSummary };
+  const roadmap = { marker: "synthetic-engineering-roadmap", evaluation, traces };
+  const exportCases = [
+    {
+      name: "downloadRealModelReport",
+      output: report,
+      expectedCalls(projectId) {
+        return [
+          `/projects/${projectId}/model-config/usage?limit=200`,
+          `/projects/${projectId}/execution-traces?limit=200`,
+          `/projects/${projectId}/model-config/spend-summary`,
+        ];
+      },
+      expectedArguments(projectId) { return [projectId, telemetry, traces, spendSummary]; },
+      expectedFilename(projectId, date) { return `real-model-execution-report-${projectId}-${date}.json`; },
+    },
+    {
+      name: "downloadEngineeringRoadmap",
+      output: roadmap,
+      expectedCalls(projectId) {
+        return [
+          `/projects/${projectId}/long-form/evaluation`,
+          `/projects/${projectId}/execution-traces?limit=200`,
+        ];
+      },
+      expectedArguments(projectId) { return [projectId, evaluation, traces]; },
+      expectedFilename(projectId, date) { return `engineering-upgrade-evidence-${projectId}-${date}.json`; },
+    },
+  ];
+
+  for (const project of [
+    { id: "my project/海岸", safeId: "my-project" },
+    { id: "other project", safeId: "other-project" },
+  ]) {
+    for (const scenario of exportCases) {
+      const requests = [];
+      const helperArguments = [];
+      const blobs = [];
+      const anchors = [];
+      const messages = [];
+      const errors = [];
+      const state = { saving: false };
+      const compiledExport = compileNamedFunction(scenario.name, {
+        params: { id: project.id },
+        safeModelConfigProjectId: compileNamedFunction("safeModelConfigProjectId"),
+        api(path) {
+          requests.push(path);
+          const responses = {
+            [`/projects/${project.id}/model-config/usage?limit=200`]: telemetry,
+            [`/projects/${project.id}/execution-traces?limit=200`]: traces,
+            [`/projects/${project.id}/model-config/spend-summary`]: spendSummary,
+            [`/projects/${project.id}/long-form/evaluation`]: evaluation,
+          };
+          return Promise.resolve(responses[path]);
+        },
+        buildRealModelExecutionReport(...args) { helperArguments.push(args); return report; },
+        buildEngineeringRoadmapExport(...args) { helperArguments.push(args); return roadmap; },
+        Blob: class {
+          constructor(parts, options) { this.parts = parts; this.type = options.type; blobs.push(this); }
+        },
+        URL: {
+          createObjectURL(blob) { return `blob:${blobs.indexOf(blob)}`; },
+          revokeObjectURL() {},
+        },
+        document: {
+          createElement(tag) {
+            const anchor = { tag, href: "", download: "", clicked: false, click() { this.clicked = true; }, remove() {} };
+            anchors.push(anchor);
+            return anchor;
+          },
+          body: { appendChild() {} },
+        },
+        window: { setTimeout(callback) { callback(); } },
+        setSaving(value) { state.saving = value; },
+        setError(value) { errors.push(value); },
+        setMessage(value) { messages.push(value); },
+      });
+
+      await compiledExport();
+
+      const expectedDate = new Date().toISOString().slice(0, 10);
+      assert.deepEqual(requests, scenario.expectedCalls(project.id), `${scenario.name} preserves its API paths`);
+      assert.deepEqual(JSON.parse(JSON.stringify(helperArguments)), [scenario.expectedArguments(project.id)], `${scenario.name} passes the original evidence through`);
+      assert.equal(anchors.length, 1);
+      assert.equal(anchors[0].download, scenario.expectedFilename(project.safeId, expectedDate));
+      assert.equal(anchors[0].clicked, true);
+      assert.equal(blobs.length, 1);
+      assert.equal(blobs[0].type, "application/json;charset=utf-8");
+      assert.deepEqual(JSON.parse(blobs[0].parts[0]), scenario.output, `${scenario.name} keeps the generated JSON unchanged`);
+      assert.equal(state.saving, false);
+      assert.equal(errors.at(-1), "");
+      assert.notEqual(
+        scenario.expectedFilename("my-project", expectedDate),
+        scenario.expectedFilename("other-project", expectedDate),
+        "separate projects should receive distinguishable download filenames",
+      );
+    }
+  }
+});

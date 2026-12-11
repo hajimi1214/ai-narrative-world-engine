@@ -11,6 +11,7 @@ import styles from "./model-config.module.css";
 
 type Config = Record<string, any>;
 function isCurrentModelConfigLoad(requestId: number, currentRequestId: number, projectId: string, currentProjectId: string) { return requestId === currentRequestId && projectId === currentProjectId; }
+function safeModelConfigProjectId(projectId: string) { return projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project"; }
 const editableConfigFields = [
   "provider", "base_url", "single_model_mode", "shared_model", "character_model", "world_model", "director_model", "writer_model", "critic_model", "repair_model", "fallback_model",
   "auto_failover", "max_repair_attempts", "request_timeout_seconds", "max_retries", "rate_limit_per_minute", "embedding_enabled", "embedding_use_main_connection", "embedding_provider", "embedding_base_url", "embedding_model", "embedding_dimension",
@@ -287,7 +288,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `real-model-execution-report-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `real-model-execution-report-${safeModelConfigProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       const tokenMessage = spendSummary.token_usage_summary.completeness === "UNKNOWN"
@@ -325,7 +326,7 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `engineering-upgrade-evidence-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `engineering-upgrade-evidence-${safeModelConfigProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("工程问题清单与升级路线图证据已下载。它仅整理当前评估与最多 200 条近期记录；P0-P3 分类和建议仍需人工分诊。");
