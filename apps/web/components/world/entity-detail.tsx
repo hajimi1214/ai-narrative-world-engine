@@ -91,7 +91,7 @@ export function EntityDetail({ projectId, entityId }: { projectId: string; entit
         <div className="entity-profile">
           <Landmark size={26} />
           {profile.description.trim()
-            ? <p>{profile.description}</p>
+            ? <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{profile.description}</p>
             : profile.entries.length
               ? <div className="key-value-grid">
                 {profile.entries.map(([key, value]) => {

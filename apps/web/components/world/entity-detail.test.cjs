@@ -90,7 +90,8 @@ test("nested profile values render as readable JSON while scalars, null and miss
 
 test("entity details route profiles through the renderer", () => {
   assert.match(source, /const profile = entityProfilePresentation\(item\.profile\)/);
-  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>/);
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p style=\{\{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" \}\}>\{profile\.description\}<\/p>/,
+    "nonblank descriptions should retain entered line breaks and wrap long unbroken text");
   assert.match(source, /profile\.entries\.map\(\(\[key,\s*value\]\)/);
   assert.match(source, /const presentation = formatEntityProfileValue\(value\)/);
   assert.match(source, /<pre style=\{\{ margin: 0, maxWidth: "100%", whiteSpace: "pre-wrap", overflowWrap: "anywhere"/);
@@ -99,11 +100,11 @@ test("entity details route profiles through the renderer", () => {
 });
 
 test("empty entity profiles show an accessible empty state while populated profiles keep their existing paths", () => {
-  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>[\s\S]*?:\s*profile\.entries\.length[\s\S]*?\?\s*<div className="key-value-grid">/);
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p style=\{\{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" \}\}>\{profile\.description\}<\/p>[\s\S]*?:\s*profile\.entries\.length[\s\S]*?\?\s*<div className="key-value-grid">/);
   assert.match(source, /<p className="muted" role="status">暂无实体资料。<\/p>/);
   assert.match(source, /profile\.entries\.map\(\(\[key,\s*value\]\)/, "object profile entries should remain rendered");
   assert.equal(helper.entityProfilePresentation(" \n\t").description, " \n\t", "the source description should remain unchanged for any populated text");
-  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p>\{profile\.description\}<\/p>/,
+  assert.match(source, /profile\.description\.trim\(\)[\s\S]*?\?\s*<p style=\{\{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" \}\}>\{profile\.description\}<\/p>/,
     "whitespace-only descriptions should use the empty state while nonblank text stays untrimmed for display");
 });
 
