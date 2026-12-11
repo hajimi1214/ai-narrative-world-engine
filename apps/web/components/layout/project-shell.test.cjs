@@ -162,6 +162,23 @@ const drawerPathEffectCompiled = ts.transpileModule(`exports.closeOnPathChange =
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
+let drawerFocusEffect;
+let drawerFocusEffectDependencies;
+const findDrawerFocusEffect = (node) => {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+    && node.arguments[1]?.getText(sourceFile) === "[drawer]") {
+    drawerFocusEffect = node.arguments[0];
+    drawerFocusEffectDependencies = node.arguments[1];
+  }
+  ts.forEachChild(node, findDrawerFocusEffect);
+};
+findDrawerFocusEffect(sourceFile);
+assert.ok(drawerFocusEffect && ts.isArrowFunction(drawerFocusEffect), "drawer focus containment should remain directly testable");
+assert.equal(drawerFocusEffectDependencies?.getText(sourceFile), "[drawer]");
+const drawerFocusEffectCompiled = ts.transpileModule(`exports.containFocus = ${drawerFocusEffect.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
 function runDrawerPathEffect(drawerOpen) {
   const runtime = {
     exports: {},
@@ -173,6 +190,40 @@ function runDrawerPathEffect(drawerOpen) {
   vm.runInNewContext(drawerPathEffectCompiled, runtime);
   runtime.exports.closeOnPathChange();
   return runtime.drawer;
+}
+
+function createFocusable(name, options = {}) {
+  const element = {
+    name,
+    display: options.display || "block",
+    visibility: options.visibility || "visible",
+    ariaDisabled: options.ariaDisabled || null,
+    focusCount: 0,
+    focus() { element.focusCount += 1; element.document.activeElement = element; },
+    getAttribute(attribute) { return attribute === "aria-disabled" ? element.ariaDisabled : null; },
+    document: null,
+  };
+  return element;
+}
+
+function createDrawerFocusHarness(candidates) {
+  const sidebar = {
+    focusCount: 0,
+    focus() { sidebar.focusCount += 1; document.activeElement = sidebar; },
+    contains(node) { return node === sidebar || candidates.includes(node); },
+    querySelectorAll() { return candidates; },
+  };
+  const menu = { focusCount: 0, focus() { menu.focusCount += 1; document.activeElement = menu; } };
+  const document = { activeElement: null, handler: null, addEventListener(name, handler) { if (name === "keydown") document.handler = handler; }, removeEventListener() {} };
+  for (const candidate of candidates) candidate.document = document;
+  const runtime = { exports: {}, drawer: true, sidebarRef: { current: sidebar }, menuRef: { current: menu }, setDrawer(value) { runtime.drawer = typeof value === "function" ? value(runtime.drawer) : value; }, document, getComputedStyle(element) { return { display: element.display, visibility: element.visibility }; } };
+  vm.runInNewContext(drawerFocusEffectCompiled, runtime);
+  const cleanup = runtime.exports.containFocus();
+  return { runtime, sidebar, menu, document, cleanup };
+}
+
+function keyboardEvent(key, shiftKey = false) {
+  return { key, shiftKey, prevented: false, preventDefault() { this.prevented = true; } };
 }
 
 test("page draft recovery falls back safely when browser storage is unavailable", () => {
@@ -225,7 +276,90 @@ test("mobile navigation drawer stays open when a rerender keeps the pathname", (
 });
 
 test("Escape continues to close the drawer and restore menu-button focus", () => {
-  assert.match(source, /if \(event\.key === "Escape"\) \{ event\.preventDefault\(\); setDrawer\(false\); menuRef\.current\?\.focus\(\); \}/);
+  const harness = createDrawerFocusHarness([createFocusable("first-link")]);
+  const event = keyboardEvent("Escape");
+  harness.document.handler(event);
+
+  assert.equal(event.prevented, true);
+  assert.equal(harness.runtime.drawer, false);
+  assert.equal(harness.menu.focusCount, 1);
+  harness.cleanup?.();
+});
+
+test("opening the drawer focuses its first visible enabled navigation link", () => {
+  const hidden = createFocusable("hidden-link", { display: "none" });
+  const disabled = createFocusable("disabled-link", { ariaDisabled: "true" });
+  const first = createFocusable("first-link");
+  const second = createFocusable("second-link");
+  const harness = createDrawerFocusHarness([hidden, disabled, first, second]);
+
+  assert.equal(first.focusCount, 1);
+  assert.equal(second.focusCount, 0);
+  assert.equal(harness.sidebar.focusCount, 0);
+  harness.cleanup?.();
+});
+
+test("Tab at the drawer boundary cycles from the last link to the first", () => {
+  const first = createFocusable("first-link");
+  const last = createFocusable("last-link");
+  const harness = createDrawerFocusHarness([first, last]);
+  harness.document.activeElement = last;
+
+  const event = keyboardEvent("Tab");
+  harness.document.handler(event);
+
+  assert.equal(event.prevented, true);
+  assert.equal(first.focusCount, 2, "opening focuses first, then the forward boundary returns to first");
+  assert.equal(harness.document.activeElement, first);
+  harness.cleanup?.();
+});
+
+test("Shift+Tab at the drawer boundary cycles from the first link to the last", () => {
+  const first = createFocusable("first-link");
+  const last = createFocusable("last-link");
+  const harness = createDrawerFocusHarness([first, last]);
+  harness.document.activeElement = first;
+
+  const event = keyboardEvent("Tab", true);
+  harness.document.handler(event);
+
+  assert.equal(event.prevented, true);
+  assert.equal(last.focusCount, 1);
+  assert.equal(harness.document.activeElement, last);
+  harness.cleanup?.();
+});
+
+test("a Tab event that starts outside the drawer is redirected inside", () => {
+  const first = createFocusable("first-link");
+  const last = createFocusable("last-link");
+  const outside = createFocusable("outside");
+  const harness = createDrawerFocusHarness([first, last]);
+  harness.document.activeElement = outside;
+
+  const forward = keyboardEvent("Tab");
+  harness.document.handler(forward);
+  assert.equal(forward.prevented, true);
+  assert.equal(harness.document.activeElement, first);
+
+  harness.document.activeElement = outside;
+  const backward = keyboardEvent("Tab", true);
+  harness.document.handler(backward);
+  assert.equal(backward.prevented, true);
+  assert.equal(harness.document.activeElement, last);
+  harness.cleanup?.();
+});
+
+test("an empty drawer keeps focus on the sidebar and Escape returns to the menu button", () => {
+  const harness = createDrawerFocusHarness([]);
+  assert.equal(harness.sidebar.focusCount, 1);
+
+  const event = keyboardEvent("Escape");
+  harness.document.handler(event);
+
+  assert.equal(event.prevented, true);
+  assert.equal(harness.runtime.drawer, false);
+  assert.equal(harness.menu.focusCount, 1);
+  harness.cleanup?.();
 });
 
 test("the project topbar labels ACTIVE as enabled and delegates other statuses", () => {
@@ -594,7 +728,7 @@ test("page draft shows synchronized success only after the project PATCH resolve
 
   assert.equal(harness.saveState.syncStatus, "synced");
   assert.match(source, /visiblePageDraftSaveState\?\.syncStatus === "synced"/);
-  assert.match(source, /已保存到本机并同步到项目/);
+  assert.match(source, /已保留在本机并同步到项目/);
 });
 
 test("failed project synchronization uses a generic error and retry saves the latest current-page values", async () => {
