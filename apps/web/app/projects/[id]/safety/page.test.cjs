@@ -15,6 +15,27 @@ const compiled = ts.transpileModule(declarations.map((declaration) => `export ${
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+function findVariableInitializer(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      initializer = node.initializer;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `${name} should remain directly testable`);
+  return initializer;
+}
+
+const filteredSnapshotsInitializer = findVariableInitializer("filteredSnapshots");
+const filteredSnapshotsCompiled = ts.transpileModule(
+  `exports.filter = (snapshots, snapshotFilter) => (${filteredSnapshotsInitializer.getText(sourceFile)});`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const filteredSnapshotsHelper = {};
+vm.runInNewContext(filteredSnapshotsCompiled, { exports: filteredSnapshotsHelper, Array });
+
 const pageComponent = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "SafetyPage");
 assert.ok(pageComponent, "safety actions should stay testable through the real page handlers");
@@ -117,9 +138,9 @@ test("recovery point list shows eight by default and expands without reordering"
 });
 
 test("expand control appears only beyond eight and exposes its state to assistive technology", () => {
-  assert.match(source, /snapshots\.length > 8 && <button type="button" className="secondary" aria-expanded=\{snapshotsExpanded\} aria-controls="recovery-snapshot-list"/);
+  assert.match(source, /filteredSnapshots\.length > 8 && <button type="button" className="secondary" aria-expanded=\{snapshotsExpanded\} aria-controls="recovery-snapshot-list"/);
   assert.match(source, /onClick=\{\(\) => setSnapshotsExpanded\(\(expanded\) => !expanded\)\}/);
-  assert.match(source, /visibleSnapshots\(snapshots, snapshotsExpanded\)/);
+  assert.match(source, /visibleSnapshots\(filteredSnapshots, snapshotsExpanded\)/);
 });
 
 test("snapshot type labels distinguish author and system snapshots and fail safely for new types", () => {
@@ -185,7 +206,7 @@ test("late safety status requests and actions cannot publish across a project sw
   assert.match(source, /return\s*\(\)\s*=>\s*\{\s*requestSequence\.current\s*\+=\s*1;\s*actionSequence\.current \+= 1;[\s\S]*?if \(actionLock\.current\?\.projectId === params\.id\) actionLock\.current = null;\s*\};/);
   assert.match(source, /if\s*\(!isCurrentSafetyRequest\(requestId, requestSequence\.current, projectId, currentProjectId\.current\)\)\s*return;/g);
   assert.match(source, /loadedProjectId\s*!==\s*params\.id/);
-  assert.match(source, /setStatus\(null\); setSnapshots\(\[\]\); setSnapshotsExpanded\(false\); setLoadedProjectId\(null\)/);
+  assert.match(source, /setStatus\(null\); setSnapshots\(\[\]\); setSnapshotsExpanded\(false\); setSnapshotFilter\("all"\); setLoadedProjectId\(null\)/);
   assert.match(source, /const requestSequence = useRef\(0\); const actionSequence = useRef\(0\);/);
   assert.match(source, /actionSequence\.current \+= 1;\s*if \(actionLock\.current\?\.projectId !== params\.id\) actionLock\.current = null;\s*setBusy\(false\);/);
   assert.match(source, /setActiveAction\(null\);\s*setStatus\(null\)/, "project changes must clear the previous operation label");
@@ -358,4 +379,36 @@ test("an earlier project's finally handler cannot release the current project's 
   assert.equal(harness.state.requests.length, 3, "project B may act again after its own request settles");
   harness.state.requests[2].resolve({ ok: true });
   await laterProjectBAction;
+});
+
+test("snapshot filter defaults to all and keeps every snapshot in all mode", () => {
+  const baseline = { id: "baseline", snapshot_type: "BASELINE" };
+  const system = { id: "system", snapshot_type: "POST_SCENE_COMMIT" };
+  const snapshots = [baseline, system];
+
+  assert.match(source, /useState<"all" \| "baseline">\("all"\)/);
+  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter(snapshots, "all")), snapshots);
+});
+
+test("snapshot filter keeps only BASELINE entries and handles an empty result", () => {
+  const snapshots = [
+    { id: "baseline-a", snapshot_type: "BASELINE" },
+    { id: "scene", snapshot_type: "POST_SCENE_COMMIT" },
+    { id: "baseline-b", snapshot_type: "BASELINE" },
+  ];
+
+  assert.deepEqual(
+    Array.from(filteredSnapshotsHelper.filter(snapshots, "baseline"), (snapshot) => snapshot.id),
+    ["baseline-a", "baseline-b"],
+  );
+  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter([{ id: "system", snapshot_type: "POST_SCENE_COMMIT" }], "baseline")), []);
+  assert.match(source, /当前没有作品恢复点/);
+});
+
+test("snapshot expansion uses the filtered list and resets when the filter changes", () => {
+  assert.match(source, /visibleSnapshots\(filteredSnapshots, snapshotsExpanded\)/);
+  assert.match(source, /filteredSnapshots\.length > 8/);
+  assert.match(source, /const selectSnapshotFilter = \(filter: "all" \| "baseline"\) => \{\s*setSnapshotFilter\(filter\);\s*setSnapshotsExpanded\(false\);\s*\}/);
+  assert.match(source, /aria-label="筛选状态快照"/);
+  assert.match(source, /作品恢复点/);
 });
