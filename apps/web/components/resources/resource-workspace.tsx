@@ -32,13 +32,22 @@ export function ResourceWorkspace({ projectId, resource }: { projectId: string; 
   if (resource === "chapters") return <ChapterWorkspace projectId={projectId} key={projectId} />;
   const spec = specs[resource];
   if (!spec) return <EmptyState title="页面尚未开放" description="该资源尚未提供普通工作台界面。" />;
-  const queryClient = useQueryClient(); const [open, setOpen] = useState(false); const [search, setSearch] = useState(""); const [filter, setFilter] = useState("全部"); const [storyThreadStatusFilter, setStoryThreadStatusFilter] = useState("全部");
+  const queryClient = useQueryClient(); const [open, setOpen] = useState(false); const [editingThread, setEditingThread] = useState<any | null>(null); const [editError, setEditError] = useState(""); const [search, setSearch] = useState(""); const [filter, setFilter] = useState("全部"); const [storyThreadStatusFilter, setStoryThreadStatusFilter] = useState("全部");
   const createLockRef = useRef(false);
   const createTriggerRef = useRef<HTMLButtonElement>(null);
+  const dialogTriggerRef = useRef<HTMLButtonElement | null>(null);
   const restoreCreateTriggerFocusRef = useRef(false);
   const schema = useMemo(() => z.object(Object.fromEntries(spec.fields.map((field) => [field.key, field.required ? z.string().trim().min(1, "请填写此字段") : z.string().optional()]))), [spec]);
   const form = useForm<any>({ resolver:zodResolver(schema), defaultValues:Object.fromEntries(spec.fields.map(field => [field.key, field.key === "entity_type" ? "CUSTOM" : field.key === "fact_type" ? "WORLD_FACT" : field.key === "active" ? "true" : field.key === "locked" ? "false" : field.key === "version" ? "1" : field.key === "weight" ? "1" : ""])) });
-  const closeCreateDialog = useCallback(() => { restoreCreateTriggerFocusRef.current = true; setOpen(false); }, []);
+  const openCreateDialog = () => { dialogTriggerRef.current = createTriggerRef.current; setEditingThread(null); setEditError(""); form.reset(); setOpen(true); };
+  const openThreadEditDialog = (thread: any, trigger: HTMLButtonElement) => {
+    dialogTriggerRef.current = trigger;
+    setEditingThread(thread);
+    setEditError("");
+    form.reset({ title: String(thread.title || ""), type: String(thread.type || ""), goal: String(thread.goal || ""), weight: String(thread.weight ?? 1) });
+    setOpen(true);
+  };
+  const closeCreateDialog = useCallback(() => { restoreCreateTriggerFocusRef.current = true; setOpen(false); setEditingThread(null); }, []);
   const query = useQuery({ queryKey:["resource",projectId,spec.endpoint], queryFn:() => api(`/projects/${projectId}/${spec.endpoint}`) as Promise<any[]> });
   const create = useMutation({
     mutationFn: (value: any) => api(`/projects/${projectId}/${spec.endpoint}`, { method: "POST", body: JSON.stringify(Object.fromEntries(Object.entries(value).map(([key, item]) => [key, parseValue(key, String(item))]))) }),
@@ -46,27 +55,52 @@ export function ResourceWorkspace({ projectId, resource }: { projectId: string; 
     onError: (error: Error) => toast.error(`创建失败：${error.message}`),
     onSettled: () => { createLockRef.current = false; },
   });
+  const updateThread = useMutation({
+    mutationFn: ({ id, values }: { id: string; values: any }) => api(`/story-threads/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: String(values.title || "").trim(), type: String(values.type || "").trim(), goal: String(values.goal || ""), weight: Number(values.weight) }),
+    }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["resource", projectId, spec.endpoint] });
+      toast.success("剧情线程更新成功");
+      closeCreateDialog();
+      form.reset();
+    },
+    onError: (error: Error) => setEditError(`保存失败：${error.message}`),
+    onSettled: () => { createLockRef.current = false; },
+  });
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || create.isPending) return;
+      if (event.key !== "Escape" || create.isPending || updateThread.isPending) return;
       event.preventDefault();
       closeCreateDialog();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, create.isPending, closeCreateDialog]);
+  }, [open, create.isPending, updateThread.isPending, closeCreateDialog]);
   useEffect(() => {
-    if (open || create.isPending || !restoreCreateTriggerFocusRef.current) return;
+    if (open || create.isPending || updateThread.isPending || !restoreCreateTriggerFocusRef.current) return;
     restoreCreateTriggerFocusRef.current = false;
-    createTriggerRef.current?.focus();
-  }, [open, create.isPending]);
+    dialogTriggerRef.current?.focus();
+  }, [open, create.isPending, updateThread.isPending]);
   if (query.isLoading) return <LoadingState />; if (query.isError) return <ErrorState message={(query.error as ApiError).message || "加载失败"} retry={() => query.refetch()} />;
   const types = resource === "world-entities" ? ["全部", ...Array.from(new Set((query.data || []).map((item:any) => term(item.entity_type))))] : resource === "canon" ? ["全部", ...Array.from(new Set((query.data || []).map((item:any) => term(item.fact_type))))] : resource === "story-threads" ? ["全部", ...Array.from(new Set((query.data || []).map((item:any) => item.type)))] : [];
   const threadStatuses = resource === "story-threads" ? Array.from(new Set((query.data || []).map((item:any) => item.status).filter((status:any) => typeof status === "string" && status))) : [];
   const items = (query.data || []).filter((item:any) => `${spec.itemTitle(item)} ${spec.itemMeta(item).join(" ")} ${resource === "world-entities" ? (typeof item.profile === "string" ? item.profile : typeof item.profile?.description === "string" ? item.profile.description : "") : ""}`.toLowerCase().includes(search.toLowerCase())).filter((item:any) => filter === "全部" || (resource === "story-threads" ? item.type === filter : term(item.entity_type || item.fact_type) === filter)).filter((item:any) => resource !== "story-threads" || storyThreadStatusFilter === "全部" || item.status === storyThreadStatusFilter);
   const detailHref = (item:any) => resource === "characters" ? `/projects/${projectId}/characters/${item.id}` : resource === "world-entities" ? `/projects/${projectId}/world-entities/${item.id}` : undefined;
-  return <><PageHeader title={spec.title} description={spec.description} action={<button ref={createTriggerRef} onClick={() => setOpen(true)} disabled={create.isPending}><Plus size={16} /> 新建</button>} /><SectionCard><div className="resource-toolbar"><div className="search-box"><Search size={16} /><input className="search-input" value={search} onChange={event => setSearch(event.target.value)} placeholder={`搜索${spec.title}`} aria-label={`搜索${spec.title}`} /></div><span className="muted">共 {items.length} 条</span></div>{types.length > 0 && <div className="filter-chips" role="group" aria-label="筛选资源类型">{types.map(type => <button type="button" key={type} className={filter === type ? "active" : "secondary"} aria-pressed={filter === type} onClick={() => setFilter(type)}>{resource === "story-threads" && type !== "全部" ? term(type) : type}</button>)}</div>}{resource === "story-threads" && threadStatuses.length > 0 && <div className="filter-chips" role="group" aria-label="筛选剧情线程状态"><button type="button" className={storyThreadStatusFilter === "全部" ? "active" : "secondary"} aria-pressed={storyThreadStatusFilter === "全部"} onClick={() => setStoryThreadStatusFilter("全部")}>全部状态</button>{threadStatuses.map(status => <button type="button" key={status} className={storyThreadStatusFilter === status ? "active" : "secondary"} aria-pressed={storyThreadStatusFilter === status} onClick={() => setStoryThreadStatusFilter(status)}>{term(status)}</button>)}</div>}{items.length === 0 ? (query.data?.length ? <EmptyState title="没有匹配结果" description="更换关键词，或清除搜索与筛选条件。" action={<button className="secondary" type="button" onClick={() => { setSearch(""); setFilter("全部"); if (resource === "story-threads") setStoryThreadStatusFilter("全部"); }}>清除搜索与筛选</button>} /> : <EmptyState title={`还没有${spec.title}`} description={resource === "story-threads" ? "剧情线程用于记录世界中尚未解决的问题、冲突和目标。" : "创建第一条信息，让世界拥有可被裁定的基础。"} />) : <div className="resource-list">{items.map((item:any) => <article className="resource-row" key={item.id}><div><div className="resource-title">{detailHref(item) ? <Link href={detailHref(item)!}>{spec.itemTitle(item)}</Link> : spec.itemTitle(item)}</div><small>{spec.itemMeta(item)[1] || ""}</small></div><span>{spec.itemMeta(item)[0]}</span><StatusBadge value={term(item.status || (item.active === false ? "PAUSED" : item.locked ? "LOCKED" : "ACTIVE"))} /><div className="actions">{detailHref(item) ? <Link className="button secondary" href={detailHref(item)!}>查看详情</Link> : <details><summary>开发者数据</summary><DeveloperData value={item} /></details>}</div></article>)}</div>}</SectionCard>{open && <div className="dialog-backdrop"><form className="dialog" role="dialog" aria-modal="true" aria-labelledby="resource-create-dialog-title" onSubmit={form.handleSubmit(values => { if (acquireResourceCreateLock(createLockRef)) create.mutate(values); })}><header><h2 id="resource-create-dialog-title">新建{spec.title}</h2><button className="secondary" type="button" aria-label="关闭" onClick={closeCreateDialog} disabled={create.isPending}><X size={16} /></button></header><div className="form-grid">{spec.fields.map(field => <label className={`field ${field.type === "textarea" ? "full" : ""}`} key={field.key}><span>{field.label}</span>{field.type === "textarea" ? <textarea {...form.register(field.key)} disabled={create.isPending} /> : field.type === "select" ? <select {...form.register(field.key)} disabled={create.isPending}>{field.options?.map(option => <option key={option} value={option}>{option === "true" ? "是" : option === "false" ? "否" : term(option)}</option>)}</select> : <input type={field.type || "text"} {...form.register(field.key)} disabled={create.isPending} />}{form.formState.errors[field.key] && <small className="field-error">{String(form.formState.errors[field.key]?.message)}</small>}</label>)}</div><footer><button className="secondary" type="button" onClick={closeCreateDialog} disabled={create.isPending}>取消</button><button disabled={create.isPending}>{create.isPending ? "正在保存…" : "创建"}</button></footer></form></div>}</>;
+  const dialogIsPending = create.isPending || updateThread.isPending;
+  const submitDialog = (values: any) => {
+    if (editingThread) {
+      if (acquireResourceCreateLock(createLockRef)) {
+        setEditError("");
+        updateThread.mutate({ id: String(editingThread.id), values });
+      }
+      return;
+    }
+    if (acquireResourceCreateLock(createLockRef)) create.mutate(values);
+  };
+  return <><PageHeader title={spec.title} description={spec.description} action={<button ref={createTriggerRef} onClick={openCreateDialog} disabled={dialogIsPending}><Plus size={16} /> 新建</button>} /><SectionCard><div className="resource-toolbar"><div className="search-box"><Search size={16} /><input className="search-input" value={search} onChange={event => setSearch(event.target.value)} placeholder={`搜索${spec.title}`} aria-label={`搜索${spec.title}`} /></div><span className="muted">共 {items.length} 条</span></div>{types.length > 0 && <div className="filter-chips" role="group" aria-label="筛选资源类型">{types.map(type => <button type="button" key={type} className={filter === type ? "active" : "secondary"} aria-pressed={filter === type} onClick={() => setFilter(type)}>{resource === "story-threads" && type !== "全部" ? term(type) : type}</button>)}</div>}{resource === "story-threads" && threadStatuses.length > 0 && <div className="filter-chips" role="group" aria-label="筛选剧情线程状态"><button type="button" className={storyThreadStatusFilter === "全部" ? "active" : "secondary"} aria-pressed={storyThreadStatusFilter === "全部"} onClick={() => setStoryThreadStatusFilter("全部")}>全部状态</button>{threadStatuses.map(status => <button type="button" key={status} className={storyThreadStatusFilter === status ? "active" : "secondary"} aria-pressed={storyThreadStatusFilter === status} onClick={() => setStoryThreadStatusFilter(status)}>{term(status)}</button>)}</div>}{items.length === 0 ? (query.data?.length ? <EmptyState title="没有匹配结果" description="更换关键词，或清除搜索与筛选条件。" action={<button className="secondary" type="button" onClick={() => { setSearch(""); setFilter("全部"); if (resource === "story-threads") setStoryThreadStatusFilter("全部"); }}>清除搜索与筛选</button>} /> : <EmptyState title={`还没有${spec.title}`} description={resource === "story-threads" ? "剧情线程用于记录世界中尚未解决的问题、冲突和目标。" : "创建第一条信息，让世界拥有可被裁定的基础。"} />) : <div className="resource-list">{items.map((item:any) => <article className="resource-row" key={item.id}><div><div className="resource-title">{detailHref(item) ? <Link href={detailHref(item)!}>{spec.itemTitle(item)}</Link> : spec.itemTitle(item)}</div><small>{spec.itemMeta(item)[1] || ""}</small></div><span>{spec.itemMeta(item)[0]}</span><StatusBadge value={term(item.status || (item.active === false ? "PAUSED" : item.locked ? "LOCKED" : "ACTIVE"))} /><div className="actions">{resource === "story-threads" && <button type="button" className="secondary" aria-label={`编辑剧情线程 ${item.title}`} onClick={event => openThreadEditDialog(item, event.currentTarget)} disabled={dialogIsPending}><PenLine size={15} />编辑</button>}{detailHref(item) ? <Link className="button secondary" href={detailHref(item)!}>查看详情</Link> : <details><summary>开发者数据</summary><DeveloperData value={item} /></details>}</div></article>)}</div>}</SectionCard>{open && <div className="dialog-backdrop"><form className="dialog" role="dialog" aria-modal="true" aria-labelledby="resource-create-dialog-title" onSubmit={form.handleSubmit(submitDialog)}><header><h2 id="resource-create-dialog-title">{editingThread ? "编辑剧情线程" : `新建${spec.title}`}</h2><button className="secondary" type="button" aria-label="关闭" onClick={closeCreateDialog} disabled={dialogIsPending}><X size={16} /></button></header><div className="form-grid">{spec.fields.map(field => <label className={`field ${field.type === "textarea" ? "full" : ""}`} key={field.key}><span>{field.label}</span>{field.type === "textarea" ? <textarea {...form.register(field.key)} disabled={dialogIsPending} /> : field.type === "select" ? <select {...form.register(field.key)} disabled={dialogIsPending}>{field.options?.map(option => <option key={option} value={option}>{option === "true" ? "是" : option === "false" ? "否" : term(option)}</option>)}</select> : <input type={field.type || "text"} {...form.register(field.key)} disabled={dialogIsPending} />}{form.formState.errors[field.key] && <small className="field-error">{String(form.formState.errors[field.key]?.message)}</small>}</label>)}</div>{editingThread && <><div className="form-grid"><label className="field"><span>当前状态（只读）</span><input value={term(editingThread.status || "OPEN")} readOnly /></label><label className="field"><span>当前进度（只读）</span><input value={`${Math.round((Number(editingThread.progress) || 0) * 100)}%`} readOnly /></label></div>{editError && <p className="field-error" role="alert">{editError}</p>}</>}<footer><button className="secondary" type="button" onClick={closeCreateDialog} disabled={dialogIsPending}>取消</button><button disabled={dialogIsPending}>{dialogIsPending ? "正在保存…" : editingThread ? "保存更改" : "创建"}</button></footer></form></div>}</>;
 }
 
 function isCurrentChapterSelection(requestId: number, currentRequestId: number, requestProjectId: string, currentProjectId: string, chapterId: string, currentChapterId: string | null) {

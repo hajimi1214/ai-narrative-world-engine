@@ -586,11 +586,11 @@ test("resource creation locks before mutation, disables the in-flight form, then
   const lockIndex = form.indexOf("acquireResourceCreateLock(createLockRef)");
   const mutationIndex = form.indexOf("create.mutate");
   assert.ok(lockIndex >= 0 && mutationIndex > lockIndex, "submit must acquire the single-flight lock before mutation");
-  assert.match(form, /<textarea\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
-  assert.match(form, /<select\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*>/);
-  assert.match(form, /<input\b(?=[^>]*type=\{field\.type\s*\|\|\s*"text"\})(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{create\.isPending\})[^>]*\/>/);
-  assert.match(form, /aria-label="关闭" onClick=\{closeCreateDialog\} disabled=\{create\.isPending\}/);
-  assert.match(form, /<button className="secondary" type="button" onClick=\{closeCreateDialog\} disabled=\{create\.isPending\}>取消<\/button>/);
+  assert.match(form, /<textarea\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{dialogIsPending\})[^>]*\/>/);
+  assert.match(form, /<select\b(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{dialogIsPending\})[^>]*>/);
+  assert.match(form, /<input\b(?=[^>]*type=\{field\.type\s*\|\|\s*"text"\})(?=[^>]*\{\.\.\.form\.register\(field\.key\)\})(?=[^>]*disabled=\{dialogIsPending\})[^>]*\/>/);
+  assert.match(form, /aria-label="关闭" onClick=\{closeCreateDialog\} disabled=\{dialogIsPending\}/);
+  assert.match(form, /<button className="secondary" type="button" onClick=\{closeCreateDialog\} disabled=\{dialogIsPending\}>取消<\/button>/);
 });
 
 test("the resource creation dialog is accessible and its shared close control restores trigger focus", () => {
@@ -623,7 +623,10 @@ test("the resource creation dialog is accessible and its shared close control re
   const triggerRef = attribute(trigger, "ref")?.initializer;
   assert.ok(triggerRef && ts.isJsxExpression(triggerRef) && triggerRef.expression, "the trigger should have a focusable ref");
   const refName = triggerRef.expression.getText(sourceFile);
-  assert.match(page, new RegExp(`${refName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.current\\??\\.focus\\(\\)`), "closing the dialog should return focus to the new button");
+  assert.match(page, new RegExp(`${refName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.current`), "the new button should be retained as the create dialog trigger");
+  assert.match(page, /dialogTriggerRef\.current\??\.focus\(\)/, "closing should restore focus to the control that opened the dialog");
+  assert.match(page, /const openCreateDialog = \(\) => \{ dialogTriggerRef\.current = createTriggerRef\.current;/,
+    "the create action should save its trigger before opening the dialog");
 
   const dialogButtons = [];
   const visitDialogButtons = (node) => {
@@ -648,14 +651,14 @@ test("Escape closes the resource dialog except while its create mutation is pend
     && node.arguments[0]?.getText(sourceFile).includes("create.isPending"));
   assert.ok(effect, "an effect should handle Escape while the dialog is open");
   const callback = effect.arguments[0];
-  const runtimeFor = (isPending) => {
+  const runtimeFor = (isPending, updatePending = false) => {
     const listeners = new Map();
     const calls = { closed: 0, removed: 0 };
     const target = {
       addEventListener(name, handler) { listeners.set(name, handler); },
       removeEventListener(name, handler) { if (listeners.get(name) === handler) calls.removed += 1; listeners.delete(name); },
     };
-    const runtime = { open: true, create: { isPending }, closeCreateDialog() { calls.closed += 1; }, window: target, document: target };
+    const runtime = { open: true, create: { isPending }, updateThread: { isPending: updatePending }, closeCreateDialog() { calls.closed += 1; }, window: target, document: target };
     const compiledEffect = ts.transpileModule(`(${callback.getText(sourceFile)})`, {
       compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
     }).outputText;
@@ -680,6 +683,12 @@ test("Escape closes the resource dialog except while its create mutation is pend
   pending.listeners.get("keydown")({ key: "Escape", preventDefault() { pendingPrevented = true; } });
   assert.equal(pending.calls.closed, 0, "Escape must not close while creation is pending");
   assert.equal(pendingPrevented, false, "pending creation should leave Escape unhandled");
+
+  const updatePending = runtimeFor(false, true);
+  let updatePrevented = false;
+  updatePending.listeners.get("keydown")({ key: "Escape", preventDefault() { updatePrevented = true; } });
+  assert.equal(updatePending.calls.closed, 0, "Escape must not close while a thread update is pending");
+  assert.equal(updatePrevented, false, "pending update should leave Escape unhandled");
 });
 
 test("trigger focus restoration waits for the dialog to close and creation to settle", () => {
@@ -687,12 +696,12 @@ test("trigger focus restoration waits for the dialog to close and creation to se
     && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
     && node.arguments[0]?.getText(sourceFile).includes("restoreCreateTriggerFocusRef.current")
     && node.arguments[0]?.getText(sourceFile).includes("create.isPending")
-    && node.arguments[0]?.getText(sourceFile).includes("createTriggerRef.current?.focus()"));
+    && node.arguments[0]?.getText(sourceFile).includes("dialogTriggerRef.current?.focus()"));
   assert.ok(focusEffect, "focus should be restored by an effect after render state settles");
   const callback = focusEffect.arguments[0];
   const focusEffectSource = callback.getText(sourceFile);
-  assert.match(focusEffectSource, /if\s*\(\s*open\s*\|\|\s*create\.isPending\s*\|\|\s*!restoreCreateTriggerFocusRef\.current\s*\)\s*return/);
-  assert.ok(focusEffectSource.indexOf("restoreCreateTriggerFocusRef.current = false") < focusEffectSource.indexOf("createTriggerRef.current?.focus()"), "clear the pending marker when restoring focus");
+  assert.match(focusEffectSource, /if\s*\(\s*open\s*\|\|\s*create\.isPending\s*\|\|\s*updateThread\.isPending\s*\|\|\s*!restoreCreateTriggerFocusRef\.current\s*\)\s*return/);
+  assert.ok(focusEffectSource.indexOf("restoreCreateTriggerFocusRef.current = false") < focusEffectSource.indexOf("dialogTriggerRef.current?.focus()"), "clear the pending marker when restoring focus");
   const compiledEffect = ts.transpileModule(`(${callback.getText(sourceFile)})`, {
     compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2020 },
   }).outputText;
@@ -702,7 +711,8 @@ test("trigger focus restoration waits for the dialog to close and creation to se
     open: false,
     create: { isPending: true },
     restoreCreateTriggerFocusRef: restoreRef,
-    createTriggerRef: { current: { focus() { focusCalls.push("focused"); } } },
+    updateThread: { isPending: false },
+    dialogTriggerRef: { current: { focus() { focusCalls.push("focused"); } } },
   };
   const runEffect = vm.runInNewContext(compiledEffect, runtime);
 
@@ -711,6 +721,13 @@ test("trigger focus restoration waits for the dialog to close and creation to se
   assert.equal(restoreRef.current, true, "the pending restoration marker must remain set");
 
   runtime.create.isPending = false;
+  runtime.updateThread.isPending = true;
+  runtime.open = false;
+  runEffect();
+  assert.deepEqual(focusCalls, [], "pending edit updates must also defer focus restoration");
+  assert.equal(restoreRef.current, true, "pending edit must preserve the restoration marker");
+
+  runtime.updateThread.isPending = false;
   runtime.open = true;
   runEffect();
   assert.deepEqual(focusCalls, [], "focus must wait until the dialog is actually closed");
@@ -904,4 +921,145 @@ test("required resource text rejects whitespace-only values and trims valid inpu
   const requiredSchema = vm.runInNewContext(`(${requiredSchemaExpression.getText(sourceFile)})`, { z: require("zod").z });
   assert.equal(requiredSchema.safeParse(" \t \n ").success, false, "whitespace-only values must fail required validation");
   assert.equal(requiredSchema.parse(" tidal \n "), "tidal", "valid required text should be trimmed before submission");
+});
+
+function resourceWorkspaceVariable(name) {
+  const declaration = nodesFrom(sourceFile).find((node) => ts.isVariableDeclaration(node)
+    && ts.isIdentifier(node.name)
+    && node.name.text === name);
+  assert.ok(declaration?.initializer, `expected ${name} to remain inspectable`);
+  return declaration.initializer;
+}
+
+function evaluateWorkspaceExpression(expression, globals = {}) {
+  const compiledExpression = ts.transpileModule(`exports.value = ${expression.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiledExpression, { exports, ...globals });
+  return exports.value;
+}
+
+function mutationCallback(name) {
+  const initializer = resourceWorkspaceVariable("updateThread");
+  assert.ok(ts.isCallExpression(initializer) && initializer.arguments[0] && ts.isObjectLiteralExpression(initializer.arguments[0]),
+    "thread updates should use an inspectable mutation options object");
+  const property = initializer.arguments[0].properties.find((item) => ts.isPropertyAssignment(item)
+    && item.name.getText(sourceFile) === name);
+  assert.ok(property?.initializer, `updateThread should define ${name}`);
+  return property.initializer;
+}
+
+test("story thread edit action opens a prefilled form for editable metadata", () => {
+  const openEdit = evaluateWorkspaceExpression(resourceWorkspaceVariable("openThreadEditDialog"), {
+    dialogTriggerRef: { current: null },
+    setEditingThread(value) { calls.editingThread = value; },
+    setEditError(value) { calls.editError = value; },
+    form: { reset(value) { calls.resetValues = value; } },
+    setOpen(value) { calls.open = value; },
+  });
+  const calls = {};
+  const thread = { id: "thread-a", title: "待核调查", type: "MYSTERY", goal: "确认线索边界", weight: 2, status: "OPEN", progress: 0.4 };
+  const trigger = { id: "edit-trigger" };
+  openEdit(thread, trigger);
+
+  assert.equal(calls.editingThread, thread);
+  assert.equal(calls.editError, "");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.resetValues)), { title: "待核调查", type: "MYSTERY", goal: "确认线索边界", weight: "2" });
+  assert.equal(calls.open, true);
+  assert.match(page, /aria-label=\{`编辑剧情线程 \$\{item\.title\}`\} onClick=\{event => openThreadEditDialog\(item, event\.currentTarget\)\}/,
+    "each story thread should expose an edit action tied to the selected row");
+});
+
+test("story thread status and progress stay read-only and never enter the PATCH payload", async () => {
+  const readonlyFields = nodesFrom(sourceFile).filter((node) => ts.isJsxSelfClosingElement(node)
+    && node.tagName.getText(sourceFile) === "input"
+    && node.attributes.getText(sourceFile).includes("readOnly")
+    && (node.getText(sourceFile).includes("editingThread.status") || node.getText(sourceFile).includes("editingThread.progress")));
+  assert.equal(readonlyFields.length, 2, "status and progress should each have one read-only field");
+
+  const requests = [];
+  const mutationFn = evaluateWorkspaceExpression(mutationCallback("mutationFn"), {
+    projectId: "project-a",
+    api(path, options) { requests.push({ path, options }); return Promise.resolve({ id: "thread-a" }); },
+  });
+  await mutationFn({
+    id: "thread-a",
+    values: { title: " 更新标题 ", type: " MYSTERY ", goal: "更新目标", weight: "3", status: "RESOLVED", progress: 0.99, id: "forged-id" },
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/story-threads/thread-a");
+  assert.equal(requests[0].options.method, "PATCH");
+  assert.deepEqual(JSON.parse(requests[0].options.body), { title: "更新标题", type: "MYSTERY", goal: "更新目标", weight: 3 });
+});
+
+test("successful story thread update refreshes its list, closes the dialog, and resets the form", async () => {
+  const calls = { invalidations: [], messages: [], closes: 0, resets: 0 };
+  const onSuccess = evaluateWorkspaceExpression(mutationCallback("onSuccess"), {
+    toast: { success(value) { calls.messages.push(value); } },
+    queryClient: { invalidateQueries(value) { calls.invalidations.push(value); } },
+    projectId: "project-a",
+    spec: { endpoint: "story-threads" },
+    closeCreateDialog() { calls.closes += 1; },
+    form: { reset() { calls.resets += 1; } },
+  });
+  await onSuccess();
+
+  assert.deepEqual(calls.messages, ["剧情线程更新成功"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.invalidations)), [{ queryKey: ["resource", "project-a", "story-threads"] }]);
+  assert.equal(calls.closes, 1);
+  assert.equal(calls.resets, 1);
+});
+
+test("failed story thread update keeps the edit form open and exposes an accessible error", () => {
+  const errors = [];
+  const onError = evaluateWorkspaceExpression(mutationCallback("onError"), {
+    setEditError(value) { errors.push(value); },
+  });
+  onError(new Error("synthetic update failure"));
+
+  assert.deepEqual(errors, ["保存失败：synthetic update failure"]);
+  assert.match(page, /\{editError && <p className="field-error" role="alert">\{editError\}<\/p>\}/);
+  const updateMutation = resourceWorkspaceVariable("updateThread").getText(sourceFile);
+  assert.doesNotMatch(updateMutation, /onError:[\s\S]*?(?:closeCreateDialog|form\.reset|setEditingThread\(null\))/,
+    "a failed patch should not close the form or discard its current values");
+});
+
+test("story thread update is single-flight and blocks all dialog close controls while pending", () => {
+  const submitDialog = evaluateWorkspaceExpression(resourceWorkspaceVariable("submitDialog"), {
+    editingThread: { id: "thread-a" },
+    createLockRef: { current: false },
+    acquireResourceCreateLock: createLockExports.acquireResourceCreateLock,
+    setEditError() {},
+    updateThread: { mutate(value) { calls.push(value); } },
+  });
+  const calls = [];
+  const values = { title: "标题", type: "MYSTERY", goal: "目标", weight: "1" };
+  submitDialog(values);
+  submitDialog(values);
+
+  assert.equal(calls.length, 1, "only one PATCH mutation should start while the lock is held");
+  assert.equal(calls[0].id, "thread-a");
+  assert.equal(calls[0].values, values);
+  assert.match(page, /const dialogIsPending = create\.isPending \|\| updateThread\.isPending/);
+  assert.match(page, /event\.key !== "Escape" \|\| create\.isPending \|\| updateThread\.isPending/,
+    "Escape must leave the edit form open while its PATCH is pending");
+  const dialog = nodesFrom(sourceFile).find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "form"
+    && node.openingElement.attributes.getText(sourceFile).includes("form.handleSubmit(submitDialog)"));
+  assert.ok(dialog, "the edit action should use the resource dialog");
+  const buttons = nodesFrom(dialog).filter((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "button");
+  const attribute = (button, name) => button.openingElement.attributes.properties.find((item) =>
+    ts.isJsxAttribute(item) && item.name.getText(sourceFile) === name,
+  );
+  for (const button of buttons.filter((item) => item.getText(sourceFile).includes("关闭") || item.getText(sourceFile).includes("取消"))) {
+    assert.equal(attribute(button, "disabled")?.initializer?.getText(sourceFile), "{dialogIsPending}",
+      "close and cancel controls must be disabled until the PATCH settles");
+  }
+  const submitButton = buttons.find((button) => button.getText(sourceFile).includes("保存更改"));
+  assert.ok(submitButton, "the edit dialog should expose a save action");
+  assert.equal(attribute(submitButton, "disabled")?.initializer?.getText(sourceFile), "{dialogIsPending}",
+    "the submit control must be disabled until the PATCH settles");
 });
