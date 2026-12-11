@@ -249,6 +249,30 @@ test("recovery candidate search matches type, status, error code, and source tra
   );
 });
 
+test("recovery candidate ID search matches partial case-insensitive IDs and combines with actionable filtering", () => {
+  const candidates = [
+    {
+      candidate: { id: "candidate-Alpha-01", candidate_type: "WORLD_RULE", status: "READY", initial_error_code: "TIMEOUT", source_trace_id: "trace-01" },
+      available_actions: ["MANUAL_EDIT"],
+    },
+    {
+      candidate: { id: "candidate-Alpha-02", candidate_type: "CHARACTER", status: "BLOCKED", initial_error_code: "MISSING", source_trace_id: "trace-02" },
+      available_actions: [],
+    },
+  ];
+
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(candidates, "all", "CANDIDATE-aLpHa"), (item) => item.candidate.id),
+    ["candidate-Alpha-01", "candidate-Alpha-02"],
+    "a partial candidate ID query should match regardless of letter case",
+  );
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(candidates, "actionable", "CANDIDATE-aLpHa"), (item) => item.candidate.id),
+    ["candidate-Alpha-01"],
+    "ID search must not bypass the actionable filter",
+  );
+});
+
 test("recovery candidate search combines with the actionable filter", () => {
   assert.deepEqual(
     Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "actionable", "world_information_missing"), (item) => item.candidate.id),
@@ -271,4 +295,5 @@ test("no search matches show a clear action while an actually empty list keeps i
 
 test("candidate search input has an accessible visible label", () => {
   assert.match(source, /<label className="field"><span>搜索恢复候选<\/span><input type="search" value=\{search\}/);
+  assert.match(source, /placeholder="[^"]*候选 ID[^"]*"/);
 });
