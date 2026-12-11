@@ -39,6 +39,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [dirty, setDirty] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [conflictProjectId, setConflictProjectId] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchIndex, setSearchIndex] = useState(-1);
@@ -48,11 +49,15 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const autosaveTimer = useRef<number | null>(null);
   const autosaveSequence = useRef(0);
   const pendingAutosave = useRef<{ projectId: string; note: { title: string; body: string } } | null>(null);
+  const storageBaseline = useRef<{ projectId: string; raw: string | null } | null>(null);
+  const externalConflictProject = useRef<string | null>(null);
   const currentProjectId = useRef(params.id);
   if (currentProjectId.current !== params.id) {
     currentProjectId.current = params.id;
     autosaveSequence.current += 1;
     pendingAutosave.current = null;
+    storageBaseline.current = null;
+    externalConflictProject.current = null;
   }
 
   function clearPendingAutosave() {
@@ -65,6 +70,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   function scheduleAutosave(note: { title: string; body: string }) {
     clearPendingAutosave();
     const projectId = params.id;
+    if (externalConflictProject.current === projectId) return;
     const requestId = autosaveSequence.current;
     pendingAutosave.current = { projectId, note };
     autosaveTimer.current = window.setTimeout(() => {
@@ -87,11 +93,15 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setReplaceCorrupt(false);
     setMessage("");
     setError("");
+    setConflictProjectId(null);
+    storageBaseline.current = null;
+    externalConflictProject.current = null;
     setImporting(false);
     setLoadState("loading");
 
     try {
       const raw = window.localStorage.getItem(offlineNoteKey(projectId));
+      storageBaseline.current = { projectId, raw };
       const parsed = parseOfflineNote(raw);
       if (raw === null) {
         setLoadState("ready");
@@ -123,7 +133,25 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     const projectId = params.id;
     setSearchQuery("");
     loadLocalNote(projectId);
-    return () => { importRequestSequence.current += 1; clearPendingAutosave(); };
+    const handleStorageChange = (event: StorageEvent) => {
+      if (projectId !== currentProjectId.current || storageBaseline.current?.projectId !== projectId) return;
+      if (event.key !== null && event.key !== offlineNoteKey(projectId)) return;
+      try {
+        if (event.storageArea && event.storageArea !== window.localStorage) return;
+      } catch {
+        clearPendingAutosave();
+        setDirty(true);
+        setError("无法读取本机存储。请检查浏览器存储权限后重试。");
+        return;
+      }
+      if (event.key === null || event.newValue !== storageBaseline.current.raw) markStorageConflict(projectId);
+    };
+    window.addEventListener("storage", handleStorageChange);
+    return () => {
+      importRequestSequence.current += 1;
+      clearPendingAutosave();
+      window.removeEventListener("storage", handleStorageChange);
+    };
   }, [params.id]);
 
   useEffect(() => { setSearchIndex(-1); }, [params.id, body, searchQuery]);
@@ -177,6 +205,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }, [dirty]);
 
   const projectLoaded = loadedProjectId === params.id;
+  const hasStorageConflict = projectLoaded && conflictProjectId === params.id;
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
   const searchMatches = offlineNoteMatches(projectLoaded ? body : "", projectLoaded ? searchQuery : "");
 
@@ -231,7 +260,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   }
 
   function startReplacement() {
-    if (!projectLoaded || projectIdChanged() || loadState !== "corrupt" || replaceCorrupt) return;
+    if (!projectLoaded || projectIdChanged() || externalConflictProject.current === params.id || loadState !== "corrupt" || replaceCorrupt) return;
     if (!window.confirm("本机便笺无法解析。请先下载原始备份；继续后，只有再次点击保存才会替换这条本机数据。")) return;
     setTitle("写作便笺");
     setBody("");
@@ -242,11 +271,34 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setError("");
   }
 
+  function markStorageConflict(projectId: string) {
+    if (projectId !== currentProjectId.current) return;
+    clearPendingAutosave();
+    externalConflictProject.current = projectId;
+    setConflictProjectId(projectId);
+    setDirty(true);
+    setMessage("");
+    setError("");
+  }
+
+  function reloadLocalNote() {
+    if (!projectLoaded || projectIdChanged() || importing) return;
+    if (dirty && !window.confirm("重新读取本机版本将放弃页面中的未保存修改。建议先下载备份；确定继续吗？")) return;
+    loadLocalNote(params.id);
+  }
+
   function persist(note: { title: string; body: string }, explicit: boolean, projectId = params.id) {
     if (projectId !== currentProjectId.current || loadedProjectId !== projectId) return false;
     const nextSavedAt = new Date().toISOString();
     try {
-      window.localStorage.setItem(offlineNoteKey(projectId), serializeOfflineNote(note, nextSavedAt));
+      const currentRaw = window.localStorage.getItem(offlineNoteKey(projectId));
+      if (externalConflictProject.current === projectId || storageBaseline.current?.projectId !== projectId || currentRaw !== storageBaseline.current.raw) {
+        markStorageConflict(projectId);
+        return false;
+      }
+      const nextRaw = serializeOfflineNote(note, nextSavedAt);
+      window.localStorage.setItem(offlineNoteKey(projectId), nextRaw);
+      storageBaseline.current = { projectId, raw: nextRaw };
       setSavedAt(nextSavedAt);
       setLoadState("ready");
       setReplaceCorrupt(false);
@@ -263,13 +315,13 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   async function importTextFile(file: File, input: HTMLInputElement) {
     const projectId = params.id;
-    if (!projectLoaded || projectIdChanged() || (loadState !== "ready" && loadState !== "corrupt")) { input.value = ""; return; }
+    if (!projectLoaded || projectIdChanged() || externalConflictProject.current === projectId || (loadState !== "ready" && loadState !== "corrupt")) { input.value = ""; return; }
     const requestId = ++importRequestSequence.current;
     const isCurrentImport = () => requestId === importRequestSequence.current && projectId === currentProjectId.current;
     setImporting(true);
     try {
       const imported = await readOfflineNoteFile(file);
-      if (!isCurrentImport() || loadedProjectId !== projectId) return;
+      if (!isCurrentImport() || loadedProjectId !== projectId || externalConflictProject.current === projectId) return;
       const replacingCorrupt = loadState === "corrupt";
       if (replacingCorrupt) {
         if (!window.confirm("本机便笺数据已损坏。请先下载原始备份；继续将用导入的有效便笺替换损坏数据。取消不会更改本机数据。要继续吗？")) return;
@@ -355,13 +407,17 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
       {projectLoaded && message && <p className="success-state" role="status">{message}</p>}
       {projectLoaded && error && <p className="field-error" role="alert">{error}</p>}
+      {hasStorageConflict && <div className="preview-warning" role="alert">
+        <p>其他标签页已更改此项目的本机便笺。自动保存已停止，当前编辑内容已保留；请先下载备份，或重新读取本机版本。</p>
+        <button className="secondary" type="button" onClick={reloadLocalNote} disabled={importing}><RefreshCw size={15} />重新读取本机版本</button>
+      </div>}
       {projectLoaded && loadState === "unavailable" && <button className="secondary" type="button" onClick={() => loadLocalNote(params.id)}><RefreshCw size={15} />重试读取</button>}
       {!projectLoaded || loadState === "loading" ? <p className="muted" role="status">正在读取此浏览器中的便笺…</p> : null}
       {projectLoaded && loadState === "corrupt" && corruptRaw !== null && <div className="preview-warning" role="group" aria-label="损坏便笺恢复">
         <p>{replaceCorrupt ? "原始本机数据仍未修改。保存当前已导入的有效便笺后，才会替换这条数据。" : "原始本机数据未修改。建议先下载备份；只有开始空白便笺并再次点击保存后，才会替换这条数据。"}</p>
         <div className="row">
           <button className="secondary" type="button" onClick={downloadCorruptBackup}><Download size={15} />下载原始备份</button>
-          {!replaceCorrupt && <button className="secondary" type="button" onClick={startReplacement}>开始空白便笺</button>}
+          {!replaceCorrupt && <button className="secondary" type="button" onClick={startReplacement} disabled={hasStorageConflict}>开始空白便笺</button>}
         </div>
       </div>}
       <div data-no-page-draft>
@@ -387,9 +443,9 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
         </div>
         <div className="row">
-          <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
-          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || importing || loadState === "loading" || loadState === "unavailable"}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
-          <button type="button" onClick={save} disabled={fieldsDisabled} title="快捷键：Ctrl+S / ⌘S" aria-keyshortcuts="Control+S Meta+S"><Save size={15} />立即保存到本机</button>
+          <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || importing || hasStorageConflict || loadState === "loading" || loadState === "unavailable"} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
+          <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={!projectLoaded || importing || hasStorageConflict || loadState === "loading" || loadState === "unavailable"}><FileUp size={15} />{importing ? "正在导入…" : "导入 TXT / JSON"}</button>
+          <button type="button" onClick={save} disabled={fieldsDisabled || hasStorageConflict} title="快捷键：Ctrl+S / ⌘S" aria-keyshortcuts="Control+S Meta+S"><Save size={15} />立即保存到本机</button>
           <span className="muted" role="status">{!projectLoaded ? "正在读取…" : dirty ? "有未保存修改" : savedAt ? `本机保存于 ${new Date(savedAt).toLocaleString("zh-CN")}` : "尚未保存"}</span>
         </div>
       </div>

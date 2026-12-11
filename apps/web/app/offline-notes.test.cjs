@@ -44,7 +44,7 @@ vm.runInNewContext(code, { exports: api, TextDecoder });
 const note = { title: "潮汐线索", body: "第一段记录。\n\n第二段想法。" };
 
 function createLocalNoteLoader(getItem) {
-  const calls = { loadedProjectIds: [], titles: [], bodies: [], savedAts: [], states: [], errors: [], messages: [], dirty: [], corruptRaw: [], replaceCorrupt: [], importing: [] };
+  const calls = { loadedProjectIds: [], titles: [], bodies: [], savedAts: [], states: [], errors: [], messages: [], dirty: [], corruptRaw: [], replaceCorrupt: [], importing: [], conflicts: [] };
   const helperStart = pageSource.indexOf("function loadLocalNote(");
   const helperEnd = pageSource.indexOf("\n  useEffect(", helperStart);
   assert.ok(helperStart >= 0 && helperEnd > helperStart, "the shared local-note loader must be available for retry");
@@ -54,6 +54,8 @@ function createLocalNoteLoader(getItem) {
   }).outputText;
   const context = {
     currentProjectId: { current: "project-1" },
+    storageBaseline: { current: null },
+    externalConflictProject: { current: null },
     clearPendingAutosave() {},
     offlineNoteKey: api.offlineNoteKey,
     parseOfflineNote: api.parseOfflineNote,
@@ -68,6 +70,7 @@ function createLocalNoteLoader(getItem) {
     setImporting(value) { calls.importing.push(value); },
     setMessage(value) { calls.messages.push(value); },
     setError(value) { calls.errors.push(value); },
+    setConflictProjectId(value) { calls.conflicts.push(value); },
     setLoadState(value) { calls.states.push(value); },
   };
   const loadLocalNote = vm.runInNewContext(compiled, context);
@@ -413,6 +416,17 @@ function createImportPageHarness(options = {}) {
   };
   TestURL.revokeObjectURL = () => {};
   const storage = new Map(Object.entries(options.initialStorage || {}));
+  const localStorage = {
+    getItem(key) {
+      if (failReads) throw new Error("synthetic localStorage read failure");
+      return storage.get(key) ?? null;
+    },
+    setItem(key, value) {
+      if (failWrites) throw new Error("synthetic localStorage write failure");
+      writes.push({ key, value });
+      storage.set(key, value);
+    },
+  };
   const scheduleTimer = (callback, delay) => {
     const timerId = nextTimerId++;
     timers.set(timerId, { callback, delay });
@@ -507,16 +521,7 @@ function createImportPageHarness(options = {}) {
     require: mockRequire,
     window: {
       confirm: () => true,
-      localStorage: {
-        getItem(key) {
-          if (failReads) throw new Error("synthetic localStorage read failure");
-          return storage.get(key) ?? null;
-        },
-        setItem(key, value) {
-          if (failWrites) throw new Error("synthetic localStorage write failure");
-          writes.push({ key, value }); storage.set(key, value);
-        },
-      },
+      localStorage,
       location: browserLocation,
       history: {
         state: null,
@@ -585,6 +590,11 @@ function createImportPageHarness(options = {}) {
     setConfirmResult(value) { confirmResult = value; },
     setFailWrites(value) { failWrites = value; },
     storageValue(key) { return storage.get(key) ?? null; },
+    setExternalStorageValue(key, value) { if (value === null) storage.delete(key); else storage.set(key, value); },
+    clearExternalStorage() { storage.clear(); },
+    dispatchStorage({ key, oldValue = null, newValue = key === null ? null : storage.get(key) ?? null, storageArea = localStorage }) {
+      dispatch("window", "storage", { key, oldValue, newValue, storageArea });
+    },
     setLocation(href) { setBrowserLocation(href); },
     dispatchWindow(type, event) { dispatch("window", type, event); },
     dispatchDocument(type, event) { dispatch("document", type, event); },
@@ -839,6 +849,182 @@ test("explicit save flushes the latest pending autosave immediately without a la
   const saved = api.parseOfflineNote(page.storageValue(api.offlineNoteKey("project-A")));
   assert.equal(saved.title, "保存前标题");
   assert.equal(saved.body, "保存前正文");
+});
+
+test("saving rejects an external baseline change even when no storage event was received", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const originalRaw = api.serializeOfflineNote({ title: "原本机标题", body: "原本机正文" }, "2026-12-10T01:02:03.000Z");
+  const externalRaw = api.serializeOfflineNote({ title: "外部标题", body: "外部正文" }, "2026-12-10T02:02:03.000Z");
+  const cases = [
+    { label: "changed note", initialRaw: originalRaw, nextRaw: externalRaw },
+    { label: "new external note", initialRaw: null, nextRaw: externalRaw },
+    { label: "removed external note", initialRaw: originalRaw, nextRaw: null },
+  ];
+
+  for (const { label, initialRaw, nextRaw } of cases) {
+    const page = createImportPageHarness({ initialStorage: initialRaw === null ? {} : { [key]: initialRaw } });
+    let tree = await loadOfflineNotePage(page, "project-A");
+    findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "页面待保存副本" } });
+    tree = page.render("project-A");
+    page.setExternalStorageValue(key, nextRaw);
+    findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机")).props.onClick();
+    tree = page.render("project-A");
+
+    assert.equal(page.writes.length, 0, `${label} must be detected before setItem`);
+    assert.equal(page.storageValue(key), nextRaw, `${label} must retain the newer external value`);
+    assert.equal(findElement(tree, (node) => node.type === "textarea").props.value, "页面待保存副本");
+    const conflict = findElement(tree, (node) => node.props.role === "alert" && visibleText(node).includes("其他标签页"));
+    assert.ok(conflict, `${label} must expose an accessible conflict warning`);
+    assert.doesNotMatch(visibleText(conflict), /外部标题|外部正文/, "the warning must not include external note contents");
+    page.runTimers(300);
+    assert.equal(page.writes.length, 0, "a rejected explicit save must also cancel the pending autosave");
+    page.dispose();
+  }
+});
+
+test("same-project storage changes and clear events cancel pending autosaves without replacing the editor", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const originalRaw = api.serializeOfflineNote(note, "2026-12-10T01:02:03.000Z");
+  const externalRaw = api.serializeOfflineNote({ title: "另一标签页", body: "更新后的正文" }, "2026-12-10T02:02:03.000Z");
+
+  for (const cleared of [false, true]) {
+    const page = createImportPageHarness({ initialStorage: { [key]: originalRaw } });
+    let tree = await loadOfflineNotePage(page, "project-A");
+    findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "保留中的页面正文" } });
+    page.render("project-A");
+    assert.equal(page.pendingTimerCount(300), 1);
+    if (cleared) page.clearExternalStorage();
+    else page.setExternalStorageValue(key, externalRaw);
+    page.dispatchStorage({ key: cleared ? null : key, oldValue: cleared ? null : originalRaw });
+    tree = page.render("project-A");
+
+    assert.equal(page.pendingTimerCount(300), 0, "the external event must synchronously cancel the save timer");
+    assert.ok(findElement(tree, (node) => node.props.role === "alert" && visibleText(node).includes("自动保存已停止")));
+    const bodyInput = findElement(tree, (node) => node.type === "textarea");
+    assert.equal(bodyInput.props.value, "保留中的页面正文");
+    assert.equal(bodyInput.props.disabled, false, "the retained page copy remains editable");
+    bodyInput.props.onChange({ target: { value: "冲突后仍可继续整理的副本" } });
+    page.render("project-A");
+    assert.equal(page.pendingTimerCount(300), 0, "editing during a conflict must not restart autosave");
+    page.runTimers(300);
+    assert.equal(page.writes.length, 0);
+    assert.equal(page.storageValue(key), cleared ? null : externalRaw);
+    page.dispose();
+  }
+});
+
+test("cancelling conflict reload preserves the dirty editor and the external local version", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const externalRaw = api.serializeOfflineNote({ title: "外部保存版本", body: "外部保存正文" }, "2026-12-10T02:02:03.000Z");
+  const page = createImportPageHarness({ confirmResult: false });
+  let tree = await loadOfflineNotePage(page, "project-A");
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "不可丢失的页面草稿" } });
+  page.render("project-A");
+  page.setExternalStorageValue(key, externalRaw);
+  page.dispatchStorage({ key });
+  tree = page.render("project-A");
+  findElement(tree, (node) => node.type === "button" && visibleText(node).includes("重新读取本机版本")).props.onClick();
+  tree = page.render("project-A");
+
+  assert.equal(page.confirmCalls.length, 1, "dirty reload requires an explicit discard confirmation");
+  assert.equal(findElement(tree, (node) => node.type === "textarea").props.value, "不可丢失的页面草稿");
+  assert.ok(findElement(tree, (node) => node.props.role === "alert" && visibleText(node).includes("其他标签页")));
+  assert.equal(page.storageValue(key), externalRaw);
+  assert.equal(page.writes.length, 0);
+});
+
+test("accepting conflict reload rebuilds the baseline and allows saving the loaded version", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const external = { title: "外部新标题", body: "外部新正文" };
+  const externalRaw = api.serializeOfflineNote(external, "2026-12-10T02:02:03.000Z");
+  const page = createImportPageHarness();
+  let tree = await loadOfflineNotePage(page, "project-A");
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "准备放弃的页面副本" } });
+  page.render("project-A");
+  page.setExternalStorageValue(key, externalRaw);
+  page.dispatchStorage({ key });
+  tree = page.render("project-A");
+  findElement(tree, (node) => node.type === "button" && visibleText(node).includes("重新读取本机版本")).props.onClick();
+  tree = page.render("project-A");
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题").props.value, external.title);
+  assert.equal(findElement(tree, (node) => node.type === "textarea").props.value, external.body);
+  assert.equal(findElement(tree, (node) => node.props.role === "alert" && visibleText(node).includes("其他标签页")), null);
+  assert.doesNotMatch(visibleText(tree), /有未保存修改/);
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "基于新版本继续编辑" } });
+  page.render("project-A");
+  page.runTimers(300);
+
+  assert.equal(page.writes.length, 1, "a confirmed reload must restore normal persistence against the new baseline");
+  assert.equal(api.parseOfflineNote(page.storageValue(key)).title, external.title);
+  assert.equal(api.parseOfflineNote(page.storageValue(key)).body, "基于新版本继续编辑");
+  assert.doesNotMatch(visibleText(page.render("project-A")), /有未保存修改/);
+});
+
+test("conflicted notes can export the retained page copy as TXT and JSON without overwriting storage", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const retained = { title: "页面保留标题", body: "页面保留正文\n\n第二段🌊" };
+  const externalRaw = api.serializeOfflineNote({ title: "外部版本", body: "不应下载此正文" }, "2026-12-10T02:02:03.000Z");
+  const page = createImportPageHarness();
+  let tree = await loadOfflineNotePage(page, "project-A");
+  findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题").props.onChange({ target: { value: retained.title } });
+  tree = page.render("project-A");
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: retained.body } });
+  page.render("project-A");
+  page.setExternalStorageValue(key, externalRaw);
+  page.dispatchStorage({ key });
+  tree = page.render("project-A");
+  const header = findElement(tree, (node) => node.type === "PageHeader");
+  const textDownload = findElement(header.props.action, (node) => node.type === "button" && visibleText(node).includes("下载 TXT"));
+  const jsonDownload = findElement(header.props.action, (node) => node.type === "button" && visibleText(node).includes("下载 JSON 备份"));
+  assert.equal(textDownload.props.disabled, false);
+  assert.equal(jsonDownload.props.disabled, false);
+  textDownload.props.onClick();
+  jsonDownload.props.onClick();
+
+  assert.equal(await page.downloads[0].blob.text(), api.offlineNoteText(retained));
+  const backup = JSON.parse(await page.downloads[1].blob.text());
+  assert.equal(backup.schema_version, "offline-note.v1");
+  assert.equal(backup.title, retained.title);
+  assert.equal(backup.body, retained.body);
+  assert.equal(page.writes.length, 0);
+  assert.equal(page.storageValue(key), externalRaw);
+  assert.equal(findElement(page.render("project-A"), (node) => node.type === "textarea").props.value, retained.body);
+});
+
+test("storage listeners ignore unrelated projects and storage areas and follow project cleanup", async () => {
+  const keyA = api.offlineNoteKey("project-A");
+  const keyB = api.offlineNoteKey("project-B");
+  const externalB = api.serializeOfflineNote({ title: "项目 B", body: "B 的本机正文" }, "2026-12-10T02:02:03.000Z");
+  const page = createImportPageHarness();
+  let tree = await loadOfflineNotePage(page, "project-A");
+  assert.equal(page.listeners.window.get("storage")?.length, 1);
+  const oldListener = page.listeners.window.get("storage")[0];
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "项目 A 待保存" } });
+  page.render("project-A");
+  page.setExternalStorageValue(keyB, externalB);
+  page.dispatchStorage({ key: keyB });
+  page.dispatchStorage({ key: keyA, newValue: "unrelated sessionStorage value", storageArea: {} });
+  tree = page.render("project-A");
+  assert.equal(findElement(tree, (node) => node.props.role === "alert" && visibleText(node).includes("其他标签页")), null);
+  assert.equal(page.pendingTimerCount(300), 1, "unrelated storage events must not cancel the current project's autosave");
+  page.runTimers(300);
+  assert.equal(page.writes.length, 1);
+
+  page.render("project-B");
+  assert.equal(page.listeners.window.get("storage")?.length, 0, "the previous project's listener must be removed immediately");
+  await Promise.resolve();
+  tree = page.render("project-B");
+  assert.equal(page.listeners.window.get("storage")?.length, 1);
+  assert.notEqual(page.listeners.window.get("storage")[0], oldListener);
+  oldListener({ key: keyA, newValue: "late A event" });
+  assert.equal(findElement(page.render("project-B"), (node) => node.props.role === "alert" && visibleText(node).includes("其他标签页")), null);
+  assert.equal(findElement(tree, (node) => node.type === "textarea").props.value, "B 的本机正文");
+  page.dispose();
+  assert.equal(page.listeners.window.get("storage")?.length, 0, "unmount must remove the current project's listener");
+  page.dispatchStorage({ key: keyB, newValue: "late unmounted event" });
+  assert.equal(page.writes.length, 1);
 });
 
 test("save shortcut ignores repeats, modified combinations, and an already handled event", async () => {
