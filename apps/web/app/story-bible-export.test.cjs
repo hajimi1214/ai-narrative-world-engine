@@ -129,6 +129,63 @@ test("empty resource collections export as empty arrays", () => {
   });
 });
 
+test("all resource groups export in ID order regardless of API arrival order", () => {
+  const input = {
+    characters: [{ id: "c-3", name: "C" }, { id: "c-1", name: "A" }, { id: "c-2", name: "B" }],
+    worldEntities: [{ id: "e-3", name: "C" }, { id: "e-1", name: "A" }, { id: "e-2", name: "B" }],
+    canonFacts: [{ id: "f-3", proposition: "C" }, { id: "f-1", proposition: "A" }, { id: "f-2", proposition: "B" }],
+    storyThreads: [{ id: "t-3", title: "C" }, { id: "t-1", title: "A" }, { id: "t-2", title: "B" }],
+  };
+  const getIds = (result) => ({
+    characters: result.characters.map((record) => record.id),
+    world_entities: result.world_entities.map((record) => record.id),
+    canon_facts: result.canon_facts.map((record) => record.id),
+    story_threads: result.story_threads.map((record) => record.id),
+  });
+  const forward = build("project-order", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
+  const reverse = build("project-order", ...[
+    [...input.characters].reverse(),
+    [...input.worldEntities].reverse(),
+    [...input.canonFacts].reverse(),
+    [...input.storyThreads].reverse(),
+  ]);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(getIds(forward))), {
+    characters: ["c-1", "c-2", "c-3"],
+    world_entities: ["e-1", "e-2", "e-3"],
+    canon_facts: ["f-1", "f-2", "f-3"],
+    story_threads: ["t-1", "t-2", "t-3"],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(getIds(reverse))), JSON.parse(JSON.stringify(getIds(forward))));
+});
+
+test("duplicate IDs keep their input order after sorting and export only approved fields", () => {
+  const input = {
+    characters: [{ id: "c-b", name: "B", prompt: "PRIVATE_B" }, { id: "c-a", name: "first", prompt: "PRIVATE_FIRST" }, { id: "c-a", name: "second", prompt: "PRIVATE_SECOND" }],
+    worldEntities: [{ id: "e-b", name: "B", secret: "PRIVATE_B" }, { id: "e-a", name: "first", secret: "PRIVATE_FIRST" }, { id: "e-a", name: "second", secret: "PRIVATE_SECOND" }],
+    canonFacts: [{ id: "f-b", proposition: "B", request_id: "PRIVATE_B" }, { id: "f-a", proposition: "first", request_id: "PRIVATE_FIRST" }, { id: "f-a", proposition: "second", request_id: "PRIVATE_SECOND" }],
+    storyThreads: [{ id: "t-b", title: "B", prompt: "PRIVATE_B" }, { id: "t-a", title: "first", prompt: "PRIVATE_FIRST" }, { id: "t-a", title: "second", prompt: "PRIVATE_SECOND" }],
+  };
+  const before = JSON.stringify(input);
+  const result = build("project-stable-ties", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
+  const project = (items, field) => items.map((item) => ({ id: item.id, value: item[field] }));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(project(result.characters, "name"))), [
+    { id: "c-a", value: "first" }, { id: "c-a", value: "second" }, { id: "c-b", value: "B" },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(project(result.world_entities, "name"))), [
+    { id: "e-a", value: "first" }, { id: "e-a", value: "second" }, { id: "e-b", value: "B" },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(project(result.canon_facts, "proposition"))), [
+    { id: "f-a", value: "first" }, { id: "f-a", value: "second" }, { id: "f-b", value: "B" },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(project(result.story_threads, "title"))), [
+    { id: "t-a", value: "first" }, { id: "t-a", value: "second" }, { id: "t-b", value: "B" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
+  assert.equal(JSON.stringify(input), before, "sorting must not mutate the source arrays or records");
+});
+
 test("export does not mutate frozen input resource groups", () => {
   const input = fixtures();
   const deepFreeze = (value) => {

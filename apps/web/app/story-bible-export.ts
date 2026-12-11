@@ -16,7 +16,11 @@ function isRecord(value: unknown): value is RecordValue {
 function selectFields<T extends string>(records: unknown[], fields: readonly T[]) {
   return records.filter(isRecord).map((record) => Object.fromEntries(
     fields.filter((field) => Object.prototype.hasOwnProperty.call(record, field)).map((field) => [field, record[field]]),
-  ));
+  )).sort((left, right) => {
+    const leftId = String(left.id ?? "");
+    const rightId = String(right.id ?? "");
+    return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+  });
 }
 
 export function buildStoryBibleExport(
