@@ -15,6 +15,8 @@ let actionDeclaration;
 let createDeclaration;
 let loadInitializer;
 let acquireMutationLockInitializer;
+let sceneBudgetNumberInitializer;
+let sceneBudgetValidInitializer;
 const findActionDeclaration = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "action") actionDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "create") createDeclaration = node;
@@ -23,6 +25,12 @@ const findActionDeclaration = (node) => {
   }
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "acquireMutationLock") {
     acquireMutationLockInitializer = node.initializer;
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "sceneBudgetNumber") {
+    sceneBudgetNumberInitializer = node.initializer;
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "sceneBudgetValid") {
+    sceneBudgetValidInitializer = node.initializer;
   }
   ts.forEachChild(node, findActionDeclaration);
 };
@@ -45,6 +53,8 @@ assert.ok(actionDeclaration, "world run actions should stay testable through the
 assert.ok(createDeclaration, "world run creation should stay testable through its real handler");
 assert.ok(loadInitializer, "world run lookups should stay testable through their real handler");
 assert.ok(acquireMutationLockInitializer, "run mutations should share the synchronous project-scoped lock helper");
+assert.ok(sceneBudgetNumberInitializer, "the scene budget should be converted to a number for validation");
+assert.ok(sceneBudgetValidInitializer, "the scene budget should have an explicit validity check");
 const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}; exports.worldRunStopReasonMessage = ${stopReasonDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -76,7 +86,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createMutationHarness(projectId = "project-a", requestId = 7) {
+function createMutationHarness(projectId = "project-a", requestId = 7, sceneBudget = "3") {
   const state = {
     request: { current: requestId },
     project: { current: projectId },
@@ -98,6 +108,7 @@ function createMutationHarness(projectId = "project-a", requestId = 7) {
     exports,
     run: state.run,
     params: state.params,
+    sceneBudget,
     loadRequest: state.request,
     loadController: state.loadController,
     currentProjectId: state.project,
@@ -208,6 +219,43 @@ test("same-render duplicate create calls send one POST and release the lock afte
   assert.equal(harness.state.requests[1].path, "/projects/project-a/autonomy/runs/run-created/advance");
   harness.state.requests[1].pending.resolve({ run: { id: "run-created", status: "RUNNING", scene_budget: 3, committed_scene_count: 1 } });
   await afterSettle;
+});
+
+test("world run creation keeps the default scene budget and posts the selected valid budget", async () => {
+  assert.match(source, /const \[sceneBudget, setSceneBudget\] = useState\("3"\)/);
+
+  for (const [sceneBudget, expectedBudget] of [["3", 3], ["5", 5]]) {
+    const harness = createMutationHarness("project-a", 7, sceneBudget);
+    const pending = harness.create();
+    const request = harness.state.requests[0];
+    assert.equal(request.options.method, "POST");
+    assert.equal(JSON.parse(request.options.body).scene_budget, expectedBudget);
+    request.pending.resolve({ id: "run-created", status: "RUNNING", scene_budget: expectedBudget });
+    await pending;
+  }
+});
+
+test("the scene budget input exposes the supported integer range and disables invalid values", () => {
+  assert.match(source, /<input type="number" min=\{1\} max=\{100\} step=\{1\} value=\{sceneBudget\} onChange=\{\(event\) => setSceneBudget\(event.target.value\)\}/);
+  assert.match(source, /disabled=\{busy \|\| !sceneBudgetValid\}/, "invalid scene budgets should disable the create button");
+
+  const compiledBudgetChecks = ts.transpileModule(`
+    exports.valid = (sceneBudget) => {
+      const sceneBudgetNumber = ${sceneBudgetNumberInitializer.getText(sourceFile)};
+      return ${sceneBudgetValidInitializer.getText(sourceFile)};
+    };
+  `, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  const budgetChecks = {};
+  vm.runInNewContext(compiledBudgetChecks, { exports: budgetChecks, Number });
+
+  for (const invalidBudget of ["", "1.5", "0", "101"]) {
+    const valid = budgetChecks.valid(invalidBudget);
+    assert.equal(valid, false, `scene budget ${JSON.stringify(invalidBudget)} should be invalid`);
+  }
+  for (const validBudget of ["1", "100", "3"]) {
+    const valid = budgetChecks.valid(validBudget);
+    assert.equal(valid, true, `scene budget ${JSON.stringify(validBudget)} should be valid`);
+  }
 });
 
 test("same-render duplicate advance, pause, and resume calls each send one POST", async () => {
