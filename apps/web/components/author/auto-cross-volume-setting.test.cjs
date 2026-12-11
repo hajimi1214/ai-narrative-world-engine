@@ -9,7 +9,9 @@ const source = fs.readFileSync(path.join(__dirname, "auto-cross-volume-setting.t
 const sourceFile = ts.createSourceFile("auto-cross-volume-setting.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const helperDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentBookAutomationRequest");
 assert.ok(helperDeclaration, "book automation requests should expose a small ownership guard");
-const compiled = ts.transpileModule(`exports.isCurrentBookAutomationRequest = ${helperDeclaration.getText(sourceFile)}`, {
+const readSettingDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "readAutoCrossVolume");
+assert.ok(readSettingDeclaration, "book automation settings should reject non-boolean server values");
+const compiled = ts.transpileModule(`exports.isCurrentBookAutomationRequest = ${helperDeclaration.getText(sourceFile)}\nexports.readAutoCrossVolume = ${readSettingDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -19,6 +21,21 @@ test("late automation settings reads cannot overwrite another project or newer r
   assert.equal(helper.isCurrentBookAutomationRequest("project-a", "project-b", 1, 2), false);
   assert.equal(helper.isCurrentBookAutomationRequest("project-a", "project-a", 1, 2), false);
   assert.equal(helper.isCurrentBookAutomationRequest("project-b", "project-b", 2, 2), true);
+});
+
+test("automation settings accept only explicit boolean values", () => {
+  assert.equal(helper.readAutoCrossVolume({ auto_cross_volume: true }), true);
+  assert.equal(helper.readAutoCrossVolume({ auto_cross_volume: false }), false);
+  for (const malformed of [
+    { auto_cross_volume: "false" },
+    { auto_cross_volume: 1 },
+    {},
+    null,
+    [],
+  ]) {
+    assert.equal(helper.readAutoCrossVolume(malformed), null,
+      `malformed setting ${JSON.stringify(malformed)} must remain unknown instead of being coerced`);
+  }
 });
 
 test("project switches mask the old checkbox and retry reads in place", () => {
@@ -44,7 +61,15 @@ test("initial automation state reads the saved book contract setting without req
 
   assert.match(readEffect, /api\(`\/projects\/\$\{projectId\}\/book-contract\/automation`/);
   assert.doesNotMatch(readEffect, /author-guided-volume\/runs/);
-  assert.match(readEffect, /setEnabled\(Boolean\([^\n]*auto_cross_volume/);
+  assert.match(readEffect, /readAutoCrossVolume\(value\)/);
+  const invalidResponse = readEffect.indexOf("=== null");
+  const setLoaded = readEffect.indexOf("setLoadedProjectId(projectId)");
+  assert.ok(invalidResponse >= 0 && setLoaded > invalidResponse,
+    "a malformed read must enter the error path before the setting is marked loaded");
+  assert.match(readEffect.slice(invalidResponse, setLoaded), /setError\("[^"]+"\);\s*return/,
+    "a malformed read should show a stable error and remain unloaded until retry");
+  assert.match(source, /retry=\{\(\) => setRetry\(\(value\) => value \+ 1\)\}/,
+    "the fail-closed read error should preserve the existing retry action");
 });
 
 test("late setting saves do not publish old-project status in the new project", () => {
@@ -110,6 +135,7 @@ function createUpdateHarness(projectId, shared = null) {
     projectId,
     loaded: true,
     isCurrentBookAutomationSave: saveOwnershipHelper.isCurrentBookAutomationSave,
+    readAutoCrossVolume: helper.readAutoCrossVolume,
     ApiError: class ApiError extends Error {},
     ...Object.fromEntries(refs),
     setBusy(value) { state.busy = value; },
@@ -196,6 +222,28 @@ test("the latest successful save updates the setting and releases the busy state
   assert.match(harness.state.message, /已开启/);
   assert.equal(harness.state.error, "");
   assert.equal(harness.state.busy, false);
+});
+
+test("malformed or contradictory save responses cannot claim success or replace the saved toggle", async () => {
+  const cases = [
+    { initiallyEnabled: false, requested: true, response: {}, label: "missing field" },
+    { initiallyEnabled: false, requested: true, response: { auto_cross_volume: "false" }, label: "string value" },
+    { initiallyEnabled: false, requested: true, response: { auto_cross_volume: false }, label: "contradictory false" },
+    { initiallyEnabled: true, requested: false, response: { auto_cross_volume: true }, label: "contradictory true" },
+  ];
+
+  for (const scenario of cases) {
+    const harness = createUpdateHarness("project-a");
+    harness.state.enabled = scenario.initiallyEnabled;
+    const save = harness.update(scenario.requested);
+    harness.requests[0].resolve(scenario.response);
+    await save;
+
+    assert.equal(harness.state.enabled, scenario.initiallyEnabled, `${scenario.label} must not overwrite the known setting`);
+    assert.equal(harness.state.message, "", `${scenario.label} must not claim the requested change succeeded`);
+    assert.match(harness.state.error, /无法确认.*(?:设置|保存)/, `${scenario.label} must ask for status reconciliation`);
+    assert.equal(harness.state.busy, false, `${scenario.label} must release the pending state`);
+  }
 });
 
 test("the latest failed save reports an error, releases busy, and permits retry", async () => {

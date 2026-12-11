@@ -6,6 +6,11 @@ import { api, ApiError } from "../../app/lib";
 import { ErrorState, SectionCard } from "../ui/primitives";
 
 type BookAutomationSettings = { auto_cross_volume?: boolean };
+function readAutoCrossVolume(value: unknown): boolean | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const enabled = (value as BookAutomationSettings).auto_cross_volume;
+  return typeof enabled === "boolean" ? enabled : null;
+}
 function isCurrentBookAutomationRequest(projectId: string, currentProjectId: string, requestId: number, currentRequestId: number) { return projectId === currentProjectId && requestId === currentRequestId; }
 function isCurrentBookAutomationSave(projectId: string, currentProjectId: string, projectRequestId: number, currentProjectRequestId: number, saveRequestId: number, currentSaveRequestId: number) {
   return isCurrentBookAutomationRequest(projectId, currentProjectId, projectRequestId, currentProjectRequestId)
@@ -36,8 +41,12 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
     void api(`/projects/${projectId}/book-contract/automation`, { signal: controller.signal })
       .then((value: unknown) => {
         if (controller.signal.aborted || !isCurrentBookAutomationRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
-        const settings = value as BookAutomationSettings;
-        setEnabled(Boolean(settings?.auto_cross_volume));
+        const enabled = readAutoCrossVolume(value);
+        if (enabled === null) {
+          setError("无法确认自动跨卷设置，请刷新重试。");
+          return;
+        }
+        setEnabled(enabled);
         setLoadedProjectId(projectId);
       })
       .catch((reason: unknown) => {
@@ -67,10 +76,15 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
       const result = await api(`/projects/${requestedProjectId}/book-contract/automation`, {
         method: "PATCH",
         body: JSON.stringify({ auto_cross_volume: value }),
-      }) as { auto_cross_volume?: boolean };
+      }) as unknown;
       if (isCurrentSave()) {
-        setEnabled(Boolean(result.auto_cross_volume));
-        setMessage(value ? "自动跨卷已开启。当前卷通过检查并保存快照后会继续。" : "自动跨卷已关闭。当前卷完成后会停下来等待作者。" );
+        const savedEnabled = readAutoCrossVolume(result);
+        if (savedEnabled !== value) {
+          setError("无法确认保存状态，请刷新核对。");
+        } else {
+          setEnabled(savedEnabled);
+          setMessage(value ? "自动跨卷已开启。当前卷通过检查并保存快照后会继续。" : "自动跨卷已关闭。当前卷完成后会停下来等待作者。" );
+        }
       }
     } catch (reason) {
       if (isCurrentSave()) setError(reason instanceof ApiError ? reason.message : "保存作品设置失败");
