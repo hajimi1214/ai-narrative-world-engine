@@ -317,6 +317,17 @@ test("Markdown timeline records include only the approved event fields", () => {
   assert.doesNotMatch(markdown, /PRIVATE_/);
 });
 
+test("Markdown timeline records distinguish active from inactive events", () => {
+  const report = build("project-tidal-echo", [
+    eventFixture({ id: "active-event", active: true }),
+    eventFixture({ id: "inactive-event", active: false }),
+  ], []);
+  const markdown = helper.narrativeLedgerExportMarkdown(report);
+
+  assert.match(markdown, /- `active`：`true`/);
+  assert.match(markdown, /- `active`：`false`/);
+});
+
 test("Markdown ledger escapes hostile text and does not mutate its input report", () => {
   const entries = [foreshadowingFixture({
     title: "提前警报\n# 恶意标题 <img src=x onerror=alert(1)> `ticks`",

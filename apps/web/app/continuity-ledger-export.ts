@@ -130,7 +130,7 @@ function ledgerMarkdownValue(value: unknown) {
 }
 
 const timelineMarkdownFields = [
-  "event_type", "scene_id", "sequence", "ordinal", "world_time", "origin", "source_type", "source_id",
+  "active", "event_type", "scene_id", "sequence", "ordinal", "world_time", "origin", "source_type", "source_id",
   "target_type", "target_id", "path",
 ];
 const foreshadowingMarkdownFields = [
