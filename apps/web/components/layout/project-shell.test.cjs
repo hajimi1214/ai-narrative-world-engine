@@ -146,6 +146,35 @@ async function flushPromises() {
   for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
 }
 
+let drawerPathEffect;
+let drawerPathEffectDependencies;
+const findDrawerPathEffect = (node) => {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "useEffect"
+    && node.arguments[1]?.getText(sourceFile) === "[pathname]") {
+    drawerPathEffect = node.arguments[0];
+    drawerPathEffectDependencies = node.arguments[1];
+  }
+  ts.forEachChild(node, findDrawerPathEffect);
+};
+findDrawerPathEffect(sourceFile);
+assert.ok(drawerPathEffect && ts.isArrowFunction(drawerPathEffect), "mobile drawer route cleanup should remain directly testable");
+const drawerPathEffectCompiled = ts.transpileModule(`exports.closeOnPathChange = ${drawerPathEffect.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function runDrawerPathEffect(drawerOpen) {
+  const runtime = {
+    exports: {},
+    drawer: drawerOpen,
+    setDrawer(value) {
+      runtime.drawer = typeof value === "function" ? value(runtime.drawer) : value;
+    },
+  };
+  vm.runInNewContext(drawerPathEffectCompiled, runtime);
+  runtime.exports.closeOnPathChange();
+  return runtime.drawer;
+}
+
 test("page draft recovery falls back safely when browser storage is unavailable", () => {
   assert.equal(pageDraftStorageHelper.readLocalPageDraft("draft-key", { getItem: () => "local draft" }), "local draft");
   assert.equal(pageDraftStorageHelper.readLocalPageDraft("draft-key", { getItem() { throw new Error("storage denied"); } }), null);
@@ -173,6 +202,30 @@ test("route matching respects segment boundaries and active links expose current
   assert.equal(helper.activeNavigationHref("/projects/book/director-old", ["/projects/book/director"]), null);
   assert.match(source, /const active = href === activeHref/);
   assert.match(source, /aria-current=\{active \? "page" : undefined\}/);
+});
+
+test("mobile navigation drawer closes when the pathname changes", () => {
+  assert.equal(runDrawerPathEffect(true), false);
+});
+
+test("mobile navigation drawer stays open when a rerender keeps the pathname", () => {
+  assert.equal(drawerPathEffectDependencies.getText(sourceFile), "[pathname]");
+  let drawerOpen = false;
+  let previousPathname;
+  const render = (pathname) => {
+    if (previousPathname !== pathname) drawerOpen = runDrawerPathEffect(drawerOpen);
+    previousPathname = pathname;
+  };
+
+  render("/projects/book/planning");
+  drawerOpen = true;
+  render("/projects/book/planning");
+
+  assert.equal(drawerOpen, true);
+});
+
+test("Escape continues to close the drawer and restore menu-button focus", () => {
+  assert.match(source, /if \(event\.key === "Escape"\) \{ event\.preventDefault\(\); setDrawer\(false\); menuRef\.current\?\.focus\(\); \}/);
 });
 
 test("the project topbar labels ACTIVE as enabled and delegates other statuses", () => {

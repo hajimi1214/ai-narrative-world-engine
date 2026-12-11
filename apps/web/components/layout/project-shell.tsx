@@ -154,6 +154,9 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
     setPageDraftSaveState(null);
   }, [projectId]);
   useEffect(() => {
+    setDrawer(false);
+  }, [pathname]);
+  useEffect(() => {
     if (!drawer) return;
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") { event.preventDefault(); setDrawer(false); menuRef.current?.focus(); }
