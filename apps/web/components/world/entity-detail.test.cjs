@@ -40,16 +40,25 @@ const compiledCopyEntityId = ts.transpileModule(
 function createCopyHarness(navigatorValue) {
   const feedback = [];
   const request = { current: 0 };
+  const currentCopyScope = { current: { projectId: "project-a", entityId: "entity-7c4a" } };
+  const input = {
+    focusCalls: 0,
+    selectCalls: 0,
+    focus() { this.focusCalls += 1; },
+    select() { this.selectCalls += 1; },
+  };
   const exports = {};
   vm.runInNewContext(compiledCopyEntityId, {
     exports,
     navigator: navigatorValue,
     copyRequest: request,
+    currentCopyScope,
+    entityIdInput: { current: input },
     projectId: "project-a",
     entityId: "entity-7c4a",
     setCopyFeedback(value) { feedback.push(JSON.parse(JSON.stringify(value))); },
   });
-  return { copyEntityId: exports.copyEntityId, feedback, request };
+  return { copyEntityId: exports.copyEntityId, feedback, request, currentCopyScope, input };
 }
 
 test("string entity profiles stay whole descriptions instead of becoming indexed characters", () => {
@@ -102,8 +111,8 @@ test("a valid owned entity exposes its exact ID and an accessible copy action", 
   const guardPosition = source.indexOf("if (!isEntityInProject(item, projectId, entityId))");
   const loadedMarkup = source.slice(guardPosition);
   assert.ok(guardPosition >= 0, "the project ownership guard should remain in place");
-  assert.match(loadedMarkup, /<input aria-label="实体 ID" type="text" readOnly value=\{item\.id\}/,
-    "the entity ID should remain visible and selectable");
+  assert.match(loadedMarkup, /<input ref=\{entityIdInput\} aria-label="实体 ID" type="text" readOnly value=\{item\.id\}/,
+    "the visible, selectable entity ID input should be the target of the manual-copy fallback");
   assert.match(loadedMarkup, /<button type="button" className="secondary" onClick=\{\(\) => void copyEntityId\(item\.id\)\}[^>]*>[\s\S]*?visibleCopyStatus === "copying" \? "正在复制…" : "复制实体 ID"[\s\S]*?<\/button>/,
     "the action should copy only the currently validated entity ID");
   assert.match(loadedMarkup, /visibleCopyStatus === "copied" && <p[^>]*role="status"[^>]*>实体 ID 已复制。/,
@@ -121,6 +130,8 @@ test("copy writes the exact entity ID and reports an accessible success", async 
   assert.deepEqual(writes, ["entity-7c4a"]);
   assert.deepEqual(harness.feedback.map((entry) => entry.status), ["copying", "copied"]);
   assert.deepEqual(harness.feedback.at(-1), { projectId: "project-a", entityId: "entity-7c4a", status: "copied" });
+  assert.equal(harness.input.focusCalls, 0, "successful clipboard writes should not move focus");
+  assert.equal(harness.input.selectCalls, 0, "successful clipboard writes should not select the ID input");
 });
 
 test("unavailable or rejecting clipboard reports failure while the ID stays selectable", async () => {
@@ -131,6 +142,10 @@ test("unavailable or rejecting clipboard reports failure while the ID stays sele
 
   assert.equal(unavailable.feedback.at(-1).status, "failed", "missing clipboard support should report failure");
   assert.equal(rejected.feedback.at(-1).status, "failed", "rejected writes should report failure");
+  assert.deepEqual([unavailable.input.focusCalls, unavailable.input.selectCalls], [1, 1],
+    "unavailable clipboard support should focus and select the visible ID");
+  assert.deepEqual([rejected.input.focusCalls, rejected.input.selectCalls], [1, 1],
+    "a rejected clipboard write should focus and select the visible ID");
   assert.match(source, /visibleCopyStatus === "failed" && <p className="field-error" role="alert">复制失败，请手动选择实体 ID 后复制。/);
   assert.match(source, /aria-label="实体 ID" type="text" readOnly value=\{item\.id\}/,
     "the read-only ID control should remain visible after either failure path");
@@ -149,6 +164,22 @@ test("a clipboard completion from an obsolete entity scope cannot overwrite curr
     "a late completion after entity change or unmount must not publish success or failure feedback");
   assert.match(source, /copyFeedback\?\.projectId === projectId && copyFeedback\.entityId === entityId/,
     "rendered feedback must stay scoped to the current project and entity");
+});
+
+test("a late clipboard rejection from another entity cannot focus or select the current entity ID", async () => {
+  let rejectWrite;
+  const harness = createCopyHarness({ clipboard: { writeText: () => new Promise((_, reject) => { rejectWrite = reject; }) } });
+  const pending = harness.copyEntityId("entity-7c4a");
+
+  harness.request.current += 1;
+  harness.currentCopyScope.current = { projectId: "project-b", entityId: "entity-other" };
+  rejectWrite(new Error("synthetic denied"));
+  await pending;
+
+  assert.deepEqual(harness.feedback.map((entry) => entry.status), ["copying"],
+    "an obsolete rejection must not publish failure for the current entity");
+  assert.equal(harness.input.focusCalls, 0, "an obsolete rejection must not move focus to the new entity");
+  assert.equal(harness.input.selectCalls, 0, "an obsolete rejection must not select the new entity ID");
 });
 
 test("the project entity route passes both route identifiers to the detail component", () => {

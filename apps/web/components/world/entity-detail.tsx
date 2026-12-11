@@ -33,6 +33,9 @@ export function EntityDetail({ projectId, entityId }: { projectId: string; entit
   const query = useQuery({ queryKey:["entity", projectId, entityId], queryFn:() => api(`/world-entities/${entityId}`) as Promise<any> });
   const [copyFeedback, setCopyFeedback] = useState<{ projectId: string; entityId: string; status: "copying" | "copied" | "failed" } | null>(null);
   const copyRequest = useRef(0);
+  const currentCopyScope = useRef({ projectId, entityId });
+  currentCopyScope.current = { projectId, entityId };
+  const entityIdInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     copyRequest.current += 1;
     setCopyFeedback(null);
@@ -42,13 +45,20 @@ export function EntityDetail({ projectId, entityId }: { projectId: string; entit
   const copyEntityId = async (id: string) => {
     const requestId = ++copyRequest.current;
     const scope = { projectId, entityId };
+    const isCurrentRequest = () => copyRequest.current === requestId
+      && currentCopyScope.current.projectId === scope.projectId
+      && currentCopyScope.current.entityId === scope.entityId;
     setCopyFeedback({ ...scope, status: "copying" });
     try {
       if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") throw new Error();
       await navigator.clipboard.writeText(id);
-      if (copyRequest.current === requestId) setCopyFeedback({ ...scope, status: "copied" });
+      if (isCurrentRequest()) setCopyFeedback({ ...scope, status: "copied" });
     } catch {
-      if (copyRequest.current === requestId) setCopyFeedback({ ...scope, status: "failed" });
+      if (isCurrentRequest()) {
+        setCopyFeedback({ ...scope, status: "failed" });
+        entityIdInput.current?.focus();
+        entityIdInput.current?.select();
+      }
     }
   };
   const visibleCopyStatus = copyFeedback?.projectId === projectId && copyFeedback.entityId === entityId
@@ -70,7 +80,7 @@ export function EntityDetail({ projectId, entityId }: { projectId: string; entit
         <div className="row" style={{ alignItems: "end", flexWrap: "wrap" }}>
           <label className="field" style={{ flex: "1 1 220px" }}>
             <span>实体 ID</span>
-            <input aria-label="实体 ID" type="text" readOnly value={item.id} style={{ minWidth: 0 }} />
+            <input ref={entityIdInput} aria-label="实体 ID" type="text" readOnly value={item.id} style={{ minWidth: 0 }} />
           </label>
           <button type="button" className="secondary" onClick={() => void copyEntityId(item.id)} disabled={visibleCopyStatus === "copying"}>
             {visibleCopyStatus === "copying" ? "正在复制…" : "复制实体 ID"}
