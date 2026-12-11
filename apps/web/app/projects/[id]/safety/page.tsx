@@ -34,7 +34,18 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
   const [activeAction, setActiveAction] = useState<"download" | "checkpoint" | "import" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const requestSequence = useRef(0); const actionSequence = useRef(0); const currentProjectId = useRef(params.id);
+  const actionLock = useRef<{ projectId: string; actionId: number } | null>(null);
   currentProjectId.current = params.id;
+  const beginAction = (projectId: string) => {
+    if (actionLock.current?.projectId === projectId) return null;
+    if (actionLock.current) actionLock.current = null;
+    const lock = { projectId, actionId: ++actionSequence.current };
+    actionLock.current = lock;
+    return lock;
+  };
+  const releaseAction = (lock: { projectId: string; actionId: number }) => {
+    if (actionLock.current === lock) actionLock.current = null;
+  };
   const load = async () => {
     const projectId = params.id;
     const requestId = ++requestSequence.current;
@@ -50,15 +61,75 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
   };
   useEffect(() => {
     actionSequence.current += 1;
+    if (actionLock.current?.projectId !== params.id) actionLock.current = null;
     setBusy(false);
     setActiveAction(null);
     setStatus(null); setSnapshots([]); setSnapshotsExpanded(false); setLoadedProjectId(null); setMessage("");
     void load();
-    return () => { requestSequence.current += 1; };
+    return () => {
+      requestSequence.current += 1;
+      actionSequence.current += 1;
+      if (actionLock.current?.projectId === params.id) actionLock.current = null;
+    };
   }, [params.id]);
-  const download = async () => { const projectId = params.id; const actionId = ++actionSequence.current; const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current); setBusy(true); setActiveAction("download"); setError(""); setMessage(""); try { const response = await fetch(`${apiUrl}/projects/${projectId}/backup/export`); if (!response.ok) throw new Error("备份导出失败"); const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说备份-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); if (isCurrentAction()) setMessage("备份已下载到本机。建议保存在云盘或移动硬盘中。"); } catch (reason) { if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "备份导出失败"); } finally { if (isCurrentAction()) { setBusy(false); setActiveAction(null); } } };
-  const checkpoint = async () => { const projectId = params.id; const actionId = ++actionSequence.current; const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current); setBusy(true); setActiveAction("checkpoint"); setError(""); setMessage(""); try { await api(`/projects/${projectId}/snapshots`, { method: "POST", body: JSON.stringify({ snapshot_type: "BASELINE" }) }); if (!isCurrentAction()) return; setMessage("当前作品状态已记为恢复点。" ); await load(); } catch (reason) { if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "无法创建恢复点"); } finally { if (isCurrentAction()) { setBusy(false); setActiveAction(null); } } };
-  const importBackup = async (event: ChangeEvent<HTMLInputElement>) => { const projectId = params.id; const actionId = ++actionSequence.current; const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current); const file = event.target.files?.[0]; event.target.value = ""; if (!file) return; if (!window.confirm("导入会创建一份新的小说副本，不会覆盖当前作品。要继续吗？")) return; setBusy(true); setActiveAction("import"); setError(""); setMessage(""); try { const archive = JSON.parse(await file.text()); const result = await api("/projects/import", { method: "POST", body: JSON.stringify({ archive, name: `${archive.project_name || "导入的小说"}（恢复副本）` }) }) as any; if (!isCurrentAction()) return; setMessage("恢复副本已创建，正在打开它。" ); window.location.href = `/projects/${result.project.id}`; } catch (reason) { if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "导入失败，请确认选择的是平台备份文件"); } finally { if (isCurrentAction()) { setBusy(false); setActiveAction(null); } } };
+  const download = async () => {
+    const projectId = params.id;
+    const lock = beginAction(projectId);
+    if (!lock) return;
+    const actionId = lock.actionId;
+    const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current);
+    setBusy(true); setActiveAction("download"); setError(""); setMessage("");
+    try {
+      const response = await fetch(`${apiUrl}/projects/${projectId}/backup/export`);
+      if (!response.ok) throw new Error("备份导出失败");
+      const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = `小说备份-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (isCurrentAction()) setMessage("备份已下载到本机。建议保存在云盘或移动硬盘中。");
+    } catch (reason) {
+      if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "备份导出失败");
+    } finally {
+      const current = isCurrentAction(); releaseAction(lock);
+      if (current) { setBusy(false); setActiveAction(null); }
+    }
+  };
+  const checkpoint = async () => {
+    const projectId = params.id;
+    const lock = beginAction(projectId);
+    if (!lock) return;
+    const actionId = lock.actionId;
+    const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current);
+    setBusy(true); setActiveAction("checkpoint"); setError(""); setMessage("");
+    try {
+      await api(`/projects/${projectId}/snapshots`, { method: "POST", body: JSON.stringify({ snapshot_type: "BASELINE" }) });
+      if (!isCurrentAction()) return;
+      setMessage("当前作品状态已记为恢复点。" ); await load();
+    } catch (reason) {
+      if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "无法创建恢复点");
+    } finally {
+      const current = isCurrentAction(); releaseAction(lock);
+      if (current) { setBusy(false); setActiveAction(null); }
+    }
+  };
+  const importBackup = async (event: ChangeEvent<HTMLInputElement>) => {
+    const projectId = params.id; const file = event.target.files?.[0]; event.target.value = "";
+    if (!file || !window.confirm("导入会创建一份新的小说副本，不会覆盖当前作品。要继续吗？")) return;
+    const lock = beginAction(projectId);
+    if (!lock) return;
+    const actionId = lock.actionId;
+    const isCurrentAction = () => isCurrentSafetyRequest(actionId, actionSequence.current, projectId, currentProjectId.current);
+    setBusy(true); setActiveAction("import"); setError(""); setMessage("");
+    try {
+      const archive = JSON.parse(await file.text());
+      const result = await api("/projects/import", { method: "POST", body: JSON.stringify({ archive, name: `${archive.project_name || "导入的小说"}（恢复副本）` }) }) as any;
+      if (!isCurrentAction()) return;
+      setMessage("恢复副本已创建，正在打开它。" ); window.location.href = `/projects/${result.project.id}`;
+    } catch (reason) {
+      if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "导入失败，请确认选择的是平台备份文件");
+    } finally {
+      const current = isCurrentAction(); releaseAction(lock);
+      if (current) { setBusy(false); setActiveAction(null); }
+    }
+  };
   if (loadedProjectId !== params.id || (!status && !error)) return <LoadingState />;
   const actionStatusMessage = activeAction === "download" ? "正在导出备份…" : activeAction === "checkpoint" ? "正在记录恢复点…" : activeAction === "import" ? "正在导入备份…" : null;
   return <main className="stack safety-page"><PageHeader title="小说安全" description="把作品保存成可带走的副本，导入时也不会覆盖当前小说。" action={<button className="secondary" onClick={() => void load()} disabled={busy}><RotateCcw size={15} />刷新状态</button>} />

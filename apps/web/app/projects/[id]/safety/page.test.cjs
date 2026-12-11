@@ -15,6 +15,99 @@ const compiled = ts.transpileModule(declarations.map((declaration) => `export ${
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
+const pageComponent = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "SafetyPage");
+assert.ok(pageComponent, "safety actions should stay testable through the real page handlers");
+
+function componentInitializer(name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      initializer = node.initializer;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(pageComponent);
+  assert.ok(initializer, `${name} should remain an inspectable safety action`);
+  return initializer.getText(sourceFile);
+}
+
+const actionCode = ts.transpileModule([
+  `const beginAction = ${componentInitializer("beginAction")};`,
+  `const releaseAction = ${componentInitializer("releaseAction")};`,
+  `const download = ${componentInitializer("download")};`,
+  `const checkpoint = ${componentInitializer("checkpoint")};`,
+  `const importBackup = ${componentInitializer("importBackup")};`,
+  "exports.actions = { download, checkpoint, importBackup };",
+].join("\n"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function createActionHarness(projectId = "project-a") {
+  const state = { projectId, actionId: 0, lock: null, requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
+  const actionLock = { current: null };
+  const actionSequence = { current: 0 };
+  const currentProjectId = { current: projectId };
+  const params = { id: projectId };
+  const exports = {};
+  vm.runInNewContext(actionCode, {
+    exports,
+    params,
+    actionLock,
+    actionSequence,
+    currentProjectId,
+    isCurrentSafetyRequest: helper.isCurrentSafetyRequest,
+    setBusy(value) { state.busy.push(value); },
+    setActiveAction(value) { state.active.push(value); },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    async load() { state.loads += 1; },
+    api(path, options) {
+      const request = deferred();
+      state.requests.push({ path, options, ...request });
+      return request.promise;
+    },
+    apiUrl: "http://local.test/api",
+    ApiError: class ApiError extends Error {},
+    fetch(url) {
+      const request = deferred();
+      state.fetches.push({ url, ...request });
+      return request.promise;
+    },
+    URL: {
+      createObjectURL() { return "blob:backup"; },
+      revokeObjectURL(url) { state.revoked.push(url); },
+    },
+    document: {
+      body: { appendChild() {} },
+      createElement() { return { click() { state.downloads += 1; }, remove() {} }; },
+    },
+    window: {
+      confirm() { state.confirmations += 1; return true; },
+      setTimeout(callback) { callback(); },
+      location: state.location,
+    },
+    Date,
+    JSON,
+  });
+  return {
+    state,
+    params,
+    actionLock,
+    actionSequence,
+    currentProjectId,
+    ...exports.actions,
+  };
+}
+
 test("recovery point list shows eight by default and expands without reordering", () => {
   const snapshots = Array.from({ length: 9 }, (_, index) => ({ id: String(index + 1) }));
   assert.deepEqual(Array.from(helper.visibleSnapshots([], false)), []);
@@ -89,19 +182,20 @@ test("late safety status requests and actions cannot publish across a project sw
   assert.equal(helper.isCurrentSafetyRequest(1, 2, "project-a", "project-a"), false, "a superseded refresh must not overwrite a newer one");
   assert.equal(helper.isCurrentSafetyRequest(2, 2, "project-a", "project-b"), false, "an old project response must not update the new project");
   assert.equal(helper.isCurrentSafetyRequest(2, 2, "project-b", "project-b"), true);
-  assert.match(source, /return\s*\(\)\s*=>\s*\{\s*requestSequence\.current\s*\+=\s*1;\s*\};/);
+  assert.match(source, /return\s*\(\)\s*=>\s*\{\s*requestSequence\.current\s*\+=\s*1;\s*actionSequence\.current \+= 1;[\s\S]*?if \(actionLock\.current\?\.projectId === params\.id\) actionLock\.current = null;\s*\};/);
   assert.match(source, /if\s*\(!isCurrentSafetyRequest\(requestId, requestSequence\.current, projectId, currentProjectId\.current\)\)\s*return;/g);
   assert.match(source, /loadedProjectId\s*!==\s*params\.id/);
   assert.match(source, /setStatus\(null\); setSnapshots\(\[\]\); setSnapshotsExpanded\(false\); setLoadedProjectId\(null\)/);
   assert.match(source, /const requestSequence = useRef\(0\); const actionSequence = useRef\(0\);/);
-  assert.match(source, /actionSequence\.current \+= 1;\s*setBusy\(false\);/);
+  assert.match(source, /actionSequence\.current \+= 1;\s*if \(actionLock\.current\?\.projectId !== params\.id\) actionLock\.current = null;\s*setBusy\(false\);/);
   assert.match(source, /setActiveAction\(null\);\s*setStatus\(null\)/, "project changes must clear the previous operation label");
-  assert.match(source, /const projectId = params\.id; const actionId = \+\+actionSequence\.current; const isCurrentAction = \(\) => isCurrentSafetyRequest\(actionId, actionSequence\.current, projectId, currentProjectId\.current\)/g);
+  assert.equal((source.match(/const lock = beginAction\(projectId\);/g) || []).length, 3, "each safety action should acquire the shared lock");
+  assert.equal((source.match(/const actionId = lock\.actionId;/g) || []).length, 3, "each safety action should use its lock-owned request id");
   assert.match(source, /if \(isCurrentAction\(\)\) setMessage\("备份已下载到本机/);
-  assert.match(source, /if \(!isCurrentAction\(\)\) return; setMessage\("当前作品状态已记为恢复点/);
-  assert.match(source, /if \(!isCurrentAction\(\)\) return; setMessage\("恢复副本已创建/);
+  assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("当前作品状态已记为恢复点/);
+  assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("恢复副本已创建/);
   assert.match(source, /if \(isCurrentAction\(\)\) setError\(reason instanceof ApiError \? reason\.message : "导入失败/);
-  assert.match(source, /finally \{ if \(isCurrentAction\(\)\) \{ setBusy\(false\); setActiveAction\(null\); \} \}/g);
+  assert.match(source, /finally \{\s*const current = isCurrentAction\(\); releaseAction\(lock\);\s*if \(current\) \{ setBusy\(false\); setActiveAction\(null\); \}[^}]*\}/g);
 });
 
 test("backup, checkpoint, and import buttons show operation-specific pending labels and stay disabled", () => {
@@ -174,6 +268,94 @@ test("each current safety operation sets and clears its matching pending state",
 
     assert.ok(operationSource, `${operation.name} should remain a testable action handler`);
     assert.match(operationSource, new RegExp(`setActiveAction\\("${operation.kind}"\\)`), `${operation.name} should identify its active operation`);
-    assert.match(operationSource, /finally \{ if \(isCurrentAction\(\)\) \{ setBusy\(false\); setActiveAction\(null\); \} \}/, `${operation.name} should clear pending feedback only for its current request`);
+    assert.match(operationSource, /const current = isCurrentAction\(\); releaseAction\(lock\);/, `${operation.name} should release its action lock after settling`);
+    assert.match(operationSource, /if \(current\) \{ setBusy\(false\); setActiveAction\(null\); \}/, `${operation.name} should clear pending feedback only for its current request`);
   }
+});
+
+test("synchronous duplicate checkpoint and download actions send one request until the lock releases", async () => {
+  const harness = createActionHarness();
+  const firstCheckpoint = harness.checkpoint();
+  const duplicateCheckpoint = harness.checkpoint();
+
+  assert.equal(harness.state.requests.length, 1, "two checkpoint calls before a rerender should create one snapshot");
+  harness.state.requests[0].resolve({ ok: true });
+  await Promise.all([firstCheckpoint, duplicateCheckpoint]);
+  assert.equal(harness.actionLock.current, null, "the checkpoint lock should release after completion");
+
+  const retryCheckpoint = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 2, "a later checkpoint should be allowed after the first settles");
+  harness.state.requests[1].resolve({ ok: true });
+  await retryCheckpoint;
+
+  const firstDownload = harness.download();
+  const duplicateDownload = harness.download();
+  assert.equal(harness.state.fetches.length, 1, "duplicate download calls should start one export request");
+  harness.state.fetches[0].resolve({ ok: true, async blob() { return "backup"; } });
+  await Promise.all([firstDownload, duplicateDownload]);
+  assert.equal(harness.state.downloads, 1, "duplicate calls should trigger one browser download");
+});
+
+test("synchronous duplicate import calls read and import a backup once", async () => {
+  const harness = createActionHarness();
+  const fileText = deferred();
+  const file = { text() { harness.state.textReads += 1; return fileText.promise; } };
+  const makeEvent = () => ({ target: { files: [file], value: "backup.json" } });
+  const firstImport = harness.importBackup(makeEvent());
+  const duplicateImport = harness.importBackup(makeEvent());
+
+  assert.equal(harness.state.textReads, 1, "the duplicate import should not begin reading the same file");
+  assert.equal(harness.actionLock.current.projectId, "project-a");
+  const checkpointWhileImporting = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 0, "an import must hold the project action lock while the file is being read");
+  assert.equal(harness.actionLock.current.actionId, 1);
+  await checkpointWhileImporting;
+  fileText.resolve(JSON.stringify({ project_name: "合成备份" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.requests.length, 1, "only one import POST should be sent");
+  harness.state.requests[0].resolve({ project: { id: "restored-project" } });
+  await Promise.all([firstImport, duplicateImport]);
+  assert.equal(harness.actionLock.current, null, "the import lock should release after completion");
+});
+
+test("an unmounted import cannot navigate when its request resolves late", async () => {
+  const harness = createActionHarness();
+  const file = { text: () => Promise.resolve(JSON.stringify({ project_name: "合成备份" })) };
+  const pendingImport = harness.importBackup({ target: { files: [file], value: "backup.json" } });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.requests.length, 1);
+  harness.actionSequence.current += 1;
+  harness.state.requests[0].resolve({ project: { id: "late-project" } });
+  await pendingImport;
+
+  assert.equal(harness.state.location.href, "", "a late import success must not navigate after cleanup invalidates the action");
+});
+
+test("an earlier project's finally handler cannot release the current project's action lock", async () => {
+  const harness = createActionHarness("project-a");
+  const projectAAction = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 1);
+
+  harness.params.id = "project-b";
+  harness.currentProjectId.current = "project-b";
+  harness.actionSequence.current += 1;
+  harness.state.projectId = "project-b";
+  const projectBAction = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 2);
+  assert.equal(harness.actionLock.current.projectId, "project-b");
+
+  harness.state.requests[0].resolve({ ok: true });
+  await projectAAction;
+  assert.equal(harness.actionLock.current.projectId, "project-b", "project A cleanup must preserve project B's lock");
+  const duplicateProjectBAction = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 2, "the current project's lock must still block duplicates");
+
+  harness.state.requests[1].resolve({ ok: true });
+  await Promise.all([projectBAction, duplicateProjectBAction]);
+  assert.equal(harness.actionLock.current, null);
+  const laterProjectBAction = harness.checkpoint();
+  assert.equal(harness.state.requests.length, 3, "project B may act again after its own request settles");
+  harness.state.requests[2].resolve({ ok: true });
+  await laterProjectBAction;
 });
