@@ -83,7 +83,7 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
     <div className="form-grid">
       <label className="checkbox-field">
         <input type="checkbox" checked={loaded && enabled} disabled={!loaded || busy || Boolean(error)} onChange={(event) => void update(event.target.checked)} />
-        <span>{busy ? <><LoaderCircle size={14} />正在保存</> : !loaded ? "正在读取作品自动化设置…" : enabled ? "当前作品已启用自动跨卷" : "当前作品关闭自动跨卷"}</span>
+        <span role={busy ? "status" : undefined}>{busy ? <><LoaderCircle size={14} />正在保存</> : !loaded ? "正在读取作品自动化设置…" : enabled ? "当前作品已启用自动跨卷" : "当前作品关闭自动跨卷"}</span>
       </label>
       <p className="muted">开启后，只有当前卷所有章节通过审核、卷目标满足并成功保存连续性快照，才会转到下一卷。预算耗尽或下一卷缺少有效规划时会暂停。</p>
     </div>

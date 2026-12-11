@@ -31,6 +31,10 @@ test("project switches mask the old checkbox and retry reads in place", () => {
   assert.match(source, /retry=\{\(\) => setRetry\(\(value\) => value \+ 1\)\}/);
 });
 
+test("saving is announced as a status while loading and saved-state labels remain intact", () => {
+  assert.match(source, /<span role=\{busy \? "status" : undefined\}>\{busy \? <><LoaderCircle size=\{14\} \/>正在保存<\/> : !loaded \? "正在读取作品自动化设置…" : enabled \? "当前作品已启用自动跨卷" : "当前作品关闭自动跨卷"\}<\/span>/);
+});
+
 test("initial automation state reads the saved book contract setting without requiring a run", () => {
   const effectStart = source.indexOf("useEffect(() =>");
   const updateStart = source.indexOf("async function update");
