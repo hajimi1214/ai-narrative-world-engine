@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import { offlineNoteCharacterCount, offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
@@ -210,7 +210,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
   const searchMatches = offlineNoteMatches(projectLoaded ? body : "", projectLoaded ? searchQuery : "");
 
-  function navigateSearch(direction: 1 | -1) {
+  function navigateSearch(direction: 1 | -1, options: { keepSearchFocus?: boolean } = {}) {
     if (fieldsDisabled || projectIdChanged() || searchMatches.length === 0 || !bodyInput.current) return;
     const index = searchIndex < 0
       ? (direction === 1 ? 0 : searchMatches.length - 1)
@@ -219,6 +219,14 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setSearchIndex(index);
     bodyInput.current.focus();
     bodyInput.current.setSelectionRange(match.start, match.end);
+    if (options.keepSearchFocus) searchInput.current?.focus({ preventScroll: true });
+  }
+
+  function handleSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.key !== "Enter" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (fieldsDisabled || projectIdChanged() || searchMatches.length === 0 || !bodyInput.current) return;
+    event.preventDefault();
+    if (!event.repeat) navigateSearch(event.shiftKey ? -1 : 1, { keepSearchFocus: true });
   }
 
   function downloadText() {
@@ -434,7 +442,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
           </label>
           <label className="field full">
             <span>正文查找</span>
-            <input ref={searchInput} type="search" aria-label="正文查找" aria-controls="offline-note-body" aria-keyshortcuts="Control+F Meta+F" title="快捷键：Ctrl+F / ⌘F" value={projectLoaded ? searchQuery : ""} onChange={(event) => setSearchQuery(event.target.value)} disabled={fieldsDisabled} placeholder="输入要定位的词句，英文不区分大小写" />
+            <input ref={searchInput} type="search" aria-label="正文查找" aria-controls="offline-note-body" aria-describedby="offline-note-search-help" aria-keyshortcuts="Control+F Meta+F Enter Shift+Enter" title="快捷键：Ctrl+F / ⌘F" value={projectLoaded ? searchQuery : ""} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={handleSearchKeyDown} disabled={fieldsDisabled} placeholder="输入要定位的词句，英文不区分大小写" />
+            <small id="offline-note-search-help">按 Enter 查下一处，Shift+Enter 查上一处。</small>
           </label>
           <div className="field full">
             <div className="row">

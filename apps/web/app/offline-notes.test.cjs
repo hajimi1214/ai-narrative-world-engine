@@ -400,11 +400,12 @@ function createImportPageHarness(options = {}) {
   const selections = [];
   let bodyFocusCount = 0;
   let searchFocusCount = 0;
+  let activeElement = null;
   const bodyEditor = {
-    focus() { bodyFocusCount += 1; },
+    focus() { bodyFocusCount += 1; activeElement = this; },
     setSelectionRange(start, end) { selections.push({ start, end }); },
   };
-  const searchField = { focus() { searchFocusCount += 1; } };
+  const searchField = { focus() { searchFocusCount += 1; activeElement = this; } };
   const timers = new Map();
   const blobsByUrl = new Map();
   let nextBlobUrl = 1;
@@ -585,6 +586,8 @@ function createImportPageHarness(options = {}) {
     selections,
     bodyFocusCount() { return bodyFocusCount; },
     searchFocusCount() { return searchFocusCount; },
+    focusTarget() { return activeElement === bodyEditor ? "body" : activeElement === searchField ? "search" : null; },
+    focusSearch() { searchField.focus(); },
     render,
     writes,
     listeners,
@@ -694,6 +697,13 @@ function saveShortcutEvent(options = {}) {
   };
 }
 
+function searchKeyboardEvent(options = {}) {
+  return {
+    ...saveShortcutEvent({ key: "Enter", ...options }),
+    nativeEvent: { isComposing: options.isComposing ?? false, keyCode: options.keyCode ?? 13 },
+  };
+}
+
 async function loadOfflineNotePage(page, projectId) {
   page.render(projectId);
   await Promise.resolve();
@@ -726,6 +736,7 @@ test("offline note search cycles focus and selection, resets on edits, and never
 
   nextButton().props.onClick();
   tree = page.render("search-project");
+  assert.equal(page.focusTarget(), "body", "button navigation keeps its established body-editor focus");
   assert.match(visibleText(tree), /第 1 \/ 2 处/);
   nextButton().props.onClick();
   tree = page.render("search-project");
@@ -771,11 +782,104 @@ test("offline note search cycles focus and selection, resets on edits, and never
   assert.match(visibleText(tree), /仅在当前便笺正文中查找/);
 });
 
+test("offline note search keyboard Enter and Shift+Enter select the next and previous matches without saving", async () => {
+  const projectKey = api.offlineNoteKey("keyboard-project");
+  const rawNote = api.serializeOfflineNote({ title: "键盘查找", body: "🌊潮汐 alpha 潮汐 ALPHA" });
+  const page = createImportPageHarness({ initialStorage: { [projectKey]: rawNote } });
+  let tree = await loadOfflineNotePage(page, "keyboard-project");
+  const search = () => findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  search().props.onChange({ target: { value: "潮汐" } });
+  tree = page.render("keyboard-project");
+  await Promise.resolve();
+  tree = page.render("keyboard-project");
+
+  assert.equal(typeof search().props.onKeyDown, "function", "the search input should own keyboard navigation");
+  for (const shortcut of ["Control+F", "Meta+F", "Enter", "Shift+Enter"]) {
+    assert.ok(search().props["aria-keyshortcuts"].split(/\s+/).includes(shortcut), `${shortcut} remains discoverable`);
+  }
+  assert.match(visibleText(tree), /Enter/, "keyboard navigation needs a visible hint");
+  page.focusSearch();
+  const initialBody = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录").props.value;
+  const next = searchKeyboardEvent();
+  search().props.onKeyDown(next);
+  tree = page.render("keyboard-project");
+  assert.equal(next.preventCalls, 1);
+  assert.equal(page.focusTarget(), "search", "keyboard navigation must retain the search input focus");
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), [{ start: 2, end: 4 }]);
+
+  const nextAgain = searchKeyboardEvent();
+  search().props.onKeyDown(nextAgain);
+  tree = page.render("keyboard-project");
+  assert.equal(nextAgain.preventCalls, 1);
+  assert.equal(page.focusTarget(), "search", "after the first match, another Enter must still navigate from the search field");
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), [{ start: 2, end: 4 }, { start: 11, end: 13 }]);
+
+  const previous = searchKeyboardEvent({ shiftKey: true });
+  search().props.onKeyDown(previous);
+  tree = page.render("keyboard-project");
+  assert.equal(previous.preventCalls, 1);
+  assert.equal(page.focusTarget(), "search", "Shift+Enter must also leave focus in the search field");
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), [{ start: 2, end: 4 }, { start: 11, end: 13 }, { start: 2, end: 4 }]);
+  assert.equal(findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录").props.value, initialBody, "search navigation cannot insert text into the body");
+  assert.equal(page.writes.length, 0);
+  assert.equal(page.pendingTimerCount(), 0, "search navigation must not schedule an autosave");
+  assert.equal(page.storageValue(projectKey), rawNote);
+  page.dispose();
+});
+
+test("offline note search keyboard ignores composition, modified keys, repeated and already handled events", async () => {
+  const page = createImportPageHarness({ initialStorage: {
+    [api.offlineNoteKey("keyboard-project")]: api.serializeOfflineNote({ title: "查找", body: "潮汐潮汐" }),
+  } });
+  let tree = await loadOfflineNotePage(page, "keyboard-project");
+  let search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  search.props.onChange({ target: { value: "潮汐" } });
+  tree = page.render("keyboard-project");
+  await Promise.resolve();
+  tree = page.render("keyboard-project");
+  search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+
+  for (const options of [{ key: "a" }, { isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { metaKey: true }, { altKey: true }, { repeat: true }, { defaultPrevented: true }]) {
+    const event = searchKeyboardEvent(options);
+    search.props.onKeyDown(event);
+    assert.equal(page.selections.length, 0, `ignored event must not navigate: ${JSON.stringify(options)}`);
+    if (!options.repeat) assert.equal(event.preventCalls, 0, "unrelated or already handled input should pass through");
+  }
+  assert.equal(page.bodyFocusCount(), 0);
+  assert.equal(page.writes.length, 0);
+  page.dispose();
+});
+
+test("offline note search keyboard leaves empty, missing and disabled searches unchanged", async () => {
+  for (const state of ["empty", "missing", "loading", "unavailable", "importing"]) {
+    const page = createImportPageHarness({ failReads: state === "unavailable" });
+    let tree = state === "loading" ? page.render("keyboard-project") : await loadOfflineNotePage(page, "keyboard-project");
+    let search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+    if (state === "missing") {
+      search.props.onChange({ target: { value: "不存在的词句" } });
+      tree = page.render("keyboard-project");
+      await Promise.resolve();
+      tree = page.render("keyboard-project");
+    } else if (state === "importing") {
+      await importFrom(page, tree, "pending.txt");
+      tree = page.render("keyboard-project");
+    }
+    search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+    search.props.onKeyDown(searchKeyboardEvent());
+    assert.equal(page.selections.length, 0, `${state} search must not select body text`);
+    assert.equal(page.bodyFocusCount(), 0, `${state} search must not move focus`);
+    assert.equal(page.writes.length, 0, `${state} search must not persist the note`);
+    await Promise.resolve();
+    page.dispose();
+  }
+});
+
 test("Ctrl+F and Meta+F prevent browser find and focus the note search input", async () => {
   const page = createImportPageHarness();
   const tree = await loadOfflineNotePage(page, "project-A");
   const search = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
-  assert.equal(search.props["aria-keyshortcuts"], "Control+F Meta+F");
+  assert.ok(search.props["aria-keyshortcuts"].split(/\s+/).includes("Control+F"));
+  assert.ok(search.props["aria-keyshortcuts"].split(/\s+/).includes("Meta+F"));
   assert.match(search.props.title, /Ctrl\+F.*⌘F/);
   const events = [
     saveShortcutEvent({ key: "f", ctrlKey: true }),
