@@ -400,6 +400,15 @@ test("world entity search matches Chinese description fragments", () => {
   assert.deepEqual(matches.map((item) => item.id), ["entity-cn"]);
 });
 
+test("world entity search matches string profile descriptions", () => {
+  const entities = [
+    { id: "entity-string-profile", name: "沉船档案", entity_type: "LOCATION", active: true, profile: "潮汐观测记录保存在旧信号塔" },
+    ...syntheticWorldEntities,
+  ];
+
+  assert.deepEqual(filterResources(entities, "world-entities", "旧信号塔").map((item) => item.id), ["entity-string-profile"]);
+});
+
 test("world entity search matches English description text without case sensitivity", () => {
   const matches = filterResources(syntheticWorldEntities, "world-entities", "sToRm aRcHiVe");
   assert.deepEqual(matches.map((item) => item.id), ["entity-en"]);
@@ -414,7 +423,10 @@ test("world entity name, type, and status remain searchable while other resource
     itemTitle: (item) => item.name,
     itemMeta: (item) => [item.current_state?.location_id ? `位置：${item.current_state.location_id}` : "位置尚未设定", item.goals?.current ? `目标：${item.goals.current}` : "当前目标尚未设定"],
   };
-  const characters = [{ id: "character-a", name: "林澄", profile: { description: "曾在旧海沟工作" } }];
+  const characters = [
+    { id: "character-a", name: "林澄", profile: { description: "曾在旧海沟工作" } },
+    { id: "character-string-profile", name: "周岚", profile: "曾在旧海沟工作" },
+  ];
   assert.deepEqual(filterResources(characters, "characters", "旧海沟", "全部", characterSpec), [],
     "profile.description should be searchable only for world entities");
   assert.deepEqual(filterResources(characters, "characters", "林澄", "全部", characterSpec).map((item) => item.id), ["character-a"],
