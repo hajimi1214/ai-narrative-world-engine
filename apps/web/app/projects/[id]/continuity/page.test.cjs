@@ -399,8 +399,10 @@ test("the unresolved-foreshadowing filter resets when another volume snapshot is
   assert.match(read, /setUnresolvedForeshadowingQuery\(\"\"\)/, "selecting a volume must clear the previous local filter");
 });
 
-test("a non-matching unresolved-foreshadowing query exposes an empty-result message", () => {
+test("a non-matching unresolved-foreshadowing query can be cleared without changing timeline search", () => {
   assert.match(source, /没有匹配的未解决伏笔|未找到匹配的未解决伏笔/);
+  assert.match(source, /unresolvedForeshadowingQuery\.trim\(\) && unresolvedForeshadowings\.length > 0 \? <div className="stack">[\s\S]*?setUnresolvedForeshadowingQuery\(""\)/);
+  assert.match(source, /<p className="muted" role="status">暂无未解决伏笔。<\/p>/);
 });
 
 test("timeline events link to their direct chapter or fall back through the published scene map", () => {
@@ -468,8 +470,10 @@ test("timeline-event filtering finds a chapter supplied by the published scene m
   assert.deepEqual(helper.filterTimelineEvents(events, "3", sceneChapters), [events[0]]);
 });
 
-test("a non-matching timeline-event query displays an empty-result message", () => {
+test("a non-matching timeline-event query can be cleared without changing foreshadowing search", () => {
   assert.match(source, /没有匹配的时间线事件。/);
+  assert.match(source, /timelineEventQuery\.trim\(\) && timelineEvents\.length > 0 \? <div className="stack">[\s\S]*?setTimelineEventQuery\(""\)/);
+  assert.match(source, /<p className="muted" role="status">暂无时间线事件。<\/p>/);
 });
 
 test("selecting another volume clears the timeline-event filter", () => {
