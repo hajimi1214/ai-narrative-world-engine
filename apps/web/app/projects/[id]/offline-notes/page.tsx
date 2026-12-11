@@ -3,11 +3,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import { offlineNoteCharacterCount, offlineNoteKey, offlineNoteMarkdown, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
+import { compareDraftLines } from "../../../draft-diff";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
 type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
 type OfflineNoteReplacementUndo = { projectId: string; generation: number; before: string; after: string };
 type OfflineNoteSearchSelection = { projectId: string; generation: number; query: string; body: string; index: number; start: number; end: number };
+type OfflineNoteRevisionBaseline = { projectId: string; generation: number; title: string; body: string };
 
 let lastOfflineNoteExportTimestamp = "";
 let offlineNoteExportSequence = 0;
@@ -47,6 +49,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [searchIndex, setSearchIndex] = useState(-1);
   const [replacementText, setReplacementText] = useState("");
   const [undoReplacement, setUndoReplacement] = useState<OfflineNoteReplacementUndo | null>(null);
+  const [comparisonBaseline, setComparisonBaseline] = useState<OfflineNoteRevisionBaseline | null>(null);
+  const [revisionDiffOpen, setRevisionDiffOpen] = useState(false);
   const bodyInput = useRef<HTMLTextAreaElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const importInput = useRef<HTMLInputElement>(null);
@@ -92,6 +96,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   function loadLocalNote(projectId: string) {
     if (projectId !== currentProjectId.current) return;
+    setComparisonBaseline(null);
+    setRevisionDiffOpen(false);
     setUndoReplacement(null);
     selectedSearch.current = null;
     clearPendingAutosave();
@@ -225,6 +231,17 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const hasStorageConflict = projectLoaded && conflictProjectId === params.id;
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
   const searchMatches = offlineNoteMatches(projectLoaded ? body : "", projectLoaded ? searchQuery : "");
+  const revisionBaseline = projectLoaded && comparisonBaseline?.projectId === params.id
+    && comparisonBaseline.generation === projectGeneration.current
+    ? comparisonBaseline
+    : null;
+
+  function captureRevisionBaseline() {
+    if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
+    const note = pendingAutosave.current?.projectId === params.id ? pendingAutosave.current.note : { title, body };
+    setComparisonBaseline({ projectId: params.id, generation: projectGeneration.current, ...note });
+    setRevisionDiffOpen(false);
+  }
 
   function latestBody() {
     const pending = pendingAutosave.current;
@@ -554,6 +571,24 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
             <span>想法与写作记录 <small>{offlineNoteCharacterCount(projectLoaded ? body : "").toLocaleString("zh-CN")} 字符</small></span>
             <textarea id="offline-note-body" ref={bodyInput} aria-label="想法与写作记录" value={projectLoaded ? body : ""} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
           </label>
+          <div className="field full">
+            <div className="row">
+              <button type="button" className="secondary" onClick={captureRevisionBaseline} disabled={fieldsDisabled}>设为修订对比基准</button>
+              {revisionBaseline && <>
+                <button type="button" className="secondary" aria-expanded={revisionDiffOpen} aria-controls="offline-note-revision-diff" onClick={() => setRevisionDiffOpen((value) => !value)}>{revisionDiffOpen ? "收起修订差异" : "查看修订差异"}</button>
+                <button type="button" className="secondary" onClick={() => { setComparisonBaseline(null); setRevisionDiffOpen(false); }}>清除对比基准</button>
+              </>}
+            </div>
+            <small className="muted">修订基准仅保留在当前页面内存中；自动保存和导入不会更新基准，重新读取便笺或离开项目后清除。</small>
+            {revisionDiffOpen && revisionBaseline && <section id="offline-note-revision-diff" className="stack" role="region" aria-label="本机便笺正文差异" style={{ minWidth: 0 }}>
+              <p className="muted">− 修订基准；+ 当前便笺；= 未更改。这里只预览差异，不会保存内容。</p>
+              {revisionBaseline.title !== title && <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}><p>− 基准标题：{revisionBaseline.title}</p><p>+ 当前标题：{title}</p></div>}
+              {compareDraftLines(revisionBaseline.body, body).map((change, index) => <div key={`${change.kind}-${index}`} style={{ minWidth: 0 }}>
+                <small className={change.kind === "removed" ? "field-error" : "muted"}>{change.kind === "removed" ? "− 修订基准" : change.kind === "added" ? "+ 当前便笺" : "= 未更改"}</small>
+                <pre style={{ margin: 0, minHeight: "1.5em", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{change.text}</pre>
+              </div>)}
+            </section>}
+          </div>
         </div>
         <div className="row">
           <input ref={importInput} type="file" accept=".txt,.json,text/plain,application/json" aria-label="导入 TXT 或 JSON 写作便笺" hidden disabled={!projectLoaded || importing || hasStorageConflict || loadState === "loading" || loadState === "unavailable"} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importTextFile(file, input); }} />
