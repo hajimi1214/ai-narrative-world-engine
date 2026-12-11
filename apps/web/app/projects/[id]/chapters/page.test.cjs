@@ -745,7 +745,7 @@ test("delivery package note explains both formats are included regardless of for
 });
 
 test("delivery package uses a fixed ZIP filename for its fixed dual-format contents", () => {
-  assert.match(source, /anchor\.download = "小说-阶段七完整交付包\.zip"/);
+  assert.match(source, /anchor\.download = `小说-\$\{safeOfflineChapterProjectId\(params\.id\)\}-阶段七完整交付包\.zip`/);
 });
 
 test("delivery package failures can retry the GET download and clear stale errors", () => {
@@ -817,6 +817,71 @@ test("chapter version history export scopes its filename by project and preserve
   assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_PROSE/, "history exports keep prose outside the metadata payload");
   assert.equal(runtime.busy, false);
   assert.match(runtime.message, /版本记录已下载/);
+});
+
+test("all manuscript export filenames include the project while retaining their existing scope and format", async () => {
+  const serverBlob = { marker: "server response bytes" };
+  const scenarios = [
+    {
+      name: "downloadManuscript",
+      expectedFilename: /^小说-project-12-单卷-批准稿\.md$/,
+      expectedUrl: "http://api/projects/project-12/manuscript?format=md&approved_only=true&volume_id=volume-3",
+    },
+    {
+      name: "downloadCompleteManuscript",
+      expectedFilename: /^小说-project-12-全书稿件\.md\.zip$/,
+      expectedUrl: "http://api/projects/project-12/manuscript?format=md&complete=true",
+    },
+    {
+      name: "downloadDeliveryPackage",
+      expectedFilename: /^小说-project-12-阶段七完整交付包\.zip$/,
+      expectedUrl: "http://api/projects/project-12/manuscript/delivery-package?format=md",
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const anchor = { href: "", download: "", click() {}, remove() {} };
+    const urls = [];
+    const fetches = [];
+    const messages = [];
+    const errors = [];
+    const handler = variableInitializer(scenario.name);
+    const compiledHandler = ts.transpileModule(`exports.run = ${handler.getText(sourceFile)};`, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    const runtime = {
+      exports: {},
+      params: { id: "project-12" },
+      apiUrl: "http://api",
+      URLSearchParams,
+      safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
+      exportFormat: "md",
+      exportVolume: "volume-3",
+      approvedOnly: true,
+      URL: { createObjectURL(blob) { urls.push(blob); return "blob:project-export"; }, revokeObjectURL() {} },
+      document: { createElement() { return anchor; }, body: { appendChild() {} } },
+      setTimeout(callback) { callback(); },
+      fetch(url) {
+        fetches.push(url);
+        return Promise.resolve({ ok: true, blob: async () => serverBlob });
+      },
+      normalizeManuscriptExportBlockers() { throw new Error("successful downloads do not inspect export blockers"); },
+      setBusy() {},
+      setError(value) { errors.push(value); },
+      setMessage(value) { messages.push(value); },
+      setDeliveryExportError(value) { errors.push(value); },
+      setExportBlockers() {},
+      setExportBlockerListLong() {},
+    };
+    vm.runInNewContext(compiledHandler, runtime);
+
+    await runtime.exports.run();
+
+    assert.deepEqual(fetches, [scenario.expectedUrl], `${scenario.name} keeps its request scope and format`);
+    assert.match(anchor.download, scenario.expectedFilename, `${scenario.name} includes the safe project id`);
+    assert.deepEqual(urls, [serverBlob], `${scenario.name} still downloads the server response without rewriting it`);
+    assert.ok(errors.every((error) => error === ""), `${scenario.name} should only clear stale errors on success`);
+  }
 });
 
 test("editing downloads the current editor text locally as a project-and-chapter-numbered UTF-8 text file", () => {

@@ -803,7 +803,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       const response = await fetch(`${apiUrl}/projects/${params.id}/manuscript?${query}`);
       if (!response.ok) { const detail = await response.json().catch(() => null); throw new Error(detail?.detail?.message || "无法导出正文，请确认所选范围已有保存的正文。"); }
       const url = URL.createObjectURL(await response.blob());
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-${exportVolume ? "单卷" : "全书"}-${approvedOnly ? "批准稿" : "工作稿"}.${exportFormat}`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-${safeOfflineChapterProjectId(params.id)}-${exportVolume ? "单卷" : "全书"}-${approvedOnly ? "批准稿" : "工作稿"}.${exportFormat}`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("成稿已下载。导出包含已保存正文，未保存的修改不会进入文件。");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "导出失败"); }
     finally { setBusy(false); }
@@ -825,7 +825,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         throw new Error("无法导出全书稿件 ZIP。请稍后重试或检查全书状态。");
       }
       const url = URL.createObjectURL(await response.blob());
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-全书稿件.${exportFormat}.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-${safeOfflineChapterProjectId(params.id)}-全书稿件.${exportFormat}.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("全书稿件 ZIP 已下载；仅包含通过全书导出门禁的当前章节正文，不会标记小说完成。");
     } catch { setError("全书稿件 ZIP 导出失败。请检查服务连接后重试。"); }
     finally { setBusy(false); }
@@ -849,7 +849,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         return;
       }
       const url = URL.createObjectURL(await response.blob());
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = "小说-阶段七完整交付包.zip"; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `小说-${safeOfflineChapterProjectId(params.id)}-阶段七完整交付包.zip`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("阶段七完整交付包已下载；正文须通过全书当前审校门槛，附加报告状态以 manifest 为准，AI 评分不代表人工读者评价。");
     } catch { setDeliveryExportError("阶段七完整交付包导出失败。请检查服务连接后重试。"); }
     finally { setBusy(false); }
