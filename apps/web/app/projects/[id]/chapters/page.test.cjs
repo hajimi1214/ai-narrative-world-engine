@@ -637,15 +637,16 @@ test("copy chapter task brief uses the planned task, is a non-submit button, and
   };
   findCopyHandler(sourceFile);
   assert.ok(copyHandlerInitializer, "the task-brief copy handler should exist");
-  const copyHandlerCompiled = ts.transpileModule(`exports.copy = async (planChapter, formatChapterTaskBrief, navigator, setTaskBriefStatus, setTaskBriefError, setCopyingTaskBrief) => (${copyHandlerInitializer.getText(sourceFile)})();`, {
+  const copyHandlerCompiled = ts.transpileModule(`exports.copy = async (planChapter, params, formatChapterTaskBrief, navigator, taskBriefCopyRequest, taskBriefCopyScope, setTaskBriefStatus, setTaskBriefError, setCopyingTaskBrief) => (${copyHandlerInitializer.getText(sourceFile)})();`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const runCopy = async (writeText) => {
     const events = [];
     const compiled = {};
     vm.runInNewContext(copyHandlerCompiled, { exports: compiled });
-    const task = { number: 9, title: "北向信号" };
-    await compiled.copy(task, (value) => `brief:${value.title}`, { clipboard: { writeText } },
+    const task = { id: "plan-9", number: 9, title: "北向信号" };
+    await compiled.copy(task, { id: "project-a" }, (value) => `brief:${value.title}`, { clipboard: { writeText } },
+      { current: 0 }, { current: { projectId: "project-a", planChapterId: "plan-9" } },
       (value) => events.push(["message", value]), (value) => events.push(["error", value]), (value) => events.push(["busy", value]));
     return events;
   };
@@ -660,6 +661,75 @@ test("copy chapter task brief uses the planned task, is a non-submit button, and
     ["error", ""], ["message", ""], ["busy", true],
     ["error", "复制失败，请检查剪贴板权限后重试。"], ["busy", false],
   ], "clipboard failure should clear stale feedback, explain the failure, and clear busy state");
+});
+
+function createTaskBriefCopyFlow() {
+  const events = [];
+  const pending = [];
+  const taskBriefCopyRequest = { current: 0 };
+  const taskBriefCopyScope = { current: { projectId: "project-a", planChapterId: "plan-a" } };
+  const copy = compileHandler("copyChapterTaskBrief", "planChapter, params", {
+    taskBriefCopyRequest,
+    taskBriefCopyScope,
+    formatChapterTaskBrief: (value) => `brief:${value.id}`,
+    navigator: { clipboard: { writeText() {
+      let resolve;
+      let reject;
+      const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+      pending.push({ resolve, reject });
+      return promise;
+    } } },
+    setTaskBriefStatus: (value) => events.push(["message", value]),
+    setTaskBriefError: (value) => events.push(["error", value]),
+    setCopyingTaskBrief: (value) => events.push(["busy", value]),
+  });
+  return {
+    events,
+    pending,
+    copy: () => copy({ id: taskBriefCopyScope.current.planChapterId }, { id: taskBriefCopyScope.current.projectId }),
+    switchScope(projectId, planChapterId) {
+      taskBriefCopyRequest.current += 1;
+      taskBriefCopyScope.current = { projectId, planChapterId };
+    },
+  };
+}
+
+test("late task-brief copy success or failure after a scope change cannot update feedback", async () => {
+  assert.match(source, /setCopyingTaskBrief\(false\); setTaskBriefStatus\(""\); setTaskBriefError\(""\);[\s\S]*?return \(\) => \{ taskBriefCopyRequest\.current \+= 1; \};\s*\}, \[params\.id, planChapter\?\.id\]\)/,
+    "the copy scope effect should clear feedback and invalidate requests on project/chapter changes or unmount");
+  for (const [projectId, planChapterId] of [["project-a", "plan-b"], ["project-b", "plan-a"]]) {
+    for (const outcome of ["success", "failure"]) {
+      const flow = createTaskBriefCopyFlow();
+      const oldCopy = flow.copy();
+      flow.switchScope(projectId, planChapterId);
+      const beforeOldResult = flow.events.length;
+
+      if (outcome === "success") flow.pending[0].resolve();
+      else flow.pending[0].reject(new Error("synthetic clipboard failure"));
+      await oldCopy;
+
+      assert.deepEqual(flow.events.slice(beforeOldResult), [],
+        `a late ${outcome} must not update ${projectId}/${planChapterId} feedback or busy state`);
+    }
+  }
+});
+
+test("a late old task-brief finally cannot clear a newer chapter copy's pending state", async () => {
+  const flow = createTaskBriefCopyFlow();
+  const oldCopy = flow.copy();
+  flow.switchScope("project-b", "plan-b");
+  const newCopy = flow.copy();
+  assert.equal(flow.pending.length, 2, "the new scope should be able to start its own copy");
+  assert.deepEqual(flow.events.at(-1), ["busy", true]);
+  const beforeOldResult = flow.events.length;
+
+  flow.pending[0].resolve();
+  await oldCopy;
+  assert.deepEqual(flow.events.slice(beforeOldResult), [], "the old copy's success and finally must leave the new scope pending");
+
+  flow.pending[1].resolve();
+  await newCopy;
+  assert.deepEqual(flow.events.at(-1), ["busy", false], "the current copy should clear its own pending state");
 });
 
 test("chapter task brief downloads the current plan task as UTF-8 text and revokes its object URL", () => {

@@ -222,6 +222,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const currentChapterId = useRef<string | undefined>(undefined);
   const approvalRequest = useRef<ApprovalRequest | null>(null);
   const offlineImportGeneration = useRef(0);
+  const taskBriefCopyRequest = useRef(0);
   const offlineHasUnsavedChanges = offlineWriting && (offlineContent !== offlineSavedContent || offlineImportPendingSave);
   const hasUnsavedChanges = (editing && (editBase?.draftId === null ? Boolean(editContent.trim()) : editContent !== (draft?.content || draft?.prose || ""))) || offlineHasUnsavedChanges;
   const leaveEditor = () => !importingEdit && (!hasUnsavedChanges || window.confirm("当前修改尚未保存，确定放弃吗？"));
@@ -298,6 +299,15 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const chapterListFilterActive = Boolean(chapterFilter.trim() || chapterQualityFilter !== "all" || onlyMissingProse);
   const overallQualityProgress = qualityProgress(evaluation?.chapters);
   const planChapter: PlanChapter | null = useMemo(() => plan?.chapters?.find((item: PlanChapter) => item.number === selectedNumber) || null, [plan, selectedNumber]);
+  const taskBriefCopyScope = useRef({ projectId: params.id, planChapterId: planChapter?.id || "" });
+  if (taskBriefCopyScope.current.projectId !== params.id || taskBriefCopyScope.current.planChapterId !== (planChapter?.id || "")) {
+    taskBriefCopyRequest.current += 1;
+    taskBriefCopyScope.current = { projectId: params.id, planChapterId: planChapter?.id || "" };
+  }
+  useEffect(() => {
+    setCopyingTaskBrief(false); setTaskBriefStatus(""); setTaskBriefError("");
+    return () => { taskBriefCopyRequest.current += 1; };
+  }, [params.id, planChapter?.id]);
   const currentOfflineWritingTarget = useRef({ projectId: params.id, planChapterId: planChapter?.id || "", active: offlineWriting });
   currentOfflineWritingTarget.current = { projectId: params.id, planChapterId: planChapter?.id || "", active: offlineWriting };
   const chapterId = row?.chapter?.id;
@@ -444,14 +454,21 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   };
   const copyChapterTaskBrief = async () => {
     if (!planChapter) return;
+    const projectId = params.id;
+    const planChapterId = planChapter.id;
+    if (taskBriefCopyScope.current.projectId !== projectId || taskBriefCopyScope.current.planChapterId !== planChapterId) return;
+    const requestId = ++taskBriefCopyRequest.current;
+    const isCurrentRequest = () => taskBriefCopyRequest.current === requestId
+      && taskBriefCopyScope.current.projectId === projectId
+      && taskBriefCopyScope.current.planChapterId === planChapterId;
     setTaskBriefError(""); setTaskBriefStatus(""); setCopyingTaskBrief(true);
     try {
       if (!navigator.clipboard?.writeText) throw new Error("此浏览器不支持剪贴板复制，请检查页面权限。");
       await navigator.clipboard.writeText(formatChapterTaskBrief(planChapter));
-      setTaskBriefStatus("任务提纲已复制，可粘贴到本地写作工具。");
+      if (isCurrentRequest()) setTaskBriefStatus("任务提纲已复制，可粘贴到本地写作工具。");
     } catch {
-      setTaskBriefError("复制失败，请检查剪贴板权限后重试。");
-    } finally { setCopyingTaskBrief(false); }
+      if (isCurrentRequest()) setTaskBriefError("复制失败，请检查剪贴板权限后重试。");
+    } finally { if (isCurrentRequest()) setCopyingTaskBrief(false); }
   };
   const downloadChapterTaskBrief = () => {
     if (!planChapter) return;
@@ -465,7 +482,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++taskBriefCopyRequest.current; taskBriefCopyScope.current = { projectId: params.id, planChapterId: plan?.chapters?.find((item: PlanChapter) => item.number === number)?.id || "" }; setCopyingTaskBrief(false); setTaskBriefStatus(""); setTaskBriefError(""); ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!projectLoaded || !evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
