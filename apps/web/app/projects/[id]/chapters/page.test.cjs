@@ -64,6 +64,7 @@ function compileHandler(name, parameters, globals = {}) {
     offlineImportGeneration: { current: 0 },
     setImportingOfflineWriting() {},
     setOfflineImportPendingSave() {},
+    setOfflineDiffOpen() {},
     ...globals,
   });
   return exports.run;
@@ -515,6 +516,44 @@ test("offline writing blocks closing with unsaved changes and marks prose as exc
   assert.match(source, /const protectBack = \(event: PopStateEvent\) => \{\s*if \(leaveEditor\(\)\) return;\s*event\.stopImmediatePropagation\(\);\s*window\.history\.pushState\(window\.history\.state, "", protectedUrl\);\s*\};\s*document\.addEventListener\("click", protectNavigation, true\);\s*window\.addEventListener\("popstate", protectBack, true\);[\s\S]*?window\.removeEventListener\("popstate", protectBack, true\)/, "the capture-phase Back guard must stop canceled navigation, restore the current URL, and remove its listener on cleanup");
   assert.match(source, /<section className=\{styles\.editor\} data-no-page-draft>/, "the parent form-draft scanner must skip local manuscript text");
   assert.match(projectShellSource, /!field\.closest\("\[data-no-page-draft\]"\)/, "project-level draft save should respect the isolation marker");
+});
+
+test("offline saved-versus-current diff is accessible and only offered for an unsaved local draft", () => {
+  assert.match(source, /offlineHasUnsavedChanges && <button type="button" className="secondary" aria-expanded=\{offlineDiffOpen\} aria-controls="offline-chapter-local-diff" onClick=\{\(\) => setOfflineDiffOpen\(\(value\) => !value\)\}/,
+    "the comparison toggle should only appear while the offline chapter has unsaved changes and expose its expanded state");
+  assert.match(source, /<section id="offline-chapter-local-diff"[^>]*role="region" aria-label="本机保存稿与当前编辑差异" hidden=\{!offlineDiffOpen \|\| !offlineHasUnsavedChanges\}/,
+    "the comparison region should stay hidden while closed or after the local draft becomes clean");
+  assert.ok(source.includes('{offlineDiffOpen ? "收起本机稿差异" : "查看本机稿差异"}'),
+    "the toggle label should describe opening and closing the comparison");
+  assert.ok(source.includes("{offlineDiffOpen && offlineHasUnsavedChanges && <div>{compareDraftLines(offlineSavedContent, offlineContent).map("),
+    "the saved local text must be the old baseline and the current editor the new value, rendered only while open and dirty");
+  assert.ok(source.includes('className={`${styles.diffLine} ${styles[`diff_${line.kind}`]}`}'),
+    "each line should use the existing removed/added/same styles");
+
+  const previewStart = source.indexOf('<section id="offline-chapter-local-diff"');
+  const previewEnd = source.indexOf("</section>", previewStart);
+  assert.ok(previewStart >= 0 && previewEnd > previewStart, "the accessible local comparison region should exist");
+  const preview = source.slice(previewStart, previewEnd);
+  assert.doesNotMatch(preview, /\b(?:api|fetch)\s*\(|localStorage\.(?:getItem|setItem|removeItem)|setOffline(?:Content|SavedContent)\s*\(/,
+    "opening the comparison should be a read-only view and must not call APIs or mutate stored/editor prose");
+
+  assert.match(source, /const closeOfflineWriting = \(\) => \{[\s\S]*?setOfflineDiffOpen\(false\)[\s\S]*?setOfflineWriting\(false\)/,
+    "closing the offline editor should discard the expanded preview state");
+  assert.match(source, /const selectChapter = \([^\n]*setOfflineDiffOpen\(false\)/,
+    "switching chapters should reset the local preview state");
+});
+
+test("offline diff preview marks removed saved lines and added current lines in the expected direction", () => {
+  const changes = draftDiffHelper.compareDraftLines("基线\n旧句\n保留", "基线\n新句\n保留");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(changes)), [
+    { kind: "same", text: "基线" },
+    { kind: "removed", text: "旧句" },
+    { kind: "added", text: "新句" },
+    { kind: "same", text: "保留" },
+  ]);
+  assert.match(source, /红色表示本机保存稿中已移除的行，绿色表示当前编辑新增的行/,
+    "the legend should explain the removed/added direction to the author");
 });
 
 test("offline TXT download includes project and chapter identity without changing text", () => {

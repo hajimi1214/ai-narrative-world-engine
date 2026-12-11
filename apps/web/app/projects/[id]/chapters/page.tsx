@@ -176,6 +176,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [offlineMessage, setOfflineMessage] = useState("");
   const [importingOfflineWriting, setImportingOfflineWriting] = useState(false);
   const [offlineImportPendingSave, setOfflineImportPendingSave] = useState(false);
+  const [offlineDiffOpen, setOfflineDiffOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState("");
   const [importingEdit, setImportingEdit] = useState(false);
@@ -265,6 +266,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     offlineImportGeneration.current += 1;
     setImportingOfflineWriting(false);
     setOfflineImportPendingSave(false);
+    setOfflineDiffOpen(false);
     setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
     return () => { offlineImportGeneration.current += 1; };
   }, [params.id]);
@@ -446,7 +448,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); setTaskBriefStatus(""); setTaskBriefError(""); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!projectLoaded || !evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
@@ -560,6 +562,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     if (!planChapter || chapterId || !leaveEditor()) return;
     ++offlineImportGeneration.current;
     setImportingOfflineWriting(false);
+    setOfflineDiffOpen(false);
     const key = offlineChapterDraftStorageKey(params.id, planChapter.id);
     setOfflineImportPendingSave(false);
     setOfflineWriting(true); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
@@ -614,7 +617,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     }
     try {
       window.localStorage.setItem(offlineChapterDraftStorageKey(params.id, planChapter.id), offlineContent);
-      setOfflineSavedContent(offlineContent); setOfflineImportPendingSave(false); setOfflineError(""); setOfflineMessage("已保存到本机浏览器；不会上传到项目服务器。");
+      setOfflineSavedContent(offlineContent); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); setOfflineError(""); setOfflineMessage("已保存到本机浏览器；不会上传到项目服务器。");
     } catch {
       setOfflineError("本机存储不可用或空间不足；编辑内容仍保留在当前页面，请立即下载 TXT 留存。"); setOfflineMessage("");
     }
@@ -651,7 +654,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const closeOfflineWriting = () => {
     if (importingOfflineWriting || !leaveEditor()) return;
     ++offlineImportGeneration.current;
-    setOfflineImportPendingSave(false);
+    setOfflineImportPendingSave(false); setOfflineDiffOpen(false);
     setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage("");
   };
   const restoreVersion = () => {
@@ -949,7 +952,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         {!chapterId ? offlineWriting && planChapter ? <section className={styles.editor} data-no-page-draft>
           <label htmlFor="offline-chapter-prose">第 {planChapter.number} 章本机离线稿</label>
           <p className={styles.hint} role="note">仅保存在此浏览器的本机存储中；不会上传到项目服务器、触发模型生成、创建质量记录或成为正式正文。可导入 TXT 或同章节 JSON 备份；形成正式章节后，可下载 TXT 并通过章节工作台导入。</p>
-          <textarea id="offline-chapter-prose" value={offlineContent} onChange={(event) => { setOfflineContent(event.target.value); setOfflineImportPendingSave(false); setOfflineError(""); setOfflineMessage(""); }} disabled={importingOfflineWriting} spellCheck={false} aria-describedby="offline-chapter-length" />
+          <textarea id="offline-chapter-prose" value={offlineContent} onChange={(event) => { const content = event.target.value; setOfflineContent(content); setOfflineImportPendingSave(false); if (content === offlineSavedContent) setOfflineDiffOpen(false); setOfflineError(""); setOfflineMessage(""); }} disabled={importingOfflineWriting} spellCheck={false} aria-describedby="offline-chapter-length" />
           <div id="offline-chapter-length" className={styles.lengthProgress}>
             <div className={styles.lengthProgressHeader}><strong>{offlineEditingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{offlineHasUnsavedChanges ? "尚未保存到本机" : offlineContent ? "与本机保存内容一致" : "空白本机编辑器"}</span></div>
             {offlineEditingLength.percent !== null && <div className={styles.lengthProgressTrack} role="progressbar" aria-label="本机离线稿篇幅进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={offlineEditingLength.percent}><span className={`${styles.lengthProgressFill} ${targetWords && offlineEditingLength.wordCount > targetWords ? styles.lengthProgressOver : ""}`} style={{ width: `${offlineEditingLength.percent}%` }} /></div>}
@@ -962,8 +965,14 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
             <button type="button" className="secondary" onClick={saveOfflineWriting} disabled={!offlineHasUnsavedChanges || importingOfflineWriting}><Save size={15} />保存到本机</button>
             <button type="button" className="secondary" onClick={downloadOfflineWriting} disabled={importingOfflineWriting}><Download size={15} />下载 TXT</button>
             <button type="button" className="secondary" onClick={downloadOfflineWritingJson} disabled={importingOfflineWriting}><Download size={15} />下载 JSON 备份（含当前编辑）</button>
+            {offlineHasUnsavedChanges && <button type="button" className="secondary" aria-expanded={offlineDiffOpen} aria-controls="offline-chapter-local-diff" onClick={() => setOfflineDiffOpen((value) => !value)}>{offlineDiffOpen ? "收起本机稿差异" : "查看本机稿差异"}</button>}
             <button type="button" className="secondary" onClick={closeOfflineWriting} disabled={importingOfflineWriting}><X size={15} />关闭编辑</button>
           </div>
+          <section id="offline-chapter-local-diff" className={styles.diffLines} role="region" aria-label="本机保存稿与当前编辑差异" hidden={!offlineDiffOpen || !offlineHasUnsavedChanges}>
+            <div className={styles.diffLegend} style={{ flexWrap: "wrap", overflowWrap: "anywhere" }}><span>本机保存稿（基线）</span><ArrowRight size={14} /><span>当前编辑</span></div>
+            <p className={styles.hint}>红色表示本机保存稿中已移除的行，绿色表示当前编辑新增的行。</p>
+            {offlineDiffOpen && offlineHasUnsavedChanges && <div>{compareDraftLines(offlineSavedContent, offlineContent).map((line, index) => <pre key={`${line.kind}-${index}`} className={`${styles.diffLine} ${styles[`diff_${line.kind}`]}`}>{line.text || " "}</pre>)}</div>}
+          </section>
         </section> : <div className="chapter-placeholder compact"><Lock size={25} /><strong>{row.task_locked ? "等待正式章节" : "先锁定本章任务单"}</strong><p>{row.task_locked ? "导演或结构投影形成正式 Chapter 后，Writer 操作会在这里开放。" : "回到整本规划，补齐并锁定本章任务单。"}</p>{planChapter && <button type="button" className="secondary" onClick={beginOfflineWriting}><PenLine size={15} />本机离线写作</button>}<Link className="button secondary" href={row.task_locked ? `/projects/${params.id}/director` : `/projects/${params.id}/planning`}>{row.task_locked ? "去导演台" : "去整本规划"} <ArrowRight size={15} /></Link></div> : <>
           {quality?.current_assessment && qualityFindingsStatus !== "idle" && <SectionCard title="逐条审阅意见" description="意见附有可验证的正文原句时，可直接跳到对应位置编辑。">
           {qualityFindingsStatus === "loading" && <p className="muted" role="status">正在读取逐条审阅意见。</p>}
