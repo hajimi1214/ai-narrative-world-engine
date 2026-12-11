@@ -109,7 +109,7 @@ def _ids(values: Any) -> list[str]:
 class WriterWordCounter:
     """Count CJK characters and contiguous alphanumeric runs deterministically."""
 
-    _cjk = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+    _cjk = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002A6DF]")
     _latin = re.compile(r"[A-Za-z0-9]+")
 
     def count(self, content: str | None) -> int:

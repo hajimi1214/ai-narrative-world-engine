@@ -113,6 +113,10 @@ def test_word_counter_mixes_scripts():
     assert WriterWordCounter().count("你好 hello-world") == 4
 
 
+def test_word_counter_counts_supplementary_cjk_characters():
+    assert WriterWordCounter().count("𠀀汉A𠀁BC") == 5
+
+
 def test_word_counter_empty_is_zero():
     assert WriterWordCounter().count(None) == 0
 

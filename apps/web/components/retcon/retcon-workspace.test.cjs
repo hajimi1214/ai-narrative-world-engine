@@ -217,12 +217,16 @@ test("replay session navigation accepts a returned session id", () => {
   assert.equal(helper.replaySessionHref("book", 42), null);
 });
 
-test("impact analysis downloads the loaded plan and items as a versioned local JSON backup", () => {
+test("impact analysis export uses a safe project-specific filename and keeps the loaded JSON local", () => {
   const downloadDeclaration = sourceFile.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "downloadRetconImpactPlan",
   );
   assert.ok(downloadDeclaration, "impact plan download should be exposed through a testable helper");
-  const downloadCompiled = ts.transpileModule(`${downloadDeclaration.getText(sourceFile)}\nexports.downloadRetconImpactPlan = downloadRetconImpactPlan;`, {
+  const safeProjectIdDeclaration = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "safeRetconProjectId",
+  );
+  assert.ok(safeProjectIdDeclaration, "project IDs should be sanitized by a directly testable helper");
+  const downloadCompiled = ts.transpileModule(`${safeProjectIdDeclaration.getText(sourceFile)}\n${downloadDeclaration.getText(sourceFile)}\nexports.downloadRetconImpactPlan = downloadRetconImpactPlan;`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const downloadHelper = {};
@@ -252,20 +256,27 @@ test("impact analysis downloads the loaded plan and items as a versioned local J
 
   const plan = { id: "private-plan-id", version: 7, impact_summary: { replay_scene_count: 2 } };
   const items = [{ id: "private-item-id", classification: "REPLAY_REQUIRED" }];
-  downloadHelper.downloadRetconImpactPlan(plan, items);
+  downloadHelper.downloadRetconImpactPlan("book-123", plan, items);
 
   assert.equal(downloads.blobType, "application/json;charset=utf-8");
   assert.deepEqual(JSON.parse(downloads.blobParts[0]), { plan, items });
   assert.equal(downloads.href, downloadUrl);
-  assert.equal(downloads.filename, "retcon-impact-plan-v7.json");
+  assert.equal(downloads.filename, "retcon-impact-plan-book-123-v7.json");
   assert.equal(downloads.appended, 1);
   assert.equal(downloads.clicked, 1);
   assert.equal(downloads.removed, 1);
   assert.equal(downloads.createdUrl, downloadUrl);
   assert.equal(downloads.revokedUrl, downloadUrl);
-  assert.match(source, /onClick=\{\(\)=>downloadRetconImpactPlan\(plan,items\)\}/, "the button must export the currently loaded plan and items");
+  assert.match(source, /onClick=\{\(\)=>downloadRetconImpactPlan\(projectId,plan,items\)\}/, "the button must export the current project, loaded plan, and items");
   assert.match(source, /下载影响分析 JSON/);
   assert.doesNotMatch(downloadDeclaration.getText(sourceFile), /\bapi\s*\(|\bfetch\s*\(|localStorage/, "the export helper must stay local and read-only");
+
+  downloadHelper.downloadRetconImpactPlan("folder/../unsafe:id", plan, items);
+  assert.equal(downloads.filename, "retcon-impact-plan-folderunsafeid-v7.json");
+  assert.doesNotMatch(downloads.filename, /[\\/]/, "path separators must not reach the filename");
+
+  downloadHelper.downloadRetconImpactPlan("🌊", plan, items);
+  assert.equal(downloads.filename, "retcon-impact-plan-project-v7.json", "an ID with no safe characters should use the stable fallback");
 });
 
 test("replay pending feedback is isolated to the application that is starting", () => {
