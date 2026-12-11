@@ -37,6 +37,12 @@ const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper, TextDecoder });
+const chapterVersionHistorySource = fs.readFileSync(path.join(__dirname, "../../../chapter-version-history.ts"), "utf8");
+const chapterVersionHistoryCompiled = ts.transpileModule(chapterVersionHistorySource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const chapterVersionHistoryHelper = {};
+vm.runInNewContext(chapterVersionHistoryCompiled, { exports: chapterVersionHistoryHelper });
 
 function variableInitializer(name) {
   let initializer;
@@ -750,6 +756,67 @@ test("delivery package failures can retry the GET download and clear stale error
   assert.match(deliveryDownload, /catch \{ setDeliveryExportError\("阶段七完整交付包导出失败。请检查服务连接后重试。"\); \}/);
   assert.match(source, /\{deliveryExportError && <div className="error-state" role="alert"><span>\{deliveryExportError\}<\/span><button type="button" className="button secondary" onClick=\{\(\) => void downloadDeliveryPackage\(\)\} disabled=\{busy\}>重试下载<\/button><\/div>\}/);
   assert.ok(deliveryDownload.indexOf("setDeliveryExportError(\"\")") < deliveryDownload.indexOf("fetch(`${apiUrl}/projects/${params.id}/manuscript/delivery-package"), "a new download clears the previous failure before retrying the GET");
+});
+
+test("chapter version history export scopes its filename by project and preserves the metadata payload", async () => {
+  const apiCalls = [];
+  const chapters = [
+    { number: 2, title: "第二章", chapter: { id: "chapter-2" } },
+    { number: 3, title: "第三章", chapter: null },
+  ];
+  const drafts = [{
+    id: "draft-2-v4", version: 4, status: "ADOPTED", origin: "AUTHOR_EDIT", word_count: 0,
+    content_fingerprint: "fingerprint-4", content: "PRIVATE_PROSE",
+  }];
+  let exportedBlob;
+  const stages = [];
+  const anchor = { href: "", download: "", clicked: false, removed: false, click() { this.clicked = true; }, remove() { this.removed = true; } };
+  class BlobStub {
+    constructor(parts, options) { stages.push("blob"); this.parts = parts; this.type = options.type; exportedBlob = this; }
+  }
+  const initializer = variableInitializer("downloadVersionHistory");
+  const compiledHandler = ts.transpileModule(`exports.run = ${initializer.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports: {},
+    params: { id: "tidal-echo-12" },
+    evaluation: { chapters },
+    Map,
+    safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
+    buildChapterVersionHistory(...args) { stages.push("build"); return chapterVersionHistoryHelper.buildChapterVersionHistory(...args); },
+    api(path) {
+      stages.push("api");
+      apiCalls.push(path);
+      return Promise.resolve(drafts);
+    },
+    Blob: BlobStub,
+    URL: { createObjectURL() { stages.push("url"); return "blob:version-history"; }, revokeObjectURL(url) { runtime.revokedUrl = url; } },
+    document: { createElement(tag) { stages.push("createElement"); assert.equal(tag, "a"); return anchor; }, body: { appendChild(value) { stages.push("appendChild"); assert.equal(value, anchor); } } },
+    setTimeout(callback, delay) { stages.push("setTimeout"); runtime.timerDelay = delay; callback(); },
+    setBusy(value) { runtime.busy = value; },
+    setError(value) { runtime.error = value; },
+    setMessage(value) { runtime.message = value; },
+  };
+  vm.runInNewContext(compiledHandler, runtime);
+
+  await runtime.exports.run();
+
+  assert.equal(runtime.error, "", runtime.error);
+  assert.deepEqual(apiCalls, ["/projects/tidal-echo-12/chapters/chapter-2/writer/drafts"], "only formal chapters in the active project keep the existing history read scope");
+  assert.match(anchor.download, /^chapter-version-history-tidal-echo-12-\d{4}-\d{2}-\d{2}\.json$/);
+  assert.equal(anchor.clicked, true);
+  assert.equal(anchor.removed, true);
+  assert.equal(exportedBlob.type, "application/json;charset=utf-8");
+  const payload = JSON.parse(exportedBlob.parts[0]);
+  assert.equal(payload.schema_version, "chapter-draft-history.v1");
+  assert.equal(payload.project_id, "tidal-echo-12");
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.chapters)), JSON.parse(JSON.stringify(chapterVersionHistoryHelper.buildChapterVersionHistory(
+    "tidal-echo-12", chapters, new Map([[2, drafts]]),
+  ).chapters)));
+  assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_PROSE/, "history exports keep prose outside the metadata payload");
+  assert.equal(runtime.busy, false);
+  assert.match(runtime.message, /版本记录已下载/);
 });
 
 test("editing downloads the current editor text locally as a project-and-chapter-numbered UTF-8 text file", () => {

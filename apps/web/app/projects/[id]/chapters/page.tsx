@@ -873,7 +873,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `chapter-version-history-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `chapter-version-history-${safeOfflineChapterProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("全书草稿版本记录已下载；文件仅包含版本元数据，不包含正文或提示词。");
