@@ -300,7 +300,27 @@ test("failed safety reads keep recovery point values unknown instead of showing 
   assert.match(source, /<StatusBadge value=\{status \? status\.safe \? "安全" : "需要检查" : "状态未知"\} \/>/);
   assert.match(source, /\{status\?\.snapshot_count \?\? "—"\}/);
   assert.match(source, /最近一次：\{status \? dateText\(status\.last_snapshot_at\) : "暂不可用"\}/);
-  assert.match(source, /: status \? <p className="muted safety-empty">还没有状态快照。下载备份时也会保留当前作品内容。<\/p> : <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态/);
+  assert.match(source, /: status \? <p className="muted safety-empty">\{status\.snapshot_count > 0 \?/);
+  assert.match(source, /: <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态/);
+});
+
+test("empty snapshot list distinguishes existing history from a project with no snapshots", () => {
+  const snapshotSectionStart = source.indexOf('<SectionCard title="状态快照"');
+  const snapshotSectionEnd = source.indexOf('<section className="safety-note">', snapshotSectionStart);
+  const snapshotSection = source.slice(snapshotSectionStart, snapshotSectionEnd);
+  const messageExpression = snapshotSection.match(/status\.snapshot_count > 0 \? "([^"]+)" : "([^"]+)"/);
+  assert.ok(messageExpression, "the empty list should use the summary count to choose its message");
+
+  const messageModule = {};
+  vm.runInNewContext(ts.transpileModule(
+    `exports.message = (status) => (${messageExpression[0]});`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+  ).outputText, { exports: messageModule });
+
+  assert.equal(messageModule.message({ snapshot_count: 2 }), "已有快照，但暂未读取到具体记录。请刷新核对。");
+  assert.equal(messageModule.message({ snapshot_count: 0 }), "还没有状态快照。下载备份时也会保留当前作品内容。");
+  assert.match(snapshotSection, /snapshots\.length \? <>[\s\S]*snapshotTypeLabel\(snapshot\.snapshot_type\)/,
+    "non-empty snapshot responses should keep rendering the existing snapshot list");
 });
 
 test("safety status badge keeps known unsafe status distinct from an unreadable status", () => {
