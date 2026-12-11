@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowRightLeft, CircleCheck, LoaderCircle } from "lucide-react";
-import { api, ApiError } from "../../app/lib";
+import { api } from "../../app/lib";
 import { ErrorState, SectionCard } from "../ui/primitives";
 
 type BookAutomationSettings = { auto_cross_volume?: boolean };
@@ -49,9 +49,9 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
         setEnabled(enabled);
         setLoadedProjectId(projectId);
       })
-      .catch((reason: unknown) => {
+      .catch(() => {
         if (controller.signal.aborted || !isCurrentBookAutomationRequest(projectId, projectIdRef.current, requestId, requestSequence.current)) return;
-        setError(reason instanceof ApiError ? reason.message : "无法读取作品自动化设置");
+        setError("无法读取作品自动化设置，请刷新重试。");
       });
     return () => { controller.abort(); if (requestSequence.current === requestId) requestSequence.current += 1; };
   }, [projectId, retry]);
@@ -86,8 +86,8 @@ export function AutoCrossVolumeSetting({ projectId }: { projectId: string }) {
           setMessage(value ? "自动跨卷已开启。当前卷通过检查并保存快照后会继续。" : "自动跨卷已关闭。当前卷完成后会停下来等待作者。" );
         }
       }
-    } catch (reason) {
-      if (isCurrentSave()) setError(reason instanceof ApiError ? reason.message : "保存作品设置失败");
+    } catch {
+      if (isCurrentSave()) setError("保存作品设置失败");
     } finally {
       if (isCurrentSave()) setBusy(false);
     }

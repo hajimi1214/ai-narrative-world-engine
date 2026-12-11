@@ -111,6 +111,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+class TestApiError extends Error {}
+
 function createUpdateHarness(projectId, shared = null) {
   const state = shared?.state || { enabled: false, busy: false, error: "", message: "" };
   const requests = shared?.requests || [];
@@ -136,7 +138,7 @@ function createUpdateHarness(projectId, shared = null) {
     loaded: true,
     isCurrentBookAutomationSave: saveOwnershipHelper.isCurrentBookAutomationSave,
     readAutoCrossVolume: helper.readAutoCrossVolume,
-    ApiError: class ApiError extends Error {},
+    ApiError: TestApiError,
     ...Object.fromEntries(refs),
     setBusy(value) { state.busy = value; },
     setError(value) { state.error = value; },
@@ -168,6 +170,55 @@ function beginProjectVisit(harness, projectId) {
 const flushPromises = async () => {
   await new Promise((resolve) => setImmediate(resolve));
 };
+
+test("automation safe errors hide read diagnostics and preserve retry", async () => {
+  let readEffect;
+  const findReadEffect = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect") readEffect = node.arguments[0];
+    ts.forEachChild(node, findReadEffect);
+  };
+  findReadEffect(sourceFile);
+  assert.ok(readEffect, "automation reads should use the existing retryable effect");
+  const readCode = ts.transpileModule(`exports.read = ${readEffect.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+
+  for (const failure of [new TestApiError("PRIVATE_PROVIDER_DIAG"), new Error("PRIVATE_PROVIDER_DIAG")]) {
+    const state = { enabled: true, loadedProjectId: "old-project", error: "", busy: true };
+    const requests = [];
+    const exports = {};
+    vm.runInNewContext(readCode, {
+      exports, projectId: "project-a", projectIdRef: { current: "project-a" }, requestSequence: { current: 0 },
+      AbortController, ApiError: TestApiError,
+      isCurrentBookAutomationRequest: helper.isCurrentBookAutomationRequest,
+      readAutoCrossVolume: helper.readAutoCrossVolume,
+      setEnabled(value) { state.enabled = value; },
+      setLoadedProjectId(value) { state.loadedProjectId = value; },
+      setBusy(value) { state.busy = value; },
+      setError(value) { state.error = value; },
+      setMessage() {},
+      api() { const request = deferred(); requests.push(request); return request.promise; },
+    });
+
+    const cleanup = exports.read();
+    requests[0].reject(failure);
+    await flushPromises();
+    assert.equal(state.error, "无法读取作品自动化设置，请刷新重试。");
+    assert.doesNotMatch(state.error, /PRIVATE_PROVIDER_DIAG/);
+    assert.equal(state.loadedProjectId, null, "failed reads must keep the checkbox unavailable");
+    assert.equal(state.enabled, false);
+    cleanup();
+
+    const retryCleanup = exports.read();
+    requests[1].resolve({ auto_cross_volume: true });
+    await flushPromises();
+    assert.equal(state.error, "");
+    assert.equal(state.loadedProjectId, "project-a");
+    assert.equal(state.enabled, true);
+    retryCleanup();
+  }
+  assert.match(source, /retry=\{\(\) => setRetry\(\(value\) => value \+ 1\)\}/);
+});
 
 test("A to B to A saves ignore the response from the earlier A visit", async () => {
   const harness = createUpdateHarness("project-a");
@@ -246,20 +297,26 @@ test("malformed or contradictory save responses cannot claim success or replace 
   }
 });
 
-test("the latest failed save reports an error, releases busy, and permits retry", async () => {
-  const harness = createUpdateHarness("project-a");
-  const failedSave = harness.update(true);
-  harness.requests[0].reject(new Error("synthetic failure"));
-  await failedSave;
+test("automation safe errors hide save diagnostics, release busy, and permit retry", async () => {
+  for (const failure of [new TestApiError("PRIVATE_PROVIDER_DIAG"), new Error("PRIVATE_PROVIDER_DIAG")]) {
+    const harness = createUpdateHarness("project-a");
+    harness.state.enabled = true;
+    const failedSave = harness.update(false);
+    harness.requests[0].reject(failure);
+    await failedSave;
 
-  assert.equal(harness.state.error, "保存作品设置失败");
-  assert.equal(harness.state.busy, false);
+    assert.equal(harness.state.error, "保存作品设置失败");
+    assert.doesNotMatch(harness.state.error, /PRIVATE_PROVIDER_DIAG/);
+    assert.equal(harness.state.enabled, true, "failed saves must preserve the known setting");
+    assert.equal(harness.state.message, "", "failed saves must not claim success");
+    assert.equal(harness.state.busy, false);
 
-  const retry = harness.update(false);
-  assert.equal(harness.requests.length, 2, "a failed request must not hold the in-flight guard");
-  harness.requests[1].resolve({ auto_cross_volume: false });
-  await retry;
-  assert.equal(harness.state.error, "");
-  assert.equal(harness.state.enabled, false);
-  assert.equal(harness.state.busy, false);
+    const retry = harness.update(false);
+    assert.equal(harness.requests.length, 2, "a failed request must not hold the in-flight guard");
+    harness.requests[1].resolve({ auto_cross_volume: false });
+    await retry;
+    assert.equal(harness.state.error, "");
+    assert.equal(harness.state.enabled, false);
+    assert.equal(harness.state.busy, false);
+  }
 });
