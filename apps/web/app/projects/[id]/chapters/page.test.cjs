@@ -315,6 +315,12 @@ test("editing counts match Writer CJK characters and contiguous alphanumeric run
   assert.equal(helper.editorLengthProgress(" \n，。🌊", 20).wordCount, 0);
 });
 
+test("editing progress counts supplementary CJK Extension B characters like Writer", () => {
+  const result = helper.editorLengthProgress("𠀀汉A𠀁BC", 6);
+  assert.equal(result.wordCount, 5);
+  assert.equal(result.percent, 83);
+});
+
 test("manual authoring opens only for a planned chapter row without a current draft", () => {
   assert.equal(helper.canStartManualChapterEdit(true, "chapter-1", null), true);
   assert.equal(helper.canStartManualChapterEdit(false, "chapter-1", null), false, "unplanned rows stay unavailable");
@@ -1925,7 +1931,7 @@ test("loading chapter context resets severity before handling absent chapters or
 });
 
 test("whole-book literary evidence export requires and maps current assessment findings details", () => {
-  const handler = source.slice(source.indexOf("const downloadLiteraryQualityReport = async () => {"), source.indexOf("if (!evaluation && !error) return <LoadingState />;"));
+  const handler = source.slice(source.indexOf('const downloadLiteraryQualityReport = async (format: "json" | "md" = "json") => {'), source.indexOf("if (!evaluation && !error) return <LoadingState />;"));
   assert.match(handler, /if \(!currentAssessment\) return \[item\.number, \{ \.\.\.quality, assessment_findings_status: "NO_ASSESSMENT" \}\] as const/);
   assert.match(handler, /quality\/assessments\/\$\{currentAssessment\.id\}/);
   assert.match(handler, /!Array\.isArray\(detail\.findings\)/, "a summary or incomplete detail response must not be exported as complete");

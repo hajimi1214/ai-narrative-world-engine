@@ -34,7 +34,7 @@ function lengthProgressPercent(wordCount: number, targetWords: number | null) {
 
 function editorLengthProgress(content: string, targetWords: number | null) {
   // Match WriterWordCounter so editing and saving use the same length rule.
-  const wordCount = (content.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+/g) || []).length;
+  const wordCount = (content.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|(?:[\uD840-\uD868][\uDC00-\uDFFF]|\uD869[\uDC00-\uDEDF])|[A-Za-z0-9]+/g) || []).length;
   return { wordCount, percent: lengthProgressPercent(wordCount, targetWords) };
 }
 
