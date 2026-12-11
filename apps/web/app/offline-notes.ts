@@ -43,6 +43,12 @@ export function offlineNoteText(note: OfflineNote) {
   return `${note.title}\n\n${note.body}`;
 }
 
+export function offlineNoteMarkdown(note: OfflineNote, savedAt?: string) {
+  const document = `# ${note.title}\n\n${note.body}`;
+  if (!savedAt || !Number.isFinite(Date.parse(savedAt))) return document;
+  return `${document}\n\n---\n\n本机保存时间：${new Date(savedAt).toLocaleString("zh-CN")}`;
+}
+
 export function offlineNoteCharacterCount(body: string) {
   return Array.from(body).length;
 }

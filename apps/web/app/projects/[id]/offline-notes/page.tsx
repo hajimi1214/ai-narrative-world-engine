@@ -2,10 +2,12 @@
 
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
-import { offlineNoteCharacterCount, offlineNoteKey, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
+import { offlineNoteCharacterCount, offlineNoteKey, offlineNoteMarkdown, offlineNoteText, parseOfflineNote, readOfflineNoteFile, serializeOfflineNote } from "../../../offline-notes";
 import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
 type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
+type OfflineNoteReplacementUndo = { projectId: string; generation: number; before: string; after: string };
+type OfflineNoteSearchSelection = { projectId: string; generation: number; query: string; body: string; index: number; start: number; end: number };
 
 let lastOfflineNoteExportTimestamp = "";
 let offlineNoteExportSequence = 0;
@@ -14,7 +16,7 @@ function safeOfflineNoteProjectId(projectId: string) {
   return projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
 }
 
-function offlineNoteExportFilename(projectId: string, extension: "txt" | "json", now = new Date()) {
+function offlineNoteExportFilename(projectId: string, extension: "txt" | "json" | "md", now = new Date()) {
   const safeProjectId = safeOfflineNoteProjectId(projectId);
   const timestamp = now.toISOString().replace(/\D/g, "").slice(0, 17);
   offlineNoteExportSequence = timestamp === lastOfflineNoteExportTimestamp ? offlineNoteExportSequence + 1 : 0;
@@ -43,6 +45,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [importing, setImporting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchIndex, setSearchIndex] = useState(-1);
+  const [replacementText, setReplacementText] = useState("");
+  const [undoReplacement, setUndoReplacement] = useState<OfflineNoteReplacementUndo | null>(null);
   const bodyInput = useRef<HTMLTextAreaElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const importInput = useRef<HTMLInputElement>(null);
@@ -50,11 +54,15 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const autosaveTimer = useRef<number | null>(null);
   const autosaveSequence = useRef(0);
   const pendingAutosave = useRef<{ projectId: string; note: { title: string; body: string } } | null>(null);
+  const selectedSearch = useRef<OfflineNoteSearchSelection | null>(null);
   const storageBaseline = useRef<{ projectId: string; raw: string | null } | null>(null);
   const externalConflictProject = useRef<string | null>(null);
   const currentProjectId = useRef(params.id);
+  const projectGeneration = useRef(0);
   if (currentProjectId.current !== params.id) {
     currentProjectId.current = params.id;
+    projectGeneration.current += 1;
+    selectedSearch.current = null;
     autosaveSequence.current += 1;
     pendingAutosave.current = null;
     storageBaseline.current = null;
@@ -84,6 +92,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   function loadLocalNote(projectId: string) {
     if (projectId !== currentProjectId.current) return;
+    setUndoReplacement(null);
+    selectedSearch.current = null;
     clearPendingAutosave();
     setLoadedProjectId(null);
     setTitle("写作便笺");
@@ -133,6 +143,9 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   useEffect(() => {
     const projectId = params.id;
     setSearchQuery("");
+    setReplacementText("");
+    setUndoReplacement(null);
+    selectedSearch.current = null;
     loadLocalNote(projectId);
     const handleStorageChange = (event: StorageEvent) => {
       if (projectId !== currentProjectId.current || storageBaseline.current?.projectId !== projectId) return;
@@ -155,7 +168,10 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     };
   }, [params.id]);
 
-  useEffect(() => { setSearchIndex(-1); }, [params.id, body, searchQuery]);
+  useEffect(() => {
+    setSearchIndex(-1);
+    selectedSearch.current = null;
+  }, [params.id, body, searchQuery]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -210,6 +226,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
   const searchMatches = offlineNoteMatches(projectLoaded ? body : "", projectLoaded ? searchQuery : "");
 
+  function latestBody() {
+    const pending = pendingAutosave.current;
+    return pending?.projectId === params.id ? pending.note.body : body;
+  }
+
   function navigateSearch(direction: 1 | -1, options: { keepSearchFocus?: boolean } = {}) {
     if (fieldsDisabled || projectIdChanged() || searchMatches.length === 0 || !bodyInput.current) return;
     const index = searchIndex < 0
@@ -217,10 +238,64 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       : (searchIndex + direction + searchMatches.length) % searchMatches.length;
     const match = searchMatches[index];
     setSearchIndex(index);
+    selectedSearch.current = {
+      projectId: params.id,
+      generation: projectGeneration.current,
+      query: searchQuery,
+      body,
+      index,
+      start: match.start,
+      end: match.end,
+    };
     bodyInput.current.focus();
     bodyInput.current.setSelectionRange(match.start, match.end);
     if (options.keepSearchFocus) searchInput.current?.focus({ preventScroll: true });
   }
+
+  function replaceCurrentMatch() {
+    if (!projectLoaded || projectIdChanged() || fieldsDisabled || hasStorageConflict || searchIndex < 0) return;
+    const selection = selectedSearch.current;
+    const selectedMatch = searchMatches[searchIndex];
+    const sourceBody = latestBody();
+    if (!selection || !selectedMatch
+      || selection.projectId !== params.id
+      || selection.generation !== projectGeneration.current
+      || selection.query !== searchQuery
+      || selection.body !== sourceBody
+      || selection.index !== searchIndex
+      || selection.start !== selectedMatch.start
+      || selection.end !== selectedMatch.end) return;
+    const currentMatch = offlineNoteMatches(sourceBody, searchQuery)[searchIndex];
+    if (!currentMatch || currentMatch.start !== selectedMatch.start || currentMatch.end !== selectedMatch.end) return;
+
+    const nextBody = `${sourceBody.slice(0, currentMatch.start)}${replacementText}${sourceBody.slice(currentMatch.end)}`;
+    if (nextBody === sourceBody) return;
+    editBody(nextBody);
+    setSearchIndex(-1);
+    setUndoReplacement({ projectId: params.id, generation: projectGeneration.current, before: sourceBody, after: nextBody });
+  }
+
+  function undoCurrentReplacement() {
+    if (!undoAvailable || !projectLoaded || projectIdChanged() || fieldsDisabled || hasStorageConflict || importing) return;
+    setUndoReplacement(null);
+    setSearchIndex(-1);
+    editBody(undoReplacement!.before);
+  }
+
+  const selectedMatch = searchIndex >= 0 ? searchMatches[searchIndex] : undefined;
+  const currentSelection = selectedSearch.current;
+  const canReplaceCurrentMatch = Boolean(!fieldsDisabled && !hasStorageConflict && selectedMatch && currentSelection
+    && currentSelection.projectId === params.id
+    && currentSelection.generation === projectGeneration.current
+    && currentSelection.query === searchQuery
+    && currentSelection.body === latestBody()
+    && currentSelection.index === searchIndex
+    && currentSelection.start === selectedMatch.start
+    && currentSelection.end === selectedMatch.end);
+  const undoAvailable = Boolean(undoReplacement
+    && undoReplacement.projectId === params.id
+    && undoReplacement.generation === projectGeneration.current
+    && latestBody() === undoReplacement.after);
 
   function handleSearchKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
     if (event.key !== "Enter" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -249,6 +324,20 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = offlineNoteExportFilename(params.id, "json");
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function downloadMarkdown() {
+    if (!projectLoaded || projectIdChanged()) return;
+    const savedTimestamp = dirty ? undefined : (savedAt || undefined);
+    const blob = new Blob([offlineNoteMarkdown({ title, body }, savedTimestamp)], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = offlineNoteExportFilename(params.id, "md");
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -339,6 +428,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
       }
       if (!isCurrentImport() || loadedProjectId !== projectId) return;
       clearPendingAutosave();
+      selectedSearch.current = null;
+      setUndoReplacement(null);
       setTitle(imported.title);
       setBody(imported.body);
       setDirty(true);
@@ -375,11 +466,13 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   function editBody(value: string) {
     if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
+    selectedSearch.current = null;
     const currentNote = pendingAutosave.current?.projectId === params.id ? pendingAutosave.current.note : { title, body };
     const nextNote = { ...currentNote, body: value };
     setBody(value);
     setDirty(true);
     setMessage("");
+    setUndoReplacement(null);
     if (loadState === "ready") scheduleAutosave(nextNote);
   }
 
@@ -416,7 +509,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     <PageHeader
       title="离线写作笺"
       description="记录暂存的创作想法；内容只保存在此浏览器，不进入章节正文或服务器规划。"
-      action={<div className="row"><button className="secondary" type="button" onClick={downloadText} disabled={fieldsDisabled}><Download size={15} />下载 TXT</button><button className="secondary" type="button" onClick={downloadJson} disabled={fieldsDisabled}><Download size={15} />下载 JSON 备份</button></div>}
+      action={<div className="row"><button className="secondary" type="button" onClick={downloadText} disabled={fieldsDisabled}><Download size={15} />下载 TXT</button><button className="secondary" type="button" onClick={downloadMarkdown} disabled={fieldsDisabled}><Download size={15} />下载 Markdown</button><button className="secondary" type="button" onClick={downloadJson} disabled={fieldsDisabled}><Download size={15} />下载 JSON 备份</button></div>}
     />
     <SectionCard title="本机便笺" description="每个项目使用独立的浏览器本机存储。保存只写入 localStorage，不会发送到服务器。">
       {projectLoaded && message && <p className="success-state" role="status">{message}</p>}
@@ -450,6 +543,11 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
               <button type="button" className="secondary" onClick={() => navigateSearch(-1)} disabled={fieldsDisabled || searchMatches.length === 0} aria-controls="offline-note-body">上一处</button>
               <button type="button" className="secondary" onClick={() => navigateSearch(1)} disabled={fieldsDisabled || searchMatches.length === 0} aria-controls="offline-note-body">下一处</button>
               <span className="muted" role="status" aria-live="polite">{!projectLoaded || !searchQuery ? "仅在当前便笺正文中查找" : searchMatches.length === 0 ? "没有匹配内容" : searchIndex < 0 ? `共 ${searchMatches.length} 处匹配` : `第 ${searchIndex + 1} / ${searchMatches.length} 处`}</span>
+            </div>
+            <div className="row">
+              <label className="field"><span>替换为</span><input aria-label="替换为" value={replacementText} onChange={(event) => setReplacementText(event.target.value)} disabled={fieldsDisabled || hasStorageConflict} /></label>
+              <button type="button" className="secondary" onClick={replaceCurrentMatch} disabled={!canReplaceCurrentMatch}>替换当前一处</button>
+              {undoReplacement && <button type="button" className="secondary" onClick={undoCurrentReplacement} disabled={!undoAvailable || fieldsDisabled || hasStorageConflict || importing}>撤销本次替换</button>}
             </div>
           </div>
           <label className="field full">
