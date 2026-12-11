@@ -16,6 +16,7 @@ let adoptDeclaration;
 let resourceCreateLockHelper;
 let resourceItemsInitializer;
 let resourceTypesInitializer;
+let resourceThreadStatusesInitializer;
 const visit = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterSelection") currentSelectionGuard = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "isCurrentChapterRender") currentRenderGuard = node;
@@ -27,6 +28,7 @@ const visit = (node) => {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "items"
     && node.initializer?.getText(sourceFile).includes("spec.itemTitle")) resourceItemsInitializer = node.initializer;
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "types") resourceTypesInitializer = node.initializer;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "threadStatuses") resourceThreadStatusesInitializer = node.initializer;
   ts.forEachChild(node, visit);
 };
 visit(sourceFile);
@@ -39,6 +41,7 @@ assert.ok(adoptDeclaration, "chapter adoption should stay testable through its r
 assert.ok(resourceCreateLockHelper, "resource creation should expose its small single-flight lock helper");
 assert.ok(resourceItemsInitializer, "resource search should stay testable through its real filter expression");
 assert.ok(resourceTypesInitializer, "resource type options should stay testable through their real expression");
+assert.ok(resourceThreadStatusesInitializer, "story thread status options should stay testable through their real expression");
 const compiledGuard = ts.transpileModule(`${currentSelectionGuard.getText(sourceFile)}\nexports.guard = isCurrentChapterSelection;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -63,7 +66,7 @@ const compiledCreateLock = ts.transpileModule(
 const createLockExports = {};
 vm.runInNewContext(compiledCreateLock, { exports: createLockExports });
 const compiledResourceSearch = ts.transpileModule(
-  `exports.filterResources = (query, resource, spec, search, filter, term) => ${resourceItemsInitializer.getText(sourceFile)};`,
+  `exports.filterResources = (query, resource, spec, search, filter, term, storyThreadStatusFilter = "全部") => ${resourceItemsInitializer.getText(sourceFile)};`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const resourceSearchExports = {};
@@ -74,6 +77,12 @@ const compiledResourceTypes = ts.transpileModule(
 ).outputText;
 const resourceTypesExports = {};
 vm.runInNewContext(compiledResourceTypes, { exports: resourceTypesExports, Array, Set });
+const compiledResourceThreadStatuses = ts.transpileModule(
+  `exports.threadStatuses = (query, resource) => ${resourceThreadStatusesInitializer.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const resourceThreadStatusExports = {};
+vm.runInNewContext(compiledResourceThreadStatuses, { exports: resourceThreadStatusExports, Array, Set });
 
 function deferred() {
   let resolve;
@@ -235,12 +244,12 @@ const storyThreadSpec = {
   itemMeta: (item) => [item.type, `进度 ${Math.round((item.progress || 0) * 100)}%`],
 };
 const syntheticStoryThreads = [
-  { id: "thread-mystery-a", title: "潮汐警报", type: "MYSTERY", goal: "调查档案异常", progress: 0.25 },
-  { id: "thread-relationship", title: "潮汐守望者", type: "RELATIONSHIP", goal: "确认守望者的选择", progress: 0.5 },
-  { id: "thread-mystery-b", title: "档案线索", type: "MYSTERY", goal: "复核旧城区记录", progress: 0.75 },
+  { id: "thread-mystery-a", title: "潮汐警报", type: "MYSTERY", status: "OPEN", goal: "调查档案异常", progress: 0.25 },
+  { id: "thread-relationship", title: "潮汐守望者", type: "RELATIONSHIP", status: "RESOLVED", goal: "确认守望者的选择", progress: 0.5 },
+  { id: "thread-mystery-b", title: "档案线索", type: "MYSTERY", status: "RESOLVED", goal: "复核旧城区记录", progress: 0.75 },
 ];
-function filterResources(data, resource, search = "", filter = "全部", spec = worldEntitySpec) {
-  return Array.from(resourceSearchExports.filterResources({ data }, resource, spec, search, filter, resourceTerm));
+function filterResources(data, resource, search = "", filter = "全部", spec = worldEntitySpec, statusFilter = "全部") {
+  return Array.from(resourceSearchExports.filterResources({ data }, resource, spec, search, filter, resourceTerm, statusFilter));
 }
 async function flushPromiseContinuations() { await new Promise((resolve) => setImmediate(resolve)); }
 function resolveRequest(harness, requestPath, value) {
@@ -381,7 +390,8 @@ test("late draft failures and completions from chapter A cannot change chapter B
 
 test("resource search misses are distinct from empty collections and can be cleared", () => {
   assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
-  assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选<\/button>\}/);
+  assert.match(page, /description="更换关键词，或清除搜索与筛选条件。" action=\{<button className="secondary" type="button" onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\);/);
+  assert.match(page, /if \(resource === "story-threads"\) setStoryThreadStatusFilter\("全部"\);/);
   assert.match(page, /<EmptyState title=\{`还没有\$\{spec\.title\}`\}/, "a truly empty collection should keep its create-first guidance");
 });
 
@@ -447,7 +457,60 @@ test("story thread search and type filters are combined and unmatched results ca
     "a query and type with no overlap should return no threads even though source data exists",
   );
   assert.match(page, /items\.length === 0 \? \(query\.data\?\.length \? <EmptyState title="没有匹配结果"/);
-  assert.match(page, /onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); \}\}>清除搜索与筛选/);
+  assert.match(page, /onClick=\{\(\) => \{ setSearch\(""\); setFilter\("全部"\); if \(resource === "story-threads"\) setStoryThreadStatusFilter\("全部"\); \}\}>清除搜索与筛选/);
+});
+
+test("story thread status options come from loaded data once and omit missing values", () => {
+  const values = [
+    ...syntheticStoryThreads,
+    { id: "thread-missing-status", title: "状态待补充", type: "MYSTERY", status: "", progress: 0 },
+    { id: "thread-no-status", title: "没有状态", type: "MYSTERY", progress: 0 },
+  ];
+
+  assert.deepEqual(
+    Array.from(resourceThreadStatusExports.threadStatuses({ data: values }, "story-threads")),
+    ["OPEN", "RESOLVED"],
+  );
+  assert.deepEqual(Array.from(resourceThreadStatusExports.threadStatuses({ data: values }, "characters")), []);
+  assert.match(page, /role="group" aria-label="筛选剧情线程状态"/);
+  assert.match(page, /aria-pressed=\{storyThreadStatusFilter === status\}/);
+});
+
+test("story thread status filters compose with existing search and type filters", () => {
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "潮汐", "MYSTERY", storyThreadSpec, "OPEN").map((item) => item.id),
+    ["thread-mystery-a"],
+  );
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "潮汐", "MYSTERY", storyThreadSpec, "RESOLVED"),
+    [],
+    "status, type, and query filters should all be required to match",
+  );
+});
+
+test("clearing an unmatched story thread status filter resets search, type, and status", () => {
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads", "档案", "RELATIONSHIP", storyThreadSpec, "OPEN"),
+    [],
+  );
+  assert.match(page, /setSearch\(""\); setFilter\("全部"\); if \(resource === "story-threads"\) setStoryThreadStatusFilter\("全部"\);/,
+    "clear-all should reset every active list filter");
+  assert.deepEqual(
+    filterResources(syntheticStoryThreads, "story-threads").map((item) => item.id),
+    syntheticStoryThreads.map((item) => item.id),
+    "the reset filter values should restore every thread",
+  );
+});
+
+test("story thread filtering leaves source objects and status values unchanged", () => {
+  const source = Object.freeze(syntheticStoryThreads.map((item) => Object.freeze({ ...item })));
+  const original = JSON.stringify(source);
+
+  const matches = filterResources(source, "story-threads", "潮汐", "MYSTERY", storyThreadSpec, "OPEN");
+
+  assert.equal(JSON.stringify(source), original);
+  assert.equal(source[0].status, "OPEN");
+  assert.deepEqual(matches.map((item) => item.id), ["thread-mystery-a"]);
 });
 
 test("resource creation lock allows one request and can be reused after settlement", () => {
