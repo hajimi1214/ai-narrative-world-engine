@@ -445,6 +445,44 @@ test("story thread type filtering keeps matching threads and all restores the fu
   );
 });
 
+test("resource type filters expose the selected option to assistive technology", () => {
+  const attribute = (element, name) => element.openingElement.attributes.properties.find((item) =>
+    ts.isJsxAttribute(item) && item.name.getText(sourceFile) === name,
+  );
+  const filterGroup = nodesFrom(sourceFile).find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "div"
+    && attribute(node, "className")?.initializer?.getText(sourceFile) === '"filter-chips"'
+    && node.getText(sourceFile).includes("types.map(type => <button"));
+
+  assert.ok(filterGroup, "resource type controls should remain grouped as one filter");
+  assert.equal(attribute(filterGroup, "role")?.initializer?.getText(sourceFile), '"group"');
+  assert.equal(attribute(filterGroup, "aria-label")?.initializer?.getText(sourceFile), '"筛选资源类型"');
+
+  const typeButton = nodesFrom(filterGroup).find((node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "button"
+    && node.getText(sourceFile).includes("setFilter(type)"));
+  assert.ok(typeButton, "each loaded type should have a selectable button");
+  assert.equal(attribute(typeButton, "type")?.initializer?.getText(sourceFile), '"button"');
+  assert.equal(attribute(typeButton, "onClick")?.initializer?.getText(sourceFile), "{() => setFilter(type)}");
+
+  const pressedAttribute = attribute(typeButton, "aria-pressed")?.initializer;
+  assert.ok(pressedAttribute && ts.isJsxExpression(pressedAttribute) && pressedAttribute.expression,
+    "each type button should expose its selected state");
+  const pressedExpression = pressedAttribute.expression.getText(sourceFile);
+  assert.equal(pressedExpression, "filter === type");
+
+  const types = ["全部", "CITY", "LOCATION"];
+  const isPressed = (filter, type) => vm.runInNewContext(pressedExpression, { filter, type });
+  for (const selected of types) {
+    for (const type of types) {
+      assert.equal(isPressed(selected, type), selected === type,
+        `filter ${selected} should press only the ${type} option`);
+    }
+  }
+  assert.match(attribute(typeButton, "className")?.initializer?.getText(sourceFile) || "", /filter === type/,
+    "the visual active class should continue to follow the same filter state");
+});
+
 test("story thread search and type filters are combined and unmatched results can be cleared", () => {
   assert.deepEqual(
     filterResources(syntheticStoryThreads, "story-threads", "潮汐", "MYSTERY", storyThreadSpec).map((item) => item.id),
