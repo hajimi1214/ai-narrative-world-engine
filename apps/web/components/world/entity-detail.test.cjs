@@ -6,12 +6,13 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "entity-detail.tsx"), "utf8");
+const routeSource = fs.readFileSync(path.join(__dirname, "../../app/projects/[id]/world-entities/[entityId]/page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("entity-detail.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const helperDeclarations = sourceFile.statements.filter((statement) =>
-  ts.isFunctionDeclaration(statement) && ["entityProfilePresentation", "formatEntityProfileValue"].includes(statement.name?.text || ""),
+  ts.isFunctionDeclaration(statement) && ["entityProfilePresentation", "formatEntityProfileValue", "isEntityInProject"].includes(statement.name?.text || ""),
 );
-assert.equal(helperDeclarations.length, 2, "entity profile normalization and values should stay independently testable");
-const compiled = ts.transpileModule(`${helperDeclarations.map((declaration) => declaration.getText(sourceFile)).join("\n")}\nexports.entityProfilePresentation = entityProfilePresentation; exports.formatEntityProfileValue = formatEntityProfileValue;`, {
+assert.equal(helperDeclarations.length, 3, "entity ownership and profile helpers should stay independently testable");
+const compiled = ts.transpileModule(`${helperDeclarations.map((declaration) => declaration.getText(sourceFile)).join("\n")}\nexports.entityProfilePresentation = entityProfilePresentation; exports.formatEntityProfileValue = formatEntityProfileValue; exports.isEntityInProject = isEntityInProject;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
@@ -58,4 +59,40 @@ test("empty entity profiles show an accessible empty state while populated profi
   assert.match(source, /profile\.description\s*\?\s*<p>\{profile\.description\}<\/p>\s*:\s*profile\.entries\.length\s*\?\s*<div className="key-value-grid">/);
   assert.match(source, /<p className="muted" role="status">暂无实体资料。<\/p>/);
   assert.match(source, /profile\.entries\.map\(\(\[key,value\]\)/, "object profile entries should remain rendered");
+});
+
+test("the project entity route passes both route identifiers to the detail component", () => {
+  assert.match(routeSource, /<EntityDetail projectId=\{params\.id\} entityId=\{params\.entityId\} \/>/);
+});
+
+test("entity detail cache identity includes both project and entity identifiers", () => {
+  assert.match(source, /queryKey:\s*\["entity",\s*projectId,\s*entityId\]/);
+});
+
+test("entity ownership guard rejects missing or mismatched project ownership before rendering details", () => {
+  assert.equal(helper.isEntityInProject({ id: "entity-1", project_id: "project-a" }, "project-a", "entity-1"), true,
+    "an entity belonging to the route project may render");
+  assert.equal(helper.isEntityInProject({ id: "entity-1", project_id: "project-a" }, "project-b", "entity-1"), false,
+    "an entity belonging to another project must not render");
+  assert.equal(helper.isEntityInProject({ id: "entity-1" }, "project-a", "entity-1"), false,
+    "missing ownership metadata must fail closed");
+  assert.equal(helper.isEntityInProject({ project_id: "project-a" }, "project-a", "entity-1"), false,
+    "missing entity IDs must fail closed");
+  assert.equal(helper.isEntityInProject({ id: "entity-2", project_id: "project-a" }, "project-a", "entity-1"), false,
+    "the fetched entity must match the route entity ID");
+  assert.equal(helper.isEntityInProject(undefined, "project-a", "entity-1"), false,
+    "missing query data must fail closed");
+  assert.equal(helper.isEntityInProject({ id: "entity-1", project_id: "project-a" }, "", "entity-1"), false,
+    "missing project identifiers must fail closed");
+
+  const guardPosition = source.indexOf("if (!isEntityInProject(item, projectId, entityId))");
+  const profilePosition = source.indexOf("const profile = entityProfilePresentation(item.profile)");
+  assert.ok(guardPosition >= 0 && guardPosition < profilePosition,
+    "the ownership check must return before any entity details are read for rendering");
+  assert.match(source.slice(guardPosition, profilePosition), /return <ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/>/,
+    "mismatched or missing ownership should retain a safe retry path");
+});
+
+test("entity query failures keep the generic error and retry path", () => {
+  assert.match(source, /if \(query\.isError\) return <ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/>/);
 });

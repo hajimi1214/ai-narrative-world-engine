@@ -21,11 +21,18 @@ export function formatEntityProfileValue(value: unknown): { text: string; struct
   return { text: String(value), structured: false };
 }
 
-export function EntityDetail({ entityId }: { entityId: string }) {
-  const query = useQuery({ queryKey:["entity", entityId], queryFn:() => api(`/world-entities/${entityId}`) as Promise<any> });
+export function isEntityInProject(item: unknown, projectId: string, entityId: string): boolean {
+  if (!projectId || !entityId || !item || typeof item !== "object" || Array.isArray(item)) return false;
+  const entity = item as { id?: unknown; project_id?: unknown };
+  return typeof entity.id === "string" && entity.id.length > 0 && entity.id === entityId && entity.project_id === projectId;
+}
+
+export function EntityDetail({ projectId, entityId }: { projectId: string; entityId: string }) {
+  const query = useQuery({ queryKey:["entity", projectId, entityId], queryFn:() => api(`/world-entities/${entityId}`) as Promise<any> });
   if (query.isLoading) return <LoadingState />;
   if (query.isError) return <ErrorState message="暂时无法读取世界实体。" retry={() => void query.refetch()} />;
   const item = query.data;
+  if (!isEntityInProject(item, projectId, entityId)) return <ErrorState message="暂时无法读取世界实体。" retry={() => void query.refetch()} />;
   const profile = entityProfilePresentation(item.profile);
   return <main className="stack"><PageHeader title={item.name} description={`${term(item.entity_type)} · 世界百科`} action={<StatusBadge value={item.active === false ? "已停用" : "可用"} />} /><SectionCard title="实体资料"><div className="entity-profile"><Landmark size={26} />{profile.description ? <p>{profile.description}</p> : profile.entries.length ? <div className="key-value-grid">{profile.entries.map(([key,value]) => { const presentation = formatEntityProfileValue(value); return <div key={key}><small>{key}</small>{presentation.structured ? <pre style={{ margin: 0, maxWidth: "100%", whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "inherit" }}>{presentation.text}</pre> : <span>{presentation.text}</span>}</div>; })}</div> : <p className="muted" role="status">暂无实体资料。</p>}</div><p className="muted">创建时间：{item.created_at || "未记录"}</p></SectionCard><DeveloperData value={item} label="实体原始数据" /></main>;
 }
