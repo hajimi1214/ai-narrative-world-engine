@@ -28,8 +28,8 @@ vm.runInNewContext(exportBlockerActionCompiled, {
   React: { createElement: (type, props, ...children) => ({ type: typeof type === "string" ? type : "Link", props: { ...props, children: children.length === 1 ? children[0] : children } }) },
   Link: "Link",
 });
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "isWorkspaceProjectCurrent", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "parseOfflineChapterDraftJsonFile", "offlineChapterDraftStorageKey", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
-assert.equal(declarations.length, 12, "shared chapter calculations, project ownership, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["lengthProgressPercent", "editorLengthProgress", "isWorkspaceProjectCurrent", "adjacentChapterNumbers", "canStartManualChapterEdit", "decodeChapterTextFile", "parseOfflineChapterDraftJsonFile", "offlineChapterDraftStorageKey", "safeOfflineChapterProjectId", "chapterCharacterCount", "stableTaskJson", "formatTaskItems", "formatChapterTaskBrief"].includes(statement.name?.text));
+assert.equal(declarations.length, 13, "shared chapter calculations, project ownership, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
@@ -514,7 +514,7 @@ test("offline writing blocks closing with unsaved changes and marks prose as exc
   assert.match(projectShellSource, /!field\.closest\("\[data-no-page-draft\]"\)/, "project-level draft save should respect the isolation marker");
 });
 
-test("offline TXT download is UTF-8, uses an honest local-draft filename, and calls no API", () => {
+test("offline TXT download includes project and chapter identity without changing text", () => {
   const operations = [];
   class TestBlob {
     constructor(parts, options) { this.parts = parts; this.options = options; operations.push(["blob", parts, options]); }
@@ -525,19 +525,19 @@ test("offline TXT download is UTF-8, uses an honest local-draft filename, and ca
     set href(value) { operations.push(["href", value]); },
     set download(value) { operations.push(["download", value]); },
   };
-  const download = compileHandler("downloadOfflineWriting", "planChapter, offlineWriting, offlineContent, Blob, URL, document, window", {
+  const download = compileHandler("downloadOfflineWriting", "planChapter, offlineWriting, offlineContent, params, safeOfflineChapterProjectId, Blob, URL, document, window", {
     Blob: TestBlob,
     URL: { createObjectURL(blob) { operations.push(["object-url", blob]); return "blob:offline"; }, revokeObjectURL(value) { operations.push(["revoke", value]); } },
     document: { body: { appendChild(value) { operations.push(["append", value]); } }, createElement() { operations.push(["anchor"]); return anchor; } },
   });
-  download({ number: 9 }, true, "中文离线稿🌊", TestBlob,
+  download({ number: 9 }, true, "中文离线稿🌊", { id: "project-2" }, helper.safeOfflineChapterProjectId, TestBlob,
     { createObjectURL(blob) { operations.push(["object-url", blob]); return "blob:offline"; }, revokeObjectURL(value) { operations.push(["revoke", value]); } },
     { body: { appendChild(value) { operations.push(["append", value]); } }, createElement() { operations.push(["anchor"]); return anchor; } },
     { setTimeout(callback, ms) { operations.push(["timeout", ms]); callback(); } });
   const blobCall = operations.find((item) => item[0] === "blob");
   assert.equal(JSON.stringify(blobCall[1]), JSON.stringify(["中文离线稿🌊"]));
   assert.equal(blobCall[2].type, "text/plain;charset=utf-8");
-  assert.ok(operations.some((item) => item[0] === "download" && item[1] === "第9章-本机离线稿.txt"));
+  assert.ok(operations.some((item) => item[0] === "download" && item[1] === "project-2-第9章-本机离线稿.txt"));
   assert.ok(operations.some((item) => item[0] === "revoke" && item[1] === "blob:offline"));
   assert.doesNotMatch(variableInitializer("downloadOfflineWriting").getText(sourceFile), /\bapi\s*\(/);
 });
@@ -1181,11 +1181,11 @@ test("canceling offline chapter JSON replacement preserves the current editor an
   assert.equal(storageWrites, 0, "cancel leaves the existing local backup untouched");
 });
 
-test("offline chapter JSON export includes the current editor content and a stable chapter filename", () => {
+test("offline chapter JSON export includes project and chapter identity and preserves its envelope", () => {
   let exportedBlob;
   let exportedName = "";
   const errors = [];
-  const handler = compileHandler("downloadOfflineWritingJson", "planChapter, offlineWriting, importingOfflineWriting, offlineContent, chapterCharacterCount, Blob, URL, document, window, setOfflineError, setOfflineMessage", {
+  const handler = compileHandler("downloadOfflineWritingJson", "planChapter, offlineWriting, importingOfflineWriting, offlineContent, params, safeOfflineChapterProjectId, chapterCharacterCount, Blob, URL, document, window, setOfflineError, setOfflineMessage", {
     planChapter: { number: 9, title: "风暴预警" }, offlineWriting: true, importingOfflineWriting: false,
     offlineContent: "编辑框中的未保存内容", chapterCharacterCount: helper.chapterCharacterCount,
     Blob: class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
@@ -1195,7 +1195,7 @@ test("offline chapter JSON export includes the current editor content and a stab
   });
 
   handler(
-    { number: 9, title: "风暴预警" }, true, false, "编辑框中的未保存内容", helper.chapterCharacterCount,
+    { number: 9, title: "风暴预警" }, true, false, "编辑框中的未保存内容", { id: "project-2" }, helper.safeOfflineChapterProjectId, helper.chapterCharacterCount,
     class BlobStub { constructor(parts, options) { this.parts = parts; this.options = options; exportedBlob = this; } },
     { createObjectURL(blob) { exportedBlob = blob; return "blob:offline-backup"; }, revokeObjectURL() {} },
     { body: { appendChild() {} }, createElement() { return { click() {}, remove() {}, set download(value) { exportedName = value; }, set href(_value) {} }; } },
@@ -1204,7 +1204,7 @@ test("offline chapter JSON export includes the current editor content and a stab
 
   assert.deepEqual(errors, [""], "a successful export clears any stale error");
   const result = JSON.parse(exportedBlob.parts[0]);
-  assert.equal(exportedName, "第9章-本机离线稿.json");
+  assert.equal(exportedName, "project-2-第9章-本机离线稿.json");
   assert.equal(exportedBlob.options.type, "application/json;charset=utf-8");
   assert.deepEqual(JSON.parse(JSON.stringify(result)), {
     schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "风暴预警",
@@ -1212,6 +1212,20 @@ test("offline chapter JSON export includes the current editor content and a stab
   });
   assert.ok(Number.isFinite(Date.parse(result.saved_at)));
   assert.doesNotMatch(variableInitializer("downloadOfflineWritingJson").getText(sourceFile), /\b(?:api|fetch)\s*\(/, "JSON backup export must stay local");
+});
+
+test("offline chapter export project IDs are safe, have an empty fallback, and distinguish same-number chapters", () => {
+  const first = helper.safeOfflineChapterProjectId("project/alpha");
+  const second = helper.safeOfflineChapterProjectId("project:beta");
+  const unsafe = helper.safeOfflineChapterProjectId("../../私有\u005c项目");
+  const empty = helper.safeOfflineChapterProjectId("");
+
+  assert.equal(first, "project-alpha");
+  assert.equal(second, "project-beta");
+  assert.notEqual(`第9章-${first}.json`, `第9章-${second}.json`, "same chapter numbers from different projects must have distinct names");
+  assert.equal(unsafe, "project");
+  assert.equal(empty, "project");
+  assert.match(unsafe, /^[a-zA-Z0-9_-]+$/);
 });
 
 test("offline writing TXT import validates, confirms replacement, and stages without writing", async () => {

@@ -103,6 +103,10 @@ function offlineChapterDraftStorageKey(projectId: string, planChapterId: string)
   return `nwe-offline-chapter-draft:${encodeURIComponent(projectId)}:${encodeURIComponent(planChapterId)}`;
 }
 
+function safeOfflineChapterProjectId(projectId: string) {
+  return projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+}
+
 function chapterCharacterCount(content: string) {
   return Array.from(content).length;
 }
@@ -620,7 +624,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const url = URL.createObjectURL(new Blob([offlineContent], { type: "text/plain;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `第${planChapter.number}章-本机离线稿.txt`;
+    anchor.download = `${safeOfflineChapterProjectId(params.id)}-第${planChapter.number}章-本机离线稿.txt`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -639,7 +643,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `第${planChapter.number}章-本机离线稿.json`;
+    anchor.download = `${safeOfflineChapterProjectId(params.id)}-第${planChapter.number}章-本机离线稿.json`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setOfflineError(""); setOfflineMessage("JSON 备份已下载，包含当前编辑框内容（可能尚未保存到本机）。");
