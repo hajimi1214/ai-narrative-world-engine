@@ -219,3 +219,64 @@ test("storage failure during recovery leaves the original book untouched", () =>
 test("storage read failures cannot be mistaken for an empty readable book", () => {
   assert.throws(() => api.readOfflineBook({ getItem() { throw new Error("synthetic denied storage"); } }, "local"));
 });
+
+test("a saved book title is trimmed and remains visible in reads and all whole-book exports", () => {
+  const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId("local", 1));
+  const chapterRaw = notes.serializeOfflineNote({ title: "合成第一章", body: "书名保存不能改动章节。" }, savedAt);
+  const storage = memoryStorage({ [chapterKey]: chapterRaw });
+  assert.equal(api.readOfflineBookTitle(storage, "local"), "十二章本机写作稿");
+
+  assert.equal(api.saveOfflineBookTitle(storage, "local", "  合成整书标题🌊  "), "合成整书标题🌊");
+  assert.equal(JSON.parse(storage.getItem(api.offlineBookMetadataKey("local"))).title, "合成整书标题🌊");
+  const savedBook = api.readOfflineBook(storage, "local");
+  assert.equal(savedBook.title, "合成整书标题🌊");
+  assert.equal(api.parseOfflineBook(api.serializeOfflineBook(savedBook)).title, "合成整书标题🌊");
+  assert.ok(api.offlineBookText(savedBook).startsWith("合成整书标题🌊\n"));
+  assert.ok(api.offlineBookMarkdown(savedBook).startsWith("# 合成整书标题🌊\n"));
+  assert.equal(storage.getItem(chapterKey), chapterRaw);
+});
+
+test("invalid book titles never overwrite metadata or chapter contents", () => {
+  const metadataKey = api.offlineBookMetadataKey("local");
+  const metadataRaw = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "已保存的合成书名" });
+  for (const invalidTitle of ["", " \t\n　", "字".repeat(121), "🌊".repeat(121)]) {
+    const storage = memoryStorage({ [metadataKey]: metadataRaw });
+    assert.throws(() => api.saveOfflineBookTitle(storage, "local", invalidTitle), /书名/);
+    assert.deepEqual(storage.snapshot(), { [metadataKey]: metadataRaw });
+    assert.equal(storage.writes.length, 0, "invalid input must be rejected before a metadata write");
+  }
+});
+
+test("the book title limit counts 120 Unicode code points rather than UTF-16 code units", () => {
+  const storage = memoryStorage();
+  const title = "🌊".repeat(120);
+  assert.equal(api.saveOfflineBookTitle(storage, "local", `  ${title}\n`), title);
+  assert.equal(api.readOfflineBookTitle(storage, "local"), title);
+});
+
+test("corrupt metadata and storage failure preserve the prior book title byte for byte", () => {
+  const metadataKey = api.offlineBookMetadataKey("local");
+  for (const raw of ["{broken", "null", "[]", "{}", JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "   " })]) {
+    const storage = memoryStorage({ [metadataKey]: raw });
+    assert.throws(() => api.saveOfflineBookTitle(storage, "local", "新合成书名"));
+    assert.equal(storage.getItem(metadataKey), raw);
+    assert.equal(storage.writes.length, 0, "corrupt data must be retained rather than replaced by a title save");
+  }
+  const prior = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "写入前书名" });
+  const storage = memoryStorage({ [metadataKey]: prior }, () => true);
+  assert.throws(() => api.saveOfflineBookTitle(storage, "local", "写入失败的书名"), (error) => {
+    assert.match(error.message, /书名保存失败/);
+    assert.doesNotMatch(error.message, /synthetic storage quota failure/);
+    return true;
+  });
+  assert.equal(storage.getItem(metadataKey), prior);
+});
+
+test("a stale expected title refuses to overwrite metadata changed by another local editor", () => {
+  const metadataKey = api.offlineBookMetadataKey("local");
+  const external = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "另一个合成窗口的新书名" });
+  const storage = memoryStorage({ [metadataKey]: external });
+  assert.throws(() => api.saveOfflineBookTitle(storage, "local", "本页旧副本", "已过期的旧书名"), /书名|冲突/);
+  assert.equal(storage.getItem(metadataKey), external);
+  assert.equal(storage.writes.length, 0, "baseline mismatch must be detected before writing");
+});

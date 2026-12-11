@@ -1581,3 +1581,39 @@ test("dirty note navigation guard ignores external, new-tab, download, modified,
 
   assert.equal(page.confirmCalls.length, 0, "links that do not leave this page must not open the dirty-note prompt");
 });
+
+test("the chapter editor saved prose can be backed up and reopened in an independent twelve-chapter book", async () => {
+  const bookExports = {};
+  const bookSource = fs.readFileSync(path.join(__dirname, "offline-book.ts"), "utf8");
+  vm.runInNewContext(ts.transpileModule(bookSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText, { exports: bookExports, TextEncoder, Date, require(name) {
+    assert.equal(name, "./offline-notes");
+    return api;
+  } });
+  const chapterId = bookExports.offlineBookChapterId("local", 7);
+  const editor = createImportPageHarness();
+  let tree = await loadOfflineNotePage(editor, chapterId);
+  findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题").props.onChange({ target: { value: "合成第七章" } });
+  tree = editor.render(chapterId);
+  findElement(tree, (node) => node.type === "textarea").props.onChange({ target: { value: "只用于本机流程合成测试。🌊\n\n保存、备份与恢复保留段落。" } });
+  tree = editor.render(chapterId);
+  findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机")).props.onClick();
+  const storage = new Map([[api.offlineNoteKey(chapterId), editor.storageValue(api.offlineNoteKey(chapterId))]]);
+  const memoryStorage = {
+    getItem(key) { return storage.get(key) ?? null; },
+    setItem(key, value) { storage.set(key, value); },
+    removeItem(key) { storage.delete(key); },
+  };
+  const original = storage.get(api.offlineNoteKey(chapterId));
+  const backup = bookExports.parseOfflineBook(bookExports.serializeOfflineBook(bookExports.readOfflineBook(memoryStorage, "local")));
+  bookExports.restoreOfflineBook(memoryStorage, backup, "reopened-copy");
+  const restoredId = bookExports.offlineBookChapterId("reopened-copy", 7);
+  const restored = createImportPageHarness({ initialStorage: Object.fromEntries(storage) });
+  const restoredTree = await loadOfflineNotePage(restored, restoredId);
+  assert.equal(findElement(restoredTree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题").props.value, "合成第七章");
+  assert.equal(findElement(restoredTree, (node) => node.type === "textarea").props.value, "只用于本机流程合成测试。🌊\n\n保存、备份与恢复保留段落。");
+  assert.equal(storage.get(api.offlineNoteKey(chapterId)), original, "opening a backup cannot replace the source chapter");
+  editor.dispose();
+  restored.dispose();
+});

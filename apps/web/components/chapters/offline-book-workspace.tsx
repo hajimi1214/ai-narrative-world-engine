@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Download, FileUp, RefreshCw } from "lucide-react";
+import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import OfflineNotesPage from "./offline-note-editor";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
-import { offlineBookChapterId, offlineBookMarkdown, offlineBookText, parseOfflineBook, readOfflineBook, restoreOfflineBook, serializeOfflineBook } from "../../app/offline-book";
+import { offlineBookChapterId, offlineBookMarkdown, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
 import { SectionCard } from "../ui/primitives";
 
 function createRestoredBookId() {
@@ -19,6 +19,11 @@ function createRestoredBookId() {
 
 export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string; chapterNumber: number }) {
   const [summary, setSummary] = useState<{ written: number; characters: number } | null>(null);
+  const [bookTitle, setBookTitle] = useState("");
+  const [savedBookTitle, setSavedBookTitle] = useState<string | null>(null);
+  const [titleError, setTitleError] = useState("");
+  const [titleMessage, setTitleMessage] = useState("");
+  const [titleConflict, setTitleConflict] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [restoredBookId, setRestoredBookId] = useState<string | null>(null);
@@ -26,8 +31,87 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
   const importInput = useRef<HTMLInputElement>(null);
   const importInFlight = useRef(false);
   const mounted = useRef(true);
+  const savedBookTitleRef = useRef<string | null>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const chapterId = offlineBookChapterId(bookId, chapterNumber);
   const href = (number: number, id = bookId) => `/offline-writing?book=${encodeURIComponent(id)}&chapter=${number}`;
+
+  function loadBookTitle() {
+    try {
+      const savedTitle = readOfflineBookTitle(window.localStorage, bookId);
+      setBookTitle(savedTitle);
+      setSavedBookTitle(savedTitle);
+      savedBookTitleRef.current = savedTitle;
+      setTitleError("");
+      setTitleMessage("");
+      setTitleConflict(false);
+    } catch {
+      setSavedBookTitle(null);
+      savedBookTitleRef.current = null;
+      setTitleMessage("");
+      setTitleConflict(false);
+      setTitleError("无法读取本机书名。原始数据已保留；请检查本机存储后重试。");
+    }
+  }
+
+  function saveBookTitle() {
+    const baseline = savedBookTitleRef.current;
+    if (baseline === null || importing) return false;
+    if (bookTitle.trim() === baseline) {
+      setBookTitle(baseline);
+      setTitleError("");
+      return true;
+    }
+    try {
+      const savedTitle = saveOfflineBookTitle(window.localStorage, bookId, bookTitle, baseline);
+      setBookTitle(savedTitle);
+      setSavedBookTitle(savedTitle);
+      savedBookTitleRef.current = savedTitle;
+      setTitleError("");
+      setTitleMessage("书名已保存到本机；整书备份将使用此书名。");
+      setTitleConflict(false);
+      return true;
+    } catch (reason) {
+      setTitleMessage("");
+      setTitleError(reason instanceof Error ? reason.message : "书名保存失败；当前输入与已有本机书名均已保留。");
+      setTitleConflict(reason instanceof Error && reason.message.startsWith("书名已在其他标签页更改"));
+      return false;
+    }
+  }
+
+  function reloadBookTitle() {
+    if (titleDirty && !window.confirm("重新读取将放弃当前未保存的书名。确定读取本机最新书名吗？")) return;
+    loadBookTitle();
+  }
+
+  const titleDirty = savedBookTitle !== null && bookTitle !== savedBookTitle;
+
+  useEffect(() => {
+    if (!titleDirty) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const guardLink = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || !workspaceRef.current?.contains(link) || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
+      const destination = new URL(link.href, window.location.href);
+      if (destination.origin !== window.location.origin) return;
+      if (!saveBookTitle()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    document.addEventListener("click", guardLink, true);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      document.removeEventListener("click", guardLink, true);
+    };
+  }, [titleDirty, bookId, importing, bookTitle, savedBookTitle]);
 
   function refreshSummary() {
     try {
@@ -42,6 +126,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
 
   useEffect(() => {
     mounted.current = true;
+    loadBookTitle();
     refreshSummary();
     const refresh = () => refreshSummary();
     window.addEventListener("storage", refresh);
@@ -92,9 +177,24 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     }
   }
 
-  return <div className="home-shell stack" style={{ maxWidth: 1120, minWidth: 0 }}>
+  return <div ref={workspaceRef} className="home-shell stack" style={{ maxWidth: 1120, minWidth: 0 }}>
     <header className="page-header"><div><a href="/">返回项目库</a><h1>本机十二章写作工作台</h1><p>从选章、写作、保存到整书备份；内容保留在此浏览器，不发送给 AI 或项目服务器。</p></div></header>
     <SectionCard title={`第 ${chapterNumber} 章 · 本机工作稿`} description="在下方编辑本章；自动保存或按 Ctrl/⌘+S 后再切章。刷新页面会恢复此章保存稿。">
+      <div className="stack" data-no-page-draft style={{ marginBottom: 16 }}>
+        <label className="field">
+          <span>整书书名</span>
+          <input aria-label="整书书名" aria-describedby="offline-book-title-help" aria-invalid={Boolean(titleError)} value={bookTitle} onChange={(event) => { setBookTitle(event.target.value); setTitleError(""); setTitleMessage(""); }} onBlur={() => { if (bookTitle.trim() !== savedBookTitleRef.current) saveBookTitle(); }} disabled={savedBookTitle === null || importing} />
+          <small id="offline-book-title-help" className="muted">最多 120 个字符。点击“保存书名”后生效；导出使用已保存书名。</small>
+        </label>
+        <div className="row">
+          <button type="button" className="secondary" onClick={saveBookTitle} disabled={savedBookTitle === null || importing}><Save size={15} />保存书名</button>
+          {savedBookTitle === null && <button type="button" className="secondary" onClick={loadBookTitle}><RefreshCw size={15} />重试读取书名</button>}
+          {titleConflict && <button type="button" className="secondary" onClick={reloadBookTitle}><RefreshCw size={15} />重新读取本机最新书名</button>}
+          {savedBookTitle !== null && bookTitle !== savedBookTitle && <span className="muted" role="status">书名有未保存修改</span>}
+        </div>
+        {titleError && <p className="field-error" role="alert">{titleError}</p>}
+        {titleMessage && <p className="success-state" role="status">{titleMessage}</p>}
+      </div>
       <nav aria-label="本机稿章节" className="row" style={{ flexWrap: "wrap" }}>
         {Array.from({ length: 12 }, (_, index) => index + 1).map((number) => <a key={number} className={`button${number === chapterNumber ? "" : " secondary"}`} style={{ minWidth: 64 }} href={href(number)} aria-current={number === chapterNumber ? "page" : undefined}>第{number}章</a>)}
       </nav>

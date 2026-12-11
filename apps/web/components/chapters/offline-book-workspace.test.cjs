@@ -31,6 +31,7 @@ function compileModule(source, filename, imports = {}, globals = {}) {
     TextDecoder,
     TextEncoder,
     Date,
+    Error,
     ...globals,
   });
   return exports;
@@ -41,7 +42,7 @@ function compilePlainModule(source, filename) {
   vm.runInNewContext(ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
     fileName: filename,
-  }).outputText, { exports, TextDecoder, TextEncoder, Date });
+  }).outputText, { exports, TextDecoder, TextEncoder, Date, Error });
   return exports;
 }
 
@@ -79,6 +80,7 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
   };
   const window = {
     localStorage,
+    location: { href: "https://local.test/offline-writing?book=local&chapter=1", origin: "https://local.test" },
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name, callback) { if (listeners.get(name) === callback) listeners.delete(name); },
     setTimeout() { return ++nextId; },
@@ -103,9 +105,13 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     if (changed) pendingEffects.push({ index, create, dependencies, previous });
   }
 
+  class TestElement {
+    constructor(anchor) { this.anchor = anchor; }
+    closest(selector) { return selector === "a[href]" ? this.anchor : null; }
+  }
   const jsx = (type, props) => typeof type === "function" ? type(props || {}) : ({ type, props: props || {} });
   const OfflineNotesPage = (props) => ({ type: "OfflineNotesPage", props: { ...props, simulatedUnsavedText: "编辑器尚未保存的合成正文。" } });
-  const icons = { Download() {}, FileUp() {}, RefreshCw() {} };
+  const icons = { Download() {}, FileUp() {}, RefreshCw() {}, Save() {} };
   const imports = {
     react: { useEffect, useRef, useState },
     "react/jsx-runtime": { jsx, jsxs: jsx },
@@ -149,16 +155,20 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     constructor(parts, options) { this.parts = parts; this.type = options.type; currentBlob = this; }
     async text() { return this.parts.join(""); }
   }
+  const documentListeners = new Map();
+  document.addEventListener = (name, callback) => documentListeners.set(name, callback);
+  document.removeEventListener = (name, callback) => { if (documentListeners.get(name) === callback) documentListeners.delete(name); };
 
+  class TestURL extends URL {}
+  TestURL.createObjectURL = () => "blob:synthetic";
+  TestURL.revokeObjectURL = () => {};
   const compiled = compileModule(componentSource, componentPath, imports, {
     window,
     document,
     Blob: TestBlob,
-    URL: {
-      createObjectURL() { return "blob:synthetic"; },
-      revokeObjectURL() {},
-    },
+    URL: TestURL,
     crypto: cryptoSource,
+    Element: TestElement,
   });
   component = compiled.OfflineBookWorkspace;
 
@@ -166,6 +176,8 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     hookIndex = 0;
     pendingEffects = [];
     tree = component(props);
+    const root = find(tree, (node) => node.props?.ref && node.props.className === "home-shell stack");
+    if (root) root.props.ref.current = { contains: () => true };
     for (const effect of pendingEffects) {
       effect.previous?.cleanup?.();
       effects[effect.index] = { dependencies: effect.dependencies, cleanup: effect.create() };
@@ -197,7 +209,11 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     text,
     route,
     TestBlob,
+    TestElement,
     document,
+    documentListeners,
+    dispatchDocument(name, event) { documentListeners.get(name)?.(event); },
+    dispatchWindow(name, event) { listeners.get(name)?.(event); },
     window,
     urls: {
       createObjectURL() { return "blob:synthetic"; },
@@ -322,5 +338,154 @@ test("backup import can open a restored copy when randomUUID is unavailable", as
   const reopenedEditor = harness.find(reopened, (node) => node.type === "OfflineNotesPage");
   assert.equal(reopenedEditor.props.params.id, book.offlineBookChapterId(bookId, 1));
   assert.equal(notes.parseOfflineNote(harness.localStorage.getItem(notes.offlineNoteKey(reopenedEditor.props.params.id))).body, workingCopy.chapters[0].body);
+  harness.cleanup();
+});
+
+test("the explicit book title save updates the persisted title used by whole-book backup", async () => {
+  const harness = createWorkspaceHarness();
+  harness.render();
+  let tree = harness.render();
+  const titleInput = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  assert.ok(titleInput);
+  assert.equal(titleInput.props.value, "十二章本机写作稿");
+  titleInput.props.onChange({ target: { value: "  合成命名作品🌊  " } });
+  tree = harness.render();
+  const editor = harness.find(tree, (node) => node.type === "OfflineNotesPage");
+  editor.props.onSaved();
+  tree = harness.render();
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "  合成命名作品🌊  ", "chapter progress refresh must preserve an unsaved title edit");
+  assert.equal(harness.localStorage.getItem(book.offlineBookMetadataKey("local")), null, "editing the title alone must not persist it");
+
+  const saveButton = harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("保存书名"));
+  assert.ok(saveButton);
+  assert.equal(saveButton.props.disabled, false);
+  saveButton.props.onClick();
+  tree = harness.render();
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "合成命名作品🌊");
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "status").some((node) => /书名已保存到本机/.test(harness.text(node))));
+  harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("整书 JSON 备份")).props.onClick();
+  const backup = JSON.parse(await harness.downloads[0].blob.text());
+  assert.equal(backup.title, "合成命名作品🌊");
+  harness.cleanup();
+});
+
+test("a failed title save keeps the latest input and prior metadata, then can be retried", () => {
+  const metadataKey = book.offlineBookMetadataKey("local");
+  const prior = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "原有合成书名" });
+  const harness = createWorkspaceHarness({ [metadataKey]: prior });
+  harness.render();
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.onChange({ target: { value: "待重试合成书名" } });
+  tree = harness.render();
+  const setItem = harness.localStorage.setItem;
+  harness.localStorage.setItem = () => { throw new Error("PRIVATE_SYNTHETIC_STORAGE_DETAIL"); };
+  harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("保存书名")).props.onClick();
+  tree = harness.render();
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "待重试合成书名");
+  assert.equal(harness.localStorage.getItem(metadataKey), prior);
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "alert").some((node) => /书名保存失败/.test(harness.text(node))));
+  assert.doesNotMatch(harness.text(tree), /PRIVATE_SYNTHETIC_STORAGE_DETAIL/);
+  harness.localStorage.setItem = setItem;
+  harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("保存书名")).props.onClick();
+  tree = harness.render();
+  assert.equal(book.readOfflineBookTitle(harness.localStorage, "local"), "待重试合成书名");
+  assert.equal(harness.collect(tree, (node) => node.props?.role === "alert").length, 0);
+  harness.cleanup();
+});
+
+test("blank titles surface a local error and correcting the input clears it without overwriting saved metadata", () => {
+  const metadataKey = book.offlineBookMetadataKey("local");
+  const prior = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "先前合成书名" });
+  const harness = createWorkspaceHarness({ [metadataKey]: prior });
+  harness.render();
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.onChange({ target: { value: "  " } });
+  tree = harness.render();
+  harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("保存书名")).props.onClick();
+  tree = harness.render();
+  let input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  assert.equal(input.props["aria-invalid"], true);
+  assert.equal(harness.localStorage.getItem(metadataKey), prior);
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "alert").some((node) => /书名不能为空/.test(harness.text(node))));
+  input.props.onChange({ target: { value: "已修正合成书名" } });
+  tree = harness.render();
+  input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  assert.equal(input.props["aria-invalid"], false);
+  assert.equal(harness.collect(tree, (node) => node.props?.role === "alert").length, 0);
+  assert.equal(harness.localStorage.getItem(metadataKey), prior, "correcting input still requires the explicit save action");
+  harness.cleanup();
+});
+
+test("blur saves a trimmed title and makes it available to later whole-book reads and exports", async () => {
+  const harness = createWorkspaceHarness();
+  harness.render();
+  let tree = harness.render();
+  const input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  input.props.onChange({ target: { value: "  失潮之后🌊  " } });
+  tree = harness.render();
+  const editedInput = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  assert.equal(harness.localStorage.getItem(book.offlineBookMetadataKey("local")), null, "typing alone must not persist before the blur boundary");
+  editedInput.props.onBlur();
+  tree = harness.render();
+  assert.equal(book.readOfflineBookTitle(harness.localStorage, "local"), "失潮之后🌊");
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "失潮之后🌊");
+  harness.find(tree, (node) => node.type === "button" && harness.text(node).includes("整书 JSON 备份")).props.onClick();
+  assert.equal(JSON.parse(await harness.downloads[0].blob.text()).title, "失潮之后🌊");
+  harness.cleanup();
+});
+
+test("a failed blur save blocks internal chapter navigation and browser unload without discarding the title", () => {
+  const metadataKey = book.offlineBookMetadataKey("local");
+  const prior = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "原有合成标题" });
+  const harness = createWorkspaceHarness({ [metadataKey]: prior });
+  harness.render();
+  let tree = harness.render();
+  const input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  input.props.onChange({ target: { value: "尚未持久化的合成标题" } });
+  tree = harness.render();
+  const edited = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  const originalSetItem = harness.localStorage.setItem;
+  harness.localStorage.setItem = () => { throw new Error("synthetic storage unavailable"); };
+  edited.props.onBlur();
+  tree = harness.render();
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "尚未持久化的合成标题");
+  assert.equal(harness.localStorage.getItem(metadataKey), prior);
+  const chapterLink = harness.find(tree, (node) => node.type === "a" && /chapter=2$/.test(node.props.href));
+  const anchor = { href: new URL(chapterLink.props.href, harness.window.location.href).href, target: "", hasAttribute() { return false; } };
+  const click = {
+    defaultPrevented: false,
+    button: 0,
+    target: new harness.TestElement(anchor),
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() {},
+  };
+  harness.dispatchDocument("click", click);
+  assert.equal(click.defaultPrevented, true, "failed title persistence must keep the current chapter open");
+  const beforeUnload = { preventDefaultCalled: false, preventDefault() { this.preventDefaultCalled = true; }, returnValue: undefined };
+  harness.dispatchWindow("beforeunload", beforeUnload);
+  assert.equal(beforeUnload.preventDefaultCalled, true, "dirty local book titles must warn before browser unload");
+  assert.equal(harness.localStorage.getItem(metadataKey), prior);
+  harness.localStorage.setItem = originalSetItem;
+  harness.cleanup();
+});
+
+test("a changed metadata baseline blocks blur overwrite and preserves both the external value and local edit", () => {
+  const metadataKey = book.offlineBookMetadataKey("local");
+  const original = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "初始合成标题" });
+  const external = JSON.stringify({ schema_version: "offline-book-metadata.v1", title: "另一标签页已保存标题" });
+  const harness = createWorkspaceHarness({ [metadataKey]: original });
+  harness.render();
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.onChange({ target: { value: "当前标签页草稿" } });
+  tree = harness.render();
+  harness.localStorage.setItem(metadataKey, external);
+  tree = harness.render();
+  const input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  assert.equal(input.props.value, "当前标签页草稿");
+  input.props.onBlur();
+  tree = harness.render();
+  assert.equal(harness.localStorage.getItem(metadataKey), external, "stale title baseline must never overwrite the other tab");
+  assert.equal(harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名").props.value, "当前标签页草稿");
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "alert").some((node) => /其他标签页|冲突/.test(harness.text(node))));
   harness.cleanup();
 });
