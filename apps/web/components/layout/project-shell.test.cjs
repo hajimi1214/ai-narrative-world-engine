@@ -461,12 +461,78 @@ const pageDraftRecoveryOrderCompiled = ts.transpileModule(`${pageDraftRecoveryOr
 }).outputText;
 const pageDraftRecoveryOrderHelper = {};
 vm.runInNewContext(pageDraftRecoveryOrderCompiled, { exports: pageDraftRecoveryOrderHelper, Date, Number });
+const pageDraftFieldKeyDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "pageDraftFieldKey");
+assert.ok(pageDraftFieldKeyDeclaration, "page draft fields should expose a stable identity key");
+const pageDraftFieldKeyCompiled = ts.transpileModule(
+  `${pageDraftFieldKeyDeclaration.getText(sourceFile)}\nexports.pageDraftFieldKey = pageDraftFieldKey;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+class PageDraftHTMLInputElement {
+  constructor({ type = "text", value = "initial", checked = false, label = "", sectionTitle = "", name = "", id = "", ariaLabel = "" } = {}) {
+    this.tagName = "INPUT";
+    this.type = type;
+    this._value = value;
+    this._checked = checked;
+    this.name = name;
+    this.id = id;
+    this.labels = label ? [{ textContent: label }] : [];
+    this.sectionTitle = sectionTitle;
+    this.ariaLabel = ariaLabel;
+  }
+  get value() { return this._value; }
+  set value(value) { this._value = value; }
+  get checked() { return this._checked; }
+  set checked(value) { this._checked = value; }
+  getAttribute(name) { return name === "aria-label" ? this.ariaLabel || null : null; }
+  closest(selector) {
+    return selector === ".section-card"
+      ? { querySelector: (query) => query === ".section-heading h2" ? { textContent: this.sectionTitle } : null }
+      : null;
+  }
+  dispatchEvent() {
+    if (this.dispatchError) throw new Error("synthetic DOM dispatch failure");
+    return true;
+  }
+}
+
+class PageDraftHTMLTextAreaElement {
+  constructor({ value = "initial", label = "", sectionTitle = "" } = {}) {
+    this.tagName = "TEXTAREA";
+    this._value = value;
+    this.labels = label ? [{ textContent: label }] : [];
+    this.sectionTitle = sectionTitle;
+  }
+  get value() { return this._value; }
+  set value(value) { this._value = value; }
+  getAttribute() { return null; }
+  closest(selector) {
+    return selector === ".section-card"
+      ? { querySelector: (query) => query === ".section-heading h2" ? { textContent: this.sectionTitle } : null }
+      : null;
+  }
+  dispatchEvent() {
+    if (this.dispatchError) throw new Error("synthetic DOM dispatch failure");
+    return true;
+  }
+}
+
+const pageDraftFieldKeyHelper = {};
+vm.runInNewContext(pageDraftFieldKeyCompiled, {
+  exports: pageDraftFieldKeyHelper,
+  HTMLInputElement: PageDraftHTMLInputElement,
+});
+const pageDraftSaveHelperDeclarations = ["isPageDraft", "parsePageDraft", "preserveLegacyPageDrafts"]
+  .map((name) => sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === name));
+assert.ok(pageDraftSaveHelperDeclarations.every(Boolean), "page draft saves should preserve prior legacy copies");
 const pageDraftRecoveryCompiled = ts.transpileModule(`exports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
 function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
   let recoveryTimer;
+  let beforeUnloadHandler;
   const removedKeys = [];
   let localReadCount = 0;
   let localParseCount = 0;
@@ -475,20 +541,9 @@ function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
     getItem() { return localRaw; },
     removeItem(key) { removedKeys.push(key); },
   };
-  class HTMLInputElement {}
-  class HTMLTextAreaElement {
-    constructor() {
-      this.tagName = "TEXTAREA";
-      this._value = "initial";
-    }
-    get value() { return this._value; }
-    set value(value) { this._value = value; }
-    dispatchEvent() {
-      if (options.dispatchError) throw new Error("synthetic DOM dispatch failure");
-      return true;
-    }
-  }
-  const field = new HTMLTextAreaElement();
+  const field = options.fields?.[0] || new PageDraftHTMLTextAreaElement({ label: "默认草稿字段", sectionTitle: "草稿测试" });
+  const fields = options.fields || [field];
+  fields.forEach((item) => { item.dispatchError = Boolean(options.dispatchError); });
   const runtime = {};
   vm.runInNewContext(pageDraftRecoveryCompiled, {
     exports: runtime,
@@ -500,31 +555,40 @@ function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
     removeLocalPageDraft(key) {
       pageDraftStorageHelper.removeLocalPageDraft(key, storage);
     },
+    pageDraftFieldKey: pageDraftFieldKeyHelper.pageDraftFieldKey,
     isPageDraft(value) { validatedDrafts.push(value); return pageDraftValidatorHelper.isPageDraft(value); },
     pageDraftRecoveryOrder: pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder,
     JSON: { parse(value) { localParseCount += 1; return JSON.parse(value); } },
-    editableFields() { return [field]; },
-    savePageDraft() {},
+    editableFields() { return fields; },
+    savePageDraft: options.savePageDraft || (() => {}),
     localStorage: storage,
     window: {
       setTimeout(callback) { recoveryTimer = callback; return 1; },
       clearTimeout() {},
-      addEventListener() {},
+      addEventListener(name, handler) { if (name === "beforeunload") beforeUnloadHandler = handler; },
       removeEventListener() {},
     },
-    HTMLInputElement,
-    HTMLTextAreaElement,
+    HTMLInputElement: PageDraftHTMLInputElement,
+    HTMLTextAreaElement: PageDraftHTMLTextAreaElement,
     Event: class Event { constructor(type, init) { this.type = type; this.bubbles = init.bubbles; } },
   });
   runtime.recover();
   assert.equal(typeof recoveryTimer, "function", "recovery should schedule delayed form restoration");
   recoveryTimer();
-  return { field, removedKeys, get localReadCount() { return localReadCount; }, get localParseCount() { return localParseCount; }, validatedDrafts };
+  return {
+    field,
+    fields,
+    removedKeys,
+    saveBeforeExit() { assert.equal(typeof beforeUnloadHandler, "function"); beforeUnloadHandler(); },
+    get localReadCount() { return localReadCount; },
+    get localParseCount() { return localParseCount; },
+    validatedDrafts,
+  };
 }
 
 test("invalid local page drafts are removed and recovery continues with the server copy", () => {
   const invalidLocalDrafts = ["{}", '{"values":null}', '"not a draft object"'];
-  const serverDraft = { version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "server draft" }] };
+  const serverDraft = pageRecoveryDraft("2026-12-11T00:00:00.000Z", "server draft");
 
   for (const localRaw of invalidLocalDrafts) {
     const harness = createPageDraftRecoveryHarness(localRaw, serverDraft);
@@ -534,7 +598,8 @@ test("invalid local page drafts are removed and recovery continues with the serv
 });
 
 function pageRecoveryDraft(savedAt, value) {
-  return { version: 1, saved_at: savedAt, values: [{ key: "0:TEXTAREA:value", value }] };
+  const field = new PageDraftHTMLTextAreaElement({ label: "默认草稿字段", sectionTitle: "草稿测试" });
+  return { version: 2, saved_at: savedAt, values: [{ key: pageDraftFieldKeyHelper.pageDraftFieldKey(field, 0), value }] };
 }
 
 test("page draft recovery prefers the newer local copy", () => {
@@ -609,21 +674,95 @@ test("page draft recovery falls back to the local copy when both timestamps are 
   assert.equal(harness.field.value, "local draft with invalid timestamp");
 });
 
+test("page draft field identity follows its section and label instead of its position", () => {
+  const oldVolumeTitle = new PageDraftHTMLInputElement({ label: "卷标题", sectionTitle: "第 2 卷" });
+  const newMacroTitle = new PageDraftHTMLInputElement({ label: "故事发动机", sectionTitle: "整本故事" });
+  const oldVolumeTheme = new PageDraftHTMLTextAreaElement({ label: "卷主题", sectionTitle: "第 2 卷" });
+  const reorderedVolumeTheme = new PageDraftHTMLTextAreaElement({ label: "卷主题", sectionTitle: "第 2 卷" });
+
+  assert.notEqual(
+    pageDraftFieldKeyHelper.pageDraftFieldKey(oldVolumeTitle, 0),
+    pageDraftFieldKeyHelper.pageDraftFieldKey(newMacroTitle, 0),
+    "same-position same-type fields with different section and label should not share an identity",
+  );
+  assert.equal(
+    pageDraftFieldKeyHelper.pageDraftFieldKey(oldVolumeTheme, 1),
+    pageDraftFieldKeyHelper.pageDraftFieldKey(reorderedVolumeTheme, 0),
+    "the same labelled field should keep its identity after its position changes",
+  );
+});
+
+test("page draft restoration leaves a same-position different field alone and restores the matching field", () => {
+  const savedFields = [
+    new PageDraftHTMLInputElement({ type: "text", value: "旧卷标题", label: "卷标题", sectionTitle: "第 2 卷" }),
+    new PageDraftHTMLTextAreaElement({ value: "旧卷主题", label: "卷主题", sectionTitle: "第 2 卷" }),
+  ];
+  const draft = {
+    version: 2,
+    saved_at: "2026-12-11T00:00:00.000Z",
+    values: savedFields.map((field, index) => ({
+      key: pageDraftFieldKeyHelper.pageDraftFieldKey(field, index),
+      value: field.value,
+    })),
+  };
+  const currentFields = [
+    new PageDraftHTMLInputElement({ type: "text", value: "当前故事发动机", label: "故事发动机", sectionTitle: "整本故事" }),
+    new PageDraftHTMLTextAreaElement({ value: "当前卷主题", label: "卷主题", sectionTitle: "第 2 卷" }),
+  ];
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(draft), null, { fields: currentFields });
+
+  assert.equal(harness.fields[0].value, "当前故事发动机", "a different field at the same position must retain its current value");
+  assert.equal(harness.fields[1].value, "旧卷主题", "a field with the same identity should still recover its saved value");
+});
+
+test("version-one drafts remain valid but are neither applied nor deleted", () => {
+  const oldDraft = {
+    version: 1,
+    saved_at: "2026-12-11T00:00:00.000Z",
+    values: [{ key: "0:TEXTAREA:value", value: "legacy draft" }],
+  };
+  assert.equal(pageDraftValidatorHelper.isPageDraft(oldDraft), true, "v1 remains a structurally valid saved draft");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(oldDraft), oldDraft);
+
+  assert.equal(harness.field.value, "initial", "a v1 draft has no stable field identity and must not be restored");
+  assert.deepEqual(harness.removedKeys, [], "a valid older draft should remain available rather than be deleted");
+});
+
+test("newer local v1 draft blocks recovery from an older matching server v2 draft", () => {
+  const localDraft = {
+    version: 1,
+    saved_at: "2026-12-11T01:00:00.000Z",
+    values: [{ key: "0:TEXTAREA:value", value: "newer local v1 draft" }],
+  };
+  const serverDraft = pageRecoveryDraft("2026-12-11T00:00:00.000Z", "older server v2 draft");
+  const orderedDrafts = pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder(localDraft, serverDraft);
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(orderedDrafts[0], localDraft, "the newer local v1 draft should be considered first");
+  assert.equal(
+    serverDraft.values[0].key,
+    pageDraftFieldKeyHelper.pageDraftFieldKey(harness.field, 0),
+    "the older server v2 draft should match the current field identity",
+  );
+  assert.equal(harness.field.value, "initial", "recovery should stop at the newer v1 draft instead of applying the older v2 value");
+});
+
 test("valid local page draft is retained when applying it to the DOM throws", () => {
-  const localDraft = JSON.stringify({ version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "local draft" }] });
-  const serverDraft = { version: 1, saved_at: "2026-12-11T00:00:00.000Z", values: [{ key: "0:TEXTAREA:value", value: "server draft" }] };
+  const localDraft = JSON.stringify(pageRecoveryDraft("2026-12-11T00:00:00.000Z", "local draft"));
+  const serverDraft = pageRecoveryDraft("2026-12-11T00:00:00.000Z", "server draft");
   const harness = createPageDraftRecoveryHarness(localDraft, serverDraft, { dispatchError: true });
 
   assert.deepEqual(harness.removedKeys, [], "DOM restoration errors must not delete a structurally valid local recovery copy");
 });
 
-function createPageDraftHarness() {
+function createPageDraftHarness(options = {}) {
   const requests = [];
   const localDrafts = new Map();
+  if (options.localDraft) localDrafts.set("nwe-page-draft:project-a:/planning", JSON.stringify(options.localDraft));
   const states = [];
-  const fields = [
-    { tagName: "TEXTAREA", type: "value", value: "原始草稿", checked: false },
-    { tagName: "INPUT", type: "text", value: "初始标题", checked: false },
+  const fields = options.fields || [
+    new PageDraftHTMLTextAreaElement({ value: "原始草稿", label: "正文", sectionTitle: "草稿表单" }),
+    new PageDraftHTMLInputElement({ type: "text", value: "初始标题", label: "标题", sectionTitle: "草稿表单" }),
   ];
   let saveState = null;
   const runtime = {
@@ -633,20 +772,23 @@ function createPageDraftHarness() {
     pathname: "/planning",
     visiblePageDraftSaveState: null,
     pageDraftIsForCurrentPath: true,
+    project: { autonomy_settings: { existing_setting: true, page_drafts: { ...(options.serverDraft ? { "/planning": options.serverDraft } : {}), "/other": { marker: "kept" } } } },
     currentProjectId: { current: "project-a" },
     currentProjectRef: {
       current: {
         projectId: "project-a",
-        project: { autonomy_settings: { existing_setting: true, page_drafts: { "/other": { marker: "kept" } } } },
+        project: { autonomy_settings: { existing_setting: true, page_drafts: { ...(options.serverDraft ? { "/planning": options.serverDraft } : {}), "/other": { marker: "kept" } } } },
       },
     },
     pageDraftSyncSequence: { current: 0 },
     pageDraftSyncQueue: { current: Promise.resolve() },
     Date,
-    HTMLInputElement: class HTMLInputElement {},
+    HTMLInputElement: PageDraftHTMLInputElement,
+    readLocalPageDraft(key) { return pageDraftStorageHelper.readLocalPageDraft(key, { getItem: (storageKey) => localDrafts.get(storageKey) ?? null }); },
     editableFields() { return fields; },
     draftKey() { return `nwe-page-draft:${runtime.projectId}:${runtime.pathname}`; },
     localStorage: {
+      getItem(key) { return localDrafts.get(key) ?? null; },
       setItem(key, value) { localDrafts.set(key, value); },
     },
     setPageDraftSaveState(value) {
@@ -671,9 +813,12 @@ function createPageDraftHarness() {
     runtime.pageDraftIsForCurrentPath = runtime.visiblePageDraftSaveState?.pathname === runtime.pathname;
   }
 
-  const extractedFunctions = ["syncPageDraft", "savePageDraft", "retryPageDraftSave", "handlePageDraftButton"]
-    .map((name) => `const ${name} = ${pageDraftFunctionSource(name)};`)
-    .join("\n");
+  const extractedFunctions = [
+    pageDraftFieldKeyDeclaration.getText(sourceFile),
+    ...pageDraftSaveHelperDeclarations.map((declaration) => declaration.getText(sourceFile)),
+    ...["syncPageDraft", "savePageDraft", "retryPageDraftSave", "handlePageDraftButton"]
+      .map((name) => `const ${name} = ${pageDraftFunctionSource(name)};`),
+  ].join("\n");
   const compiledActions = ts.transpileModule(`${extractedFunctions}\nexports.actions = { savePageDraft, retryPageDraftSave, handlePageDraftButton };`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
@@ -695,12 +840,45 @@ function createPageDraftHarness() {
   };
 }
 
+test("beforeunload keeps the skipped v1 draft inside the new v2 local and server copies", async () => {
+  const legacyDraft = {
+    version: 1,
+    saved_at: "2026-12-11T00:00:00.000Z",
+    values: [{ key: "0:TEXTAREA:value", value: "旧版草稿内容" }],
+  };
+  const fields = [
+    new PageDraftHTMLTextAreaElement({ value: "当前页面值", label: "正文", sectionTitle: "草稿表单" }),
+    new PageDraftHTMLInputElement({ type: "text", value: "当前标题", label: "标题", sectionTitle: "草稿表单" }),
+  ];
+  const saveHarness = createPageDraftHarness({ localDraft: legacyDraft, serverDraft: legacyDraft, fields });
+  const recoveryHarness = createPageDraftRecoveryHarness(JSON.stringify(legacyDraft), legacyDraft, {
+    fields,
+    savePageDraft: saveHarness.savePageDraft,
+  });
+
+  assert.equal(recoveryHarness.field.value, "当前页面值", "the v1 draft remains unapplied because its field positions are ambiguous");
+  recoveryHarness.saveBeforeExit();
+
+  const localDraft = saveHarness.draft();
+  assert.equal(localDraft.version, 2);
+  assert.deepEqual(localDraft.legacy_v1_drafts, [legacyDraft], "the exact v1 payload remains available in local storage");
+  assert.equal(localDraft.values[0].value, "当前页面值", "the new v2 copy contains the current form state");
+  await flushPromises();
+
+  const serverDraft = JSON.parse(saveHarness.requests[0].options.body).autonomy_settings.page_drafts["/planning"];
+  assert.equal(serverDraft.version, 2);
+  assert.deepEqual(serverDraft.legacy_v1_drafts, [legacyDraft], "the server copy also retains the original v1 payload");
+  assert.match(source, /const saveBeforeExit = \(\) => savePageDraft\(\);\s*window\.addEventListener\("beforeunload", saveBeforeExit\)/);
+});
+
 test("page draft is retained locally immediately while project synchronization is pending", () => {
   const harness = createPageDraftHarness();
   harness.savePageDraft();
 
   assert.equal(harness.draft().values[0].value, "原始草稿");
   assert.equal(harness.draft().values[1].value, "初始标题");
+  assert.equal(harness.draft().version, 2);
+  assert.ok(harness.draft().values.every((item) => item.key.startsWith("field:")));
   assert.equal(harness.saveState.localStatus, "saved");
   assert.equal(harness.saveState.syncStatus, "saving");
   assert.match(source, /正在同步到项目/);
@@ -732,9 +910,17 @@ test("page draft shows synchronized success only after the project PATCH resolve
 });
 
 test("failed project synchronization uses a generic error and retry saves the latest current-page values", async () => {
-  const harness = createPageDraftHarness();
+  const legacyDraft = {
+    version: 1,
+    saved_at: "2026-12-11T00:00:00.000Z",
+    values: [{ key: "0:TEXTAREA:value", value: "旧版草稿内容" }],
+  };
+  const harness = createPageDraftHarness({ localDraft: legacyDraft, serverDraft: legacyDraft });
   harness.savePageDraft();
+  assert.deepEqual(harness.draft().legacy_v1_drafts, [legacyDraft], "matching local and server v1 sources should be stored once");
   await flushPromises();
+  const firstBody = JSON.parse(harness.requests[0].options.body);
+  assert.deepEqual(firstBody.autonomy_settings.page_drafts["/planning"].legacy_v1_drafts, [legacyDraft]);
   harness.requests[0].reject(new Error("private synthetic backend detail"));
   await flushPromises();
 
@@ -748,11 +934,13 @@ test("failed project synchronization uses a generic error and retry saves the la
   harness.retryPageDraft();
   assert.equal(harness.draft().values[0].value, "修订后的最新草稿");
   assert.equal(harness.draft().values[1].value, "最新标题");
+  assert.deepEqual(harness.draft().legacy_v1_drafts, [legacyDraft], "saving again during retry must not duplicate or discard v1");
   await flushPromises();
 
   assert.equal(harness.requests.length, 2);
   const retryBody = JSON.parse(harness.requests[1].options.body);
   assert.deepEqual(retryBody.autonomy_settings.page_drafts["/planning"].values.map((item) => item.value), ["修订后的最新草稿", "最新标题"]);
+  assert.deepEqual(retryBody.autonomy_settings.page_drafts["/planning"].legacy_v1_drafts, [legacyDraft], "the retry PATCH must carry the original v1 payload exactly once");
   harness.requests[1].resolve({ name: "project-a", autonomy_settings: retryBody.autonomy_settings });
   await flushPromises();
   assert.equal(harness.saveState.syncStatus, "synced");

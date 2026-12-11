@@ -38,14 +38,21 @@ type ProjectLoadState =
   | { projectId: string; status: "failed" }
   | { projectId: string; status: "ready"; project: any };
 
+type LegacyPageDraft = {
+  version: 1;
+  saved_at: string;
+  values: Array<{ key: string; value: string; checked?: boolean }>;
+};
+
+type PageDraft = Omit<LegacyPageDraft, "version"> & {
+  version: 1 | 2;
+  legacy_v1_drafts?: LegacyPageDraft[];
+};
+
 type PageDraftSaveState = {
   projectId: string;
   pathname: string;
-  draft: {
-    version: 1;
-    saved_at: string;
-    values: Array<{ key: string; value: string; checked?: boolean }>;
-  };
+  draft: PageDraft;
   localStatus: "saved" | "failed";
   syncStatus: "saving" | "synced" | "failed";
 };
@@ -56,8 +63,8 @@ function isCurrentProjectLoad(requestId: number, currentRequestId: number, reque
 
 function isPageDraft(value: unknown): value is PageDraftSaveState["draft"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const draft = value as { version?: unknown; saved_at?: unknown; values?: unknown };
-  return draft.version === 1
+  const draft = value as { version?: unknown; saved_at?: unknown; values?: unknown; legacy_v1_drafts?: unknown };
+  return (draft.version === 1 || draft.version === 2)
     && typeof draft.saved_at === "string"
     && Array.isArray(draft.values)
     && draft.values.length > 0
@@ -67,7 +74,36 @@ function isPageDraft(value: unknown): value is PageDraftSaveState["draft"] {
       return typeof field.key === "string"
         && typeof field.value === "string"
         && (field.checked === undefined || typeof field.checked === "boolean");
-    });
+    })
+    && (draft.version === 1 || draft.legacy_v1_drafts === undefined
+      || Array.isArray(draft.legacy_v1_drafts) && draft.legacy_v1_drafts.every((item) => isPageDraft(item) && item.version === 1));
+}
+
+function parsePageDraft(raw: string | null): PageDraft | null {
+  if (!raw) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return isPageDraft(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function preserveLegacyPageDrafts(draft: PageDraft, ...sources: unknown[]): PageDraft {
+  // Keep legacy contents in the replacement value because the server stores one draft per path.
+  const legacyDrafts: LegacyPageDraft[] = [];
+  const seen = new Set<string>();
+  for (const source of [draft, ...sources]) {
+    if (!isPageDraft(source)) continue;
+    const candidates = source.version === 1 ? [source as LegacyPageDraft] : source.legacy_v1_drafts || [];
+    for (const candidate of candidates) {
+      const key = JSON.stringify([candidate.saved_at, candidate.values.map(({ key, value, checked }) => [key, value, checked])]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      legacyDrafts.push(candidate);
+    }
+  }
+  return legacyDrafts.length ? { ...draft, legacy_v1_drafts: legacyDrafts } : draft;
 }
 
 function pageDraftRecoveryOrder(localDraft: PageDraftSaveState["draft"] | null, serverDraft: PageDraftSaveState["draft"] | null) {
@@ -86,6 +122,21 @@ function pageDraftRecoveryOrder(localDraft: PageDraftSaveState["draft"] | null, 
   });
 
   return candidates.map(({ draft }) => draft);
+}
+
+function pageDraftFieldKey(field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): string | null {
+  const inputType = field instanceof HTMLInputElement ? field.type : "value";
+  const sectionTitle = field.closest?.(".section-card")?.querySelector(".section-heading h2")?.textContent?.trim();
+  const labelText = field.labels?.[0]?.textContent?.trim();
+  const ariaLabel = field.getAttribute?.("aria-label")?.trim();
+  let identity = "";
+  if (field.name?.trim()) identity = `name:${field.name.trim()}`;
+  else if (field.id?.trim()) identity = `id:${field.id.trim()}`;
+  else if (ariaLabel) identity = `aria:${ariaLabel}`;
+  else if (labelText) identity = `label:${sectionTitle ? `${sectionTitle}/` : ""}${labelText}`;
+
+  if (!identity) return null;
+  return `field:${JSON.stringify([identity, field.tagName, inputType])}`;
 }
 
 export function readLocalPageDraft(key: string, storage?: Pick<Storage, "getItem">): string | null {
@@ -187,6 +238,7 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
     const requestId = ++pageDraftSyncSequence.current;
     setPageDraftSaveState({ ...save, syncStatus: "saving" });
     pageDraftSyncQueue.current = pageDraftSyncQueue.current.catch(() => undefined).then(async () => {
+      let preservedSave = save;
       try {
         let cachedProject = currentProjectRef.current?.projectId === save.projectId
           ? currentProjectRef.current.project
@@ -200,9 +252,21 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
             currentProjectRef.current = { projectId: save.projectId, project: loadedProject };
           }
         }
+        const storageKey = `nwe-page-draft:${save.projectId}:${save.pathname}`;
+        const localDraft = parsePageDraft(readLocalPageDraft(storageKey));
+        const draft = preserveLegacyPageDrafts(save.draft, localDraft, cachedProject?.autonomy_settings?.page_drafts?.[save.pathname]);
+        preservedSave = { ...save, draft };
+        try {
+          // Enrich the latest local draft so an older queued save cannot replace newer form values.
+          const localCopy = preserveLegacyPageDrafts(localDraft?.version === 2 ? localDraft : draft, draft);
+          localStorage.setItem(storageKey, JSON.stringify(localCopy));
+          preservedSave.localStatus = "saved";
+        } catch {
+          preservedSave.localStatus = "failed";
+        }
         const autonomySettings = {
           ...(cachedProject?.autonomy_settings || {}),
-          page_drafts: { ...(cachedProject?.autonomy_settings?.page_drafts || {}), [save.pathname]: save.draft },
+          page_drafts: { ...(cachedProject?.autonomy_settings?.page_drafts || {}), [save.pathname]: draft },
         };
         const value = await api(`/projects/${save.projectId}`, {
           method: "PATCH",
@@ -218,30 +282,36 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
           }
         }
         if (requestId === pageDraftSyncSequence.current && currentProjectId.current === save.projectId) {
-          setPageDraftSaveState({ ...save, syncStatus: "synced" });
+          setPageDraftSaveState({ ...preservedSave, syncStatus: "synced" });
         }
       } catch {
         if (requestId === pageDraftSyncSequence.current && currentProjectId.current === save.projectId) {
-          setPageDraftSaveState({ ...save, syncStatus: "failed" });
+          setPageDraftSaveState({ ...preservedSave, syncStatus: "failed" });
         }
       }
     });
   };
   const savePageDraft = () => {
     const fields = editableFields();
-    const values = fields.map((field, index) => ({
-      key: `${index}:${field.tagName}:${field instanceof HTMLInputElement ? field.type : "value"}`,
-      value: field.value,
-      checked: field instanceof HTMLInputElement ? field.checked : undefined,
-    }));
-    const draft: PageDraftSaveState["draft"] = { version: 1, saved_at: new Date().toISOString(), values };
+    const values = fields.flatMap((field) => {
+      const key = pageDraftFieldKey(field);
+      return key ? [{ key, value: field.value, checked: field instanceof HTMLInputElement ? field.checked : undefined }] : [];
+    });
     if (!values.length) return;
 
     const saveProjectId = projectId;
     const savePathname = pathname;
+    const storageKey = `nwe-page-draft:${saveProjectId}:${savePathname}`;
+    const localDraft = parsePageDraft(readLocalPageDraft(storageKey));
+    const serverDraft = project?.autonomy_settings?.page_drafts?.[savePathname]
+      ?? (currentProjectRef.current?.projectId === saveProjectId
+        ? currentProjectRef.current.project?.autonomy_settings?.page_drafts?.[savePathname]
+        : null);
+    const previousSave = visiblePageDraftSaveState?.pathname === savePathname ? visiblePageDraftSaveState.draft : null;
+    const draft = preserveLegacyPageDrafts({ version: 2, saved_at: new Date().toISOString(), values }, localDraft, serverDraft, previousSave);
     let localStatus: PageDraftSaveState["localStatus"] = "saved";
     try {
-      localStorage.setItem(`nwe-page-draft:${saveProjectId}:${savePathname}`, JSON.stringify(draft));
+      localStorage.setItem(storageKey, JSON.stringify(draft));
     } catch {
       localStatus = "failed";
     }
@@ -280,10 +350,13 @@ export function ProjectShell({ projectId, children }: { projectId: string; child
       }
       if (isPageDraft(localServerDraft)) serverDraft = localServerDraft;
       for (const parsed of pageDraftRecoveryOrder(localDraft, serverDraft)) {
+        if (parsed.version !== 2) break;
         try {
           const saved = new Map(parsed.values.map((item) => [item.key, item]));
-          editableFields().forEach((field, fieldIndex) => {
-            const item = saved.get(`${fieldIndex}:${field.tagName}:${field instanceof HTMLInputElement ? field.type : "value"}`);
+          editableFields().forEach((field) => {
+            const key = pageDraftFieldKey(field);
+            if (!key) return;
+            const item = saved.get(key);
             if (!item) return;
             if (field instanceof HTMLInputElement && ["checkbox", "radio"].includes(field.type)) {
               const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked")?.set;
