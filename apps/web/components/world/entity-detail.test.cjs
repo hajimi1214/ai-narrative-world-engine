@@ -89,10 +89,49 @@ test("entity ownership guard rejects missing or mismatched project ownership bef
   const profilePosition = source.indexOf("const profile = entityProfilePresentation(item.profile)");
   assert.ok(guardPosition >= 0 && guardPosition < profilePosition,
     "the ownership check must return before any entity details are read for rendering");
-  assert.match(source.slice(guardPosition, profilePosition), /return <ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/>/,
+  assert.match(source.slice(guardPosition, profilePosition), /return <main className="stack">\{backLink\}<ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/><\/main>/,
     "mismatched or missing ownership should retain a safe retry path");
 });
 
 test("entity query failures keep the generic error and retry path", () => {
-  assert.match(source, /if \(query\.isError\) return <ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/>/);
+  assert.match(source, /if \(query\.isError\) return <main className="stack">\{backLink\}<ErrorState message="暂时无法读取世界实体。" retry=\{\(\) => void query\.refetch\(\)\} \/><\/main>/);
+});
+
+test("entity details link back to the current project's world encyclopedia in every page state", () => {
+  const component = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "EntityDetail");
+  assert.ok(component, "the entity detail component should remain identifiable");
+
+  let backLink;
+  const pageReturns = [];
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "backLink") {
+      backLink = node.initializer;
+    }
+    if (ts.isReturnStatement(node) && node.expression && ts.isJsxElement(node.expression)
+      && node.expression.openingElement.tagName.getText(sourceFile) === "main") {
+      pageReturns.push(node.expression);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(component);
+
+  assert.ok(backLink && ts.isJsxElement(backLink), "the detail view should define a reusable return link");
+  assert.equal(backLink.openingElement.tagName.getText(sourceFile), "Link", "the return control should use Next.js navigation");
+  const href = backLink.openingElement.attributes.properties.find((attribute) =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === "href");
+  assert.ok(href?.initializer && ts.isJsxExpression(href.initializer), "the return link should expose a route expression");
+  assert.equal(href.initializer.expression?.getText(sourceFile), "`/projects/${projectId}/world-entities`");
+  assert.ok(backLink.getText(sourceFile).includes("返回世界百科"), "the return link should be clearly labeled");
+
+  assert.equal(pageReturns.length, 4, "loading, query failure, ownership failure, and loaded states should return page content");
+  for (const [index, page] of pageReturns.entries()) {
+    let includesBackLink = false;
+    const findBackLinkUse = (node) => {
+      if (ts.isIdentifier(node) && node.text === "backLink") includesBackLink = true;
+      if (!includesBackLink) ts.forEachChild(node, findBackLinkUse);
+    };
+    findBackLinkUse(page);
+    assert.equal(includesBackLink, true, `entity page state ${index + 1} should include the world encyclopedia link`);
+  }
 });
