@@ -13,10 +13,14 @@ const stopReasonDeclaration = sourceFile.statements.find((statement) => ts.isFun
 let directorRecoveryLinkCondition;
 let actionDeclaration;
 let createDeclaration;
+let loadInitializer;
 let acquireMutationLockInitializer;
 const findActionDeclaration = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "action") actionDeclaration = node;
   if (ts.isFunctionDeclaration(node) && node.name?.text === "create") createDeclaration = node;
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "load") {
+    loadInitializer = node.initializer;
+  }
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "acquireMutationLock") {
     acquireMutationLockInitializer = node.initializer;
   }
@@ -39,6 +43,7 @@ assert.ok(stopReasonDeclaration, "world-run stop reasons should stay testable");
 assert.ok(directorRecoveryLinkCondition, "author-intervention runs should expose a conditional director recovery link");
 assert.ok(actionDeclaration, "world run actions should stay testable through their real handler");
 assert.ok(createDeclaration, "world run creation should stay testable through its real handler");
+assert.ok(loadInitializer, "world run lookups should stay testable through their real handler");
 assert.ok(acquireMutationLockInitializer, "run mutations should share the synchronous project-scoped lock helper");
 const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declaration.getText(sourceFile)}; exports.committedSceneSummary = ${progressDeclaration.getText(sourceFile)}; exports.worldRunStopReasonMessage = ${stopReasonDeclaration.getText(sourceFile)}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -55,7 +60,7 @@ vm.runInNewContext(compiledDirectorRecoveryLink, {
   Link: "NextLink",
   React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children }) },
 });
-const compiledMutations = ts.transpileModule(`const acquireMutationLock = ${acquireMutationLockInitializer.getText(sourceFile)};\n${createDeclaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.create = create;\nexports.action = action;`, {
+const compiledMutations = ts.transpileModule(`const acquireMutationLock = ${acquireMutationLockInitializer.getText(sourceFile)};\n${createDeclaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.create = create;\nexports.action = action;\nexports.load = ${loadInitializer.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
@@ -78,6 +83,8 @@ function createMutationHarness(projectId = "project-a", requestId = 7) {
     params: { id: projectId },
     run: { id: "run-1", status: "RUNNING", scene_budget: 3, committed_scene_count: 0 },
     mutationLock: { current: null },
+    loadController: { current: null },
+    loading: [],
     busy: [],
     activeActions: [],
     runs: [],
@@ -92,8 +99,12 @@ function createMutationHarness(projectId = "project-a", requestId = 7) {
     run: state.run,
     params: state.params,
     loadRequest: state.request,
+    loadController: state.loadController,
     currentProjectId: state.project,
     mutationLock: state.mutationLock,
+    AbortController,
+    setLoading(value) { state.loading.push(value); },
+    setLoadedProjectId() {},
     setBusy(value) { state.busy.push(value); },
     setActiveActionKind(value) { state.activeActions.push(value); },
     setRun(value) { state.runs.push(value); },
@@ -143,13 +154,41 @@ function createRejectedActionHarness() {
     setMessage(value) { state.messages.push(value); },
     api(requestPath) {
       state.requests.push(requestPath);
-      return Promise.reject(new TestApiError("request failed"));
+      return Promise.reject(new TestApiError("PRIVATE_SYNTHETIC_DIAG"));
     },
     ApiError: TestApiError,
     advanceRequestPayload: helper.advanceRequestPayload,
   });
   return { action: exports.action, state };
 }
+
+test("failed lookups hide private diagnostics and preserve unknown state after cleanup", async () => {
+  const harness = createMutationHarness();
+  const pending = harness.load();
+  harness.state.requests[0].pending.reject(new TestApiError("PRIVATE_SYNTHETIC_DIAG"));
+  await pending;
+
+  assert.equal(harness.state.errors.at(-1), "无法读取世界运行状态，请刷新后重试。");
+  assert.doesNotMatch(harness.state.errors.join(" "), /PRIVATE_SYNTHETIC_DIAG/);
+  assert.equal(harness.state.unknown.at(-1), true);
+  assert.equal(harness.state.runs.at(-1), undefined);
+  assert.deepEqual(harness.state.loading, [true, false]);
+  assert.equal(harness.state.loadController.current, null);
+});
+
+test("failed creation hides private diagnostics and preserves unknown state while releasing its lock", async () => {
+  const harness = createMutationHarness();
+  const pending = harness.create();
+  harness.state.requests[0].pending.reject(new Error("PRIVATE_SYNTHETIC_DIAG"));
+  await pending;
+
+  assert.equal(harness.state.errors.at(-1), "无法确认世界运行是否已创建，请刷新状态。");
+  assert.doesNotMatch(harness.state.errors.join(" "), /PRIVATE_SYNTHETIC_DIAG/);
+  assert.deepEqual(harness.state.unknown, [true]);
+  assert.deepEqual(harness.state.busy, [true, false]);
+  assert.deepEqual(harness.state.activeActions, ["create", null]);
+  assert.equal(harness.state.mutationLock.current, null);
+});
 
 test("same-render duplicate create calls send one POST and release the lock after settling", async () => {
   const harness = createMutationHarness();
@@ -434,9 +473,11 @@ test("failed advance, pause, and resume clear the stale run and require status r
     assert.ok(state.requests[0].includes(`/autonomy/runs/run-1/${kind}`), `${kind} should target the active run`);
     assert.deepEqual(state.runs, [undefined], `${kind} failure should remove the possibly stale run`);
     assert.deepEqual(state.unknown, [true], `${kind} failure should mark the remote state unknown`);
-    assert.equal(state.errors.at(-1), "request failed", `${kind} failure should remain visible`);
+    assert.equal(state.errors.at(-1), "无法确认运行操作结果，请刷新状态。", `${kind} failure should use the safe operation message`);
+    assert.doesNotMatch(state.errors.join(" "), /PRIVATE_SYNTHETIC_DIAG/, `${kind} failure must not expose the original diagnostic`);
     assert.deepEqual(state.busy, [true, false], `${kind} failure should clear the current pending state`);
     assert.deepEqual(state.activeActions, [kind, null], `${kind} failure should clear its pending label`);
+    assert.equal(state.mutationLock.current, null, `${kind} failure should release its mutation lock`);
   }
 
   assert.match(source, /\{!run && !runStateUnknown \?/,
