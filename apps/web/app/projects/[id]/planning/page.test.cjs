@@ -498,9 +498,14 @@ const planExportHelpers = {};
 vm.runInNewContext(ts.transpileModule(planExportSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, { exports: planExportHelpers, Date });
-const compiledDownloadApprovedPlan = ts.transpileModule(`exports.downloadApprovedPlan = ${planningFunction("downloadApprovedPlan")};`, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
+const compiledDownloadApprovedPlan = ts.transpileModule([
+  planningFunction("safePlanningProjectId"),
+  `exports.downloadApprovedPlan = ${planningFunction("downloadApprovedPlan")};`,
+].join("\n"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+const compiledDownloadApprovedPlanMarkdown = ts.transpileModule([
+  planningFunction("safePlanningProjectId"),
+  `exports.downloadApprovedPlanMarkdown = ${planningFunction("downloadApprovedPlanMarkdown")};`,
+].join("\n"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
 
 function createPlanDownloadHarness(projectId, plan) {
   const calls = { blobs: [], errors: [], messages: [], clicked: 0, appended: 0 };
@@ -540,6 +545,32 @@ function createPlanDownloadHarness(projectId, plan) {
 function downloadedPlanPayload(harness) {
   assert.equal(harness.calls.blobs.length, 1);
   return JSON.parse(harness.calls.blobs[0].parts[0]);
+}
+
+function createPlanMarkdownDownloadHarness(projectId, plan) {
+  const calls = { blobs: [], errors: [], messages: [], clicked: 0, appended: 0, api: [] };
+  const anchor = { href: "", download: "", click() { calls.clicked += 1; }, remove() {} };
+  class TestBlob {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; calls.blobs.push(this); }
+  }
+  const exports = {};
+  vm.runInNewContext(compiledDownloadApprovedPlanMarkdown, {
+    exports,
+    params: { id: projectId },
+    plan,
+    Blob: TestBlob,
+    URL: { createObjectURL() { return `blob:${calls.blobs.length}`; }, revokeObjectURL() {} },
+    document: {
+      createElement(name) { assert.equal(name, "a"); return anchor; },
+      body: { appendChild() { calls.appended += 1; } },
+    },
+    setTimeout() {},
+    buildApprovedPlanMarkdown: planExportHelpers.buildApprovedPlanMarkdown,
+    setError(value) { calls.errors.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    api(...args) { calls.api.push(args); throw new Error("Markdown export must stay local"); },
+  });
+  return { calls, anchor, download: exports.downloadApprovedPlanMarkdown };
 }
 
 test("approved plan downloads include a safe project id so same-version projects remain distinguishable", () => {
@@ -586,6 +617,51 @@ test("unapproved plan export keeps the approval gate and does not create a downl
   assert.equal(harness.calls.blobs.length, 0);
   assert.equal(harness.calls.appended, 0);
   assert.equal(harness.calls.clicked, 0);
+});
+
+test("approved Markdown export downloads the current plan locally without mutating it", () => {
+  const plan = {
+    id: "plan-markdown", version: 5, status: "APPROVED", premise: "合成故事种子",
+    framing: { target_chapters: 12 }, macro_plan: { logline: "合成整本方向" },
+    volumes: [{ id: "volume-1", number: 1, title: "合成卷" }],
+    arcs: [{ id: "arc-1", number: 1, volume_number: 1, title: "合成弧" }],
+    chapters: [{ id: "chapter-1", number: 1, volume_number: 1, arc_number: 1, title: "合成任务" }],
+  };
+  const before = JSON.stringify(plan);
+  Object.freeze(plan.volumes[0]); Object.freeze(plan.volumes);
+  Object.freeze(plan.arcs[0]); Object.freeze(plan.arcs);
+  Object.freeze(plan.chapters[0]); Object.freeze(plan.chapters);
+  Object.freeze(plan);
+  const harness = createPlanMarkdownDownloadHarness("tidal-echo", plan);
+
+  harness.download();
+
+  assert.equal(harness.calls.blobs.length, 1);
+  assert.equal(harness.calls.blobs[0].type, "text/markdown;charset=utf-8");
+  assert.match(harness.calls.blobs[0].parts[0], /合成故事种子/);
+  assert.match(harness.calls.blobs[0].parts[0], /合成卷/);
+  assert.match(harness.calls.blobs[0].parts[0], /合成弧/);
+  assert.match(harness.calls.blobs[0].parts[0], /合成任务/);
+  assert.equal(harness.anchor.download, "approved-story-plan-tidal-echo-v5.md");
+  assert.equal(harness.calls.appended, 1);
+  assert.equal(harness.calls.clicked, 1);
+  assert.deepEqual(harness.calls.api, [], "the export must not make an additional request");
+  assert.equal(JSON.stringify(plan), before, "the local export must not modify the loaded plan");
+  assert.match(source, /plan\.status === "APPROVED" && <button className="secondary" onClick=\{downloadApprovedPlanMarkdown\} disabled=\{busy\}><FileText size=\{15\} \/>导出规划 Markdown<\/button>/);
+});
+
+test("draft planning has no Markdown export control and the handler refuses unapproved plans", () => {
+  const harness = createPlanMarkdownDownloadHarness("tidal-echo", { id: "plan-draft", version: 2, status: "DRAFT" });
+
+  harness.download();
+
+  assert.match(source, /plan\.status === "APPROVED" && <button[^>]*downloadApprovedPlanMarkdown/);
+  assert.doesNotMatch(source, /plan\.status !== "APPROVED" && <button[^>]*导出规划 Markdown/);
+  assert.deepEqual(harness.calls.errors, ["", "仅已审批的全书规划可以导出。"]);
+  assert.equal(harness.calls.blobs.length, 0);
+  assert.equal(harness.calls.appended, 0);
+  assert.equal(harness.calls.clicked, 0);
+  assert.deepEqual(harness.calls.api, []);
 });
 
 test("planning mutations capture project request ownership before updating page state", () => {
