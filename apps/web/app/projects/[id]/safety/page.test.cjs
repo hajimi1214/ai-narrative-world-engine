@@ -88,6 +88,9 @@ const actionCode = ts.transpileModule([
   `const importBackup = ${componentInitializer("importBackup")};`,
   "exports.actions = { download, checkpoint, importBackup };",
 ].join("\n"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+const loadCode = ts.transpileModule(`exports.load = ${componentInitializer("load")};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
 
 function deferred() {
   let resolve;
@@ -99,7 +102,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createActionHarness(projectId = "project-a") {
+function createActionHarness(projectId = "project-a", includePageLoad = false) {
   const state = { projectId, actionId: 0, lock: null, errorRetryAction: "load", requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
   const actionLock = { current: null };
   const actionSequence = { current: 0 };
@@ -107,12 +110,13 @@ function createActionHarness(projectId = "project-a") {
   const params = { id: projectId };
   const exports = {};
   const load = async () => { state.loads += 1; };
-  vm.runInNewContext(actionCode, {
+  const runtime = {
     exports,
     params,
     actionLock,
     actionSequence,
     currentProjectId,
+    requestSequence: { current: 0 },
     isCurrentSafetyRequest: helper.isCurrentSafetyRequest,
     safeSafetyProjectId: helper.safeSafetyProjectId,
     setBusy(value) { state.busy.push(value); },
@@ -120,6 +124,9 @@ function createActionHarness(projectId = "project-a") {
     setError(value) { state.errors.push(value); },
     setMessage(value) { state.messages.push(value); },
     setErrorRetryAction(value) { state.errorRetryAction = value; },
+    setStatus() {},
+    setSnapshots() {},
+    setLoadedProjectId() {},
     load,
     api(path, options) {
       const request = deferred();
@@ -152,14 +159,19 @@ function createActionHarness(projectId = "project-a") {
     },
     Date,
     JSON,
-  });
+  };
+  if (includePageLoad) {
+    vm.runInNewContext(loadCode, runtime);
+    runtime.load = exports.load;
+  }
+  vm.runInNewContext(actionCode, runtime);
   return {
     state,
     params,
     actionLock,
     actionSequence,
     currentProjectId,
-    load,
+    load: runtime.load,
     ...exports.actions,
   };
 }
@@ -193,6 +205,28 @@ test("a failed backup download retry starts another export GET", async () => {
   harness.state.fetches[1].resolve({ ok: true, async blob() { return "backup"; } });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(harness.state.downloads, 1);
+});
+
+test("a later safety read failure replaces the retry route from an earlier download failure", async () => {
+  const harness = createActionHarness("project-a", true);
+  const pendingLoad = harness.load();
+  const pendingDownload = harness.download();
+  harness.state.fetches[0].reject(new Error("synthetic export failure"));
+  await pendingDownload;
+  assert.equal(harness.state.errorRetryAction, "download");
+
+  harness.state.requests[0].reject(new Error("synthetic status read failure"));
+  harness.state.requests[1].resolve([]);
+  await pendingLoad;
+
+  assert.equal(harness.state.errors.at(-1), "无法读取作品安全状态");
+  assert.equal(harness.state.errorRetryAction, "load", "the displayed read error must offer a status reload");
+  retryHelper.createRetry(harness.state.errorRetryAction, harness.download, harness.load)();
+  assert.equal(harness.state.fetches.length, 1, "retrying the read failure must not start another export");
+  assert.equal(harness.state.requests.length, 4, "retrying reads both the safety status and snapshots");
+  harness.state.requests[2].resolve({ safe: true, snapshot_count: 0, current_checkpoint: false, message: "synthetic status" });
+  harness.state.requests[3].resolve([]);
+  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test("checkpoint POST failures retry by refreshing status without creating another snapshot", async () => {

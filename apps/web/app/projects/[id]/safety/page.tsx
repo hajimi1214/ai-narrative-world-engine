@@ -61,7 +61,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
       setStatus(safety); setSnapshots(history || []); setLoadedProjectId(projectId);
     } catch (reason) {
       if (!isCurrentSafetyRequest(requestId, requestSequence.current, projectId, currentProjectId.current)) return;
-      setStatus(null); setSnapshots([]); setError(reason instanceof ApiError ? reason.message : "无法读取作品安全状态"); setLoadedProjectId(projectId);
+      setStatus(null); setSnapshots([]); setError(reason instanceof ApiError ? reason.message : "无法读取作品安全状态"); setErrorRetryAction("load"); setLoadedProjectId(projectId);
     }
   };
   useEffect(() => {
@@ -112,7 +112,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
       if (!isCurrentAction()) return;
       setMessage("当前作品状态已记为恢复点。" ); await load();
     } catch (reason) {
-      if (isCurrentAction()) setError(`${reason instanceof ApiError ? reason.message : "无法创建恢复点"}。请刷新快照确认请求是否已完成，避免重复记录恢复点。`);
+      if (isCurrentAction()) { setError(`${reason instanceof ApiError ? reason.message : "无法创建恢复点"}。请刷新快照确认请求是否已完成，避免重复记录恢复点。`); setErrorRetryAction("load"); }
     } finally {
       const current = isCurrentAction(); releaseAction(lock);
       if (current) { setBusy(false); setActiveAction(null); }
@@ -132,7 +132,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
       if (!isCurrentAction()) return;
       setMessage("恢复副本已创建，正在打开它。" ); window.location.href = `/projects/${result.project.id}`;
     } catch (reason) {
-      if (isCurrentAction()) setError(`${reason instanceof ApiError ? reason.message : "导入失败，请确认选择的是平台备份文件"}。请检查小说库是否已出现恢复副本，确认后再决定是否重新导入。`);
+      if (isCurrentAction()) { setError(`${reason instanceof ApiError ? reason.message : "导入失败，请确认选择的是平台备份文件"}。请检查小说库是否已出现恢复副本，确认后再决定是否重新导入。`); setErrorRetryAction("load"); }
     } finally {
       const current = isCurrentAction(); releaseAction(lock);
       if (current) { setBusy(false); setActiveAction(null); }
