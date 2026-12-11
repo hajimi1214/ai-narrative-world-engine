@@ -17,17 +17,19 @@ const declaration = sourceFile.statements.find((statement) => ts.isFunctionDecla
 const filterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterUnresolvedForeshadowings");
 const timelineChapterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "timelineEventChapterNumber");
 const timelineFilterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterTimelineEvents");
+const characterFilterDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "filterContinuityCharacterStates");
 const safeProjectIdDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "safeContinuityProjectId");
 assert.ok(declaration, "snapshot request currentness should stay testable");
 assert.ok(filterDeclaration, "unresolved foreshadowing filtering should stay testable");
 assert.ok(timelineChapterDeclaration, "timeline event source chapters should stay testable");
 assert.ok(timelineFilterDeclaration, "timeline event filtering should stay testable");
+assert.ok(characterFilterDeclaration, "snapshot character-state filtering should stay testable");
 assert.ok(safeProjectIdDeclaration, "continuity export filenames should share a testable project-id sanitizer");
-const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\n${timelineFilterDeclaration.getText(sourceFile)}\n${safeProjectIdDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;\nexports.filterTimelineEvents = filterTimelineEvents;\nexports.safeContinuityProjectId = safeContinuityProjectId;`, {
+const compiled = ts.transpileModule(`${declaration.getText(sourceFile)}\n${filterDeclaration.getText(sourceFile)}\n${timelineChapterDeclaration.getText(sourceFile)}\n${timelineFilterDeclaration.getText(sourceFile)}\n${characterFilterDeclaration.getText(sourceFile)}\n${safeProjectIdDeclaration.getText(sourceFile)}\nexports.isCurrentSnapshotRequest = isCurrentSnapshotRequest;\nexports.filterUnresolvedForeshadowings = filterUnresolvedForeshadowings;\nexports.timelineEventChapterNumber = timelineEventChapterNumber;\nexports.filterTimelineEvents = filterTimelineEvents;\nexports.filterContinuityCharacterStates = filterContinuityCharacterStates;\nexports.safeContinuityProjectId = safeContinuityProjectId;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
-vm.runInNewContext(compiled, { exports: helper });
+vm.runInNewContext(compiled, { exports: helper, list: (value) => Array.isArray(value) ? value : [] });
 
 test("only the latest volume snapshot request may update result or error state", () => {
   const firstRequest = 1;
@@ -68,6 +70,7 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
     message: "old message",
     unresolvedQuery: "old foreshadowing query",
     timelineQuery: "old timeline query",
+    characterQuery: "old character query",
     loadingVolumeId: "old-volume",
   };
   const runtime = {
@@ -84,6 +87,7 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
     setMessage(value) { state.message = value; },
     setUnresolvedForeshadowingQuery(value) { state.unresolvedQuery = value; },
     setTimelineEventQuery(value) { state.timelineQuery = value; },
+    setCharacterStateQuery(value) { state.characterQuery = value; },
     setLoadingVolumeId(value) { state.loadingVolumeId = value; },
     api(path) {
       let resolve;
@@ -115,6 +119,7 @@ test("changing projects clears old continuity data before the new volume list lo
   assert.equal(state.message, "");
   assert.equal(state.unresolvedQuery, "");
   assert.equal(state.timelineQuery, "");
+  assert.equal(state.characterQuery, "");
   assert.equal(state.loadingVolumeId, null);
 });
 
@@ -257,6 +262,7 @@ function createSnapshotReadHarness(initialSnapshotReadError = null) {
     snapshot: null,
     errors: [],
     snapshotReadErrors: [],
+    characterQuery: "old character query",
   };
   const runtime = {
     exports: {},
@@ -268,6 +274,7 @@ function createSnapshotReadHarness(initialSnapshotReadError = null) {
     setSnapshotReadError(value) { state.snapshotReadError = value; state.snapshotReadErrors.push(value); },
     setSnapshotState(value) { state.snapshot = value; },
     setUnresolvedForeshadowingQuery() {}, setTimelineEventQuery() {},
+    setCharacterStateQuery(value) { state.characterQuery = value; },
     api(path) {
       let resolve;
       let reject;
@@ -438,6 +445,80 @@ test("character known-fact evidence links to its source chapter and retains prop
   assert.match(factRows, /continuityEvidenceChapterHref\(params\.id, chapterNumber\)/, "only a valid source chapter should produce a deep link");
   assert.match(factRows, /chapterHref \? <> · <Link href=\{chapterHref\}>第 \{chapterNumber\} 章<\/Link><\/>/, "a resolvable fact should link to its chapter");
   assert.match(factRows, /\{fact\.proposition\}/, "the known-fact proposition should remain visible when no chapter link is available");
+});
+
+test("an empty character-state query preserves all snapshot entries and their original objects", () => {
+  const entries = [["character-a", { name: "林澄" }], ["character-b", { name: "周远" }]];
+  assert.equal(helper.filterContinuityCharacterStates(entries, ""), entries);
+  assert.equal(helper.filterContinuityCharacterStates(entries, "  \t"), entries);
+  assert.deepEqual(Array.from(helper.filterContinuityCharacterStates([], "林")), []);
+});
+
+test("character-state filtering finds Chinese names and trimmed case-insensitive name or ID fragments", () => {
+  const entries = [["character-lin", { name: "林澄" }], ["Character-Aster", { name: "Aster Chen" }]];
+  assert.deepEqual(helper.filterContinuityCharacterStates(entries, "林"), [entries[0]]);
+  assert.deepEqual(helper.filterContinuityCharacterStates(entries, "  ASTER CH  "), [entries[1]]);
+  assert.deepEqual(helper.filterContinuityCharacterStates(entries, " character-AST "), [entries[1]]);
+});
+
+test("matching a sealed known-fact proposition keeps the character's complete original state", () => {
+  const entries = [
+    ["character-lin", {
+      name: "林澄", current_state: { location: "档案室" }, physical_state: { status: "疲惫" },
+      emotional_state: { mood: "警觉" }, relationships: { colleague: "周远" },
+      known_facts_at_seal: [{ proposition: "警报记录出现时间矛盾。", chapter_number: 3 }, { proposition: "The archive door is locked." }],
+    }],
+    ["character-zhou", { name: "周远", known_facts_at_seal: [{ proposition: "风暴将至。" }] }],
+  ];
+  for (const query of ["时间矛盾", "  ARCHIVE DOOR  "]) {
+    const result = helper.filterContinuityCharacterStates(entries, query);
+    assert.equal(result.length, 1);
+    assert.equal(result[0], entries[0], "a fact match must return the original complete character entry");
+    assert.equal(result[0][1].known_facts_at_seal.length, 2, "search must preserve other known facts in the matched state");
+  }
+});
+
+test("character-state filtering tolerates missing or malformed known-fact lists", () => {
+  const entries = [
+    ["missing-facts", { name: "林澄" }],
+    ["null-facts", { name: "周远", known_facts_at_seal: null }],
+    ["malformed-facts", { name: "乔安", known_facts_at_seal: "archive" }],
+  ];
+  assert.deepEqual(Array.from(helper.filterContinuityCharacterStates(entries, "archive")), []);
+  assert.deepEqual(helper.filterContinuityCharacterStates(entries, "周远"), [entries[1]]);
+});
+
+test("character-state searching leaves snapshot values intact when no entry matches", () => {
+  const entries = [["character-lin", { name: "林澄", known_facts_at_seal: [{ proposition: "风暴将至。" }] }]];
+  const before = JSON.stringify(entries);
+  assert.deepEqual(Array.from(helper.filterContinuityCharacterStates(entries, "未匹配信息")), []);
+  assert.equal(JSON.stringify(entries), before);
+  assert.equal(helper.filterContinuityCharacterStates(entries, "")[0], entries[0]);
+});
+
+test("character-state results expose a labeled search, match count, and a clear action for empty matches", () => {
+  const start = source.indexOf("<details><summary>人物状态（");
+  const end = source.indexOf("<details><summary>关系变化（", start);
+  assert.ok(start >= 0 && end > start, "character-state search should remain scoped to its snapshot section");
+  const section = source.slice(start, end);
+  assert.match(section, /<input type="search" value=\{characterStateQuery\}/);
+  assert.match(section, /onChange=\{\(event\) => setCharacterStateQuery\(event\.target\.value\)\}/);
+  assert.match(section, /aria-label="筛选人物状态"/);
+  assert.match(section, /role="status" aria-live="polite">匹配 \{visibleCharacterStates\.length\} \/ \{characterStates\.length\}/);
+  assert.match(section, /visibleCharacterStates\.map\(\(\[id, item\]\)/);
+  assert.match(section, /没有匹配的人物状态。/);
+  assert.match(section, /onClick=\{\(\) => setCharacterStateQuery\(""\)\}>清除筛选/);
+  assert.match(section, /暂无人物状态。/);
+});
+
+test("reading another snapshot clears the character-state search before its request completes", async () => {
+  const { runtime, requests, state } = createSnapshotReadHarness();
+  const pending = runtime.exports.read({ id: "volume-b", volume_number: 2 });
+  assert.equal(state.characterQuery, "");
+  assert.equal(requests.length, 1);
+  assert.equal(state.snapshot, null);
+  requests[0].resolve({ snapshot: { id: "snapshot-b", character_states: {} } });
+  await pending;
 });
 
 test("an empty timeline-event query keeps every event", () => {

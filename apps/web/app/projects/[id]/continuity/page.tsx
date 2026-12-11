@@ -27,6 +27,16 @@ function filterUnresolvedForeshadowings(items: any[], query: string) {
       .some((value) => String(value).toLocaleLowerCase().includes(normalizedQuery));
   });
 }
+function filterContinuityCharacterStates(items: Array<[string, any]>, query: string) {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) return items;
+  return items.filter(([id, item]) => [
+    id,
+    item?.character_id,
+    item?.name,
+    ...list(item?.known_facts_at_seal).map((fact) => fact?.proposition),
+  ].some((value) => typeof value === "string" && value.toLocaleLowerCase().includes(normalizedQuery)));
+}
 function timelineEventChapterNumber(event: any, chapterBySceneId: Map<string, number>): number | null {
   if (Number.isSafeInteger(event.chapter_number) && event.chapter_number > 0) return event.chapter_number;
   const chapterNumber = typeof event.scene_id === "string" ? chapterBySceneId.get(event.scene_id) : undefined;
@@ -83,6 +93,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     ? snapshotVersionValue as number
     : null;
   const [unresolvedForeshadowingQuery, setUnresolvedForeshadowingQuery] = useState(""); const [timelineEventQuery, setTimelineEventQuery] = useState(""); const [loadingVolumeId, setLoadingVolumeId] = useState<string | null>(null);
+  const [characterStateQuery, setCharacterStateQuery] = useState("");
   const currentProjectId = useRef(params.id);
   currentProjectId.current = params.id;
   const volumeListRequestSequence = useRef(0);
@@ -119,7 +130,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     setVolumeList(null);
     setSnapshotState(null);
     setSnapshotReadError(null);
-    setError(""); setMessage(""); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setLoadingVolumeId(null);
+    setError(""); setMessage(""); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setCharacterStateQuery(""); setLoadingVolumeId(null);
     void api(`/projects/${projectId}/volumes`)
       .then((value: unknown) => {
         if (requestId !== volumeListRequestSequence.current || currentProjectId.current !== projectId) return;
@@ -187,7 +198,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     const projectId = params.id;
     const requestId = ++snapshotRequestSequence.current;
     setLoadingVolumeId(volume.id);
-    setError(""); setSnapshotReadError(null); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery("");
+    setError(""); setSnapshotReadError(null); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setCharacterStateQuery("");
     try {
       const nextSnapshot = await api(`/projects/${projectId}/volumes/${volume.id}/continuity`) as Record<string, any>;
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) {
@@ -302,6 +313,8 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const visibleUnresolvedForeshadowings = filterUnresolvedForeshadowings(unresolvedForeshadowings, unresolvedForeshadowingQuery);
   const timelineEvents = list(snapshot?.snapshot?.timeline_end?.timeline_events);
   const visibleTimelineEvents = filterTimelineEvents(timelineEvents, timelineEventQuery, chapterBySceneId);
+  const characterStates = mapEntries(snapshot?.snapshot?.character_states);
+  const visibleCharacterStates = filterContinuityCharacterStates(characterStates, characterStateQuery);
   const worldTimeCompleteness = snapshot?.snapshot?.timeline_end
     ? summarizePublishedSceneWorldTime(publishedScenes, snapshot.snapshot.timeline_end.scene_count)
     : null;
@@ -347,14 +360,14 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
           {worldTimeCompleteness?.status === "INCOMPLETE" && <div className="preview-warning" role="status"><Archive size={16} /><div><span>{worldTimeCompleteness.withWorldTime}/{worldTimeCompleteness.total} 个发布场景有有效世界时间（{worldTimeCompleteness.coveragePercent}%）；缺失 {worldTimeCompleteness.missing.length} 个场景。</span><small>{worldTimeCompleteness.missing.map((item, index) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <span key={item.scene_id || `${item.sequence ?? "scene"}-${index}`}>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number ?? "?"} 章`}·场景 {item.sequence ?? "?"}{index < worldTimeCompleteness.missing.length - 1 ? "、" : ""}</span>; })}</small></div></div>}
           <details><summary>发布场景与检查点（{publishedScenes.length}）</summary><div className="resource-list">{publishedScenes.map((item) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <article className="resource-row" key={item.scene_id}><strong className="resource-title">{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章 · 场景 {item.sequence}</Link> : `第 ${item.chapter_number} 章 · 场景 ${item.sequence}`}</strong><span>{item.world_time || "未设世界时间"} · 地点 {item.location_id || "未记录"}</span><small>提交 {item.scene_commit_id}</small><small>检查点 {item.checkpoint_id} · {item.checkpoint_fingerprint}</small><small>正式世界 {item.pre_world_fingerprint} → {item.post_world_fingerprint}</small></article>; })}</div></details>
           <details><summary>时间线事件（{timelineEvents.length}）</summary><div className="stack"><div className="row"><label className="field" style={{ flex: "1 1 240px", maxWidth: 420 }}><span>筛选时间线事件</span><input type="search" value={timelineEventQuery} onChange={(event) => setTimelineEventQuery(event.target.value)} aria-label="筛选时间线事件" /></label><small className="muted" role="status" aria-live="polite">匹配 {visibleTimelineEvents.length} / {timelineEvents.length} 条</small></div>{visibleTimelineEvents.length ? <div className="resource-list">{visibleTimelineEvents.map((item) => { const chapterNumber = timelineEventChapterNumber(item, chapterBySceneId); const chapterHref = continuityEvidenceChapterHref(params.id, chapterNumber); return <article className="resource-row" key={item.timeline_event_id}><strong className="resource-title">{item.event_type} · {item.sequence ?? "-"}.{item.ordinal ?? "-"}</strong><span>场景 {item.scene_id || "-"} · {item.world_time || "无世界时间"}{chapterHref ? <> · <Link href={chapterHref}>第 {chapterNumber} 章</Link></> : null}</span><small>{item.target_type && item.target_id ? `${item.target_type} ${item.target_id} ${item.path || ""}` : item.source_type}</small><small>{JSON.stringify(item.before_value)} → {JSON.stringify(item.after_value)}</small><small>{item.event_fingerprint}</small></article>; })}</div> : timelineEventQuery.trim() && timelineEvents.length > 0 ? <div className="stack"><p role="status" className="muted">没有匹配的时间线事件。</p><button type="button" className="secondary" onClick={() => setTimelineEventQuery("")}>清除筛选</button></div> : <p className="muted" role="status">暂无时间线事件。</p>}</div></details>
-          <details><summary>人物状态（{mapEntries(snapshot.snapshot?.character_states).length}）</summary><div className="resource-list">{mapEntries(snapshot.snapshot?.character_states).map(([id, item]) => {
+          <details><summary>人物状态（{characterStates.length}）</summary><div className="stack"><div className="row"><label className="field" style={{ flex: "1 1 240px", maxWidth: 420, minWidth: 0 }}><span>筛选人物状态</span><input type="search" value={characterStateQuery} onChange={(event) => setCharacterStateQuery(event.target.value)} aria-label="筛选人物状态" placeholder="姓名、人物 ID 或已知事实" /></label><small className="muted" role="status" aria-live="polite">匹配 {visibleCharacterStates.length} / {characterStates.length} 位</small></div>{visibleCharacterStates.length ? <div className="resource-list">{visibleCharacterStates.map(([id, item]) => {
             const knownFacts = list(item.known_facts_at_seal);
             return <article className="resource-row" key={id}><strong className="resource-title">{item.name || id}</strong><span>当前状态 {JSON.stringify(item.current_state || {})}</span><small>身体 {JSON.stringify(item.physical_state || {})} · 情绪 {JSON.stringify(item.emotional_state || {})}</small><small>关系 {JSON.stringify(item.relationships || {})}</small><small>已知事实 {knownFacts.length ? knownFacts.map((fact, index) => {
               const chapterNumber = timelineEventChapterNumber(fact, chapterBySceneId);
               const chapterHref = continuityEvidenceChapterHref(params.id, chapterNumber);
               return <span key={fact.id || fact.fact_ref || fact.scene_id || `${id}-fact-${index}`}>{fact.proposition}{chapterHref ? <> · <Link href={chapterHref}>第 {chapterNumber} 章</Link></> : null}{index < knownFacts.length - 1 ? "、" : ""}</span>;
             }) : "无"}</small></article>;
-          })}</div></details>
+          })}</div> : characterStateQuery.trim() && characterStates.length > 0 ? <div className="stack"><p role="status" className="muted">没有匹配的人物状态。</p><button type="button" className="secondary" onClick={() => setCharacterStateQuery("")}>清除筛选</button></div> : <p className="muted" role="status">暂无人物状态。</p>}</div></details>
           <details><summary>关系变化（{list(snapshot.snapshot?.relationship_changes).length}）</summary><div className="resource-list">{list(snapshot.snapshot?.relationship_changes).map((item) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <article className="resource-row" key={item.event_id}><strong className="resource-title">{item.character_id} · {item.path}</strong><span>{JSON.stringify(item.before_value)} → {JSON.stringify(item.after_value)}</span><small>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number} 章`} · 场景 {item.scene_id}</small><small>时间线事件 {item.event_id} · {item.event_fingerprint}</small></article>; })}</div></details>
           <details><summary>地点状态（{mapEntries(snapshot.snapshot?.location_states).length}）</summary><div className="resource-list">{mapEntries(snapshot.snapshot?.location_states).map(([id, item]) => <article className="resource-row" key={id}><strong className="resource-title">{item.name || id}</strong><span>{JSON.stringify(item.profile || {})}</span><small>正式世界地点 ID {id}</small></article>)}</div></details>
           <details><summary>物品状态（{mapEntries(snapshot.snapshot?.item_states).length}）</summary><div className="resource-list">{mapEntries(snapshot.snapshot?.item_states).map(([id, item]) => <article className="resource-row" key={id}><strong className="resource-title">{item.name || id}</strong><span>{JSON.stringify(item.profile || {})}</span><small>正式世界物品 ID {id}</small></article>)}</div></details>
