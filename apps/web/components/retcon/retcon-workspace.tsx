@@ -21,6 +21,15 @@ function filterRetconRequests(items: any[], status: string) {
     : items.filter((item) => (item.effective_status || item.status) === status);
 }
 
+function currentRetconRequestFilter(
+  selection: { projectId: string; generation: number; value: string } | null,
+  scope: { projectId: string; generation: number },
+) {
+  return selection?.projectId === scope.projectId && selection.generation === scope.generation
+    ? selection.value
+    : "all";
+}
+
 function safeRetconProjectId(projectId: string) {
   return projectId.replace(/[^a-zA-Z0-9_-]/g, "") || "project";
 }
@@ -38,7 +47,14 @@ function downloadRetconImpactPlan(projectId: string, plan: any, items: any[]) {
 }
 
 export function RetconWorkspace({ projectId }: { projectId: string }) {
-  const router=useRouter(); const client=useQueryClient(); const [open,setOpen]=useState(false); const [revisionId,setRevisionId]=useState(""); const [reason,setReason]=useState(""); const [rollbackId,setRollbackId]=useState<string | null>(null); const [requestStatusFilter,setRequestStatusFilter]=useState("all");
+  const router=useRouter(); const client=useQueryClient(); const [open,setOpen]=useState(false); const [revisionId,setRevisionId]=useState(""); const [reason,setReason]=useState(""); const [rollbackId,setRollbackId]=useState<string | null>(null);
+  const requestFilterScope = useRef({ projectId, generation: 0 });
+  if (requestFilterScope.current.projectId !== projectId) {
+    requestFilterScope.current = { projectId, generation: requestFilterScope.current.generation + 1 };
+  }
+  const [requestStatusSelection, setRequestStatusSelection] = useState(() => ({ ...requestFilterScope.current, value: "all" }));
+  const requestStatusFilter = currentRetconRequestFilter(requestStatusSelection, requestFilterScope.current);
+  const setRequestStatusFilter = (value: string) => setRequestStatusSelection({ ...requestFilterScope.current, value });
   const currentProjectId = useRef(projectId);
   currentProjectId.current = projectId;
   const revisions=useQuery({queryKey:["revisions",projectId],queryFn:()=>api(`/projects/${projectId}/revisions`) as Promise<any[]>}); const requests=useQuery({queryKey:["retcon-requests",projectId],queryFn:()=>api(`/projects/${projectId}/retcon/requests`) as Promise<any[]>}); const applications=useQuery({queryKey:["retcon-applications",projectId],queryFn:()=>api(`/projects/${projectId}/retcon/applications`) as Promise<any[]>});

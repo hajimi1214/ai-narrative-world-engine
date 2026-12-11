@@ -18,8 +18,12 @@ const filterRetconRequestsDeclaration = sourceFile.statements.find((statement) =
   ts.isFunctionDeclaration(statement) && statement.name?.text === "filterRetconRequests",
 );
 assert.ok(filterRetconRequestsDeclaration, "history-retcon request filtering should remain testable");
+const currentRetconRequestFilterDeclaration = sourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "currentRetconRequestFilter",
+);
+assert.ok(currentRetconRequestFilterDeclaration, "request filters should be scoped to the current project generation");
 const filterRetconRequestsCompiled = ts.transpileModule(
-  `exports.filterRetconRequests = ${filterRetconRequestsDeclaration.getText(sourceFile)}`,
+  `${filterRetconRequestsDeclaration.getText(sourceFile)}\n${currentRetconRequestFilterDeclaration.getText(sourceFile)}\nexports.filterRetconRequests = filterRetconRequests;\nexports.currentRetconRequestFilter = currentRetconRequestFilter;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const requestFilterHelper = {};
@@ -382,9 +386,31 @@ test("history-retcon requests filter by effective status and fall back to stored
   );
 });
 
+test("request status selection is retained only for the same project generation", () => {
+  assert.equal(requestFilterHelper.currentRetconRequestFilter(
+    { projectId: "project-a", generation: 0, value: "STALE" },
+    { projectId: "project-a", generation: 0 },
+  ), "STALE");
+  assert.equal(requestFilterHelper.currentRetconRequestFilter(
+    { projectId: "project-a", generation: 0, value: "STALE" },
+    { projectId: "project-b", generation: 1 },
+  ), "all");
+  assert.equal(requestFilterHelper.currentRetconRequestFilter(null, { projectId: "project-a", generation: 0 }), "all");
+});
+
+test("returning to a project does not revive its previous request filter generation", () => {
+  const previousProjectASelection = { projectId: "project-a", generation: 0, value: "PENDING" };
+  assert.equal(requestFilterHelper.currentRetconRequestFilter(previousProjectASelection, { projectId: "project-b", generation: 1 }), "all");
+  assert.equal(requestFilterHelper.currentRetconRequestFilter(previousProjectASelection, { projectId: "project-a", generation: 2 }), "all");
+});
+
 test("request status chips expose their selection and filter only the request list", () => {
   const section = retconRequestSection();
 
+  assert.match(source, /const requestFilterScope = useRef\(\{ projectId, generation: 0 \}\)/);
+  assert.match(source, /if \(requestFilterScope\.current\.projectId !== projectId\)\s*\{\s*requestFilterScope\.current = \{ projectId, generation: requestFilterScope\.current\.generation \+ 1 \};\s*\}/);
+  assert.match(source, /const requestStatusFilter = currentRetconRequestFilter\(requestStatusSelection, requestFilterScope\.current\)/);
+  assert.match(source, /const setRequestStatusFilter = \(value: string\) => setRequestStatusSelection\(\{ \.\.\.requestFilterScope\.current, value \}\)/);
   assert.match(section, /role="group" aria-label="筛选历史改写请求状态"/);
   assert.match(section, /requestStatuses\.map\(\(status\) => <button/);
   assert.match(section, /aria-pressed=\{requestStatusFilter === status\}/);
