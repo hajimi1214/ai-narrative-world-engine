@@ -57,6 +57,7 @@ type Volume = {
   source_snapshot?: {
     id: string;
     available: boolean;
+    volume_id?: string;
     version?: number;
     summary?: string | null;
     source_fingerprint?: string;
@@ -110,6 +111,14 @@ function filterVolumesByQuery(volumes: Volume[], query: string) {
       (value) => typeof value === "string" && value.toLowerCase().includes(normalizedQuery),
     ),
   );
+}
+
+function draftSuccessorForVolume(volume: Volume, volumes: Volume[]) {
+  return volumes.find((candidate) =>
+    candidate.volume_number === volume.volume_number + 1 &&
+    candidate.status === "DRAFT" &&
+    candidate.source_snapshot?.volume_id === volume.id,
+  ) ?? null;
 }
 
 type VolumeProjectScope = { projectId: string; generation: number };
@@ -370,11 +379,14 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setBusy(true);
     setError("");
     setMessage("");
+    let successorPrepared = false;
     try {
       const result = (await api(
         `/projects/${requestScope.projectId}/volumes/${volume.id}/next`,
         { method: "POST" },
       )) as { volume: { id: string; volume_number: number } };
+      successorPrepared = true;
+      if (!isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) return;
       await api(`/projects/${requestScope.projectId}/volumes/${result.volume.id}/start`, {
         method: "POST",
       });
@@ -384,7 +396,10 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
       );
       pollerRef.current?.refresh();
     } catch (reason: unknown) {
-      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "无法开始下一卷");
+      if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) {
+        showActionError(reason, "无法开始下一卷");
+        if (successorPrepared) pollerRef.current?.refresh();
+      }
     } finally {
       releaseVolumeAction(lock);
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
@@ -564,7 +579,21 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
               placeholder="输入卷名、状态或目标关键词"
             />
           </label>
-          {filteredVolumes.length ? filteredVolumes.map((volume) => (
+          {filteredVolumes.length ? filteredVolumes.map((volume) => {
+            const draftSuccessor = volume.status === "SEALED"
+              ? draftSuccessorForVolume(volume, projectVolumes)
+              : null;
+            const recoverySourceVolume = volume.status === "DRAFT" && volume.source_snapshot?.volume_id
+              ? projectVolumes.find((candidate) =>
+                candidate.id === volume.source_snapshot?.volume_id &&
+                candidate.status === "SEALED" &&
+                candidate.volume_number + 1 === volume.volume_number,
+              ) ?? null
+              : null;
+            const startingRecoveredSuccessor = busy &&
+              volumeActionLock.current?.volumeId === volume.id &&
+              volumeActionLock.current.action === "start";
+            return (
             <SectionCard
               key={volume.id}
               title={`第 ${volume.volume_number} 卷 · ${volume.title || "未命名"}`}
@@ -593,6 +622,11 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
               <p className="muted">
                 {volume.volume_goal || "当前卷尚未填写目标。"}
               </p>
+              {recoverySourceVolume && (
+                <p className="muted" role="status">
+                  第 {volume.volume_number} 卷已从第 {recoverySourceVolume.volume_number} 卷的封存快照创建，但尚未开始。可在此卡片恢复启动。
+                </p>
+              )}
               {volume.source_snapshot && (
                 <div className="continuity-reference">
                   <strong>承接快照</strong>
@@ -827,7 +861,9 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                       disabled={busy}
                     >
                       <Play size={15} />
-                      {volume.status === "DRAFT" ? "开始本卷" : "继续本卷"}
+                      {recoverySourceVolume
+                        ? startingRecoveredSuccessor ? "正在启动已创建的下一卷…" : "启动已创建的下一卷"
+                        : volume.status === "DRAFT" ? "开始本卷" : "继续本卷"}
                     </button>
                   )}
                 {volume.status !== "SEALED" &&
@@ -895,6 +931,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                     )
                   )}
                 {volume.status === "SEALED" &&
+                  !draftSuccessor &&
                   !projectVolumes.some(
                     (candidate) =>
                       candidate.volume_number === volume.volume_number + 1 &&
@@ -952,7 +989,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                 </div>
               ) : null}
             </SectionCard>
-          )) : (
+          );}) : (
             <p className="muted" role="status">
               没有匹配的卷。请更换关键词或
               <button type="button" className="secondary" onClick={() => setVolumeSearch("")}>

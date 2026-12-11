@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject", "isCurrentVolumeProjectRequest", "filterVolumesByQuery"].includes(statement.name?.text));
-assert.equal(declarations.length, 4, "volume action feedback, project ownership, and local search should stay testable");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject", "isCurrentVolumeProjectRequest", "filterVolumesByQuery", "draftSuccessorForVolume"].includes(statement.name?.text));
+assert.equal(declarations.length, 5, "volume action feedback, project ownership, local search, and successor recovery should stay testable");
 const compiled = ts.transpileModule(`const noVolumes = []; ${declarations.map((declaration) => `exports.${declaration.name.text} = ${declaration.getText(sourceFile)}`).join("; ")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -220,7 +220,7 @@ function createVolumeActionHarness() {
   return { state, action: runtime.exports.action, request, params, volumeActionLock };
 }
 
-function createVolumeSingleFlightHarness() {
+function createVolumeSingleFlightHarness({ onRefresh } = {}) {
   const state = {
     busy: [],
     errors: [],
@@ -259,7 +259,7 @@ function createVolumeSingleFlightHarness() {
     setSealConfirmationVolumeId(value) { state.confirmationVolumeIds.push(value); },
     setEditingVolumeId(value) { state.editingVolumeIds.push(value); },
     showActionError(reason, fallback) { state.errors.push(reason instanceof TestApiError ? reason.message : fallback); },
-    pollerRef: { current: { refresh() { state.refreshes += 1; } } },
+    pollerRef: { current: { refresh() { state.refreshes += 1; onRefresh?.(); } } },
     volumePlanDraftStorageKey() { return null; },
     api(path, options) {
       const request = deferred();
@@ -528,7 +528,7 @@ test("no-match volume search offers a clear action and preserves the original vo
   assert.match(source, /aria-label="搜索卷"/);
   assert.match(source, /onClick=\{\(\) => setVolumeSearch\(""\)\}/,
     "the empty state should clear the search query");
-  assert.match(source, /\{filteredVolumes\.length \? filteredVolumes\.map\(\(volume\) => \(/);
+  assert.match(source, /\{filteredVolumes\.length \? filteredVolumes\.map\(\(volume\) => \{/);
   assert.match(source, /key=\{volume\.id\}/,
     "filtering should retain the original volume object as each card's key");
   assert.match(source, /void action\(volume, "extend"/,
@@ -984,6 +984,86 @@ test("duplicate start-next-volume calls share both POST requests and can retry a
   await retry;
 });
 
+test("a failed successor start refreshes the created draft and its card starts without creating it again", async () => {
+  const sealedVolume = { ...successorVolume("sealed-volume", 1), status: "SEALED" };
+  const createdDraft = {
+    id: "volume-next",
+    volume_number: 2,
+    status: "DRAFT",
+    source_snapshot: { volume_id: sealedVolume.id },
+  };
+  let visibleVolumes = [sealedVolume];
+  const harness = createVolumeSingleFlightHarness({
+    onRefresh() { visibleVolumes = [sealedVolume, createdDraft]; },
+  });
+
+  const attempt = harness.startNextVolume(sealedVolume);
+  harness.state.requests[0].resolve({ volume: { id: createdDraft.id, volume_number: createdDraft.volume_number } });
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.state.requests[1].reject(new Error("synthetic successor start failure"));
+  await attempt;
+
+  assert.deepEqual(harness.state.requests.map((request) => request.path), [
+    "/projects/project-a/volumes/sealed-volume/next",
+    "/projects/project-a/volumes/volume-next/start",
+  ], "a failed start should leave the created successor available for recovery");
+  assert.equal(harness.state.errors.at(-1), "无法开始下一卷", "the start failure remains visible after the directory refresh");
+  assert.equal(harness.state.refreshes, 1, "a prepared successor must refresh the volume directory after start failure");
+  assert.equal(helper.draftSuccessorForVolume(sealedVolume, visibleVolumes), createdDraft,
+    "the refreshed draft is linked back to its sealed source volume");
+
+  const recoveredStartButton = jsxElements(sourceFile).find((element) =>
+    element.openingElement.tagName.getText(sourceFile) === "button"
+      && element.getText(sourceFile).includes("启动已创建的下一卷"));
+  assert.ok(recoveredStartButton, "the recovered draft card should expose a direct start action");
+  let directStart;
+  invokeClick(recoveredStartButton, {
+    volume: createdDraft,
+    action(volume, path) { directStart = harness.action(volume, path); },
+  });
+  assert.equal(harness.state.requests.length, 3, "the recovery action should send only the draft start request");
+  assert.equal(harness.state.requests[2].path, "/projects/project-a/volumes/volume-next/start");
+  harness.state.requests[2].resolve({ status: "RUNNING" });
+  await directStart;
+  assert.equal(harness.state.requests.filter((request) => request.path.endsWith("/next")).length, 1,
+    "starting the recovered draft must not create a second successor");
+});
+
+test("successor recovery only matches the next draft created from the sealed volume snapshot", () => {
+  const sourceVolume = { id: "sealed-volume", volume_number: 4, status: "SEALED" };
+  const matching = {
+    id: "matching-draft",
+    volume_number: 5,
+    status: "DRAFT",
+    source_snapshot: { volume_id: sourceVolume.id },
+  };
+  const mismatchedCandidates = [
+    { ...matching, id: "wrong-source", source_snapshot: { volume_id: "another-volume" } },
+    { ...matching, id: "wrong-number", volume_number: 6 },
+    { ...matching, id: "already-started", status: "RUNNING" },
+  ];
+
+  assert.equal(helper.draftSuccessorForVolume(sourceVolume, [matching]), matching);
+  for (const candidate of mismatchedCandidates) {
+    assert.equal(helper.draftSuccessorForVolume(sourceVolume, [candidate]), null, candidate.id);
+  }
+});
+
+test("a successor-creation response from an old project does not start or refresh either project", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const start = harness.startNextVolume({ id: "sealed-volume", volume_number: 1, status: "SEALED" });
+
+  harness.params.id = "project-b";
+  harness.currentProjectScope.current = { projectId: "project-b", generation: 2 };
+  harness.state.requests[0].resolve({ volume: { id: "stale-volume", volume_number: 2 } });
+  await start;
+
+  assert.equal(harness.state.requests.length, 1, "a stale creation response must not trigger the successor start request");
+  assert.deepEqual(harness.state.errors.filter(Boolean), [], "a stale project response must not replace current feedback");
+  assert.equal(harness.state.refreshes, 0, "a stale project response must not refresh the current directory");
+  assert.deepEqual(harness.state.busy, [true], "the old request must not clear the new project's pending state");
+});
+
 test("duplicate successor-plan resume calls share PATCH and continue and can retry", async () => {
   const harness = createVolumeSingleFlightHarness();
   const volume = successorVolume();
@@ -1043,7 +1123,7 @@ test("starting the next volume gates success, error, and cleanup by the captured
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/next`/);
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{result\.volume\.id\}\/start`/);
   assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(/);
-  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
+  assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) \{\s*showActionError/);
   assert.match(action, /finally\s*\{\s*releaseVolumeAction\(lock\);\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
 });
 
