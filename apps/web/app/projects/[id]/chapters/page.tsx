@@ -1022,7 +1022,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         {!chapterId ? offlineWriting && planChapter ? <section className={styles.editor} data-no-page-draft>
           <label htmlFor="offline-chapter-prose">第 {planChapter.number} 章本机离线稿</label>
           <p className={styles.hint} role="note">仅保存在此浏览器的本机存储中；不会上传到项目服务器、触发模型生成、创建质量记录或成为正式正文。可导入 TXT 或同章节 JSON 备份；形成正式章节后，可下载 TXT 并通过章节工作台导入。</p>
-          <OfflineProseSearch key={`${params.id}:${planChapter.id}`} text={offlineContent} textareaId="offline-chapter-prose" disabled={importingOfflineWriting} />
+          <OfflineProseSearch key={`${params.id}:${planChapter.id}`} text={offlineContent} textareaId="offline-chapter-prose" disabled={importingOfflineWriting} onChange={(content) => { setOfflineContent(content); setOfflineImportPendingSave(false); if (content === offlineSavedContent) setOfflineDiffOpen(false); setOfflineError(""); setOfflineMessage(""); }} />
           <textarea id="offline-chapter-prose" value={offlineContent} onChange={(event) => { const content = event.target.value; setOfflineContent(content); setOfflineImportPendingSave(false); if (content === offlineSavedContent) setOfflineDiffOpen(false); setOfflineError(""); setOfflineMessage(""); }} disabled={importingOfflineWriting} spellCheck={false} aria-describedby="offline-chapter-length" />
           <div id="offline-chapter-length" className={styles.lengthProgress}>
             <div className={styles.lengthProgressHeader}><strong>{offlineEditingLength.wordCount.toLocaleString("zh-CN")}{targetWords ? ` / ${targetWords.toLocaleString("zh-CN")}` : ""} 字</strong><span>{offlineHasUnsavedChanges ? "尚未保存到本机" : offlineContent ? "与本机保存内容一致" : "空白本机编辑器"}</span></div>

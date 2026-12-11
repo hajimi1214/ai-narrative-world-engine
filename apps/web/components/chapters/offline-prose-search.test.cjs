@@ -82,7 +82,12 @@ function createComponentHarness(initialProps) {
     vm.runInNewContext(compiled, context);
     return { render: context.exports.render, hookState, resetHooks: () => { hookIndex = 0; } };
   })();
+  const onChange = initialProps.onChange;
   let props = { ...initialProps };
+  props.onChange = (nextText) => {
+    onChange?.(nextText);
+    props.text = nextText;
+  };
   const textarea = {
     value: props.text,
     selection: null,
@@ -123,7 +128,8 @@ function createComponentHarness(initialProps) {
       exports,
       literalProseMatches,
       React: { createElement: (type, nodeProps, ...children) => ({ type, props: nodeProps || {}, children }) },
-      useMemo: (callback) => callback(),
+      useEffect: () => { hookIndex += 1; },
+      useMemo: (callback) => { hookIndex += 1; return callback(); },
       useRef: (initial) => {
         const index = hookIndex++;
         if (!hookState[index]) hookState[index] = { current: initial };
@@ -152,17 +158,40 @@ function createComponentHarness(initialProps) {
     assert.ok(found, `expected button ${label}`);
     return found;
   }
+  function inputByLabel(label) {
+    function search(node, labels = []) {
+      if (Array.isArray(node)) {
+        for (const child of node) { const result = search(child, labels); if (result) return result; }
+        return null;
+      }
+      if (!node || typeof node !== "object") return null;
+      const currentLabels = node.type === "label" ? [...labels, node] : labels;
+      if (node.type === "input" && (node.props?.["aria-label"] === label || currentLabels.some((item) => textOf(item).includes(label)))) return node;
+      return search(node.children, currentLabels);
+    }
+    const found = search(tree);
+    assert.ok(found, `expected input with accessible label ${label}`);
+    return found;
+  }
+  function hasButton(label) {
+    let found = false;
+    walk(tree, (node) => { if (node.type === "button" && textOf(node).includes(label)) found = true; });
+    return found;
+  }
   return {
     get tree() { return tree; },
     textarea,
     searchElement: search,
     search: () => nodeById(`${props.textareaId}-search`),
     button,
+    hasButton,
     status: () => nodeById(`${props.textareaId}-search-status`),
     focus: () => focusTarget,
     rerender: (nextProps = {}) => { props = { ...props, ...nextProps }; runtime.rerender(); },
     dispatch(node, event) { node.props.onKeyDown?.(event); runtime.rerenderAfterState(); },
     changeSearch(value) { const node = nodeById(`${props.textareaId}-search`); node.props.onChange({ target: { value } }); runtime.rerenderAfterState(); },
+    changeReplacement(value) { inputByLabel("替换为").props.onChange({ target: { value } }); runtime.rerenderAfterState(); },
+    inputByLabel,
   };
 }
 
@@ -251,4 +280,74 @@ test("query/text changes reset the current match and disabled mode exposes no ac
   harness.button("下一处").props.onClick();
   harness.rerender();
   assert.deepEqual(harness.textarea.selection, before, "disabled navigation must not change selection");
+});
+
+test("replace current match updates once, and a second replacement replaces the one-shot undo snapshot", () => {
+  const onChangeCalls = [];
+  const harness = createComponentHarness({ text: "潮汐照亮海岸", textareaId: "offline-chapter-prose", onChange: (nextText) => onChangeCalls.push(nextText) });
+  harness.changeSearch("照亮");
+  harness.button("下一处").props.onClick();
+  harness.rerender();
+  harness.inputByLabel("替换为");
+  harness.changeReplacement("映亮");
+  harness.button("替换当前一处").props.onClick();
+  assert.deepEqual(onChangeCalls, ["潮汐映亮海岸"]);
+  harness.rerender();
+  harness.changeSearch("映亮");
+  harness.button("下一处").props.onClick();
+  harness.rerender();
+  harness.changeReplacement("辉映");
+  harness.button("替换当前一处").props.onClick();
+  assert.equal(onChangeCalls.at(-1), "潮汐辉映海岸");
+  harness.rerender();
+  harness.button("撤销替换").props.onClick();
+  assert.equal(onChangeCalls.at(-1), "潮汐映亮海岸", "undo after a second replacement should restore the immediately previous text");
+  harness.rerender();
+  assert.equal(harness.button("撤销替换").props.disabled, true, "one-shot undo must be cleared after use");
+});
+
+test("empty replacement deletes only the selected match and one undo restores it", () => {
+  const onChangeCalls = [];
+  const harness = createComponentHarness({ text: "潮汐照亮海岸", textareaId: "offline-chapter-prose", onChange: (nextText) => onChangeCalls.push(nextText) });
+  harness.changeSearch("照亮");
+  harness.button("下一处").props.onClick();
+  harness.rerender();
+  harness.changeReplacement("");
+  harness.button("替换当前一处").props.onClick();
+  assert.deepEqual(onChangeCalls, ["潮汐海岸"]);
+  harness.rerender();
+  harness.button("撤销替换").props.onClick();
+  assert.deepEqual(onChangeCalls, ["潮汐海岸", "潮汐照亮海岸"]);
+});
+
+test("ordinary text changes invalidate undo", () => {
+  const onChangeCalls = [];
+  const harness = createComponentHarness({ text: "潮汐照亮海岸", textareaId: "offline-chapter-prose", onChange: (nextText) => onChangeCalls.push(nextText) });
+  harness.changeSearch("照亮");
+  harness.button("下一处").props.onClick();
+  harness.rerender();
+  harness.changeReplacement("映亮");
+  harness.button("替换当前一处").props.onClick();
+  harness.rerender({ text: "作者后来修改的正文" });
+  assert.equal(harness.button("撤销替换").props.disabled, true, "undo is valid only for the exact post-replacement text");
+  harness.button("撤销替换").props.onClick();
+  assert.deepEqual(onChangeCalls, ["潮汐映亮海岸"]);
+});
+
+test("disabled mode never calls onChange for replacement or undo", () => {
+  const onChangeCalls = [];
+  const harness = createComponentHarness({ text: "潮汐照亮海岸", textareaId: "offline-chapter-prose", onChange: (nextText) => onChangeCalls.push(nextText) });
+  harness.changeSearch("照亮");
+  harness.button("下一处").props.onClick();
+  harness.rerender();
+  harness.changeReplacement("映亮");
+  harness.button("替换当前一处").props.onClick();
+  harness.rerender();
+  assert.equal(onChangeCalls.length, 1, "the enabled action should make one replacement");
+  harness.rerender({ disabled: true });
+  assert.equal(harness.button("替换当前一处").props.disabled, true);
+  assert.equal(harness.button("撤销替换").props.disabled, true);
+  harness.button("替换当前一处").props.onClick();
+  harness.button("撤销替换").props.onClick();
+  assert.deepEqual(onChangeCalls, ["潮汐映亮海岸"]);
 });
