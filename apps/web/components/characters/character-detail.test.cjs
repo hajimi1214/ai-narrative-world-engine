@@ -679,3 +679,145 @@ test("successful voice save releases the unload guard", async () => {
   assert.equal(unload.prevented, false, "the guard must be removed after the saved snapshot matches the draft");
   assert.equal(savedPage.confirmCalls.length, 0);
 });
+
+function findJsxAttribute(element, name) {
+  return element.openingElement.attributes.properties.find((attribute) =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name);
+}
+
+let characterTabsInitializer;
+let characterTabNavigation;
+const characterTabPanels = [];
+const findCharacterTabs = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "tabs") characterTabsInitializer = node.initializer;
+  if (ts.isJsxElement(node)) {
+    const opening = node.openingElement;
+    const className = findJsxAttribute(node, "className");
+    if (opening.tagName.getText(sourceFile) === "nav" && className?.initializer?.getText(sourceFile) === '"detail-tabs"') characterTabNavigation = node;
+    if (findJsxAttribute(node, "role")?.initializer?.text === "tabpanel") characterTabPanels.push(node);
+  }
+  ts.forEachChild(node, findCharacterTabs);
+};
+findCharacterTabs(sourceFile);
+while (characterTabsInitializer && (ts.isAsExpression(characterTabsInitializer) || ts.isParenthesizedExpression(characterTabsInitializer))) {
+  characterTabsInitializer = characterTabsInitializer.expression;
+}
+assert.ok(characterTabsInitializer && ts.isArrayLiteralExpression(characterTabsInitializer), "character detail tab order should remain source-defined");
+assert.ok(characterTabNavigation, "character detail tab navigation should remain testable from its JSX");
+
+const characterTabKeys = characterTabsInitializer.elements.map((entry) => {
+  assert.ok(ts.isArrayLiteralExpression(entry) && ts.isStringLiteral(entry.elements[0]), "each character tab should have a stable string key");
+  return entry.elements[0].text;
+});
+const characterTabHelperSource = `${findFunction("characterTabKeyboardTarget").getText(sourceFile).replace(/^export\s+/, "")}
+exports.characterTabKeyboardTarget = characterTabKeyboardTarget;`;
+const characterTabHelperCompiled = ts.transpileModule(`const tabs = ${JSON.stringify(characterTabKeys.map((key) => [key]))};\n${characterTabHelperSource}`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const characterTabHelpers = {};
+vm.runInNewContext(characterTabHelperCompiled, { exports: characterTabHelpers });
+
+const onKeyDownAttribute = findJsxAttribute(characterTabNavigation, "onKeyDown");
+assert.ok(onKeyDownAttribute?.initializer && ts.isJsxExpression(onKeyDownAttribute.initializer) && onKeyDownAttribute.initializer.expression,
+  "the tablist keyboard handler should remain available from its JSX");
+const compiledTablistKeyHandler = ts.transpileModule(
+  `exports.handle = ${onKeyDownAttribute.initializer.expression.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+function createTabKeyboardHarness(currentTab, key) {
+  const selected = [];
+  const focused = [];
+  const prevented = [];
+  const tabRefs = { current: new Map(characterTabKeys.map((tabKey) => [tabKey, { focus() { focused.push(tabKey); } }])) };
+  const exports = {};
+  vm.runInNewContext(compiledTablistKeyHandler, {
+    exports,
+    tab: currentTab,
+    characterTabKeyboardTarget: characterTabHelpers.characterTabKeyboardTarget,
+    tabRefs,
+    setTab(value) { selected.push(value); },
+  });
+  const event = { key, preventDefault() { prevented.push(key); } };
+  exports.handle(event);
+  return { selected, focused, prevented };
+}
+
+test("character tablist uses tab semantics and links each tab to its panel", () => {
+  assert.equal(findJsxAttribute(characterTabNavigation, "role")?.initializer?.text, "tablist");
+  assert.equal(characterTabPanels.length, characterTabKeys.length, "every character tab should have one labelled panel");
+  const tabButton = characterTabNavigation.openingElement.parent.children.find((node) => ts.isJsxExpression(node));
+  assert.ok(tabButton, "the tablist should render tabs from the shared tab definitions");
+  assert.match(tabButton.getText(sourceFile), /role="tab"/);
+  assert.match(tabButton.getText(sourceFile), /aria-selected=\{tab === key\}/);
+  assert.match(tabButton.getText(sourceFile), /aria-controls=\{`\$\{tabListId\}-panel-\$\{key\}`\}/);
+  assert.match(tabButton.getText(sourceFile), /id=\{`\$\{tabListId\}-tab-\$\{key\}`\}/);
+  assert.match(tabButton.getText(sourceFile), /tabIndex=\{tab === key \? 0 : -1\}/);
+
+  for (const panel of characterTabPanels) {
+    const panelId = findJsxAttribute(panel, "id")?.initializer?.getText(sourceFile) || "";
+    const labelledBy = findJsxAttribute(panel, "aria-labelledby")?.initializer?.getText(sourceFile) || "";
+    assert.match(panelId, /tabListId}-panel-/);
+    assert.match(labelledBy, /tabListId}-tab-/);
+    assert.ok(findJsxAttribute(panel, "hidden"), "inactive tab panels should be hidden");
+  }
+});
+
+test("left and right arrows select, focus, and wrap between character tabs", () => {
+  const cases = [
+    { currentTab: "overview", key: "ArrowRight", expected: "voice" },
+    { currentTab: "memory", key: "ArrowLeft", expected: "knowledge" },
+    { currentTab: "overview", key: "ArrowLeft", expected: "developer" },
+    { currentTab: "developer", key: "ArrowRight", expected: "overview" },
+  ];
+  for (const item of cases) {
+    const result = createTabKeyboardHarness(item.currentTab, item.key);
+    assert.deepEqual(result.selected, [item.expected], `${item.key} from ${item.currentTab} should select the adjacent tab`);
+    assert.deepEqual(result.focused, [item.expected], "focus should follow the selected tab");
+    assert.deepEqual(result.prevented, [item.key], "handled tab navigation should prevent page scrolling");
+  }
+});
+
+test("Home and End select and focus the first and last character tabs", () => {
+  for (const item of [
+    { currentTab: "memory", key: "Home", expected: characterTabKeys[0] },
+    { currentTab: "voice", key: "End", expected: characterTabKeys.at(-1) },
+  ]) {
+    const result = createTabKeyboardHarness(item.currentTab, item.key);
+    assert.deepEqual(result.selected, [item.expected]);
+    assert.deepEqual(result.focused, [item.expected]);
+    assert.deepEqual(result.prevented, [item.key]);
+  }
+});
+
+test("unhandled keys keep their browser behavior and do not change the selected tab", () => {
+  const result = createTabKeyboardHarness("overview", "Enter");
+  assert.deepEqual(result.selected, []);
+  assert.deepEqual(result.focused, []);
+  assert.deepEqual(result.prevented, []);
+});
+
+test("mouse activation keeps the existing tab selection behavior", () => {
+  const tabMap = characterTabNavigation.children.find((node) => ts.isJsxExpression(node) && node.expression
+    && ts.isCallExpression(node.expression) && node.expression.expression.getText(sourceFile) === "tabs.map");
+  assert.ok(tabMap && ts.isCallExpression(tabMap.expression), "tab buttons should continue to come from the shared map");
+  const callback = tabMap.expression.arguments[0];
+  assert.ok(callback && ts.isArrowFunction(callback));
+  let button;
+  const findButton = (node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(sourceFile) === "button") button = node;
+    ts.forEachChild(node, findButton);
+  };
+  findButton(callback.body);
+  assert.ok(button, "each tab should render a button");
+  const onClick = findJsxAttribute(button, "onClick")?.initializer;
+  assert.ok(onClick && ts.isJsxExpression(onClick) && onClick.expression);
+  const compiledClick = ts.transpileModule(`exports.click = ${onClick.expression.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const clickExports = {};
+  const selected = [];
+  vm.runInNewContext(compiledClick, { exports: clickExports, key: "memory", setTab(value) { selected.push(value); } });
+  clickExports.click();
+  assert.deepEqual(selected, ["memory"]);
+});
