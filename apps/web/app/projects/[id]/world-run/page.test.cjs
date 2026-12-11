@@ -369,6 +369,12 @@ test("a failed refresh removes the old run, shows an error, and exposes retry", 
   assert.match(source, /loadedProjectId !== params\.id \|\| loading && !run/);
 });
 
+test("success feedback is announced as status only when a message exists", () => {
+  assert.match(source, /\{message && <div role="status" className="success-state">\{message\}<\/div>\}/);
+  assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ void load\(\); \}\} \/>\}/,
+    "operation errors should retain their existing error presentation");
+});
+
 test("failed run creation requires a fresh status read before creation can be retried", () => {
   const createStart = source.indexOf("async function create() {");
   const createEnd = source.indexOf("\n  async function action", createStart);
