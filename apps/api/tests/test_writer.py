@@ -959,6 +959,16 @@ def test_parser_rejects_whitespace_only_prose():
         WriterProjectionService._parse(response(content="  \n\t ", scene_ids=["scene"]))
 
 
+def test_parser_rejects_control_or_format_only_prose_and_preserves_unicode_text():
+    for invisible in ("\u200b", "\ufeff", "\x00"):
+        with pytest.raises(ValueError, match="WRITER_OUTPUT_INVALID"):
+            WriterProjectionService._parse(response(content=invisible, scene_ids=["scene"]))
+
+    prose = "潮汐🌊，Lin 的记录。\u200b"
+    parsed = WriterProjectionService._parse(response(content=prose, scene_ids=["scene"]))
+    assert parsed["prose"] == prose
+
+
 def test_parser_rejects_missing_required_output_fields():
     value = json.loads(response(scene_ids=["scene"]))
     del value["scene_coverage"]

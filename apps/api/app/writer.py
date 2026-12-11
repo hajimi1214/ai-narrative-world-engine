@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -1105,7 +1106,10 @@ class WriterProjectionService:
             if any(tuple(item.get("loc") or ()) == ("prose",) and item.get("type") == "string_too_short" for item in exc.errors()):
                 raise ValueError("WRITER_OUTPUT_INVALID") from exc
             raise ValueError("MODEL_OUTPUT_INVALID") from exc
-        if not value.prose.strip():
+        if not any(
+            not character.isspace() and unicodedata.category(character) not in {"Cc", "Cf"}
+            for character in value.prose
+        ):
             raise ValueError("WRITER_OUTPUT_INVALID")
         return value.model_dump(mode="json")
 
