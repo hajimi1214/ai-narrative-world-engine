@@ -9,9 +9,12 @@ const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const actionDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isCurrentCandidateAction");
 const jsonValidationDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "isValidJson");
+const manualPatchValidationDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "manualPatchValidationError");
+let patchesValidDeclaration;
 const patchesErrorDeclaration = (() => {
   let result;
   const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "patchesValid") patchesValidDeclaration = node;
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "patchesError") result = node;
     ts.forEachChild(node, visit);
   };
@@ -52,6 +55,8 @@ const cleanupCompiled = ts.transpileModule(`exports.cleanup = ${cleanupStatement
 }).outputText;
 assert.ok(actionDeclaration, "candidate operation freshness should stay testable");
 assert.ok(jsonValidationDeclaration, "manual JSON validation should stay testable");
+assert.ok(manualPatchValidationDeclaration, "manual patch schema validation should stay testable");
+assert.ok(patchesValidDeclaration?.initializer, "manual patch eligibility should remain derived from current input");
 assert.ok(patchesErrorDeclaration?.initializer, "the inline JSON error should remain derived from current input");
 assert.ok(actDeclaration, "candidate operations should stay testable through their shared handler");
 assert.ok(loadCallback, "candidate detail refresh should stay testable through its existing loader");
@@ -63,15 +68,17 @@ const actionCompiled = ts.transpileModule(`${actionDeclaration.getText(sourceFil
 vm.runInNewContext(actionCompiled, { exports: actionExports });
 
 const jsonValidationExports = {};
-const jsonValidationCompiled = ts.transpileModule(`${jsonValidationDeclaration.getText(sourceFile)}\nexports.isValidJson = isValidJson;`, {
+const jsonValidationCompiled = ts.transpileModule(`${jsonValidationDeclaration.getText(sourceFile)}
+${manualPatchValidationDeclaration.getText(sourceFile)}
+exports.isValidJson = isValidJson;
+exports.manualPatchValidationError = manualPatchValidationError;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 vm.runInNewContext(jsonValidationCompiled, { exports: jsonValidationExports, JSON });
-const patchesErrorCompiled = ts.transpileModule(`exports.getPatchesError = (patches) => { const patchesValid = isValidJson(patches); return ${patchesErrorDeclaration.initializer.getText(sourceFile)}; };`, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
-const patchesErrorExports = {};
-vm.runInNewContext(patchesErrorCompiled, { exports: patchesErrorExports, isValidJson: jsonValidationExports.isValidJson });
+const patchesErrorExports = {
+  getPatchesValid: (patches) => jsonValidationExports.manualPatchValidationError(patches) === "",
+  getPatchesError: jsonValidationExports.manualPatchValidationError,
+};
 
 function deferred() {
   let resolve;
@@ -100,7 +107,7 @@ function createActionHarness(projectId = "project-a", candidateId = "candidate-a
     actionSequence,
     activeAction,
     isCurrentCandidateAction: actionExports.isCurrentCandidateAction,
-    isValidJson: jsonValidationExports.isValidJson,
+    ...jsonValidationExports,
     data: { candidate: { current_version_number: 3 } },
     patches,
     window: { confirm: () => true },
@@ -276,7 +283,7 @@ test("manual patch JSON validation accepts valid JSON and rejects malformed inpu
 
 test("manual patch feedback is immediate, stable, and clears as soon as the JSON is corrected", () => {
   const invalid = '[{"operation":]';
-  const valid = '[{"operation":"SET","value":"revised"}]';
+  const valid = '[{"operation":"SET","path":"/decision_summary","value":"revised"}]';
   const expectedError = "JSON 格式无效，请检查括号、引号和逗号。";
 
   assert.equal(patchesErrorExports.getPatchesError(invalid), expectedError);
@@ -295,6 +302,74 @@ test("invalid manual patch exits before pending state or API request", async () 
   assert.equal(harness.calls.actionStates.length, 0, "invalid JSON must not enter pending state");
   assert.equal(harness.activeAction.current, null, "invalid JSON must not acquire the action guard");
 });
+
+const invalidPatchChanges = [
+  ["null", null],
+  ["object instead of an array", { operation: "SET", path: "/summary", value: "revised" }],
+  ["number instead of an array", 42],
+  ["empty array", []],
+  ["null change", [null]],
+  ["empty change", [{}]],
+  ["array change", [[]]],
+  ["number change", [42]],
+  ["unknown operation", [{ operation: "ADD", path: "/summary" }]],
+  ["missing operation", [{ path: "/summary" }]],
+  ["missing path", [{ operation: "SET" }]],
+  ["null path", [{ operation: "SET", path: null }]],
+  ["non-string path", [{ operation: "SET", path: 42 }]],
+  ["extra change property", [{ operation: "SET", path: "/summary", extra: true }]],
+  ["invalid change after a valid one", [{ operation: "REMOVE", path: "/summary" }, null]],
+];
+
+for (const [label, changes] of invalidPatchChanges) {
+  test(`manual patch schema rejects ${label} before submission`, async () => {
+    const patches = JSON.stringify(changes);
+    const harness = createActionHarness("project-a", "candidate-a", patches);
+
+    assert.equal(patchesErrorExports.getPatchesValid(patches), false, "schema-invalid JSON must disable saving");
+    assert.ok(patchesErrorExports.getPatchesError(patches), "schema-invalid JSON must explain why saving is disabled");
+    await harness.act("edit");
+
+    assert.equal(harness.calls.requests.length, 0, "direct handler invocation must not submit invalid changes");
+    assert.equal(harness.calls.actionStates.length, 0, "invalid changes must not enter pending state");
+    assert.equal(harness.activeAction.current, null, "invalid changes must not acquire the action guard");
+  });
+}
+
+test("manual patch schema preserves optional values and every JSON value type", () => {
+  for (const changes of [
+    [{ operation: "REMOVE", path: "/summary" }],
+    [{ operation: "SET", path: "", value: null }],
+    [{ operation: "SET", path: "/summary", value: 0 }],
+    [{ operation: "SET", path: "/summary", value: false }],
+    [{ operation: "SET", path: "/summary", value: "" }],
+    [{ operation: "SET", path: "/summary", value: [null, 0, false] }],
+    [{ operation: "MERGE", path: "/summary", value: { nested: [true, null] } }],
+    [{ operation: "SET", path: "/summary" }],
+  ]) {
+    const patches = JSON.stringify(changes);
+    assert.equal(patchesErrorExports.getPatchesValid(patches), true, `valid changes must remain editable: ${patches}`);
+    assert.equal(patchesErrorExports.getPatchesError(patches), "", "valid changes clear schema feedback immediately");
+  }
+});
+
+for (const [label, changes] of [
+  ["REMOVE without a value", [{ operation: "REMOVE", path: "/summary" }]],
+  ["SET with a null value and an empty path", [{ operation: "SET", path: "", value: null }]],
+]) {
+  test(`manual patch submits ${label} through the existing contract`, async () => {
+    const harness = createActionHarness("project-a", "candidate-a", JSON.stringify(changes));
+    const pending = harness.act("edit");
+
+    assert.equal(harness.calls.requests.length, 1);
+    assert.equal(harness.calls.requests[0].path, "/projects/project-a/recovery-candidates/candidate-a/edit");
+    assert.equal(harness.calls.requests[0].options.method, "POST");
+    assert.deepEqual(JSON.parse(harness.calls.requests[0].options.body), { base_version: 3, changes });
+
+    harness.calls.pendingRequests[0].resolve({ ok: true });
+    await pending;
+  });
+}
 
 test("valid manual patch keeps the existing edit endpoint and parsed payload", async () => {
   const patches = '[{"operation":"SET","path":"/decision_summary","value":"修订内容"}]';

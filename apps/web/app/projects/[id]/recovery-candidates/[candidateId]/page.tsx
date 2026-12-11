@@ -14,6 +14,18 @@ function isCurrentCandidateAction(actionId: number, currentActionId: number, act
 function isValidJson(text: string) {
   try { JSON.parse(text); return true; } catch { return false; }
 }
+function manualPatchValidationError(text: string): string {
+  if (!isValidJson(text)) return "JSON 格式无效，请检查括号、引号和逗号。";
+  const changes: unknown = JSON.parse(text);
+  if (!Array.isArray(changes) || changes.length === 0) return "修改内容必须是非空数组。";
+  for (const change of changes) {
+    if (change === null || typeof change !== "object" || Array.isArray(change) || Object.keys(change).length === 0) return "每条修改必须是非空对象。";
+    if (Object.keys(change).some((key) => !["operation", "path", "value"].includes(key))) return "每条修改仅允许 operation、path 和 value 字段。";
+    if (change.operation !== "SET" && change.operation !== "MERGE" && change.operation !== "REMOVE") return "operation 必须为 SET、MERGE 或 REMOVE。";
+    if (typeof change.path !== "string") return "path 必须为字符串。";
+  }
+  return "";
+}
 
 export default function RecoveryCandidateDetail({ params }: { params: { id: string; candidateId: string } }) {
   const [data, setData] = useState<RecoveryCandidateResponse>(); const [versions, setVersions] = useState<Version[]>([]); const [patches, setPatches] = useState("[{\n  \"operation\": \"SET\",\n  \"path\": \"/decision_summary\",\n  \"value\": \"\"\n}]"); const [error, setError] = useState<string>();
@@ -63,7 +75,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
     };
   }, [load]);
   async function act(kind: string) {
-    if (kind === "edit" && !isValidJson(patches)) return;
+    if (kind === "edit" && manualPatchValidationError(patches)) return;
     const projectId = params.id; const candidateId = params.candidateId; const actionRouteKey = `${projectId}\u0000${candidateId}`;
     if (activeAction.current?.routeKey === actionRouteKey) return;
     const action = { id: ++actionSequence.current, routeKey: actionRouteKey, kind };
@@ -91,9 +103,9 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   }
   const currentAction = actionState?.routeKey === routeKey && activeAction.current?.id === actionState.id ? actionState.kind : null;
   const actionBusy = currentAction !== null;
-  const patchesValid = isValidJson(patches);
+  const patchesError = manualPatchValidationError(patches);
+  const patchesValid = patchesError === "";
   const aiRepairNeedsReconciliation = aiRepairReconciliationRouteKey === routeKey;
-  const patchesError = patchesValid ? "" : "JSON 格式无效，请检查括号、引号和逗号。";
   const pendingActionLabels: Record<string, string> = { edit: "正在保存…", "ai-repair": "正在 AI 修复…", adopt: "正在采用…", abort: "正在放弃…" };
   const actionLabel = (kind: string, label: string) => currentAction === kind ? (pendingActionLabels[kind] || "正在处理…") : label;
   const state = loadState.routeKey === routeKey ? loadState : { routeKey, status: "loading" as const };
