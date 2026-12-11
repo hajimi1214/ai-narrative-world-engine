@@ -12,6 +12,10 @@ const exportFilenameDeclaration = pageSourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "offlineNoteExportFilename",
 );
 assert.ok(exportFilenameDeclaration, "offline note exports should keep filename generation independently testable");
+const projectIdSanitizerDeclaration = pageSourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "safeOfflineNoteProjectId",
+);
+assert.ok(projectIdSanitizerDeclaration, "offline note filenames should share a testable safe project id");
 const exportFilenameState = pageSourceFile.statements
   .flatMap((statement) => ts.isVariableStatement(statement) ? statement.declarationList.declarations : [])
   .filter((declaration) => ts.isIdentifier(declaration.name)
@@ -19,7 +23,7 @@ const exportFilenameState = pageSourceFile.statements
 assert.equal(exportFilenameState.length, 2, "filename ordering state should remain explicit and testable");
 const filenameModule = {};
 vm.runInNewContext(ts.transpileModule(
-  `${exportFilenameState.map((declaration) => `let ${declaration.getText(pageSourceFile)};`).join("\n")}\n${exportFilenameDeclaration.getText(pageSourceFile)}\nexports.offlineNoteExportFilename = offlineNoteExportFilename;`,
+  `${exportFilenameState.map((declaration) => `let ${declaration.getText(pageSourceFile)};`).join("\n")}\n${projectIdSanitizerDeclaration.getText(pageSourceFile)}\n${exportFilenameDeclaration.getText(pageSourceFile)}\nexports.offlineNoteExportFilename = offlineNoteExportFilename;\nexports.safeOfflineNoteProjectId = safeOfflineNoteProjectId;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText, { exports: filenameModule, Date });
 const code = ts.transpileModule(source, {
@@ -122,6 +126,31 @@ test("offline export filenames sanitize unsafe and empty project IDs", () => {
   assert.match(unsafe, /^offline-writing-note-private-project-20990506070809012-\d{3}\.json$/);
   assert.equal(path.basename(unsafe), unsafe, "project IDs must not introduce a download path");
   assert.match(empty, /^offline-writing-note-project-20990506070809012-\d{3}\.json$/);
+});
+
+test("corrupt note backups are project-scoped and preserve the original raw contents", async () => {
+  const corruptRaw = '{ "not": "valid backup" }\n原始字节保留  ';
+  const exportCorruptBackup = async (projectId) => {
+    const page = createImportPageHarness({ initialStorage: { [api.offlineNoteKey(projectId)]: corruptRaw } });
+    page.render(projectId);
+    await Promise.resolve();
+    const tree = page.render(projectId);
+    const backupButton = findElement(tree, (node) => node.type === "button" && visibleText(node).includes("下载原始备份"));
+    assert.ok(backupButton, `corrupt backup should be downloadable for ${projectId}`);
+    backupButton.props.onClick();
+    assert.equal(page.downloads.length, 1);
+    assert.equal(await page.downloads[0].blob.text(), corruptRaw, "download must retain the exact original raw string without parsing or rewriting");
+    return page.downloads[0].filename;
+  };
+
+  const unsafeProjectFilename = await exportCorruptBackup("../../project:A");
+  const otherProjectFilename = await exportCorruptBackup("other-project");
+  const emptyProjectFilename = await exportCorruptBackup("");
+
+  assert.equal(unsafeProjectFilename, "offline-writing-note-project-A-original-backup.json");
+  assert.equal(otherProjectFilename, "offline-writing-note-other-project-original-backup.json");
+  assert.notEqual(unsafeProjectFilename, otherProjectFilename, "different projects must not share the same corrupt-backup filename");
+  assert.equal(emptyProjectFilename, "offline-writing-note-project-original-backup.json", "empty IDs use the stable safe fallback");
 });
 
 test("project-scoped export filenames do not change TXT contents or the JSON envelope", async () => {
