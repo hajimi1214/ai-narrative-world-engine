@@ -66,6 +66,45 @@ test("version and word-count metadata accept safe integers, including zero", () 
   ]);
 });
 
+test("draft versions sort by valid version while ties and invalid rows remain stable", () => {
+  const drafts = [
+    { id: "version-2-first", version: 2 },
+    { id: "missing-version" },
+    { id: "version-zero", version: 0 },
+    { id: "version-2-second", version: 2 },
+    { id: "fractional-version", version: 1.5 },
+    { id: "version-one", version: 1 },
+    { id: "null-version", version: null },
+    { id: "unsafe-version", version: Number.MAX_SAFE_INTEGER + 1 },
+    { id: "version-max-safe", version: Number.MAX_SAFE_INTEGER },
+  ];
+  const originalOrder = drafts.map(({ id }) => id);
+  drafts.forEach(Object.freeze);
+  Object.freeze(drafts);
+
+  const result = helper.buildChapterVersionHistory("project-1", [{
+    number: 1,
+    chapter: { id: "chapter-1", current_writer_draft_id: "version-2-first" },
+  }], new Map([[1, drafts]]));
+  const versions = result.chapters[0].versions;
+
+  assert.deepEqual(versions.map(({ id }) => id), [
+    "version-zero",
+    "version-one",
+    "version-2-first",
+    "version-2-second",
+    "version-max-safe",
+    "missing-version",
+    "fractional-version",
+    "null-version",
+    "unsafe-version",
+  ]);
+  assert.deepEqual(versions.filter(({ is_current }) => is_current).map(({ id }) => id), ["version-2-first"]);
+  assert.deepEqual(versions.slice(5).map(({ version }) => version), [null, null, null, null]);
+  assert.deepEqual(drafts.map(({ id }) => id), originalOrder, "sorting must not mutate the source draft array");
+  assert.equal(result.chapter_coverage.total_versions, drafts.length);
+});
+
 test("version export uses a metadata allowlist and excludes prose and request diagnostics", () => {
   const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [{
     id: "draft-1",

@@ -26,7 +26,11 @@ export function buildChapterVersionHistory(projectId: string, chapters: PlannedC
       adopted_at: text(draft.adopted_at),
       stale_at: text(draft.stale_at),
       is_current: Boolean(currentDraftId && draft.id === currentDraftId),
-    }));
+    })).sort((left, right) => {
+      if (left.version === null) return right.version === null ? 0 : 1;
+      if (right.version === null) return -1;
+      return left.version < right.version ? -1 : left.version > right.version ? 1 : 0;
+    });
     return {
       chapter_number: chapter.number,
       title: chapter.title || `第 ${chapter.number} 章`,
