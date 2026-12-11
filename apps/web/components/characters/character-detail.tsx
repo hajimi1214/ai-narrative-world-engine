@@ -41,6 +41,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
   const voiceDraftCharacterId = useRef(characterId);
   const voiceDraftProjectId = useRef(projectId);
   const voiceSaveRequest = useRef(0);
+  const voiceSaveLock = useRef<{ projectId: string; characterId: string; requestId: number } | null>(null);
   const queryClient = useQueryClient();
   const character = useQuery({ queryKey:["character", projectId, characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
   const data = character.data;
@@ -51,7 +52,12 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
     voiceSaveRequest.current += 1;
     setVoiceSaving(false);
     setVoiceMessage(""); setVoiceError("");
-    return () => { voiceSaveRequest.current += 1; };
+    return () => {
+      voiceSaveRequest.current += 1;
+      if (voiceSaveLock.current?.projectId === projectId && voiceSaveLock.current.characterId === characterId) {
+        voiceSaveLock.current = null;
+      }
+    };
   }, [projectId, characterId]);
   useEffect(() => {
     if (!characterBelongsToProject) return;
@@ -138,7 +144,11 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
     if (!characterBelongsToProject || !voiceDraftMatchesCurrentCharacter) return;
     const requestProjectId = projectId;
     const requestCharacterId = characterId;
+    const existingLock = voiceSaveLock.current;
+    if (existingLock?.projectId === requestProjectId && existingLock.characterId === requestCharacterId) return;
     const requestId = ++voiceSaveRequest.current;
+    const requestLock = { projectId: requestProjectId, characterId: requestCharacterId, requestId };
+    voiceSaveLock.current = requestLock;
     const isCurrentRequest = () => requestId === voiceSaveRequest.current
       && requestProjectId === currentProjectId.current && requestCharacterId === currentCharacterId.current;
     setVoiceSaving(true); setVoiceMessage(""); setVoiceError("");
@@ -152,6 +162,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
     } catch (reason) {
       if (isCurrentRequest()) setVoiceError(reason instanceof Error ? reason.message : "保存表达声线失败。");
     } finally {
+      if (voiceSaveLock.current === requestLock) voiceSaveLock.current = null;
       if (isCurrentRequest()) setVoiceSaving(false);
     }
   }

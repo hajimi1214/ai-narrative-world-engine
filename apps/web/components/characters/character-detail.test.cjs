@@ -31,6 +31,35 @@ function findVariableInitializer(name) {
   return found;
 }
 
+function findCharacterRefInitializers() {
+  const refs = new Map();
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+      && node.initializer && ts.isCallExpression(node.initializer)
+      && node.initializer.expression.getText(sourceFile) === "useRef") {
+      refs.set(node.name.text, node.initializer.arguments[0]?.getText(sourceFile) || "null");
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(findFunction("CharacterDetail"));
+  return refs;
+}
+
+const characterRefInitializers = findCharacterRefInitializers();
+
+function createCharacterRefs(projectId = "project-a", characterId = "character-a") {
+  const refs = {};
+  for (const [name, initialValue] of characterRefInitializers) {
+    const compiled = ts.transpileModule(`exports.value = ${initialValue};`, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    const initialized = {};
+    vm.runInNewContext(compiled, { exports: initialized, projectId, characterId, Map, Set, Object, Number, String, Boolean, Array });
+    refs[name] = { current: initialized.value };
+  }
+  return refs;
+}
+
 const ownershipHelperCompiled = ts.transpileModule(
   `${findFunction("isCharacterInProject").getText(sourceFile).replace(/^export\s+/, "")}\nexports.isCharacterInProject = isCharacterInProject;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
@@ -59,17 +88,17 @@ function deferred() {
 }
 
 function createVoiceSaveHarness(shared, projectId, characterId, voiceDraft) {
+  const characterRefs = Object.fromEntries([...characterRefInitializers.keys()].map((name) => [name, shared.characterRefs[name]]));
   const exports = {};
   vm.runInNewContext(saveVoiceProfileCompiled, {
     exports,
+    ...characterRefs,
     projectId,
     characterId,
     voiceDraft,
     characterBelongsToProject: true,
     voiceDraftMatchesCurrentCharacter: true,
-    currentProjectId: shared.currentProjectId,
-    currentCharacterId: shared.currentCharacterId,
-    voiceSaveRequest: shared.voiceSaveRequest,
+    Error,
     voiceProfileValue: voiceHelpers.voiceProfileValue,
     setVoiceSaving(value) { shared.saving = value; shared.savingUpdates.push(value); },
     setVoiceMessage(value) { shared.message = value; shared.messageUpdates.push(value); },
@@ -91,10 +120,9 @@ function createVoiceSaveHarness(shared, projectId, characterId, voiceDraft) {
 }
 
 function createVoiceSaveState() {
+  const characterRefs = createCharacterRefs();
   return {
-    currentProjectId: { current: "project-a" },
-    currentCharacterId: { current: "character-a" },
-    voiceSaveRequest: { current: 0 },
+    characterRefs,
     savedSnapshot: "character-a-saved-profile",
     message: "",
     error: "",
@@ -109,9 +137,9 @@ function createVoiceSaveState() {
 }
 
 function switchVoiceSaveHarnessToCharacterB(shared) {
-  shared.currentProjectId.current = "project-b";
-  shared.currentCharacterId.current = "character-b";
-  shared.voiceSaveRequest.current += 1;
+  shared.characterRefs.currentProjectId.current = "project-b";
+  shared.characterRefs.currentCharacterId.current = "character-b";
+  shared.characterRefs.voiceSaveRequest.current += 1;
   shared.saving = false;
   shared.message = "";
   shared.error = "";
@@ -301,6 +329,63 @@ test("voice profile save errors retry the save with the retained draft", () => {
   assert.doesNotMatch(source, /voiceError && <ErrorState[^>]*retry=\{\(\) => setVoiceError\(""\)\}/);
 });
 
+test("synchronous re-entry through the same voice save handler sends one PATCH", async () => {
+  const shared = createVoiceSaveState();
+  const draft = { register: "同一渲染的声线", diction: "", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
+  const save = createVoiceSaveHarness(shared, "project-a", "character-a", draft);
+
+  const firstSave = save();
+  const repeatedEvent = save();
+
+  assert.equal(shared.requests.length, 1, "two synchronous calls through one render handler must issue a single PATCH");
+  assert.equal(shared.requests[0].path, "/characters/character-a");
+  assert.equal(shared.requests[0].options.method, "PATCH");
+  shared.requests[0].resolve({ ok: true });
+  await Promise.all([firstSave, repeatedEvent]);
+});
+
+test("a settled voice save releases its lock for the next edited draft", async () => {
+  const shared = createVoiceSaveState();
+  const firstDraft = { register: "第一次保存", diction: "", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
+  const firstSave = createVoiceSaveHarness(shared, "project-a", "character-a", firstDraft);
+  const pendingFirstSave = firstSave();
+
+  shared.requests[0].resolve({ ok: true });
+  await pendingFirstSave;
+
+  const nextDraft = { ...firstDraft, register: "修改后再次保存" };
+  const nextSave = createVoiceSaveHarness(shared, "project-a", "character-a", nextDraft);
+  const pendingNextSave = nextSave();
+
+  assert.equal(shared.requests.length, 2, "a settled save must release the lock for a later edited draft");
+  assert.deepEqual(JSON.parse(shared.requests[1].options.body), {
+    voice_profile: JSON.parse(JSON.stringify(voiceHelpers.voiceProfileValue(nextDraft))),
+  });
+  shared.requests[1].resolve({ ok: true });
+  await pendingNextSave;
+});
+
+test("a failed voice save releases its lock so the retained draft can be retried", async () => {
+  const shared = createVoiceSaveState();
+  const draft = { register: "失败后保留", diction: "", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
+  const save = createVoiceSaveHarness(shared, "project-a", "character-a", draft);
+  const failedSave = save();
+
+  shared.requests[0].reject(new Error("temporary save failure"));
+  await failedSave;
+
+  assert.equal(shared.error, "temporary save failure");
+  const retrySave = createVoiceSaveHarness(shared, "project-a", "character-a", draft);
+  const retriedSave = retrySave();
+
+  assert.equal(shared.requests.length, 2, "a failed request must release its lock for retry");
+  assert.equal(shared.saving, true, "the retry should restore the pending state");
+  shared.requests[1].resolve({ ok: true });
+  await retriedSave;
+  assert.equal(shared.error, "");
+  assert.equal(shared.saving, false);
+});
+
 test("a late character A save success cannot overwrite character B voice state", async () => {
   const shared = createVoiceSaveState();
   const draftA = { register: "A 的语域", diction: "A 的措辞", sentence_length: "", rhythm: "", directness: "", metaphor_style: "", dialogue_habits: "", verbal_tics: "", avoid: "" };
@@ -326,6 +411,9 @@ test("a late character A save success cannot overwrite character B voice state",
   assert.equal(shared.message, "");
   assert.equal(shared.error, "");
   assert.equal(shared.saving, true, "the stale success must not clear character B's pending state");
+  const duplicateSaveB = saveB();
+  assert.equal(shared.requests.length, 2, "character A's stale finally must not release character B's save lock");
+  await duplicateSaveB;
   assert.equal(JSON.stringify(shared.invalidations), JSON.stringify([{ queryKey: ["character", "project-a", "character-a"] }]), "the stale save should invalidate the project and character captured when it started");
 
   shared.requests[1].resolve({ ok: true });
@@ -348,7 +436,8 @@ test("a late character A save failure cannot replace character B voice state", a
 
   const pendingA = createVoiceSaveHarness(shared, "project-a", "character-a", draftA)();
   switchVoiceSaveHarnessToCharacterB(shared);
-  const pendingB = createVoiceSaveHarness(shared, "project-b", "character-b", draftB)();
+  const saveB = createVoiceSaveHarness(shared, "project-b", "character-b", draftB);
+  const pendingB = saveB();
 
   shared.requests[0].reject(new Error("character A save failed"));
   await pendingA;
@@ -361,6 +450,9 @@ test("a late character A save failure cannot replace character B voice state", a
   assert.deepEqual(shared.messageUpdates, ["", ""]);
   assert.deepEqual(shared.errorUpdates, ["", ""]);
   assert.deepEqual(shared.savingUpdates, [true, true]);
+  const duplicateSaveB = saveB();
+  assert.equal(shared.requests.length, 2, "character A's stale failure and finally must not release character B's save lock");
+  await duplicateSaveB;
 
   shared.requests[1].resolve({ ok: true });
   await pendingB;
