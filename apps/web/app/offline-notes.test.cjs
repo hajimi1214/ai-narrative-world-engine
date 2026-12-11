@@ -7,6 +7,21 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "offline-notes.ts"), "utf8");
 const pageSource = fs.readFileSync(path.join(__dirname, "projects", "[id]", "offline-notes", "page.tsx"), "utf8");
+const pageSourceFile = ts.createSourceFile("page.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const exportFilenameDeclaration = pageSourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "offlineNoteExportFilename",
+);
+assert.ok(exportFilenameDeclaration, "offline note exports should keep filename generation independently testable");
+const exportFilenameState = pageSourceFile.statements
+  .flatMap((statement) => ts.isVariableStatement(statement) ? statement.declarationList.declarations : [])
+  .filter((declaration) => ts.isIdentifier(declaration.name)
+    && ["lastOfflineNoteExportTimestamp", "offlineNoteExportSequence"].includes(declaration.name.text));
+assert.equal(exportFilenameState.length, 2, "filename ordering state should remain explicit and testable");
+const filenameModule = {};
+vm.runInNewContext(ts.transpileModule(
+  `${exportFilenameState.map((declaration) => `let ${declaration.getText(pageSourceFile)};`).join("\n")}\n${exportFilenameDeclaration.getText(pageSourceFile)}\nexports.offlineNoteExportFilename = offlineNoteExportFilename;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText, { exports: filenameModule, Date });
 const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -75,6 +90,64 @@ test("TXT export keeps the title and separates note paragraphs", () => {
   assert.match(text, /潮汐线索/);
   assert.match(text, /第一段记录。\n\n第二段想法。/);
   assert.ok(text.indexOf(note.title) < text.indexOf("第一段记录。"));
+});
+
+test("offline TXT and JSON export names distinguish projects", () => {
+  const exportedAt = new Date("2097-03-04T05:06:07.890Z");
+  const projectA = filenameModule.offlineNoteExportFilename("project-A", "txt", exportedAt);
+  const projectB = filenameModule.offlineNoteExportFilename("project-B", "txt", exportedAt);
+
+  assert.match(projectA, /^offline-writing-note-project-A-20970304050607890-\d{3}\.txt$/);
+  assert.match(projectB, /^offline-writing-note-project-B-20970304050607890-\d{3}\.txt$/);
+  assert.notEqual(projectA, projectB, "two projects must remain identifiable in the download list");
+});
+
+test("repeated same-project exports at the same timestamp have increasing sequence suffixes", () => {
+  const exportedAt = new Date("2098-04-05T06:07:08.901Z");
+  const first = filenameModule.offlineNoteExportFilename("project-A", "txt", exportedAt);
+  const second = filenameModule.offlineNoteExportFilename("project-A", "json", exportedAt);
+  const firstSequence = Number(first.match(/-(\d{3})\.txt$/)?.[1]);
+  const secondSequence = Number(second.match(/-(\d{3})\.json$/)?.[1]);
+
+  assert.match(first, /^offline-writing-note-project-A-20980405060708901-\d{3}\.txt$/);
+  assert.match(second, /^offline-writing-note-project-A-20980405060708901-\d{3}\.json$/);
+  assert.ok(secondSequence > firstSequence, "same-time exports need a sortable incrementing sequence");
+});
+
+test("offline export filenames sanitize unsafe and empty project IDs", () => {
+  const exportedAt = new Date("2099-05-06T07:08:09.012Z");
+  const unsafe = filenameModule.offlineNoteExportFilename("../../private\\project", "json", exportedAt);
+  const empty = filenameModule.offlineNoteExportFilename("", "json", exportedAt);
+
+  assert.match(unsafe, /^offline-writing-note-private-project-20990506070809012-\d{3}\.json$/);
+  assert.equal(path.basename(unsafe), unsafe, "project IDs must not introduce a download path");
+  assert.match(empty, /^offline-writing-note-project-20990506070809012-\d{3}\.json$/);
+});
+
+test("project-scoped export filenames do not change TXT contents or the JSON envelope", async () => {
+  const savedAt = "2026-12-10T01:02:03.000Z";
+  const page = createImportPageHarness({ initialStorage: {
+    [api.offlineNoteKey("project-A")]: api.serializeOfflineNote(note, savedAt),
+  } });
+  page.render("project-A");
+  await Promise.resolve();
+  const tree = page.render("project-A");
+  const header = findElement(tree, (node) => node.type === "PageHeader");
+  const textButton = findElement(header?.props.action, (node) => node.type === "button" && visibleText(node).includes("下载 TXT"));
+  const jsonButton = findElement(header?.props.action, (node) => node.type === "button" && visibleText(node).includes("下载 JSON 备份"));
+
+  assert.ok(textButton && jsonButton, "both existing local export actions should remain available");
+  textButton.props.onClick();
+  jsonButton.props.onClick();
+
+  assert.equal(await page.downloads[0].blob.text(), api.offlineNoteText(note));
+  assert.deepEqual(JSON.parse(await page.downloads[1].blob.text()), {
+    schema_version: "offline-note.v1",
+    ...note,
+    saved_at: savedAt,
+  });
+  assert.match(page.downloads[0].filename, /^offline-writing-note-project-A-\d{17}-\d{3}\.txt$/);
+  assert.match(page.downloads[1].filename, /^offline-writing-note-project-A-\d{17}-\d{3}\.json$/);
 });
 
 test("offline note character count uses Unicode characters, including emoji", () => {
@@ -242,6 +315,16 @@ function createImportPageHarness(options = {}) {
   const effects = [];
   const writes = [];
   const imports = [];
+  const downloads = [];
+  const blobsByUrl = new Map();
+  let nextBlobUrl = 1;
+  class TestURL extends URL {}
+  TestURL.createObjectURL = (blob) => {
+    const url = `blob:offline-note-${nextBlobUrl++}`;
+    blobsByUrl.set(url, blob);
+    return url;
+  };
+  TestURL.revokeObjectURL = () => {};
   const storage = new Map(Object.entries(options.initialStorage || {}));
   let failWrites = options.failWrites ?? false;
   const listeners = { window: new Map(), document: new Map() };
@@ -354,13 +437,23 @@ function createImportPageHarness(options = {}) {
       setTimeout,
     },
     Blob,
-    URL,
     Element: NavigationElement,
     document: {
+      createElement(tagName) {
+        assert.equal(tagName, "a", "offline exports should use an anchor download");
+        return {
+          href: "",
+          download: "",
+          click() { downloads.push({ filename: this.download, blob: blobsByUrl.get(this.href) }); },
+          remove() {},
+        };
+      },
+      body: { appendChild() {} },
       addEventListener(type, listener) { addListener("document", type, listener); },
       removeEventListener(type, listener) { removeListener("document", type, listener); },
       __dispatch(type, event) { dispatch("document", type, event); },
     },
+    URL: TestURL,
   });
   const Page = module.exports.default;
 
@@ -374,6 +467,7 @@ function createImportPageHarness(options = {}) {
 
   return {
     imports,
+    downloads,
     render,
     writes,
     listeners,

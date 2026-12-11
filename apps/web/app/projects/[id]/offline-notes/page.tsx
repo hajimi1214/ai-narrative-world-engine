@@ -7,6 +7,17 @@ import { PageHeader, SectionCard } from "../../../../components/ui/primitives";
 
 type LoadState = "loading" | "ready" | "corrupt" | "unavailable";
 
+let lastOfflineNoteExportTimestamp = "";
+let offlineNoteExportSequence = 0;
+
+function offlineNoteExportFilename(projectId: string, extension: "txt" | "json", now = new Date()) {
+  const safeProjectId = projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+  const timestamp = now.toISOString().replace(/\D/g, "").slice(0, 17);
+  offlineNoteExportSequence = timestamp === lastOfflineNoteExportTimestamp ? offlineNoteExportSequence + 1 : 0;
+  lastOfflineNoteExportTimestamp = timestamp;
+  return `offline-writing-note-${safeProjectId}-${timestamp}-${String(offlineNoteExportSequence).padStart(3, "0")}.${extension}`;
+}
+
 export default function OfflineNotesPage({ params }: { params: { id: string } }) {
   const [title, setTitle] = useState("写作便笺");
   const [body, setBody] = useState("");
@@ -130,7 +141,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = "offline-writing-note.txt";
+    anchor.download = offlineNoteExportFilename(params.id, "txt");
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -143,7 +154,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = "offline-writing-note.json";
+    anchor.download = offlineNoteExportFilename(params.id, "json");
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
