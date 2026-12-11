@@ -7,6 +7,63 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+let directionTabsNode;
+const findDirectionTabs = (node) => {
+  if (ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "div"
+    && node.openingElement.attributes.properties.some((attribute) =>
+      ts.isJsxAttribute(attribute)
+      && attribute.name.getText(sourceFile) === "className"
+      && attribute.initializer?.getText(sourceFile) === '"direction-tabs"',
+    )
+    && node.getText(sourceFile).includes("directions.map((item, index) => <button")) {
+    directionTabsNode = node;
+    return;
+  }
+  ts.forEachChild(node, findDirectionTabs);
+};
+findDirectionTabs(sourceFile);
+assert.ok(directionTabsNode, "the direction chooser should remain testable through its real JSX");
+
+const directionTabsAttributes = directionTabsNode.openingElement.attributes.properties;
+const directionTabsAttribute = (name) => directionTabsAttributes.find((attribute) =>
+  ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name,
+);
+const directionButtonNode = (() => {
+  let result;
+  const visit = (node) => {
+    if (ts.isJsxElement(node)
+      && node.openingElement.tagName.getText(sourceFile) === "button"
+      && node.getText(sourceFile).includes("setSelected(index)")) {
+      result = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(directionTabsNode);
+  return result;
+})();
+assert.ok(directionButtonNode, "each proposed direction should have a selectable button");
+
+const directionButtonAttributes = directionButtonNode.openingElement.attributes.properties;
+const directionButtonAttribute = (name) => directionButtonAttributes.find((attribute) =>
+  ts.isJsxAttribute(attribute) && attribute.name.getText(sourceFile) === name,
+);
+const directionButtonExpression = (name) => {
+  const initializer = directionButtonAttribute(name)?.initializer;
+  assert.ok(initializer && ts.isJsxExpression(initializer) && initializer.expression,
+    `direction button should expose its ${name} expression`);
+  return initializer.expression.getText(sourceFile);
+};
+const directionButtonRuntimeCompiled = ts.transpileModule(`
+  exports.isPressed = (selected, index) => (${directionButtonExpression("aria-pressed")});
+  exports.activeClass = (selected, index) => (${directionButtonExpression("className")});
+  exports.createClickHandler = (index, setSelected) => (${directionButtonExpression("onClick")});
+`, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+const directionButtonRuntime = {};
+vm.runInNewContext(directionButtonRuntimeCompiled, { exports: directionButtonRuntime });
+
 const projectRunsDeclaration = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "loadProjectRuns",
 );
@@ -256,4 +313,37 @@ test("a failed project lookup does not hide a resumable run from another project
 test("the home page searches the complete project list through the bounded selector", () => {
   assert.doesNotMatch(source, /projects\.slice\(0\s*,\s*20\s*\)/);
   assert.match(source, /findLatestActiveRunAcrossProjects\(\s*projects\s*,/);
+});
+
+test("the book direction chooser has an accessible group name", () => {
+  assert.equal(directionTabsAttribute("role")?.initializer?.getText(sourceFile), '"group"');
+  assert.equal(directionTabsAttribute("aria-label")?.initializer?.getText(sourceFile), '"选择整本方向"');
+  assert.equal(directionButtonAttribute("type")?.initializer?.getText(sourceFile), '"button"');
+});
+
+test("only the selected direction exposes pressed and active states", () => {
+  assert.match(source, /const \[directions, setDirections\] = useState<Direction\[\]>\(\[\]\); const \[selected, setSelected\] = useState\(0\)/);
+  assert.match(source, /setDirections\(result\.directions \|\| \[\]\); setSelected\(0\); setStep\("directions"\)/);
+
+  for (let selected = 0; selected < 3; selected += 1) {
+    let pressedCount = 0;
+    for (let index = 0; index < 3; index += 1) {
+      const expected = selected === index;
+      const pressed = directionButtonRuntime.isPressed(selected, index);
+      assert.equal(pressed, expected, `selected=${selected} should expose only index=${selected} as pressed`);
+      assert.equal(directionButtonRuntime.activeClass(selected, index), expected ? "active" : "",
+        `selected=${selected} should keep the visible active style on the same direction`);
+      if (pressed) pressedCount += 1;
+    }
+    assert.equal(pressedCount, 1, `selected=${selected} should have exactly one pressed direction`);
+  }
+});
+
+test("choosing a direction updates local selection without starting requests", () => {
+  const selectedValues = [];
+  const handler = directionButtonRuntime.createClickHandler(2, (index) => { selectedValues.push(index); });
+  handler();
+
+  assert.deepEqual(selectedValues, [2]);
+  assert.doesNotMatch(directionButtonExpression("onClick"), /api\(|fetch\(|testModel\(|enterPlanning\(/);
 });
