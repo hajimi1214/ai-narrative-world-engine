@@ -88,11 +88,13 @@ function deferred() {
 }
 
 function createActionHarness(projectId = "project-a", candidateId = "candidate-a", patches = '[{"operation":"SET","path":"/decision_summary","value":"revised"}]') {
-  const calls = { requests: [], pendingRequests: [], actionStates: [], errors: [], reconciliationRouteKeys: [], loads: 0 };
+  const calls = { requests: [], pendingRequests: [], actionStates: [], errors: [], reconciliationRouteKeys: [], reconciliations: [], loads: 0 };
   const params = { id: projectId, candidateId };
-  const currentRouteKey = { current: `${projectId}\u0000${candidateId}` };
+  const routeKey = `${projectId}\u0000${candidateId}`;
+  const currentRouteKey = { current: routeKey };
   const actionSequence = { current: 0 };
   const activeAction = { current: null };
+  const reconciliationByRouteRef = { current: new Map() };
   const compiled = ts.transpileModule(`exports.act = ${actDeclaration.getText(sourceFile)};`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
@@ -106,6 +108,15 @@ function createActionHarness(projectId = "project-a", candidateId = "candidate-a
     currentRouteKey,
     actionSequence,
     activeAction,
+    reconciliationByRouteRef,
+    setReconciliationForRoute(key, value) {
+      calls.reconciliationRouteKeys.push(value ? key : null);
+      calls.reconciliations.push({ key, value });
+      const next = new Map(reconciliationByRouteRef.current);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      reconciliationByRouteRef.current = next;
+    },
     isCurrentCandidateAction: actionExports.isCurrentCandidateAction,
     ...jsonValidationExports,
     data: { candidate: { current_version_number: 3 } },
@@ -120,9 +131,8 @@ function createActionHarness(projectId = "project-a", candidateId = "candidate-a
     load() { calls.loads += 1; },
     setActionState(value) { calls.actionStates.push(value); },
     setError(value) { calls.errors.push(value); },
-    setAiRepairReconciliationRouteKey(value) { calls.reconciliationRouteKeys.push(value); },
   });
-  return { calls, act: exports.act, params, currentRouteKey, actionSequence, activeAction };
+  return { calls, act: exports.act, params, currentRouteKey, actionSequence, activeAction, reconciliationByRouteRef, routeKey };
 }
 
 function createCandidateLoadHarness(projectId = "project-a", candidateId = "candidate-a", needsReconciliation = true) {
@@ -134,7 +144,7 @@ function createCandidateLoadHarness(projectId = "project-a", candidateId = "cand
   const loadController = { current: null };
   const actionSequence = { current: 0 };
   const activeAction = { current: null };
-  const reconciliationRouteKey = { current: needsReconciliation ? routeKey : null };
+  const reconciliationByRouteRef = { current: needsReconciliation ? new Map([[routeKey, { kind: "ai-repair", error: "synthetic operation failure" }]]) : new Map() };
   const exports = {};
   const compiled = ts.transpileModule(`exports.load = ${loadCallback.getText(sourceFile)};`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -148,11 +158,18 @@ function createCandidateLoadHarness(projectId = "project-a", candidateId = "cand
     requestSequence,
     loadController,
     AbortController,
+    reconciliationByRouteRef,
+    setReconciliationForRoute(key, value) {
+      calls.reconciliationRouteKeys.push(value ? key : null);
+      const next = new Map(reconciliationByRouteRef.current);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      reconciliationByRouteRef.current = next;
+    },
     setData(value) { calls.data.push(value); },
     setVersions(value) { calls.versions.push(value); },
     setError(value) { calls.errors.push(value); },
     setLoadState(value) { calls.loadStates.push(value); },
-    setAiRepairReconciliationRouteKey(value) { calls.reconciliationRouteKeys.push(value); reconciliationRouteKey.current = value; },
     api(path, options) {
       const request = deferred();
       calls.requests.push({ path, options });
@@ -168,7 +185,63 @@ function createCandidateLoadHarness(projectId = "project-a", candidateId = "cand
     loadController,
     activeAction,
   });
-  return { calls, load: exports.load, cleanup: cleanupExports.cleanup, loadController, routeKey, reconciliationRouteKey };
+  return { calls, load: exports.load, cleanup: cleanupExports.cleanup, loadController, routeKey, reconciliationByRouteRef };
+}
+
+function createRecoveryWorkflowHarness(patches = '[{"operation":"SET","path":"/decision_summary","value":"revised"}]') {
+  const calls = { requests: [], pendingRequests: [], actionStates: [], errors: [], data: undefined, versions: [], loadStates: [], patches, patchUpdates: [] };
+  const params = { id: "project-a", candidateId: "candidate-a" };
+  const routeKey = `${params.id}\u0000${params.candidateId}`;
+  const currentRouteKey = { current: routeKey };
+  const requestSequence = { current: 0 };
+  const loadController = { current: null };
+  const actionSequence = { current: 0 };
+  const activeAction = { current: null };
+  const reconciliationByRouteRef = { current: new Map() };
+  const exports = {};
+  const compiled = ts.transpileModule(`exports.act = ${actDeclaration.getText(sourceFile)}; exports.load = ${loadCallback.getText(sourceFile)};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports,
+    Promise,
+    JSON,
+    Error,
+    params,
+    currentRouteKey,
+    actionSequence,
+    activeAction,
+    requestSequence,
+    loadController,
+    AbortController,
+    reconciliationByRouteRef,
+    isCurrentCandidateAction: actionExports.isCurrentCandidateAction,
+    ...jsonValidationExports,
+    data: { candidate: { current_version_number: 3 } },
+    patches: calls.patches,
+    window: { confirm: () => true },
+    setReconciliationForRoute(key, value) {
+      const next = new Map(reconciliationByRouteRef.current);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      reconciliationByRouteRef.current = next;
+    },
+    setData(value) { calls.data = value; runtime.data = value; },
+    setVersions(value) { calls.versions.push(value); },
+    setLoadState(value) { calls.loadStates.push(value); },
+    setActionState(value) { calls.actionStates.push(value); },
+    setError(value) { calls.errors.push(value); },
+    setPatches(value) { calls.patchUpdates.push(value); calls.patches = value; runtime.patches = value; },
+    api(path, options) {
+      const request = deferred();
+      calls.requests.push({ path, options });
+      calls.pendingRequests.push(request);
+      return request.promise;
+    },
+    load(...args) { return exports.load(...args); },
+  };
+  vm.runInNewContext(compiled, runtime);
+  return { calls, act: exports.act, load: exports.load, routeKey, reconciliationByRouteRef };
 }
 
 async function flushPromises() {
@@ -179,7 +252,7 @@ test("candidate detail distinguishes loading, failure with retry, and loaded con
   assert.match(source, /status: "loading" \| "failed" \| "ready"/);
   assert.match(source, /if \(state\.status === "loading"\) return <main className="stack">\{backToRecoveryCenter\}<LoadingState \/>/);
   assert.match(source, /currentAction && <p role="status">\{pendingActionLabels\[currentAction\]/);
-  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。/);
+  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{needsReconciliation && <p className="preview-warning" role="alert">上次/);
   assert.match(source, /setLoadState\(\{ routeKey: requestRouteKey, status: "ready" \}\)/);
   assert.match(source, /setLoadState\(\{ routeKey: requestRouteKey, status: "failed", error:/);
 });
@@ -288,8 +361,8 @@ test("manual patch feedback is immediate, stable, and clears as soon as the JSON
 
   assert.equal(patchesErrorExports.getPatchesError(invalid), expectedError);
   assert.equal(patchesErrorExports.getPatchesError(valid), "", "correcting the text clears the derived error without another submit");
-  assert.match(source, /<textarea value=\{patches\} onChange=\{\(e\) => setPatches\(e\.target\.value\)\} rows=\{10\} disabled=\{actionBusy\} aria-invalid=\{!patchesValid\} \/>\{patchesError && <p className="field-error" role="alert">\{patchesError\}<\/p>\}/);
-  assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{actionBusy \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/,
+  assert.match(source, /<textarea value=\{patches\} onChange=\{\(e\) => setPatches\(e\.target\.value\)\} rows=\{10\} disabled=\{mutationsDisabled\} aria-invalid=\{!patchesValid\} \/>\{patchesError && <p className="field-error" role="alert">\{patchesError\}<\/p>\}/);
+  assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{mutationsDisabled \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/,
     "the save button stays disabled while current JSON input is invalid");
 });
 
@@ -401,10 +474,11 @@ test("every candidate operation shares the in-flight guard and exposes disabled 
       assert.equal(harness.calls.requests.length, 1, "a second operation must not send another request");
       assert.equal(harness.calls.actionStates.length, 1);
       assert.equal(harness.calls.actionStates[0].kind, kind);
-      assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{actionBusy \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/);
-      assert.match(source, /<button onClick=\{\(\) => act\("ai-repair"\)\} disabled=\{actionBusy \|\| aiRepairNeedsReconciliation\}>\{actionLabel\("ai-repair", "AI 修复"\)\}<\/button>/);
-      assert.match(source, /<button onClick=\{\(\) => act\("adopt"\)\} disabled=\{actionBusy\}>\{actionLabel\("adopt", "采用"\)\}<\/button>/);
-      assert.match(source, /<button className="secondary" onClick=\{\(\) => act\("abort"\)\} disabled=\{actionBusy\}>\{actionLabel\("abort", "放弃"\)\}<\/button>/);
+      assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{mutationsDisabled \|\| !patchesValid\}>\{actionLabel\("edit", "保存候选修改"\)\}<\/button>/);
+      assert.match(source, /<button onClick=\{\(\) => act\("ai-repair"\)\} disabled=\{mutationsDisabled\}>\{actionLabel\("ai-repair", "AI 修复"\)\}<\/button>/);
+      assert.match(source, /<button onClick=\{\(\) => act\("adopt"\)\} disabled=\{mutationsDisabled\}>\{actionLabel\("adopt", "采用"\)\}<\/button>/);
+      assert.match(source, /<button className="secondary" onClick=\{\(\) => act\("abort"\)\} disabled=\{mutationsDisabled\}>\{actionLabel\("abort", "放弃"\)\}<\/button>/);
+      assert.match(source, /const mutationsDisabled = actionBusy \|\| needsReconciliation/);
       assert.match(source, /"ai-repair": "正在 AI 修复…", adopt: "正在采用…", abort: "正在放弃…"/);
 
       harness.calls.pendingRequests[0].resolve({ ok: true });
@@ -414,50 +488,43 @@ test("every candidate operation shares the in-flight guard and exposes disabled 
   }
 });
 
-test("a current operation failure reports its error and restores controls", async () => {
-  const harness = createActionHarness();
-  const pending = harness.act("abort");
-  const failure = new Error("synthetic operation failure");
+test("every failed candidate mutation requires reconciliation and blocks duplicate requests", async (t) => {
+  assert.match(source, /setReconciliationForRoute\(actionRouteKey, \{ kind, error: message \}\)/,
+    "all mutation failures should retain the operation kind and error until an authoritative read succeeds");
+  assert.match(source, /if \(reconciliationByRouteRef\.current\.has\(actionRouteKey\)\) return/,
+    "the shared mutation handler must reject direct calls while reconciliation is required");
+  assert.match(source, /<button onClick=\{\(\) => act\("edit"\)\} disabled=\{mutationsDisabled \|\| !patchesValid\}/);
+  for (const kind of ["ai-repair", "adopt", "abort"]) {
+    assert.match(source, new RegExp(`<button[^>]+onClick=\\{\\(\\) => act\\("${kind}"\\)\\} disabled=\\{mutationsDisabled\\}`),
+      `${kind} must be disabled while the result is unknown`);
+  }
 
-  harness.calls.pendingRequests[0].reject(failure);
-  await pending;
+  for (const kind of ["edit", "ai-repair", "adopt", "abort"]) {
+    await t.test(kind, async () => {
+      const harness = createActionHarness();
+      const pending = harness.act(kind);
+      assert.equal(harness.calls.requests.length, 1);
+      harness.calls.pendingRequests[0].reject(new Error(`synthetic ${kind} failure`));
+      await pending;
 
-  assert.deepEqual(harness.calls.errors, [undefined, failure.message], "the new action clears stale errors before reporting its own failure");
-  assert.equal(harness.calls.actionStates.at(-1), null);
-  assert.equal(harness.activeAction.current, null);
+      assert.deepEqual(harness.calls.errors, [undefined]);
+      assert.equal(harness.calls.reconciliationRouteKeys.at(-1), harness.routeKey,
+        "the failed mutation marks the current candidate for authoritative reconciliation");
+      assert.equal(harness.reconciliationByRouteRef.current.get(harness.routeKey).kind, kind);
+      assert.equal(harness.reconciliationByRouteRef.current.get(harness.routeKey).error, `synthetic ${kind} failure`);
+      assert.equal(harness.calls.actionStates.at(-1), null, "the failed request releases its in-flight action lock");
+      assert.equal(harness.activeAction.current, null);
 
-  const retry = harness.act("abort");
-  assert.equal(harness.calls.requests.length, 2, "the failed action should release the guard so it can be retried");
-  assert.equal(harness.calls.actionStates.at(-1).kind, "abort");
-  harness.calls.pendingRequests[1].resolve({ ok: true });
-  await retry;
-  assert.equal(harness.calls.actionStates.at(-1), null, "the retry should also clear its pending state when it completes");
+      await harness.act(kind === "abort" ? "adopt" : "abort");
+      assert.equal(harness.calls.requests.length, 1, "no mutation can be retried until detail and version history reload");
+    });
+  }
 });
 
-test("failed AI repair requires candidate reconciliation before another repair can be started", async () => {
-  assert.match(source, /if \(kind === "ai-repair"\) setAiRepairReconciliationRouteKey\(actionRouteKey\)/);
-  assert.match(source, /disabled=\{actionBusy \|\| aiRepairNeedsReconciliation\}/,
-    "the AI repair action remains disabled while its failed result has not been reconciled");
-  assert.match(source, /上次 AI 修复请求失败。请先刷新核对候选与版本历史，再按最新可用操作决定是否重试。/);
-  assert.match(source, /<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\} disabled=\{actionBusy\}>刷新核对状态<\/button>/);
-
-  const harness = createActionHarness();
-  const pending = harness.act("ai-repair");
-  assert.equal(harness.calls.requests.length, 1);
-  harness.calls.pendingRequests[0].reject(new Error("synthetic provider failure"));
-  await pending;
-
-  assert.deepEqual(harness.calls.reconciliationRouteKeys, ["project-a\u0000candidate-a"],
-    "only the failed current AI repair marks its candidate as requiring reconciliation");
-  assert.deepEqual(harness.calls.errors, [undefined, "synthetic provider failure"]);
-  assert.equal(harness.calls.loads, 0, "a failed repair does not silently retry or treat stale detail as refreshed");
-  assert.equal(harness.activeAction.current, null, "the failed request releases its pending lock while the reconciliation gate stays set");
-});
-
-test("successful reconciliation clears the gate and respects the latest available AI repair action", async (t) => {
-  assert.match(source, /setData\(candidate\); setVersions\(history\); setLoadState\(\{ routeKey: requestRouteKey, status: "ready" \}\);\s*setAiRepairReconciliationRouteKey\(null\)/,
+test("successful reconciliation clears the gate only after both reads and respects refreshed actions", async (t) => {
+  assert.match(source, /setData\(candidate\); setVersions\(history\); setLoadState\(\{ routeKey: requestRouteKey, status: "ready" \}\);\s*if \(reconciliationByRouteRef\.current\.has\(requestRouteKey\)\) setReconciliationForRoute\(requestRouteKey, null\)/,
     "the gate clears only after both current candidate and version-history reads succeed");
-  assert.match(source, /actions\.includes\("AI_REPAIR"\) && !worldMissing && <button onClick=\{\(\) => act\("ai-repair"\)\} disabled=\{actionBusy \|\| aiRepairNeedsReconciliation\}/,
+  assert.match(source, /actions\.includes\("AI_REPAIR"\) && !worldMissing && <button onClick=\{\(\) => act\("ai-repair"\)\} disabled=\{mutationsDisabled\}/,
     "the refreshed action list controls whether the repair button exists, while reconciliation still controls its disabled state");
 
   for (const availableActions of [["AI_REPAIR"], ["ADOPT"]]) {
@@ -482,8 +549,70 @@ test("successful reconciliation clears the gate and respects the latest availabl
       assert.deepEqual(JSON.parse(JSON.stringify(harness.calls.loadStates.at(-1))), { routeKey: harness.routeKey, status: "ready" });
       assert.deepEqual(harness.calls.reconciliationRouteKeys, [null]);
       assert.equal(availableActions.includes("AI_REPAIR"), harness.calls.data.at(-1).available_actions.includes("AI_REPAIR"));
+      assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), false,
+        "a complete successful candidate+history read clears the mutation gate");
     });
   }
+});
+
+test("authoritative refresh preserves manual JSON and supplies the next edit version and actions", async () => {
+  const patches = JSON.stringify([{ operation: "SET", path: "/decision_summary", value: "author-entered text" }], null, 2);
+  const harness = createRecoveryWorkflowHarness(patches);
+  const failedEdit = harness.act("edit");
+  assert.deepEqual(JSON.parse(harness.calls.requests[0].options.body), {
+    base_version: 3,
+    changes: JSON.parse(patches),
+  });
+  harness.calls.pendingRequests[0].reject(new Error("edit outcome unknown"));
+  await failedEdit;
+  assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), true);
+
+  const reconciliation = harness.load();
+  assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), true,
+    "the gate remains set while candidate and version-history reads are pending");
+  assert.deepEqual(harness.calls.requests.slice(1, 3).map((request) => request.path), [
+    "/projects/project-a/recovery-candidates/candidate-a",
+    "/projects/project-a/recovery-candidates/candidate-a/versions",
+  ]);
+  const refreshedCandidate = {
+    candidate: { current_version_number: 8 },
+    current_version: { version_number: 8 },
+    available_actions: ["MANUAL_EDIT", "ADOPT"],
+  };
+  const refreshedHistory = [{ id: "version-8", version_number: 8 }];
+  harness.calls.pendingRequests[1].resolve(refreshedCandidate);
+  harness.calls.pendingRequests[2].resolve(refreshedHistory);
+  await reconciliation;
+
+  assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), false,
+    "both authoritative reads clear the gate");
+  assert.deepEqual(harness.calls.data, refreshedCandidate);
+  assert.deepEqual(harness.calls.versions.at(-1), refreshedHistory);
+  assert.equal(harness.calls.patches, patches, "refresh leaves the author's manual JSON input unchanged");
+  assert.deepEqual(harness.calls.patchUpdates, [], "refresh does not replace the manual JSON input");
+  assert.deepEqual(harness.calls.data.available_actions, ["MANUAL_EDIT", "ADOPT"],
+    "the detail state uses the refreshed action list");
+  assert.match(source, /actions\.includes\("MANUAL_EDIT"\) && !worldMissing/);
+  assert.match(source, /actions\.includes\("ADOPT"\) && !worldMissing/);
+  assert.match(source, /actions\.includes\("AI_REPAIR"\) && !worldMissing/);
+  assert.match(source, /actions\.includes\("ABORT"\)/);
+
+  const nextEdit = harness.act("edit");
+  assert.equal(harness.calls.requests.length, 4);
+  assert.deepEqual(JSON.parse(harness.calls.requests[3].options.body), {
+    base_version: 8,
+    changes: JSON.parse(patches),
+  }, "the next edit uses the refreshed version and preserved manual changes");
+  harness.calls.pendingRequests[3].resolve({ ok: true });
+  await flushPromises();
+  assert.equal(harness.calls.requests.length, 6, "a successful edit still refreshes candidate and version history");
+  harness.calls.pendingRequests[4].resolve({ ...refreshedCandidate, candidate: { current_version_number: 9 } });
+  harness.calls.pendingRequests[5].resolve([{ id: "version-9", version_number: 9 }]);
+  await nextEdit;
+
+  assert.equal(harness.calls.data.candidate.current_version_number, 9);
+  assert.equal(harness.calls.patches, patches);
+  assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), false);
 });
 
 test("a repeated same-route load aborts old reads and ignores their late failure", async () => {
@@ -538,12 +667,13 @@ test("candidate detail cleanup aborts its in-flight reads", async () => {
   assert.deepEqual(harness.calls.versions, versionsBeforeCleanup, "late reads after cleanup must not publish version history");
 });
 
-test("failed reconciliation keeps the AI repair gate and exposes another refresh attempt", async (t) => {
-  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button><\/p>\}/);
-  assert.match(source, /retry=\{aiRepairNeedsReconciliation \? undefined : \(\) => void load\(\)\}/,
+test("failed reconciliation keeps the gate and exposes another refresh attempt", async (t) => {
+  assert.match(source, /上次\{mutationActionLabels\[reconciliation\?\.kind \|\| ""\] \|\| "操作"\}请求遇到错误：\{reconciliation\?\.error\} 正在刷新候选与版本历史以核对结果…/,
+    "the pending message must leave the mutation outcome open until reconciliation completes");
+  assert.match(source, /if \(state\.status === "failed"\) return <main className="stack">\{backToRecoveryCenter\}\{needsReconciliation && <p className="preview-warning" role="alert">上次\{mutationActionLabels\[reconciliation\?\.kind \|\| ""\] \|\| "操作"\}请求结果尚未确认。\{reconciliation\?\.error\} 请刷新核对候选与版本历史。<button type="button" className="button secondary" onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button><\/p>\}/);
+  assert.match(source, /retry=\{needsReconciliation \? undefined : \(\) => void load\(\)\}/,
     "the candidate error retry cannot bypass the dedicated reconciliation action");
 
-  assert.match(source, /AI 修复请求失败后，必须先刷新核对候选状态。/);
   assert.match(source, /onClick=\{\(\) => void load\(\)\}>刷新核对状态<\/button>/,
     "the dedicated refresh action remains available after the read failure");
 
@@ -570,7 +700,7 @@ test("failed reconciliation keeps the AI repair gate and exposes another refresh
         error: failedIndex === 0 ? "candidate refresh failed" : "version history refresh failed",
       });
       assert.deepEqual(harness.calls.reconciliationRouteKeys, [], "a failed refresh must not clear the reconciliation gate");
-      assert.equal(harness.reconciliationRouteKey.current, harness.routeKey);
+      assert.equal(harness.reconciliationByRouteRef.current.has(harness.routeKey), true);
     });
   }
 });
@@ -587,7 +717,7 @@ test("a successful AI repair continues to refresh candidate and version history"
 });
 
 test("candidate operation failures use an accessible alert region", () => {
-  assert.match(source, /\{error && <p className="field-error" role="alert">\{error\}<\/p>\}/);
+  assert.match(source, /\{error && !needsReconciliation && <p className="field-error" role="alert">\{error\}<\/p>\}/);
 });
 
 test("old candidate success or failure cannot change a new route operation", async (t) => {

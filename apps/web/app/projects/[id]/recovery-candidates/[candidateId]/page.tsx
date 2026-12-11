@@ -8,6 +8,7 @@ import { ErrorState, LoadingState } from "../../../../../components/ui/primitive
 type Candidate = { id: string; candidate_type: string; status: string; initial_error_code?: string; current_version_number: number; source_trace_id: string; context_locator: Record<string, unknown>; adopted_resource_type?: string; adopted_resource_id?: string };
 type Version = { id: string; version_number: number; origin: string; parent_version_id?: string; schema_valid: boolean; constraint_valid: boolean; payload_fingerprint: string; payload: unknown; validation_report: unknown };
 type RecoveryCandidateResponse = { candidate: Candidate; current_version: Version; available_actions: string[]; validation_report: unknown };
+type ReconciliationState = { kind: string; error: string };
 function isCurrentCandidateAction(actionId: number, currentActionId: number, actionRouteKey: string, currentRouteKey: string) {
   return actionId === currentActionId && actionRouteKey === currentRouteKey;
 }
@@ -36,7 +37,15 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   const actionSequence = useRef(0);
   const activeAction = useRef<{ id: number; routeKey: string; kind: string } | null>(null);
   const [actionState, setActionState] = useState<{ id: number; routeKey: string; kind: string } | null>(null);
-  const [aiRepairReconciliationRouteKey, setAiRepairReconciliationRouteKey] = useState<string | null>(null);
+  const [reconciliationByRoute, setReconciliationByRoute] = useState<Map<string, ReconciliationState>>(() => new Map());
+  const reconciliationByRouteRef = useRef(reconciliationByRoute);
+  const setReconciliationForRoute = useCallback((key: string, value: ReconciliationState | null) => {
+    const next = new Map(reconciliationByRouteRef.current);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    reconciliationByRouteRef.current = next;
+    setReconciliationByRoute(next);
+  }, []);
   const [loadState, setLoadState] = useState<{ routeKey: string; status: "loading" | "failed" | "ready"; error?: string }>({ routeKey, status: "loading" });
   const load = useCallback(async () => {
     const projectId = params.id; const candidateId = params.candidateId; const requestRouteKey = `${projectId}\u0000${candidateId}`;
@@ -54,7 +63,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
       if (controller.signal.aborted) return;
       if (requestId !== requestSequence.current || requestRouteKey !== currentRouteKey.current) return;
       setData(candidate); setVersions(history); setLoadState({ routeKey: requestRouteKey, status: "ready" });
-      setAiRepairReconciliationRouteKey(null);
+      if (reconciliationByRouteRef.current.has(requestRouteKey)) setReconciliationForRoute(requestRouteKey, null);
     } catch (reason) {
       if (controller.signal.aborted) return;
       controller.abort();
@@ -63,7 +72,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
     } finally {
       if (loadController.current === controller) loadController.current = null;
     }
-  }, [params.id, params.candidateId]);
+  }, [params.id, params.candidateId, setReconciliationForRoute]);
   useEffect(() => {
     void load();
     return () => {
@@ -77,6 +86,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   async function act(kind: string) {
     if (kind === "edit" && manualPatchValidationError(patches)) return;
     const projectId = params.id; const candidateId = params.candidateId; const actionRouteKey = `${projectId}\u0000${candidateId}`;
+    if (reconciliationByRouteRef.current.has(actionRouteKey)) return;
     if (activeAction.current?.routeKey === actionRouteKey) return;
     const action = { id: ++actionSequence.current, routeKey: actionRouteKey, kind };
     activeAction.current = action;
@@ -90,8 +100,8 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
       if (isCurrentAction()) await load();
     } catch (reason: unknown) {
       if (isCurrentAction()) {
-        setError(reason instanceof Error ? reason.message : "操作失败。");
-        if (kind === "ai-repair") setAiRepairReconciliationRouteKey(actionRouteKey);
+        const message = reason instanceof Error ? reason.message : "操作失败。";
+        setReconciliationForRoute(actionRouteKey, { kind, error: message });
       }
     }
     finally {
@@ -103,16 +113,19 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   }
   const currentAction = actionState?.routeKey === routeKey && activeAction.current?.id === actionState.id ? actionState.kind : null;
   const actionBusy = currentAction !== null;
+  const reconciliation = reconciliationByRoute.get(routeKey);
+  const needsReconciliation = Boolean(reconciliation);
   const patchesError = manualPatchValidationError(patches);
   const patchesValid = patchesError === "";
-  const aiRepairNeedsReconciliation = aiRepairReconciliationRouteKey === routeKey;
+  const mutationsDisabled = actionBusy || needsReconciliation;
   const pendingActionLabels: Record<string, string> = { edit: "正在保存…", "ai-repair": "正在 AI 修复…", adopt: "正在采用…", abort: "正在放弃…" };
+  const mutationActionLabels: Record<string, string> = { edit: "手动修改", "ai-repair": "AI 修复", adopt: "采用", abort: "放弃" };
   const actionLabel = (kind: string, label: string) => currentAction === kind ? (pendingActionLabels[kind] || "正在处理…") : label;
   const state = loadState.routeKey === routeKey ? loadState : { routeKey, status: "loading" as const };
   const backToRecoveryCenter = <Link className="button secondary" href={`/projects/${params.id}/recovery-candidates`}>返回恢复中心</Link>;
-  if (state.status === "loading") return <main className="stack">{backToRecoveryCenter}<LoadingState />{aiRepairNeedsReconciliation && <p role="status">正在刷新候选与版本历史，核对上次 AI 修复结果…</p>}{currentAction && <p role="status">{pendingActionLabels[currentAction] || "正在处理…"}</p>}</main>;
-  if (state.status === "failed") return <main className="stack">{backToRecoveryCenter}{aiRepairNeedsReconciliation && <p className="preview-warning" role="alert">AI 修复请求失败后，必须先刷新核对候选状态。<button type="button" className="button secondary" onClick={() => void load()}>刷新核对状态</button></p>}<ErrorState message={state.error || "暂时无法读取恢复候选详情。"} retry={aiRepairNeedsReconciliation ? undefined : () => void load()} /></main>;
+  if (state.status === "loading") return <main className="stack">{backToRecoveryCenter}<LoadingState />{needsReconciliation && <p className="preview-warning" role="status" aria-live="polite">上次{mutationActionLabels[reconciliation?.kind || ""] || "操作"}请求遇到错误：{reconciliation?.error} 正在刷新候选与版本历史以核对结果…</p>}{currentAction && <p role="status">{pendingActionLabels[currentAction] || "正在处理…"}</p>}</main>;
+  if (state.status === "failed") return <main className="stack">{backToRecoveryCenter}{needsReconciliation && <p className="preview-warning" role="alert">上次{mutationActionLabels[reconciliation?.kind || ""] || "操作"}请求结果尚未确认。{reconciliation?.error} 请刷新核对候选与版本历史。<button type="button" className="button secondary" onClick={() => void load()}>刷新核对状态</button></p>}<ErrorState message={state.error || "暂时无法读取恢复候选详情。"} retry={needsReconciliation ? undefined : () => void load()} /></main>;
   if (!data) return <main className="stack">{backToRecoveryCenter}<LoadingState /></main>;
   const { candidate, current_version: currentVersion, available_actions: actions } = data; const worldMissing = actions.includes("EDIT_WORLD");
-  return <main className="stack">{backToRecoveryCenter}<section><h1>{term(candidate.candidate_type)}</h1><p>状态：{term(candidate.status)} · 初始错误：{term(candidate.initial_error_code)}</p><p>当前版本：{candidate.current_version_number} · 来源追踪：{candidate.source_trace_id}</p><p>结构校验：{currentVersion.schema_valid ? "通过" : "未通过"} · 约束校验：{currentVersion.constraint_valid ? "通过" : "未通过"}</p>{candidate.adopted_resource_id && <p>已采用资源：{candidate.adopted_resource_type} / {candidate.adopted_resource_id}</p>}<p className="muted">这里只是在修改候选结果，不会直接修改正式世界。</p></section>{worldMissing && <section className="panel"><p>补充所缺世界事实后，重新执行来源流程。</p><a className="button secondary" href={`/projects/${params.id}/canon`}>补充世界事实</a></section>}<section className="panel"><h2>当前候选</h2><pre>{JSON.stringify(currentVersion.payload, null, 2)}</pre><details className="developer-data"><summary>验证与定位数据</summary><pre>{JSON.stringify({ validation_report:data.validation_report, context_locator:candidate.context_locator }, null, 2)}</pre></details></section>{actions.includes("MANUAL_EDIT") && !worldMissing && <section className="panel"><h2>手动修改</h2><textarea value={patches} onChange={(e) => setPatches(e.target.value)} rows={10} disabled={actionBusy} aria-invalid={!patchesValid} />{patchesError && <p className="field-error" role="alert">{patchesError}</p>}<button onClick={() => act("edit")} disabled={actionBusy || !patchesValid}>{actionLabel("edit", "保存候选修改")}</button></section>}<section className="panel"><h2>版本历史</h2>{versions.map((v) => <details key={v.id}><summary>v{v.version_number} · {term(v.origin)} · 结构={v.schema_valid ? "通过" : "未通过"} · 约束={v.constraint_valid ? "通过" : "未通过"}</summary><p>父版本：{v.parent_version_id || "-"}</p><p>指纹：{v.payload_fingerprint}</p><pre>{JSON.stringify(v.payload, null, 2)}</pre><pre>{JSON.stringify(v.validation_report, null, 2)}</pre></details>)}</section>{aiRepairNeedsReconciliation && <p className="preview-warning" role="status">上次 AI 修复请求失败。请先刷新核对候选与版本历史，再按最新可用操作决定是否重试。<button type="button" className="button secondary" onClick={() => void load()} disabled={actionBusy}>刷新核对状态</button></p>}<section className="stack">{actions.includes("AI_REPAIR") && !worldMissing && <button onClick={() => act("ai-repair")} disabled={actionBusy || aiRepairNeedsReconciliation}>{actionLabel("ai-repair", "AI 修复")}</button>}{actions.includes("ADOPT") && !worldMissing && <button onClick={() => act("adopt")} disabled={actionBusy}>{actionLabel("adopt", "采用")}</button>}{actions.includes("ABORT") && <button className="secondary" onClick={() => act("abort")} disabled={actionBusy}>{actionLabel("abort", "放弃")}</button>}</section>{error && <p className="field-error" role="alert">{error}</p>}</main>;
+  return <main className="stack">{backToRecoveryCenter}<section><h1>{term(candidate.candidate_type)}</h1><p>状态：{term(candidate.status)} · 初始错误：{term(candidate.initial_error_code)}</p><p>当前版本：{candidate.current_version_number} · 来源追踪：{candidate.source_trace_id}</p><p>结构校验：{currentVersion.schema_valid ? "通过" : "未通过"} · 约束校验：{currentVersion.constraint_valid ? "通过" : "未通过"}</p>{candidate.adopted_resource_id && <p>已采用资源：{candidate.adopted_resource_type} / {candidate.adopted_resource_id}</p>}<p className="muted">这里只是在修改候选结果，不会直接修改正式世界。</p></section>{worldMissing && <section className="panel"><p>补充所缺世界事实后，重新执行来源流程。</p><a className="button secondary" href={`/projects/${params.id}/canon`}>补充世界事实</a></section>}<section className="panel"><h2>当前候选</h2><pre>{JSON.stringify(currentVersion.payload, null, 2)}</pre><details className="developer-data"><summary>验证与定位数据</summary><pre>{JSON.stringify({ validation_report:data.validation_report, context_locator:candidate.context_locator }, null, 2)}</pre></details></section>{actions.includes("MANUAL_EDIT") && !worldMissing && <section className="panel"><h2>手动修改</h2><textarea value={patches} onChange={(e) => setPatches(e.target.value)} rows={10} disabled={mutationsDisabled} aria-invalid={!patchesValid} />{patchesError && <p className="field-error" role="alert">{patchesError}</p>}<button onClick={() => act("edit")} disabled={mutationsDisabled || !patchesValid}>{actionLabel("edit", "保存候选修改")}</button></section>}<section className="panel"><h2>版本历史</h2>{versions.map((v) => <details key={v.id}><summary>v{v.version_number} · {term(v.origin)} · 结构={v.schema_valid ? "通过" : "未通过"} · 约束={v.constraint_valid ? "通过" : "未通过"}</summary><p>父版本：{v.parent_version_id || "-"}</p><p>指纹：{v.payload_fingerprint}</p><pre>{JSON.stringify(v.payload, null, 2)}</pre><pre>{JSON.stringify(v.validation_report, null, 2)}</pre></details>)}</section>{needsReconciliation && <p className="preview-warning" role="alert">上次{mutationActionLabels[reconciliation?.kind || ""] || "操作"}请求失败，结果尚未确认：{reconciliation?.error} 请先刷新候选与版本历史，再根据最新状态决定是否重试。<button type="button" className="button secondary" onClick={() => void load()} disabled={actionBusy}>刷新核对状态</button></p>}<section className="stack">{actions.includes("AI_REPAIR") && !worldMissing && <button onClick={() => act("ai-repair")} disabled={mutationsDisabled}>{actionLabel("ai-repair", "AI 修复")}</button>}{actions.includes("ADOPT") && !worldMissing && <button onClick={() => act("adopt")} disabled={mutationsDisabled}>{actionLabel("adopt", "采用")}</button>}{actions.includes("ABORT") && <button className="secondary" onClick={() => act("abort")} disabled={mutationsDisabled}>{actionLabel("abort", "放弃")}</button>}</section>{error && !needsReconciliation && <p className="field-error" role="alert">{error}</p>}</main>;
 }
