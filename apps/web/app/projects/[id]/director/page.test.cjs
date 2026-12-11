@@ -20,6 +20,32 @@ assert.ok(runSceneActionDeclaration, "scene workflow operations should share a t
 const compiledAction = ts.transpileModule(`exports.runSceneAction = ${runSceneActionDeclaration.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
+let dryRunDeclaration;
+const findDryRun = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "dryRun") {
+    dryRunDeclaration = node;
+    return;
+  }
+  ts.forEachChild(node, findDryRun);
+};
+findDryRun(sourceFile);
+assert.ok(dryRunDeclaration, "the dry-run action should remain directly testable");
+const compiledDryRun = ts.transpileModule(`exports.dryRun = ${dryRunDeclaration.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+let retryNextChapterLoadDeclaration;
+const findNextChapterRetry = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "retryNextChapterLoad") {
+    retryNextChapterLoadDeclaration = node;
+    return;
+  }
+  ts.forEachChild(node, findNextChapterRetry);
+};
+findNextChapterRetry(sourceFile);
+assert.ok(retryNextChapterLoadDeclaration, "the next chapter read should have a directly testable retry handler");
+const compiledNextChapterRetry = ts.transpileModule(`exports.retry = ${retryNextChapterLoadDeclaration.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
 const autonomyActionNames = ["startAutonomy", "advanceAutonomy", "pauseAutonomy", "resumeAutonomy"];
 const autonomyActionDeclarations = new Map();
 const findAutonomyActions = (node) => {
@@ -150,10 +176,124 @@ test("director hides old project context until current reads resolve and ignores
   assert.equal(projectHelpersApi.isCurrentDirectorAction("project-a", "project-b", 3, 4), false);
   assert.equal(projectHelpersApi.isCurrentDirectorAction("project-b", "project-b", 4, 4), true);
   assert.match(source, /if \(!directorLoaded\) return <main[^]*?正在读取当前项目/);
-  assert.match(source, /setOverview\(overviewValue\); setNextChapter\(nextValue\); setDirectorProjectId\(projectId\)/);
+  assert.match(source, /setOverview\(overviewValue\); setDirectorProjectId\(projectId\)/);
   assert.match(source, /controller\.abort\(\); if \(directorRequestSequence\.current === requestId\) directorRequestSequence\.current \+= 1/);
   assert.match(source, /sceneActionRevision\.current \+= 1; sceneActionRef\.current = null; setSceneAction\(null\)/);
   assert.match(source, /if \(isCurrentDirectorAction\(projectId, projectIdRef\.current, revision, sceneActionRevision\.current\)\) setPerformance\(result\)/);
+});
+
+test("failed next chapter reads show a retry alert instead of an empty-task state", async () => {
+  const { requests, states, effect } = createNextChapterRuntime();
+  const cleanup = effect();
+
+  assert.equal(states.at(-1).status, "loading");
+  assert.equal(requests[0].path, "/projects/project-a/long-form/next");
+  requests[0].reject(new Error("synthetic task read failure"));
+  await flushNextChapterEffect();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-a", status: "failed" });
+  assert.match(source, /nextChapterLoadStatus === "failed"[^]*?role="alert"[^]*?retryNextChapterLoad/);
+  assert.match(source, /nextChapterLoadStatus === "failed"[^]*?暂时无法读取下一章任务/);
+  const failedBranch = source.match(/nextChapterLoadStatus === "failed" && (<p[^]*?<\/p>)/)?.[0] || "";
+  assert.ok(failedBranch);
+  assert.doesNotMatch(failedBranch, /还没有可执行的章节任务/);
+  assert.match(source, /nextChapterLoadStatus === "ready" && \(!nextChapter\?\.task \? <div className="compact-empty">/);
+  cleanup();
+});
+
+test("failed next chapter reads disable and guard dry-run until the task is available", async () => {
+  assert.match(source, /<button onClick=\{dryRun\} disabled=\{[^}]*nextChapterLoadStatus !== "ready"/);
+  assert.match(source, /async function dryRun\(\)[\s\S]*?if \(nextChapterLoadStatus !== "ready"\) return/);
+
+  const calls = [];
+  const exports = {};
+  vm.runInNewContext(compiledDryRun, {
+    exports,
+    nextChapterLoadStatus: "failed",
+    params: { id: "project-a" },
+    sceneActionRevision: { current: 0 },
+    projectIdRef: { current: "project-a" },
+    runSceneAction(...args) { calls.push(args); },
+  });
+  await exports.dryRun();
+  assert.deepEqual(calls, [], "a failed task read must not start a scene dry-run request");
+});
+
+test("retrying the next chapter read recovers the task and ready state", async () => {
+  const { runtime, requests, states, effect, retry } = createNextChapterRuntime();
+  const values = [];
+  runtime.setNextChapter = (value) => values.push(value);
+  let cleanup = effect();
+  requests[0].reject(new Error("temporary task read failure"));
+  await flushNextChapterEffect();
+  assert.equal(states.at(-1).status, "failed");
+
+  cleanup();
+  retry();
+  assert.equal(runtime.nextChapterRetry, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-a", status: "loading" });
+  cleanup = effect();
+  assert.equal(states.at(-1).status, "loading");
+  assert.equal(requests.length, 2);
+  const task = { task: { number: 3, title: "合成章节任务" } };
+  requests[1].resolve(task);
+  await flushNextChapterEffect();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-a", status: "ready" });
+  assert.deepEqual(values.at(-1), task);
+  cleanup();
+});
+
+test("a stale next chapter success cannot overwrite the current project's task", async () => {
+  const { runtime, requests, states, effect } = createNextChapterRuntime();
+  const values = [];
+  runtime.setNextChapter = (value) => values.push(value);
+  const cleanupA = effect();
+  runtime.params.id = "project-b";
+  runtime.projectIdRef.current = "project-b";
+  cleanupA();
+  const cleanupB = effect();
+
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve({ task: { title: "过期 A 任务" } });
+  await flushNextChapterEffect();
+  assert.equal(states.at(-1).projectId, "project-b");
+  assert.equal(values.length, 2, "late success from A must not add a task write after A and B effect initialization");
+
+  const taskB = { task: { title: "当前 B 任务" } };
+  requests[1].resolve(taskB);
+  await flushNextChapterEffect();
+  assert.deepEqual(values.at(-1), taskB);
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-b", status: "ready" });
+  cleanupB();
+});
+
+test("a stale next chapter rejection and A to B to A generation cannot restore obsolete state", async () => {
+  const { runtime, requests, states, effect } = createNextChapterRuntime();
+  const values = [];
+  runtime.setNextChapter = (value) => values.push(value);
+  const cleanupFirstA = effect();
+  runtime.params.id = "project-b";
+  runtime.projectIdRef.current = "project-b";
+  cleanupFirstA();
+  const cleanupB = effect();
+  runtime.params.id = "project-a";
+  runtime.projectIdRef.current = "project-a";
+  cleanupB();
+  const cleanupSecondA = effect();
+
+  requests[0].reject(new Error("stale A failure"));
+  requests[1].resolve({ task: { title: "stale B task" } });
+  await flushNextChapterEffect();
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-a", status: "loading" });
+  assert.equal(values.length, 3, "older project generations must not add task writes after each effect initialization");
+
+  const currentTask = { task: { title: "最新 A 任务" } };
+  requests[2].resolve(currentTask);
+  await flushNextChapterEffect();
+  assert.deepEqual(JSON.parse(JSON.stringify(states.at(-1))), { projectId: "project-a", status: "ready" });
+  assert.deepEqual(values.at(-1), currentTask);
+  cleanupSecondA();
 });
 
 function autonomyEffectSource() {
@@ -167,6 +307,20 @@ function autonomyEffectSource() {
   };
   visit(sourceFile);
   assert.ok(effect && ts.isArrowFunction(effect), "autonomy status effect should remain testable");
+  return effect.getText(sourceFile);
+}
+
+function nextChapterEffectSource() {
+  let effect;
+  const visit = (node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+      && node.arguments[1]?.getText(sourceFile) === "[params.id, nextChapterRetry]") {
+      effect = node.arguments[0];
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(effect && ts.isArrowFunction(effect), "next chapter task reads should have a retryable project-scoped effect");
   return effect.getText(sourceFile);
 }
 
@@ -200,6 +354,40 @@ function createAutonomyRuntime(projectId = "project-a") {
 }
 
 async function flushAutonomyEffect() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+function createNextChapterRuntime(projectId = "project-a") {
+  const requests = [];
+  const states = [];
+  const exports = {};
+  const compiledEffect = ts.transpileModule(`exports.effect = ${nextChapterEffectSource()};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports,
+    params: { id: projectId },
+    projectIdRef: { current: projectId },
+    nextChapterRetry: 0,
+    nextChapterRequestSequence: { current: 0 },
+    nextChapterController: { current: null },
+    AbortController,
+    isCurrentDirectorProject: projectHelpersApi.isCurrentDirectorProject,
+    setNextChapter() {},
+    setNextChapterLoadState(value) { states.push(value); },
+    setNextChapterRetry(update) { runtime.nextChapterRetry = update(runtime.nextChapterRetry); },
+    api(path, options) {
+      const request = deferred();
+      requests.push({ path, signal: options.signal, ...request });
+      return request.promise;
+    },
+  };
+  vm.runInNewContext(compiledEffect, runtime);
+  vm.runInNewContext(compiledNextChapterRetry, runtime);
+  return { runtime, requests, states, effect: runtime.exports.effect, retry: runtime.exports.retry };
+}
+
+async function flushNextChapterEffect() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 

@@ -19,6 +19,8 @@ function isCurrentDirectorAction(projectId: string, currentProjectId: string, re
 export default function DirectorPage({ params }: { params: { id: string } }) {
   const [overview, setOverview] = useState<any>();
   const [nextChapter, setNextChapter] = useState<any>();
+  const [nextChapterLoadState, setNextChapterLoadState] = useState<{ projectId: string; status: "loading" | "ready" | "failed" }>({ projectId: "", status: "loading" });
+  const [nextChapterRetry, setNextChapterRetry] = useState(0);
   const [directorProjectId, setDirectorProjectId] = useState<string | null>(null);
   const [run, setRun] = useState<Run>();
   const [characterId, setCharacterId] = useState("");
@@ -33,11 +35,14 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
   const autonomyController = useRef<AbortController | null>(null);
   const autonomyActionRevision = useRef(0);
   const directorRequestSequence = useRef(0);
+  const nextChapterRequestSequence = useRef(0);
+  const nextChapterController = useRef<AbortController | null>(null);
   const sceneActionRevision = useRef(0);
   const sceneActionRef = useRef<SceneAction | null>(null);
   const [sceneAction, setSceneAction] = useState<SceneAction | null>(null);
   const autonomy = autonomyState.projectId === params.id ? autonomyState.value : undefined;
   const autonomyLoadStatus = autonomyLoadState.projectId === params.id ? autonomyLoadState.status : "loading";
+  const nextChapterLoadStatus = nextChapterLoadState.projectId === params.id ? nextChapterLoadState.status : "loading";
 
   const directorLoaded = directorProjectId === params.id;
   useEffect(() => {
@@ -45,20 +50,48 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     const requestId = ++directorRequestSequence.current;
     const controller = new AbortController();
     setDirectorProjectId(null);
-    setOverview(undefined); setNextChapter(undefined); setRun(undefined); setCharacterId(""); setCharacterRun(undefined); setPerformance(undefined); setMessage(""); setError("");
+    setOverview(undefined); setRun(undefined); setCharacterId(""); setCharacterRun(undefined); setPerformance(undefined); setMessage(""); setError("");
     sceneActionRevision.current += 1; sceneActionRef.current = null; setSceneAction(null);
-    void Promise.all([
-      api(`/projects/${projectId}/snapshot`, { signal: controller.signal }),
-      api(`/projects/${projectId}/long-form/next`, { signal: controller.signal }).catch(() => undefined),
-    ]).then(([overviewValue, nextValue]) => {
+    void api(`/projects/${projectId}/snapshot`, { signal: controller.signal }).then((overviewValue) => {
       if (controller.signal.aborted || !isCurrentDirectorProject(requestId, directorRequestSequence.current, projectId, projectIdRef.current)) return;
-      setOverview(overviewValue); setNextChapter(nextValue); setDirectorProjectId(projectId);
+      setOverview(overviewValue); setDirectorProjectId(projectId);
     }).catch(() => {
       if (controller.signal.aborted || !isCurrentDirectorProject(requestId, directorRequestSequence.current, projectId, projectIdRef.current)) return;
       setDirectorProjectId(projectId); setError("暂时无法读取导演台上下文，请刷新后重试。");
     });
     return () => { controller.abort(); if (directorRequestSequence.current === requestId) directorRequestSequence.current += 1; };
   }, [params.id]);
+  useEffect(() => {
+    const projectId = params.id;
+    const requestId = ++nextChapterRequestSequence.current;
+    nextChapterController.current?.abort();
+    const controller = new AbortController();
+    nextChapterController.current = controller;
+    setNextChapter(undefined);
+    setNextChapterLoadState({ projectId, status: "loading" });
+
+    void api(`/projects/${projectId}/long-form/next`, { signal: controller.signal })
+      .then((value) => {
+        if (controller.signal.aborted || !isCurrentDirectorProject(requestId, nextChapterRequestSequence.current, projectId, projectIdRef.current)) return;
+        setNextChapter(value);
+        setNextChapterLoadState({ projectId, status: "ready" });
+      })
+      .catch(() => {
+        if (controller.signal.aborted || !isCurrentDirectorProject(requestId, nextChapterRequestSequence.current, projectId, projectIdRef.current)) return;
+        setNextChapter(undefined);
+        setNextChapterLoadState({ projectId, status: "failed" });
+      });
+
+    return () => {
+      controller.abort();
+      if (nextChapterRequestSequence.current === requestId) nextChapterRequestSequence.current += 1;
+      if (nextChapterController.current === controller) nextChapterController.current = null;
+    };
+  }, [params.id, nextChapterRetry]);
+  function retryNextChapterLoad() {
+    setNextChapterLoadState({ projectId: params.id, status: "loading" });
+    setNextChapterRetry((value) => value + 1);
+  }
   useEffect(() => {
     const projectId = params.id;
     const requestId = ++autonomyRequestSequence.current;
@@ -117,7 +150,7 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
     }
   }
   const sceneActionLabel = (action: SceneAction, label: string, pending: string) => sceneAction === action ? pending : label;
-  async function dryRun() { const projectId = params.id; const revision = sceneActionRevision.current; await runSceneAction("dry-run", async () => { const result = await api(`/projects/${projectId}/director/dry-run`, { method: "POST" }) as Run; if (!isCurrentDirectorAction(projectId, projectIdRef.current, revision, sceneActionRevision.current)) return; setRun(result); setCharacterId(result.proposal.participants[0] || ""); setCharacterRun(undefined); }); }
+  async function dryRun() { if (nextChapterLoadStatus !== "ready") return; const projectId = params.id; const revision = sceneActionRevision.current; await runSceneAction("dry-run", async () => { const result = await api(`/projects/${projectId}/director/dry-run`, { method: "POST" }) as Run; if (!isCurrentDirectorAction(projectId, projectIdRef.current, revision, sceneActionRevision.current)) return; setRun(result); setCharacterId(result.proposal.participants[0] || ""); setCharacterRun(undefined); }); }
   async function simulate(ai: boolean) { if (!run || !characterId) return; const projectId = params.id; const revision = sceneActionRevision.current; const action = ai ? "simulate-ai" : "simulate-rule"; const proposalId = run.proposal.id; const selectedCharacterId = characterId; await runSceneAction(action, async () => { const result = await api(`/projects/${projectId}/director/proposals/${proposalId}/characters/${selectedCharacterId}/${ai ? "ai-dry-run" : "dry-run"}`, { method: "POST" }); if (isCurrentDirectorAction(projectId, projectIdRef.current, revision, sceneActionRevision.current)) setCharacterRun(result); }); }
   async function transition(action: "approve" | "reject") { if (!run) return; const projectId = params.id; const revision = sceneActionRevision.current; const proposalId = run.proposal.id; await runSceneAction(action, async () => { const result = await api(`/projects/${projectId}/director/proposals/${proposalId}/${action}`, { method: "POST", body: action === "reject" ? JSON.stringify({ reason: "由导演台拒绝。" }) : undefined }); if (!isCurrentDirectorAction(projectId, projectIdRef.current, revision, sceneActionRevision.current)) return; setMessage(action === "approve" ? `提案已批准：${result.proposal.status}` : `提案已拒绝：${result.status}`); if (action === "approve") setRun({ ...run, proposal: result.proposal, validation_report: result.validation_report }); }); }
   async function createPerformance(mode: "HEURISTIC" | "LLM") { if (!run) return; const projectId = params.id; const revision = sceneActionRevision.current; const proposalId = run.proposal.id; const action = mode === "LLM" ? "create-ai" : "create-heuristic"; await runSceneAction(action, async () => { const result = await api(`/projects/${projectId}/director/proposals/${proposalId}/performances`, { method: "POST", body: JSON.stringify({ mode, max_turns: 6 }) }); if (isCurrentDirectorAction(projectId, projectIdRef.current, revision, sceneActionRevision.current)) setPerformance(result); }); }
@@ -202,10 +235,12 @@ export default function DirectorPage({ params }: { params: { id: string } }) {
 
   if (!directorLoaded) return <main className="stack"><PageHeader title="导演台" description="正在切换并读取当前项目的导演上下文。" /><SectionCard><p className="muted" role="status">正在读取当前项目…</p></SectionCard></main>;
   return <main className="stack">
-    <PageHeader title="导演台" description="推演下一场的候选方案。这里不会创建正式场景，也不会直接改写世界。" action={<button onClick={dryRun} disabled={busy || sceneAction !== null}><Play size={15} /> {sceneActionLabel("dry-run", "推演下一场", "正在推演…")}</button>} />
+    <PageHeader title="导演台" description="推演下一场的候选方案。这里不会创建正式场景，也不会直接改写世界。" action={<button onClick={dryRun} disabled={busy || sceneAction !== null || nextChapterLoadStatus !== "ready"}><Play size={15} /> {sceneActionLabel("dry-run", "推演下一场", "正在推演…")}</button>} />
     {error && <ErrorState message={error} />}{message && <SectionCard><p>{message}</p></SectionCard>}
     <SectionCard title="下一章任务边界" description="导演候选必须服务于已审批并锁定的章节任务；角色 Agent 只能在这条边界内做决定。" aside={<Link className="text-action" href={`/projects/${params.id}/chapters`}>章节工作台 →</Link>}>
-      {!nextChapter?.task ? <div className="compact-empty"><ClipboardList size={18} /><strong>{nextChapter?.status === "PLAN_COMPLETE" ? "整本规划已完成" : "还没有可执行的章节任务"}</strong><p>{nextChapter?.blocked_reasons?.join("、") || "先审批整本规划并锁定下一章任务。"}</p></div> : <div className="director-task"><div><small>当前章节</small><strong>第 {nextChapter.task.number} 章 · {nextChapter.task.title}</strong></div><div><small>章节目标</small><p>{nextChapter.task.objective || "未填写"}</p></div><div><small>核心冲突</small><p>{nextChapter.task.conflict || "未填写"}</p></div><div><small>必须事件</small><p>{(nextChapter.task.must_events || []).join("；") || "无"}</p></div><div><small>禁止事件</small><p>{(nextChapter.task.forbidden_events || []).join("；") || "无"}</p></div><div><small>POV 角色</small><p>{nextChapter.task.pov_character_ref ? characterName(nextChapter.task.pov_character_ref) : "未指定"}</p></div><div><small>允许揭示</small><p>{taskItemsText(nextChapter.task.allowed_reveals)}</p></div><div><small>禁止揭示</small><p>{taskItemsText(nextChapter.task.forbidden_reveals)}</p></div><div><small>场景节拍</small><p>{taskItemsText(nextChapter.task.scene_beats)}</p></div><StatusBadge value={nextChapter.task.locked ? "任务已锁定" : "任务待锁定"} /></div>}
+      {nextChapterLoadStatus === "loading" && <p className="muted" role="status" aria-live="polite">正在读取下一章任务…</p>}
+      {nextChapterLoadStatus === "failed" && <p className="run-recovery" role="alert">暂时无法读取下一章任务。<button className="secondary" type="button" onClick={retryNextChapterLoad}>重试</button></p>}
+      {nextChapterLoadStatus === "ready" && (!nextChapter?.task ? <div className="compact-empty"><ClipboardList size={18} /><strong>{nextChapter?.status === "PLAN_COMPLETE" ? "整本规划已完成" : "还没有可执行的章节任务"}</strong><p>{nextChapter?.blocked_reasons?.join("、") || "先审批整本规划并锁定下一章任务。"}</p></div> : <div className="director-task"><div><small>当前章节</small><strong>第 {nextChapter.task.number} 章 · {nextChapter.task.title}</strong></div><div><small>章节目标</small><p>{nextChapter.task.objective || "未填写"}</p></div><div><small>核心冲突</small><p>{nextChapter.task.conflict || "未填写"}</p></div><div><small>必须事件</small><p>{(nextChapter.task.must_events || []).join("；") || "无"}</p></div><div><small>禁止事件</small><p>{(nextChapter.task.forbidden_events || []).join("；") || "无"}</p></div><div><small>POV 角色</small><p>{nextChapter.task.pov_character_ref ? characterName(nextChapter.task.pov_character_ref) : "未指定"}</p></div><div><small>允许揭示</small><p>{taskItemsText(nextChapter.task.allowed_reveals)}</p></div><div><small>禁止揭示</small><p>{taskItemsText(nextChapter.task.forbidden_reveals)}</p></div><div><small>场景节拍</small><p>{taskItemsText(nextChapter.task.scene_beats)}</p></div><StatusBadge value={nextChapter.task.locked ? "任务已锁定" : "任务待锁定"} /></div>)}
     </SectionCard>
     <SectionCard title="自治运行" description="规则模式不会调用真实 LLM；每次推进最多提交一场正式 Scene。" aside={<StatusBadge value={autonomyLoadStatus === "loading" ? "读取中" : autonomyLoadStatus === "failed" ? "读取失败" : autonomy?.status || "未启动"} />}>
       {autonomyLoadStatus === "loading" && <p className="muted" role="status" aria-live="polite">正在读取自治运行状态…</p>}
