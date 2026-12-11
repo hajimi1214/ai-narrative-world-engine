@@ -36,8 +36,10 @@ function findStateInitializer(name) {
 
 const visibleItemsDeclaration = findVariable("visibleItems");
 assert.ok(visibleItemsDeclaration?.initializer, "the selected recovery candidate list should be derived as visibleItems");
+const normalizedSearchDeclaration = findVariable("normalizedSearch");
+assert.ok(normalizedSearchDeclaration?.initializer, "candidate search should normalize its query before filtering");
 const visibleItemsCompiled = ts.transpileModule(
-  `exports.selectVisibleItems = (items, filter) => (${visibleItemsDeclaration.initializer.getText(sourceFile)});`,
+  `exports.selectVisibleItems = (items, filter, search = "") => { const normalizedSearch = ${normalizedSearchDeclaration.initializer.getText(sourceFile)}; return (${visibleItemsDeclaration.initializer.getText(sourceFile)}); };`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const visibleItemsHelper = {};
@@ -207,4 +209,66 @@ test("actionable recovery candidate filtering excludes candidates without availa
     Array.from(visibleItemsHelper.selectVisibleItems(candidates, "actionable"), (item) => item.candidate.id),
     ["actionable"],
   );
+});
+
+const searchableCandidates = [
+  {
+    candidate: {
+      id: "candidate-actionable",
+      candidate_type: "WORLD_RULE",
+      status: "READY",
+      initial_error_code: "ProviderX.Timeout",
+      source_trace_id: "Trace-Alpha",
+    },
+    available_actions: ["MANUAL_EDIT"],
+  },
+  {
+    candidate: {
+      id: "candidate-closed",
+      candidate_type: "CHARACTER",
+      status: "BLOCKED",
+      initial_error_code: "WORLD_INFORMATION_MISSING",
+      source_trace_id: "Trace-Beta",
+    },
+    available_actions: [],
+  },
+];
+
+test("recovery candidate search matches type, status, error code, and source trace case-insensitively", () => {
+  for (const query of ["world_rule", "ready", "timeout", "trace-alpha"]) {
+    assert.deepEqual(
+      Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "all", query), (item) => item.candidate.id),
+      ["candidate-actionable"],
+      `query ${query} should match metadata on the actionable candidate`,
+    );
+  }
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "all", "  TrAcE-AlPhA  "), (item) => item.candidate.id),
+    ["candidate-actionable"],
+    "search should trim surrounding whitespace",
+  );
+});
+
+test("recovery candidate search combines with the actionable filter", () => {
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "actionable", "world_information_missing"), (item) => item.candidate.id),
+    [],
+    "a search match without available actions must not pass the actionable filter",
+  );
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "actionable", "providerx.timeout"), (item) => item.candidate.id),
+    ["candidate-actionable"],
+    "an actionable candidate must also match the search query",
+  );
+});
+
+test("no search matches show a clear action while an actually empty list keeps its existing empty state", () => {
+  assert.deepEqual(Array.from(visibleItemsHelper.selectVisibleItems(searchableCandidates, "all", "not-present")), []);
+  assert.match(source, /items\.length \? <section className="stack">[\s\S]*visibleItems\.length \? visibleItems\.map\([\s\S]*<EmptyState title="没有匹配结果"[\s\S]*setSearch\(""\); setFilter\("all"\); \}\}>清除搜索与筛选/);
+  assert.match(source, /<EmptyState title="当前没有待处理的恢复候选"/);
+  assert.match(source, /: normalizedSearch \? <EmptyState title="没有匹配结果"[\s\S]*: <EmptyState title="当前没有可处理的恢复候选" description="所有候选当前都没有可执行操作。"/);
+});
+
+test("candidate search input has an accessible visible label", () => {
+  assert.match(source, /<label className="field"><span>搜索恢复候选<\/span><input type="search" value=\{search\}/);
 });
