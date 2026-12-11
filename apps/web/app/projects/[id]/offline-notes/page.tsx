@@ -36,11 +36,39 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [importing, setImporting] = useState(false);
   const importInput = useRef<HTMLInputElement>(null);
   const importRequestSequence = useRef(0);
+  const autosaveTimer = useRef<number | null>(null);
+  const autosaveSequence = useRef(0);
+  const pendingAutosave = useRef<{ projectId: string; note: { title: string; body: string } } | null>(null);
   const currentProjectId = useRef(params.id);
-  currentProjectId.current = params.id;
+  if (currentProjectId.current !== params.id) {
+    currentProjectId.current = params.id;
+    autosaveSequence.current += 1;
+    pendingAutosave.current = null;
+  }
+
+  function clearPendingAutosave() {
+    autosaveSequence.current += 1;
+    if (autosaveTimer.current !== null) window.clearTimeout(autosaveTimer.current);
+    autosaveTimer.current = null;
+    pendingAutosave.current = null;
+  }
+
+  function scheduleAutosave(note: { title: string; body: string }) {
+    clearPendingAutosave();
+    const projectId = params.id;
+    const requestId = autosaveSequence.current;
+    pendingAutosave.current = { projectId, note };
+    autosaveTimer.current = window.setTimeout(() => {
+      if (requestId !== autosaveSequence.current || projectId !== currentProjectId.current) return;
+      autosaveTimer.current = null;
+      pendingAutosave.current = null;
+      persist(note, false, projectId);
+    }, 300);
+  }
 
   function loadLocalNote(projectId: string) {
     if (projectId !== currentProjectId.current) return;
+    clearPendingAutosave();
     setLoadedProjectId(null);
     setTitle("写作便笺");
     setBody("");
@@ -85,7 +113,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   useEffect(() => {
     const projectId = params.id;
     loadLocalNote(projectId);
-    return () => { importRequestSequence.current += 1; };
+    return () => { importRequestSequence.current += 1; clearPendingAutosave(); };
   }, [params.id]);
 
   useEffect(() => {
@@ -190,9 +218,8 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
     setError("");
   }
 
-  function persist(note: { title: string; body: string }, explicit: boolean) {
-    const projectId = params.id;
-    if (!projectLoaded || projectIdChanged() || loadedProjectId !== projectId) return false;
+  function persist(note: { title: string; body: string }, explicit: boolean, projectId = params.id) {
+    if (projectId !== currentProjectId.current || loadedProjectId !== projectId) return false;
     const nextSavedAt = new Date().toISOString();
     try {
       window.localStorage.setItem(offlineNoteKey(projectId), serializeOfflineNote(note, nextSavedAt));
@@ -226,6 +253,7 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
         if (!window.confirm("导入将替换当前本机便笺；取消不会改变现有内容。要继续吗？")) return;
       }
       if (!isCurrentImport() || loadedProjectId !== projectId) return;
+      clearPendingAutosave();
       setTitle(imported.title);
       setBody(imported.body);
       setDirty(true);
@@ -252,23 +280,29 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   function editTitle(value: string) {
     if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
+    const currentNote = pendingAutosave.current?.projectId === params.id ? pendingAutosave.current.note : { title, body };
+    const nextNote = { ...currentNote, title: value };
     setTitle(value);
     setDirty(true);
     setMessage("");
-    if (loadState === "ready") persist({ title: value, body }, false);
+    if (loadState === "ready") scheduleAutosave(nextNote);
   }
 
   function editBody(value: string) {
     if (!projectLoaded || projectIdChanged() || fieldsDisabled) return;
+    const currentNote = pendingAutosave.current?.projectId === params.id ? pendingAutosave.current.note : { title, body };
+    const nextNote = { ...currentNote, body: value };
     setBody(value);
     setDirty(true);
     setMessage("");
-    if (loadState === "ready") persist({ title, body: value }, false);
+    if (loadState === "ready") scheduleAutosave(nextNote);
   }
 
   function save() {
     if (!projectLoaded || projectIdChanged() || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt)) return;
-    persist({ title, body }, true);
+    const note = pendingAutosave.current?.projectId === params.id ? pendingAutosave.current.note : { title, body };
+    clearPendingAutosave();
+    persist(note, true);
   }
 
   const saveShortcut = useRef({ save, fieldsDisabled });

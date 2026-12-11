@@ -45,6 +45,7 @@ function createLocalNoteLoader(getItem) {
   }).outputText;
   const context = {
     currentProjectId: { current: "project-1" },
+    clearPendingAutosave() {},
     offlineNoteKey: api.offlineNoteKey,
     parseOfflineNote: api.parseOfflineNote,
     window: { localStorage: { getItem } },
@@ -345,8 +346,10 @@ function createImportPageHarness(options = {}) {
   const writes = [];
   const imports = [];
   const downloads = [];
+  const timers = new Map();
   const blobsByUrl = new Map();
   let nextBlobUrl = 1;
+  let nextTimerId = 1;
   const failReads = options.failReads ?? false;
   class TestURL extends URL {}
   TestURL.createObjectURL = (blob) => {
@@ -356,6 +359,18 @@ function createImportPageHarness(options = {}) {
   };
   TestURL.revokeObjectURL = () => {};
   const storage = new Map(Object.entries(options.initialStorage || {}));
+  const scheduleTimer = (callback, delay) => {
+    const timerId = nextTimerId++;
+    timers.set(timerId, { callback, delay });
+    return timerId;
+  };
+  const runTimers = (maxDelay = Number.POSITIVE_INFINITY) => {
+    const due = [...timers.entries()].filter(([, timer]) => timer.delay <= maxDelay);
+    for (const [timerId, timer] of due) {
+      timers.delete(timerId);
+      timer.callback();
+    }
+  };
   let failWrites = options.failWrites ?? false;
   const listeners = { window: new Map(), document: new Map() };
   const confirmCalls = [];
@@ -467,7 +482,8 @@ function createImportPageHarness(options = {}) {
       __dispatch(type, event) { dispatch("window", type, event); },
       __confirmCalls: confirmCalls,
       confirm(message) { confirmCalls.push(message); return confirmResult; },
-      setTimeout,
+      setTimeout: scheduleTimer,
+      clearTimeout(timerId) { timers.delete(timerId); },
     },
     Blob,
     Element: NavigationElement,
@@ -506,6 +522,8 @@ function createImportPageHarness(options = {}) {
     listeners,
     confirmCalls,
     historyCalls,
+    runTimers,
+    pendingTimerCount(delay) { return [...timers.values()].filter((timer) => delay === undefined || timer.delay === delay).length; },
     setConfirmResult(value) { confirmResult = value; },
     setFailWrites(value) { failWrites = value; },
     storageValue(key) { return storage.get(key) ?? null; },
@@ -630,11 +648,68 @@ test("Ctrl+S and Meta+S prevent browser save and store the latest note title and
   assert.equal(ctrlSave.preventCalls, 1, "Ctrl+S must prevent the browser's page-save action");
   assert.equal(metaSave.preventCalls, 1, "Meta+S must prevent the browser's page-save action");
   assert.equal(page.writes.length, writesBeforeShortcuts + 2, "each supported shortcut should use the existing local save path");
+  page.runTimers(300);
+  assert.equal(page.writes.length, writesBeforeShortcuts + 2, "the cancelled autosave timer must not duplicate explicit shortcut saves");
   assert.deepEqual(JSON.parse(JSON.stringify(api.parseOfflineNote(page.storageValue(api.offlineNoteKey("project-A"))))), {
     title: "最新标题",
     body: "最新正文\n\n第二段",
     saved_at: JSON.parse(page.writes.at(-1).value).saved_at,
   });
+});
+
+test("title and body edits debounce to one latest full note while the pending note remains protected", async () => {
+  const key = api.offlineNoteKey("project-A");
+  const original = { title: "原标题", body: "原正文" };
+  const page = createImportPageHarness({ initialStorage: { [key]: api.serializeOfflineNote(original, "2026-12-10T01:02:03.000Z") } });
+  let tree = await loadOfflineNotePage(page, "project-A");
+  const titleInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题");
+  titleInput.props.onChange({ target: { value: "最新标题" } });
+  tree = page.render("project-A");
+  const bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "中间正文" } });
+  tree = page.render("project-A");
+  const latestBodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  latestBodyInput.props.onChange({ target: { value: "最终正文\n\n第二段" } });
+  tree = page.render("project-A");
+
+  assert.equal(page.writes.length, 0, "typing should schedule persistence rather than write on every key event");
+  assert.equal(page.pendingTimerCount(300), 1, "continuous edits should leave exactly one debounced save pending");
+  assert.match(visibleText(tree), /有未保存修改/, "the editor must remain visibly dirty until the timer succeeds");
+  await Promise.resolve();
+  const unload = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
+  page.dispatchWindow("beforeunload", unload);
+  assert.equal(unload.prevented, true, "the pending autosave must keep the existing leave guard active");
+
+  page.runTimers(300);
+  tree = page.render("project-A");
+  const saved = api.parseOfflineNote(page.storageValue(key));
+  assert.equal(page.writes.length, 1, "one timer should persist a burst of edits once");
+  assert.equal(saved.title, "最新标题", "the latest title must be merged with the pending body");
+  assert.equal(saved.body, "最终正文\n\n第二段", "the latest body must win over earlier edits");
+  assert.doesNotMatch(visibleText(tree), /有未保存修改/, "successful autosave clears the dirty indicator");
+  assert.equal(page.pendingTimerCount(300), 0);
+});
+
+test("explicit save flushes the latest pending autosave immediately without a later duplicate", async () => {
+  const page = createImportPageHarness();
+  let tree = await loadOfflineNotePage(page, "project-A");
+  const titleInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "便笺标题");
+  titleInput.props.onChange({ target: { value: "保存前标题" } });
+  tree = page.render("project-A");
+  const bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "保存前正文" } });
+  tree = page.render("project-A");
+  const saveButton = findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机"));
+  assert.equal(page.pendingTimerCount(300), 1, "the edit burst should have a pending timer before explicit save");
+
+  saveButton.props.onClick();
+  assert.equal(page.writes.length, 1, "explicit save writes immediately exactly once");
+  assert.equal(page.pendingTimerCount(300), 0, "explicit save cancels its delayed duplicate");
+  page.runTimers(300);
+  assert.equal(page.writes.length, 1, "running due timers after explicit save must not write again");
+  const saved = api.parseOfflineNote(page.storageValue(api.offlineNoteKey("project-A")));
+  assert.equal(saved.title, "保存前标题");
+  assert.equal(saved.body, "保存前正文");
 });
 
 test("save shortcut ignores repeats, modified combinations, and an already handled event", async () => {
@@ -745,6 +820,41 @@ test("project changes replace the save shortcut handler and unmount removes it",
   assert.equal(page.writes.length, writesAfterUnmount, "an unmounted page cannot save from a stale keyboard handler");
 });
 
+test("project changes and unmount cancel pending autosaves without writing an old note", async () => {
+  const projectAKey = api.offlineNoteKey("project-A");
+  const projectBKey = api.offlineNoteKey("project-B");
+  const originalA = { title: "项目 A 原稿", body: "A 已保存内容" };
+  const originalB = { title: "项目 B 原稿", body: "B 已保存内容" };
+  const page = createImportPageHarness({ initialStorage: {
+    [projectAKey]: api.serializeOfflineNote(originalA, "2026-12-10T01:02:03.000Z"),
+    [projectBKey]: api.serializeOfflineNote(originalB, "2026-12-10T02:02:03.000Z"),
+  } });
+  let tree = await loadOfflineNotePage(page, "project-A");
+  let bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "A 的待保存改动" } });
+  page.render("project-A");
+  assert.equal(page.pendingTimerCount(300), 1);
+
+  page.render("project-B");
+  assert.equal(page.pendingTimerCount(300), 0, "switching projects must clear the old project's timer");
+  await Promise.resolve();
+  tree = page.render("project-B");
+  page.runTimers(300);
+  assert.equal(page.writes.length, 0, "a cancelled A timer cannot write after switching to B");
+  assert.deepEqual(JSON.parse(JSON.stringify(api.parseOfflineNote(page.storageValue(projectAKey)))), { ...originalA, saved_at: "2026-12-10T01:02:03.000Z" });
+  assert.deepEqual(JSON.parse(JSON.stringify(api.parseOfflineNote(page.storageValue(projectBKey)))), { ...originalB, saved_at: "2026-12-10T02:02:03.000Z" });
+
+  bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "B 卸载前待保存" } });
+  page.render("project-B");
+  assert.equal(page.pendingTimerCount(300), 1, "the active project schedules its own autosave");
+  page.dispose();
+  assert.equal(page.pendingTimerCount(300), 0, "unmount cleanup must clear the active autosave timer");
+  page.runTimers(300);
+  assert.equal(page.writes.length, 0, "an unmounted editor cannot persist a late autosave");
+  assert.deepEqual(JSON.parse(JSON.stringify(api.parseOfflineNote(page.storageValue(projectBKey)))), { ...originalB, saved_at: "2026-12-10T02:02:03.000Z" });
+});
+
 test("an A import cannot overwrite notes after switching A→B→A while reading", async () => {
   const page = createImportPageHarness();
   const oldFile = { name: "old.txt", size: 1 };
@@ -802,6 +912,8 @@ test("a stale A import failure cannot surface in the active A page after A→B�
   tree = page.render("A");
   assert.equal(page.writes.length, 1, "the current import still completes after the stale failure");
   assert.equal(JSON.parse(page.writes[0].value).title, "当前导入");
+  page.runTimers(300);
+  assert.equal(page.writes.length, 1, "an imported note is persisted immediately and is not duplicated by an autosave timer");
   assert.doesNotMatch(visibleText(tree), /正在导入…/);
 });
 
@@ -844,14 +956,24 @@ test("a validated import stays editable after localStorage fails and can be save
 
 test("failed local saves mark the note dirty and prevent browser unload", async () => {
   const page = createImportPageHarness({ failWrites: true });
-  const tree = await makeOfflineNoteDirty(page);
+  await makeOfflineNoteDirty(page);
+  page.runTimers(300);
+  const tree = page.render("A");
   assert.match(visibleText(tree), /有未保存修改/);
+  assert.match(visibleText(tree), /保存失败/);
 
   const event = { prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } };
   page.dispatchWindow("beforeunload", event);
 
   assert.equal(event.prevented, true, "the browser unload must be cancelled for a dirty note");
   assert.equal(event.returnValue, "", "the browser must receive the beforeunload confirmation signal");
+
+  page.setFailWrites(false);
+  const saveButton = findElement(tree, (node) => node.type === "button" && visibleText(node).includes("立即保存到本机"));
+  saveButton.props.onClick();
+  const saved = api.parseOfflineNote(page.storageValue(api.offlineNoteKey("A")));
+  assert.equal(saved.body, "未能保存的便笺内容", "a failed autosave remains available for explicit retry");
+  assert.doesNotMatch(visibleText(page.render("A")), /有未保存修改/, "successful retry clears dirty state");
 });
 
 test("a clean offline note does not block browser unload or ordinary site navigation", async () => {
