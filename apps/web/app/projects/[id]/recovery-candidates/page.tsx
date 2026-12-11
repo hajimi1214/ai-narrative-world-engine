@@ -27,8 +27,10 @@ export default function RecoveryCandidatesPage({ params }: { params: { id: strin
     setItems([]);
     setLoadState({ projectId, status: "loading" });
     try {
-      const nextItems = await api(`/projects/${projectId}/recovery-candidates`, { signal: controller.signal }) as RecoveryCandidateResponse[];
+      const response = await api(`/projects/${projectId}/recovery-candidates`, { signal: controller.signal });
       if (controller.signal.aborted || requestId !== requestSequence.current) return;
+      if (!Array.isArray(response)) throw new Error("暂时无法读取恢复候选。");
+      const nextItems = response as RecoveryCandidateResponse[];
       setItems(nextItems);
       setLoadState({ projectId, status: "ready" });
     } catch (reason) {

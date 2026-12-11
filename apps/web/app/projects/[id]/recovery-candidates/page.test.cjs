@@ -244,6 +244,42 @@ test("route cleanup aborts the old list GET while the new project's request can 
   cleanupB();
 });
 
+test("a non-array list response fails safely and a retry restores the candidate list", async () => {
+  const harness = createLoadHarness("project-A");
+  const malformedLoad = harness.load();
+  harness.requests[0].resolve({ items: [{ candidate: { id: "candidate-hidden" }, available_actions: ["MANUAL_EDIT"] }] });
+
+  await assert.doesNotReject(malformedLoad, "malformed response should use the handled load failure path");
+  assert.equal(harness.state.items.length, 0, "unrecognized response data must not reach the array filter/render path");
+  assert.equal(harness.state.loadState.projectId, "project-A");
+  assert.equal(harness.state.loadState.status, "failed");
+  assert.equal(harness.state.loadState.error, "暂时无法读取恢复候选。");
+  assert.match(source, /state\.status === "failed" \? <ErrorState[^>]+retry=\{\(\) => void load\(\)\} \/>/,
+    "a failed read should keep the existing retry control available");
+
+  const retry = harness.load();
+  assert.equal(harness.state.loadState.status, "loading", "retry should re-enter loading before reading again");
+  const candidates = [{
+    candidate: {
+      id: "candidate-restored",
+      candidate_type: "WORLD_RULE",
+      status: "READY",
+      source_trace_id: "trace-restored",
+    },
+    available_actions: ["MANUAL_EDIT"],
+  }];
+  harness.requests[1].resolve(candidates);
+  await retry;
+
+  assert.equal(harness.state.loadState.status, "ready", "valid retry should clear the failed state");
+  assert.deepEqual(Array.from(harness.state.items, (item) => item.candidate.id), ["candidate-restored"]);
+  assert.deepEqual(
+    Array.from(visibleItemsHelper.selectVisibleItems(harness.state.items, "all"), (item) => item.candidate.id),
+    ["candidate-restored"],
+    "the recovered array should be safe for the existing filter/render selector",
+  );
+});
+
 test("unmount cleanup aborts the active list GET and prevents its late success from publishing", async () => {
   const harness = createLoadHarness("project-A");
   const cleanup = harness.startLoadEffect();
