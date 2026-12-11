@@ -26,6 +26,62 @@ const guardCompiled = ts.transpileModule(`${currentLoadGuard.getText(sourceFile)
 }).outputText;
 vm.runInNewContext(guardCompiled, { exports: guardExports });
 
+function planningStateHelper(name) {
+  let found;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) found = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(found?.initializer, `${name} should remain testable`);
+  return found;
+}
+
+const stateTextDeclaration = planningStateHelper("stateText");
+const parseStateDeclaration = planningStateHelper("parseState");
+const compiledStateHelpers = ts.transpileModule(
+  `${stateTextDeclaration.getText(sourceFile)}\n${parseStateDeclaration.getText(sourceFile)}\nexports.stateText = stateText; exports.parseState = parseState;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const stateHelpers = {};
+vm.runInNewContext(compiledStateHelpers, { exports: stateHelpers, Object, JSON, String });
+
+test("planning state text round-trips numeric, boolean, and nested JSON values without changing types", () => {
+  const state = { count: 3, zero: 0, enabled: false, empty: null, nested: { pressure: 1.25 }, route: ["堤岸", { open: true }] };
+  const parsed = stateHelpers.parseState(stateHelpers.stateText(state));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), state);
+});
+
+test("planning state parser preserves text and JSON-looking strings", () => {
+  const state = {
+    plain: "沿东侧堤岸继续调查",
+    looksBoolean: "false",
+    looksNumeric: "003",
+    looksObject: "{not-json}",
+  };
+  const parsed = stateHelpers.parseState(stateHelpers.stateText(state));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), state);
+});
+
+test("planning state parser splits only at the first equals sign", () => {
+  const parsed = stateHelpers.parseState("formula=level=high\nequation=tide=storm+1");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), { formula: "level=high", equation: "tide=storm+1" });
+});
+
+test("planning state parser keeps bare unquoted text as a string and ignores blank keys", () => {
+  const parsed = stateHelpers.parseState("plain=沿东侧堤岸继续调查\n=3\n count = 0");
+
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), { plain: "沿东侧堤岸继续调查", count: 0 });
+});
+
+test("planning state editor labels explain JSON value syntax", () => {
+  assert.match(source, /起点状态[^\"]*JSON/);
+  assert.match(source, /终点状态[^\"]*JSON/);
+});
+
 test("planning request guards reject older work after returning to the same project", () => {
   assert.equal(guardExports.isCurrentPlanningLoad(4, 4, "project-a", "project-a"), true);
   assert.equal(guardExports.isCurrentPlanningLoad(3, 4, "project-a", "project-a"), false, "an earlier A request stays stale after an A→B→A switch");
