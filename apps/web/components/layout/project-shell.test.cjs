@@ -269,13 +269,21 @@ assert.ok(pageDraftRecoveryEffect && ts.isArrowFunction(pageDraftRecoveryEffect)
 const pageDraftRecoveryOrderDeclaration = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "pageDraftRecoveryOrder");
 assert.ok(pageDraftRecoveryOrderDeclaration, "page draft source priority should remain independently testable");
-const pageDraftRecoveryCompiled = ts.transpileModule(`${pageDraftRecoveryOrderDeclaration.getText(sourceFile)}\nexports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
+const pageDraftRecoveryOrderCompiled = ts.transpileModule(`${pageDraftRecoveryOrderDeclaration.getText(sourceFile)}\nexports.pageDraftRecoveryOrder = pageDraftRecoveryOrder;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const pageDraftRecoveryOrderHelper = {};
+vm.runInNewContext(pageDraftRecoveryOrderCompiled, { exports: pageDraftRecoveryOrderHelper, Date, Number });
+const pageDraftRecoveryCompiled = ts.transpileModule(`exports.recover = ${pageDraftRecoveryEffect.getText(sourceFile)};`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
 function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
   let recoveryTimer;
   const removedKeys = [];
+  let localReadCount = 0;
+  let localParseCount = 0;
+  const validatedDrafts = [];
   const storage = {
     getItem() { return localRaw; },
     removeItem(key) { removedKeys.push(key); },
@@ -301,11 +309,13 @@ function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
     pathname: "/planning",
     project: { autonomy_settings: { page_drafts: { "/planning": serverDraft } } },
     draftKey() { return "nwe-page-draft:project-a:/planning"; },
-    readLocalPageDraft(key) { return pageDraftStorageHelper.readLocalPageDraft(key, storage); },
+    readLocalPageDraft(key) { localReadCount += 1; return pageDraftStorageHelper.readLocalPageDraft(key, storage); },
     removeLocalPageDraft(key) {
       pageDraftStorageHelper.removeLocalPageDraft(key, storage);
     },
-    isPageDraft: pageDraftValidatorHelper.isPageDraft,
+    isPageDraft(value) { validatedDrafts.push(value); return pageDraftValidatorHelper.isPageDraft(value); },
+    pageDraftRecoveryOrder: pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder,
+    JSON: { parse(value) { localParseCount += 1; return JSON.parse(value); } },
     editableFields() { return [field]; },
     savePageDraft() {},
     localStorage: storage,
@@ -322,7 +332,7 @@ function createPageDraftRecoveryHarness(localRaw, serverDraft, options = {}) {
   runtime.recover();
   assert.equal(typeof recoveryTimer, "function", "recovery should schedule delayed form restoration");
   recoveryTimer();
-  return { field, removedKeys };
+  return { field, removedKeys, get localReadCount() { return localReadCount; }, get localParseCount() { return localParseCount; }, validatedDrafts };
 }
 
 test("invalid local page drafts are removed and recovery continues with the server copy", () => {
@@ -346,6 +356,31 @@ test("page draft recovery prefers the newer local copy", () => {
   const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
 
   assert.equal(harness.field.value, "newer local draft");
+});
+
+test("local draft text is read and parsed once and each source object is validated once", () => {
+  const localDraft = pageRecoveryDraft("2026-12-11T02:00:00.000Z", "newer local draft");
+  const serverDraft = pageRecoveryDraft("2026-12-11T01:00:00.000Z", "older server draft");
+  const harness = createPageDraftRecoveryHarness(JSON.stringify(localDraft), serverDraft);
+
+  assert.equal(harness.localReadCount, 1);
+  assert.equal(harness.localParseCount, 1);
+  assert.equal(harness.validatedDrafts.length, 2);
+  assert.equal(harness.validatedDrafts[0].values[0].value, "newer local draft");
+  assert.equal(harness.validatedDrafts[1], serverDraft);
+});
+
+test("page draft recovery order sorts valid timestamps newest first and keeps local on ties or invalid timestamps", () => {
+  const newest = pageRecoveryDraft("2026-12-11T02:00:00.000Z", "newest");
+  const oldest = pageRecoveryDraft("2026-12-11T01:00:00.000Z", "oldest");
+  const tiedServer = pageRecoveryDraft(newest.saved_at, "tied server");
+  const invalidServer = pageRecoveryDraft("not-a-date", "invalid server");
+
+  assert.deepEqual(Array.from(pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder(oldest, newest)), [newest, oldest]);
+  assert.deepEqual(Array.from(pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder(newest, tiedServer)), [newest, tiedServer]);
+  assert.deepEqual(Array.from(pageDraftRecoveryOrderHelper.pageDraftRecoveryOrder(
+    pageRecoveryDraft("also-invalid", "invalid local"), invalidServer,
+  )), [pageRecoveryDraft("also-invalid", "invalid local"), invalidServer]);
 });
 
 test("page draft recovery prefers the newer server copy", () => {
