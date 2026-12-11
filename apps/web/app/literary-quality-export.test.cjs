@@ -16,6 +16,15 @@ const build = helper.buildLiteraryQualityReport;
 const pagePath = path.join(__dirname, "projects", "[id]", "chapters", "page.tsx");
 const pageSource = fs.readFileSync(pagePath, "utf8");
 const pageFile = ts.createSourceFile(pagePath, pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const projectIdSanitizer = pageFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "safeOfflineChapterProjectId",
+);
+assert.ok(projectIdSanitizer, "chapter export names should use the existing project ID sanitizer");
+const projectIdHelper = {};
+vm.runInNewContext(ts.transpileModule(
+  `${projectIdSanitizer.getText(pageFile)}\nexports.safeOfflineChapterProjectId = safeOfflineChapterProjectId;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText, { exports: projectIdHelper });
 
 function variableInitializer(sourceFile, name) {
   let initializer;
@@ -335,7 +344,8 @@ test("JSON and Markdown quality exports share one evidence fetch flow with forma
   assert.match(handler, /format:\s*["']json["']\s*\|\s*["']md["']\s*=\s*["']json["']/i, "JSON remains the default export format");
   assert.match(handler, /literaryQualityReportMarkdown\(report\)/);
   assert.match(handler, /type:\s*markdown\s*\?\s*["']text\/markdown;charset=utf-8["']\s*:\s*["']application\/json;charset=utf-8["']/);
-  assert.match(handler, /literary-quality-evidence-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.\$\{format\}/);
+  assert.match(handler, /literary-quality-evidence-\$\{safeOfflineChapterProjectId\(params\.id\)\}-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.\$\{format\}/);
+  assert.equal(projectIdHelper.safeOfflineChapterProjectId("book/a"), "book-a", "unsafe project separators must not appear in downloaded filenames");
   assert.equal((handler.match(/\bapi\(/g) || []).length, 2, "both existing evidence reads stay in a single shared handler");
   assert.match(pageSource, /onClick=\{\(\)\s*=>\s*void\s+downloadLiteraryQualityReport\(\)\}[^>]*>[^<]*<Download size=\{15\} \/>下载文学审校报告 JSON/);
   assert.match(pageSource, /onClick=\{\(\)\s*=>\s*void\s+downloadLiteraryQualityReport\(["']md["']\)\}[^>]*>[^<]*<Download size=\{15\} \/>下载文学审校报告 Markdown/);

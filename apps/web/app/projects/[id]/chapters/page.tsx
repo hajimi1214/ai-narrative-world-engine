@@ -963,7 +963,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `literary-quality-evidence-${new Date().toISOString().slice(0, 10)}.${format}`;
+      anchor.download = `literary-quality-evidence-${safeOfflineChapterProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.${format}`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage(markdown
