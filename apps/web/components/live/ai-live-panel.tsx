@@ -40,6 +40,7 @@ const elapsedText = (trace: Trace) => {
 export function AiLivePanel({ projectId }: { projectId: string }) {
   const [open, setOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [recordFilter, setRecordFilter] = useState<"ALL" | "NEEDS_ATTENTION">("ALL");
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -55,6 +56,13 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
     })));
     return [...execution, ...autoTraces].sort((a, b) => (timestamp(b.created_at) || 0) - (timestamp(a.created_at) || 0)).slice(0, 24);
   }, [execution, autoRuns]);
+  const needsAttention = recordFilter === "NEEDS_ATTENTION";
+  const visibleAutoRuns = needsAttention ? autoRuns.filter((run) => recoveryState(run) === "NEEDS_AUTHOR") : autoRuns;
+  const visibleLiveSessions = needsAttention ? liveSessions.filter((session) => session.status === "FAILED") : liveSessions;
+  const visibleTraces = needsAttention
+    ? execution.filter((trace) => trace.status === "FAILED" || trace.status === "BLOCKED")
+    : traces;
+  const hasVisibleRecords = visibleAutoRuns.length > 0 || visibleLiveSessions.length > 0 || visibleTraces.length > 0;
   const active = traces.some((trace) => trace.status === "STARTED") || liveSessions.some((session) => session.status === "RUNNING") || autoRuns.some((run) => run.status === "RUNNING");
   const lastUpdatedAt = Math.max(sync.lastUpdatedAt || 0, lastStreamAt || 0) || null;
   const syncLabel = sync.status === "paused" ? "后台已暂停" : sync.status === "offline" ? "连接暂断" : sync.status === "syncing" ? "同步中" : "已同步";
@@ -106,7 +114,11 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
         {sync.status === "offline" && <div className="ai-live-connection-note" role="status">暂时无法更新全部记录，已保留上次数据；已连续失败 {sync.failures} 次。{sync.retryAt ? `将在 ${timeText(sync.retryAt)} 自动重试，也可点击刷新。` : "可点击刷新重试。"}</div>}
         {streamState === "recovering" && sync.status !== "offline" && <div className="ai-live-connection-note" role="status" aria-live="polite">实时推送正在重连，记录通过定时同步继续更新。</div>}
         {!collapsed && <div id={`${panelId}-records`} className="ai-live-list" aria-busy={!lastUpdatedAt && sync.status === "syncing"}>
-          {autoRuns.map((run) => {
+          <div role="group" aria-label="筛选创作记录" style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+            <button type="button" className="ai-live-refresh" aria-pressed={!needsAttention} style={!needsAttention ? { background: "#eaf2ff", borderColor: "#cbdcf8", color: "#2463eb" } : undefined} onClick={() => setRecordFilter("ALL")}>全部</button>
+            <button type="button" className="ai-live-refresh" aria-pressed={needsAttention} style={needsAttention ? { background: "#eaf2ff", borderColor: "#cbdcf8", color: "#2463eb" } : undefined} onClick={() => setRecordFilter("NEEDS_ATTENTION")}>需要处理</button>
+          </div>
+          {visibleAutoRuns.map((run) => {
             const retryAt = recoveryState(run) === "WAITING_RETRY" ? recoveryTime(run.recovery?.next_retry_at) : undefined;
             const mode = run.run_mode === "AUTHOR_GUIDED_VOLUME" ? "卷创作" : "自动导演";
             return <article className="ai-live-call run-recovery" key={`run-${run.id}`}>
@@ -115,7 +127,7 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
               <a href={directorHref(projectId, run)}>查看{mode}运行</a>
             </article>;
           })}
-          {liveSessions.map((session) => {
+          {visibleLiveSessions.map((session) => {
             const start = timestamp(session.started_at);
             const end = session.status === "RUNNING" ? Date.now() : timestamp(session.completed_at || session.updated_at);
             const seconds = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.floor((end - start) / 1000)) : null;
@@ -126,12 +138,13 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
               {session.status === "FAILED" && <div className="ai-live-note">需要检查：{session.error_code || "模型返回失败"}</div>}
             </article>;
           })}
-          {traces.map((trace) => <article key={trace.id} className={`ai-live-call ai-live-${String(trace.status || "").toLowerCase()}`}>
+          {visibleTraces.map((trace) => <article key={trace.id} className={`ai-live-call ai-live-${String(trace.status || "").toLowerCase()}`}>
             <div className="ai-live-call-head"><span className="ai-live-status">{trace.status === "STARTED" ? <LoaderCircle size={16} className="ai-live-spin" aria-hidden="true" /> : trace.status === "SUCCEEDED" ? <CheckCircle2 size={16} aria-hidden="true" /> : trace.status === "FAILED" || trace.status === "BLOCKED" ? <AlertTriangle size={16} aria-hidden="true" /> : <CircleDot size={16} aria-hidden="true" />}</span><div><strong>{stageText(trace.stage, trace.source_type)}</strong><p>{trace.status === "FAILED" ? `需要检查：${trace.error_code || "模型返回失败"}` : trace.status === "BLOCKED" ? "已暂停，等待作者处理" : trace.validation_report?.live_message || (trace.status === "SUCCEEDED" ? "调用已完成" : statusText(trace.status))}</p></div><time>{timeText(trace.created_at)}</time></div>
             <div className="ai-live-meta"><span><Layers3 size={12} aria-hidden="true" />{trace.validation_report?.live_phase || statusText(trace.status)}</span><span><Clock3 size={12} aria-hidden="true" />{elapsedText(trace)}</span><span><FileText size={12} aria-hidden="true" />{trace.model || "本地整理"}</span></div>
             {trace.validation_report?.generation_warning && <div className="ai-live-note">已保留作者大纲，模型部分可稍后深化</div>}
           </article>)}
-          {!traces.length && !liveSessions.length && !autoRuns.length && <div className="ai-live-empty"><Radio size={20} aria-hidden="true" /><p>{sync.status === "offline" ? "暂时无法读取创作记录" : !lastUpdatedAt ? "正在读取创作记录…" : "还没有 AI 工作记录"}<br /><small>{sync.status === "offline" ? "连接恢复后会自动更新，也可以立即重试。" : "开始生成规划或章节后，这里会自动出现。"}</small></p></div>}
+          {needsAttention && !hasVisibleRecords && <div className="ai-live-empty"><Radio size={20} aria-hidden="true" /><p>当前已加载记录中没有需要处理的项目<br /><button type="button" className="ai-live-refresh" onClick={() => setRecordFilter("ALL")}>显示全部</button></p></div>}
+          {!needsAttention && !traces.length && !liveSessions.length && !autoRuns.length && <div className="ai-live-empty"><Radio size={20} aria-hidden="true" /><p>{sync.status === "offline" ? "暂时无法读取创作记录" : !lastUpdatedAt ? "正在读取创作记录…" : "还没有 AI 工作记录"}<br /><small>{sync.status === "offline" ? "连接恢复后会自动更新，也可以立即重试。" : "开始生成规划或章节后，这里会自动出现。"}</small></p></div>}
         </div>}
       </aside>
     </>}

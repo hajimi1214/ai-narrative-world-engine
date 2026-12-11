@@ -50,6 +50,45 @@ const activeCompiled = ts.transpileModule(`exports.isActive = (traces, liveSessi
 const activeHelper = {};
 vm.runInNewContext(activeCompiled, { exports: activeHelper });
 
+const recoverySource = fs.readFileSync(path.join(__dirname, "../../app/run-recovery.ts"), "utf8");
+const recoverySourceFile = ts.createSourceFile("run-recovery.ts", recoverySource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+let recoveryStateNode;
+const findRecoveryState = (node) => {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "recoveryState") {
+    recoveryStateNode = node;
+    return;
+  }
+  ts.forEachChild(node, findRecoveryState);
+};
+findRecoveryState(recoverySourceFile);
+assert.ok(recoveryStateNode, "the run recovery state helper should be testable");
+const recoveryStateCompiled = ts.transpileModule(`${recoveryStateNode.getText(recoverySourceFile)}\nexports.recoveryState = recoveryState;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const recoveryStateHelper = {};
+vm.runInNewContext(recoveryStateCompiled, { exports: recoveryStateHelper });
+
+const recordFilterDeclarations = new Map();
+const recordFilterNames = new Set(["needsAttention", "visibleAutoRuns", "visibleLiveSessions", "visibleTraces", "hasVisibleRecords"]);
+const findRecordFilterDeclarations = (node) => {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && recordFilterNames.has(node.name.text) && node.initializer) {
+    recordFilterDeclarations.set(node.name.text, node.initializer);
+  }
+  ts.forEachChild(node, findRecordFilterDeclarations);
+};
+findRecordFilterDeclarations(sourceFile);
+for (const name of recordFilterNames) assert.ok(recordFilterDeclarations.has(name), `the ${name} filter state should be testable`);
+const recordFilterCompiled = ts.transpileModule(`
+  exports.selectVisibleRecords = ({ recordFilter, autoRuns, liveSessions, execution, traces }) => {
+    ${Array.from(recordFilterNames, (name) => `const ${name} = ${recordFilterDeclarations.get(name).getText(sourceFile)};`).join("\n    ")}
+    return { visibleAutoRuns, visibleLiveSessions, visibleTraces, hasVisibleRecords };
+  };
+`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const recordFilterHelper = {};
+vm.runInNewContext(recordFilterCompiled, { exports: recordFilterHelper, recoveryState: recoveryStateHelper.recoveryState });
+
 test("a paused, failed, or blocked parent maps leftover in-progress steps to the parent status", () => {
   for (const status of ["PAUSED", "FAILED", "BLOCKED"]) {
     for (const stepStatus of ["RUNNING", "STARTED"]) {
@@ -97,6 +136,82 @@ test("inactive auto director runs do not create activity on their own", () => {
 
 test("a running trace still keeps the activity aggregate active", () => {
   assert.equal(activeHelper.isActive([{ status: "STARTED" }], [], []), true);
+});
+
+test("needs-attention includes runs whose recovery state needs the author", () => {
+  const run = { id: "author-run", status: "PAUSED", current_stage: "DIRECTION_SELECTION" };
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION",
+    autoRuns: [run, { id: "completed-run", status: "COMPLETED" }],
+    liveSessions: [], execution: [], traces: [],
+  });
+
+  assert.equal(recoveryStateHelper.recoveryState(run), "NEEDS_AUTHOR");
+  assert.deepEqual(Array.from(selection.visibleAutoRuns, (item) => item.id), ["author-run"]);
+});
+
+test("needs-attention includes failed live sessions and excludes other session states", () => {
+  const liveSessions = [
+    { id: "failed-session", status: "FAILED" },
+    { id: "running-session", status: "RUNNING" },
+    { id: "completed-session", status: "COMPLETED" },
+  ];
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION", autoRuns: [], liveSessions, execution: [], traces: [],
+  });
+
+  assert.deepEqual(Array.from(selection.visibleLiveSessions, (item) => item.id), ["failed-session"]);
+});
+
+test("needs-attention includes failed and blocked execution rows only", () => {
+  const execution = [
+    { id: "failed-trace", status: "FAILED" },
+    { id: "blocked-trace", status: "BLOCKED" },
+    { id: "started-trace", status: "STARTED" },
+    { id: "successful-trace", status: "SUCCEEDED" },
+  ];
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION", autoRuns: [], liveSessions: [], execution, traces: execution,
+  });
+
+  assert.deepEqual(Array.from(selection.visibleTraces, (item) => item.id), ["failed-trace", "blocked-trace"]);
+});
+
+test("the all filter preserves every loaded run, session, and trace", () => {
+  assert.match(source, /const \[recordFilter, setRecordFilter\] = useState<"ALL" \| "NEEDS_ATTENTION">\("ALL"\);/);
+
+  const autoRuns = [{ id: "author-run", status: "FAILED" }, { id: "completed-run", status: "COMPLETED" }];
+  const liveSessions = [{ id: "failed-session", status: "FAILED" }, { id: "completed-session", status: "COMPLETED" }];
+  const execution = [{ id: "failed-trace", status: "FAILED" }];
+  const traces = [...execution, { id: "auto-step", status: "BLOCKED" }];
+  const selection = recordFilterHelper.selectVisibleRecords({ recordFilter: "ALL", autoRuns, liveSessions, execution, traces });
+
+  assert.equal(selection.visibleAutoRuns, autoRuns);
+  assert.equal(selection.visibleLiveSessions, liveSessions);
+  assert.equal(selection.visibleTraces, traces);
+});
+
+test("the filter stays client-side without changing sync or activity indicators", () => {
+  assert.match(source, /const \{ execution, autoRuns, liveSessions, sync, streamState, lastStreamAt, refresh \} = useProjectLive\(projectId\);/);
+  assert.match(source, /const active = traces\.some\(\(trace\) => trace\.status === "STARTED"\) \|\| liveSessions\.some\(\(session\) => session\.status === "RUNNING"\) \|\| autoRuns\.some\(\(run\) => run\.status === "RUNNING"\);/);
+  assert.match(source, /const lastUpdatedAt = Math\.max\(sync\.lastUpdatedAt \|\| 0, lastStreamAt \|\| 0\) \|\| null;/);
+
+  const filterControls = source.match(/<div role="group" aria-label="筛选创作记录"[\s\S]*?<\/div>/)?.[0];
+  assert.ok(filterControls, "the filter controls should be grouped separately from sync controls");
+  assert.match(filterControls, /onClick=\{\(\) => setRecordFilter\("ALL"\)\}/);
+  assert.match(filterControls, /onClick=\{\(\) => setRecordFilter\("NEEDS_ATTENTION"\)\}/);
+  assert.doesNotMatch(filterControls, /onClick=\{refresh\}|fetch\s*\(/, "changing the filter must not start a sync request");
+});
+
+test("an empty needs-attention result offers a display-all action", () => {
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION", autoRuns: [{ id: "completed-run", status: "COMPLETED" }],
+    liveSessions: [{ id: "completed-session", status: "COMPLETED" }],
+    execution: [{ id: "successful-trace", status: "SUCCEEDED" }], traces: [{ id: "successful-trace", status: "SUCCEEDED" }],
+  });
+
+  assert.equal(selection.hasVisibleRecords, false);
+  assert.match(source, /needsAttention && !hasVisibleRecords && <div className="ai-live-empty">[\s\S]*?<button type="button" className="ai-live-refresh" onClick=\{\(\) => setRecordFilter\("ALL"\)\}>显示全部<\/button>/);
 });
 
 test("offline sync feedback includes consecutive failures without dropping retry guidance", () => {
