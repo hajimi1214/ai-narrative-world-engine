@@ -13,6 +13,23 @@ const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
 
 const build = helper.buildLiteraryQualityReport;
+const pagePath = path.join(__dirname, "projects", "[id]", "chapters", "page.tsx");
+const pageSource = fs.readFileSync(pagePath, "utf8");
+const pageFile = ts.createSourceFile(pagePath, pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+function variableInitializer(sourceFile, name) {
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      initializer = node.initializer;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  assert.ok(initializer, `${name} should be defined`);
+  return initializer.getText(sourceFile);
+}
 
 const evaluationFixture = () => ({
   enabled: true,
@@ -235,4 +252,92 @@ test("literary report export does not mutate frozen API responses or quality rec
   build("project-tidal-echo", evaluation, qualityByChapter);
 
   assert.equal(JSON.stringify({ evaluation, quality: [...qualityByChapter] }), before);
+});
+
+test("Markdown literary report includes review evidence for every chapter and finding", () => {
+  const quality = qualityFixture({
+    assessment_findings_status: "AVAILABLE",
+    assessment_findings: [{
+      ordinal: 1,
+      severity: "MAJOR",
+      category: "CONTINUITY",
+      rule_code: "TIMELINE_CONFLICT",
+      message: "返程时间与前文不一致。",
+      start_offset: 18,
+      end_offset: 26,
+      source_refs: [{ source_type: "CHAPTER", source_id: "chapter-1" }],
+    }],
+  });
+  const report = build("project-tidal-echo", evaluationFixture(), new Map([[2, quality]]));
+  const markdown = helper.literaryQualityReportMarkdown(report);
+
+  for (const evidence of [
+    "整书文学审校证据",
+    "project-tidal-echo",
+    "ATTENTION_REQUIRED",
+    "planned",
+    "timeline_errors",
+    "第 `1` 章",
+    "提前二十年的警报",
+    "NOT_STARTED",
+    "第 `2` 章",
+    "潮声里的签字",
+    "PASS",
+    "2640",
+    "AVAILABLE",
+    "TIMELINE_CONFLICT",
+    "返程时间与前文不一致。",
+    "chapter-1",
+    "18",
+    "26",
+  ]) assert.ok(markdown.includes(evidence), `Markdown report should include ${evidence}`);
+  assert.match(markdown, /(?:AI|ai_critic_and_deterministic_checks)[^\n]*(?:不代表|not)[^\n]*(?:读者|human reader)/i);
+});
+
+test("Markdown literary report escapes untrusted title and finding text without emitting headings, links, or HTML", () => {
+  const hostileTitle = "潮声\n# 恶意章节 <img src=x onerror=alert(1)>";
+  const hostileMessage = "问题\n## 恶意标题 [点击](javascript:alert(1)) `<svg onload=alert(1)>`";
+  const evaluation = evaluationFixture();
+  evaluation.chapters[0].title = hostileTitle;
+  evaluation.summary.content = "PRIVATE_SUMMARY_CONTENT";
+  evaluation.continuity.raw_text = "PRIVATE_CONTINUITY_TEXT";
+  const quality = qualityFixture({
+    assessment_findings_status: "AVAILABLE",
+    assessment_findings: [{
+      ordinal: 1,
+      severity: "MAJOR",
+      category: "STYLE",
+      rule_code: "HOSTILE_TEXT",
+      message: hostileMessage,
+      start_offset: 0,
+      end_offset: 1,
+      source_refs: [],
+      excerpt: "PRIVATE_FINDING_EXCERPT",
+      prompt: "PRIVATE_PROMPT",
+      api_key: "PRIVATE_API_KEY",
+      request_id: "PRIVATE_REQUEST_ID",
+    }],
+    content: "PRIVATE_PROSE",
+  });
+  const markdown = helper.literaryQualityReportMarkdown(build("project-safe", evaluation, new Map([[2, quality]])));
+  const markdownOutsideInlineCode = markdown.replace(/`[^`]*`/g, "");
+
+  assert.doesNotMatch(markdown, /\n# 恶意章节|\n## 恶意标题/);
+  assert.doesNotMatch(markdown, /<img\b|<svg\b/i);
+  assert.doesNotMatch(markdownOutsideInlineCode, /\]\(javascript:/i);
+  assert.doesNotMatch(markdown, /PRIVATE_/);
+  assert.match(markdown, /&lt;|&#60;/i, "HTML-like data should be escaped in the Markdown source");
+});
+
+test("JSON and Markdown quality exports share one evidence fetch flow with format-specific downloads", () => {
+  const handler = variableInitializer(pageFile, "downloadLiteraryQualityReport");
+
+  assert.match(handler, /format:\s*["']json["']\s*\|\s*["']md["']\s*=\s*["']json["']/i, "JSON remains the default export format");
+  assert.match(handler, /literaryQualityReportMarkdown\(report\)/);
+  assert.match(handler, /type:\s*markdown\s*\?\s*["']text\/markdown;charset=utf-8["']\s*:\s*["']application\/json;charset=utf-8["']/);
+  assert.match(handler, /literary-quality-evidence-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.\$\{format\}/);
+  assert.equal((handler.match(/\bapi\(/g) || []).length, 2, "both existing evidence reads stay in a single shared handler");
+  assert.match(pageSource, /onClick=\{\(\)\s*=>\s*void\s+downloadLiteraryQualityReport\(\)\}[^>]*>[^<]*<Download size=\{15\} \/>下载文学审校报告 JSON/);
+  assert.match(pageSource, /onClick=\{\(\)\s*=>\s*void\s+downloadLiteraryQualityReport\(["']md["']\)\}[^>]*>[^<]*<Download size=\{15\} \/>下载文学审校报告 Markdown/);
+  assert.doesNotMatch(pageSource, /downloadLiteraryQualityReportMarkdown/);
 });

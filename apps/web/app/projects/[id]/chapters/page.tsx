@@ -13,7 +13,7 @@ import { mapFindingSpan } from "../../../finding-span";
 import { assessEventEvidence, pendingEventEvidenceRows, requiredEventEvidenceRows } from "../../../event-evidence";
 import { qualityFreshnessDetails as describeQualityFreshness } from "../../../quality-freshness";
 import { buildChapterVersionHistory } from "../../../chapter-version-history";
-import { buildLiteraryQualityReport } from "../../../literary-quality-export";
+import { buildLiteraryQualityReport, literaryQualityReportMarkdown } from "../../../literary-quality-export";
 import { qualityProgress } from "../../../../components/dashboard/workflow-progress";
 import { requestedChapterNumber } from "../../../chapter-selection";
 import { filterChapterList, filterChapterQuality } from "../../../chapter-list-filter";
@@ -923,7 +923,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       setError("无法导出全书草稿版本记录。请检查服务连接后重试；未生成下载文件。");
     } finally { setBusy(false); }
   };
-  const downloadLiteraryQualityReport = async () => {
+  const downloadLiteraryQualityReport = async (format: "json" | "md" = "json") => {
     setBusy(true); setError(""); setMessage("");
     try {
       const chapters = evaluation?.chapters || [];
@@ -956,19 +956,23 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
         for (const [number, quality] of results) qualityByChapter.set(number, quality);
       }
       const report = buildLiteraryQualityReport(params.id, evaluation!, qualityByChapter);
-      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
+      const markdown = format === "md";
+      const blob = new Blob([
+        markdown ? literaryQualityReportMarkdown(report) : JSON.stringify(report, null, 2),
+      ], { type: markdown ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `literary-quality-evidence-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `literary-quality-evidence-${new Date().toISOString().slice(0, 10)}.${format}`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setMessage("整书文学审校证据已下载；逐条意见和字符范围已包含，原文摘录未导出。内容来自 AI Critic 与确定性检查，不代表真实读者评分。");
+      setMessage(markdown
+        ? "整书文学审校 Markdown 已下载；逐条意见和字符范围已包含，原文摘录未导出。内容来自 AI Critic 与确定性检查，不代表真实读者评分。"
+        : "整书文学审校证据已下载；逐条意见和字符范围已包含，原文摘录未导出。内容来自 AI Critic 与确定性检查，不代表真实读者评分。");
     } catch {
       setError("无法导出整书文学审校证据。请检查服务连接后重试；未生成下载文件。");
     } finally { setBusy(false); }
   };
-
   if (!projectLoaded || (!evaluation && !error)) return <LoadingState />;
   if (error && !evaluation) return <ErrorState message={error} retry={() => void load()} />;
   if (!evaluation?.enabled) return <main className="stack"><PageHeader title="章节工作台" description="从整本规划开始，逐章完成任务、生成正文并通过质量门禁。" /><SectionCard><EmptyState title="还没有审批规划" description="先填写灵感、故事种子和文风边界，生成并审批整本规划。" action={<Link className="button" href={`/projects/${params.id}/planning`}>进入整本规划 <ArrowRight size={15} /></Link>} /></SectionCard></main>;
@@ -977,7 +981,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const taskSummary = task || planChapter;
   return <main className="stack chapter-workspace">
     <PageHeader title="章节工作台" description="逐章生成与改稿，保存工作稿后重新审核，质量批准后进入正式稿。" action={<button className="secondary" onClick={() => { if (leaveEditor()) { setEditing(false); void load(true); } }} disabled={busy}><RefreshCw size={15} />刷新状态</button>} />
-    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}><Download size={15} />下载阶段七完整交付包</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport()} disabled={busy}><Download size={15} />下载文学审校报告 JSON</button><span role="note">阶段七完整交付包始终同时包含 Markdown 和 TXT，格式选择不会改变 ZIP 内容；普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
+    <div className={styles.toolbar} aria-label="成稿导出"><label>导出范围<select aria-label="导出范围" value={exportVolume} onChange={(event) => setExportVolume(event.target.value)}><option value="">整本小说</option>{volumes.map((volume) => <option key={volume.id} value={volume.id}>{volume.title || `第 ${volume.volume_number} 卷`}</option>)}</select></label><label>格式<select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="txt">TXT 文本</option><option value="md">Markdown</option></select></label><label><input type="checkbox" checked={approvedOnly} onChange={(event) => setApprovedOnly(event.target.checked)} />仅已批准稿</label><button className="secondary" onClick={() => void downloadManuscript()} disabled={busy}><Download size={15} />下载成稿</button><button className="secondary" onClick={() => void downloadCompleteManuscript()} disabled={busy}><Download size={15} />下载全书稿件 ZIP</button><button className="secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}><Download size={15} />下载阶段七完整交付包</button><button className="secondary" onClick={() => void downloadVersionHistory()} disabled={busy}><Download size={15} />下载版本记录 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport()} disabled={busy}><Download size={15} />下载文学审校报告 JSON</button><button className="secondary" onClick={() => void downloadLiteraryQualityReport("md")} disabled={busy}><Download size={15} />下载文学审校报告 Markdown</button><span role="note">阶段七完整交付包始终同时包含 Markdown 和 TXT，格式选择不会改变 ZIP 内容；普通整书计划按当前获批范围，作者引导按已确认完结范围；每章都须有当前正文和新鲜通过的质量审校。此下载不会标记小说完成。</span></div>
     {error && <ErrorState message={error} retry={() => { setError(""); void load(true); }} />}{message && <div className="success-state"><CheckCircle2 size={16} />{message}</div>}
     {deliveryExportError && <div className="error-state" role="alert"><span>{deliveryExportError}</span><button type="button" className="button secondary" onClick={() => void downloadDeliveryPackage()} disabled={busy}>重试下载</button></div>}
     {exportBlockers && <SectionCard title="全书 ZIP 暂未就绪" description="列表来自上一次全书导出检查；处理下列章节后，再试一次导出。章节修改后这份列表可能已过时。">

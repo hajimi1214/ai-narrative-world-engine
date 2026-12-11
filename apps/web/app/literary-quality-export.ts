@@ -89,3 +89,106 @@ export function buildLiteraryQualityReport(projectId: string, evaluation: Evalua
     chapters,
   };
 }
+
+type LiteraryQualityRecord = Record<string, unknown>;
+
+function isLiteraryQualityRecord(value: unknown): value is LiteraryQualityRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function markdownValue(value: unknown) {
+  const raw = typeof value === "string"
+    ? value
+    : value == null
+      ? "未提供"
+      : JSON.stringify(value) ?? String(value);
+  const safe = raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/`/g, "&#96;")
+    .replace(/[\r\n]+/g, " ↵ ");
+  return `\`${safe}\``;
+}
+
+const privateLiteraryQualityKey = /(?:api.?key|credential|prompt|request.?id|base.?url|secret|prose|excerpt|content|body|raw|text)/i;
+
+function safeLiteraryQualityMetadata(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(safeLiteraryQualityMetadata);
+  if (isLiteraryQualityRecord(value)) {
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => !privateLiteraryQualityKey.test(key))
+      .map(([key, item]) => [key, safeLiteraryQualityMetadata(item)]));
+  }
+  return value;
+}
+
+function markdownObjectEntries(value: unknown) {
+  const safeValue = safeLiteraryQualityMetadata(value);
+  if (isLiteraryQualityRecord(safeValue)) return Object.entries(safeValue);
+  if (Array.isArray(safeValue)) return safeValue.map((item, index) => [String(index + 1), item] as const);
+  return safeValue == null ? [] : [["值", safeValue] as const];
+}
+
+function markdownEvidenceSection(title: string, value: unknown) {
+  const entries = markdownObjectEntries(value);
+  return [
+    `### ${title}`,
+    "",
+    ...(entries.length
+      ? entries.map(([key, item]) => `- ${markdownValue(key)}：${markdownValue(item)}`)
+      : ["- 无记录"]),
+  ].join("\n");
+}
+
+export function literaryQualityReportMarkdown(report: unknown) {
+  const value = isLiteraryQualityRecord(report) ? report : {};
+  const chapters = Array.isArray(value.chapters) ? value.chapters.filter(isLiteraryQualityRecord) : [];
+  const sections = [
+    "# 整书文学审校证据",
+    "",
+    `- 项目 ID：${markdownValue(value.project_id)}`,
+    `- 导出时间：${markdownValue(value.exported_at)}`,
+    `- 评估状态：${markdownValue(value.evaluation_status)}`,
+    `- 证据来源：${markdownValue(value.assessment_source)}（AI Critic 与确定性检查，不代表真实读者评分）`,
+    `- 数据一致性：${markdownValue(value.consistency)}（各端点独立读取，不保证同属一个数据库快照）`,
+    "",
+    markdownEvidenceSection("整书总览", value.summary),
+    "",
+    markdownEvidenceSection("连续性摘要", value.continuity),
+    "",
+    "## 分章审校",
+    "",
+  ];
+
+  for (const chapter of chapters) {
+    const number = chapter.chapter_number;
+    const title = chapter.title;
+    const findings = Array.isArray(chapter.findings) ? chapter.findings.filter(isLiteraryQualityRecord) : [];
+    sections.push(
+      `### 第 ${markdownValue(number)} 章 · ${markdownValue(title)}`,
+      "",
+      `- 质量状态：${markdownValue(chapter.quality_status)}`,
+      `- 正文字数：${markdownValue(chapter.word_count)}`,
+      `- 新鲜度：${chapter.stale === true ? "过期" : chapter.stale === false ? "当前" : "未知"}`,
+      `- 新鲜度原因：${markdownValue(chapter.freshness_reasons)}`,
+      `- 评估分数：${markdownValue(chapter.overall_score)}`,
+      `- 意见详情状态：${markdownValue(chapter.assessment_findings_status)}`,
+      "",
+      "#### 审校意见",
+      "",
+      ...(findings.length
+        ? findings.map((finding) => {
+          const refs = Array.isArray(finding.source_refs)
+            ? finding.source_refs.filter(isLiteraryQualityRecord).map((ref) => `${String(ref.source_type ?? "未提供")}:${String(ref.source_id ?? "未提供")}`)
+            : [];
+          const location = `${markdownValue(finding.start_offset)}–${markdownValue(finding.end_offset)}`;
+          return `- #${markdownValue(finding.ordinal)} [${markdownValue(finding.severity)} · ${markdownValue(finding.category)}] ${markdownValue(finding.rule_code)}：${markdownValue(finding.message)}（字符范围 ${location}；来源 ${markdownValue(refs)}）`;
+        })
+        : ["- 无可导出的审校意见"]),
+      "",
+    );
+  }
+
+  return `${sections.join("\n").trimEnd()}\n`;
+}
