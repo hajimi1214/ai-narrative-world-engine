@@ -43,6 +43,63 @@ const visibleItemsCompiled = ts.transpileModule(
 const visibleItemsHelper = {};
 vm.runInNewContext(visibleItemsCompiled, { exports: visibleItemsHelper, Array });
 
+const loadDeclaration = findVariable("load");
+assert.ok(loadDeclaration?.initializer && ts.isCallExpression(loadDeclaration.initializer), "candidate loading should remain testable through its real callback");
+const loadCallback = loadDeclaration.initializer.arguments[0];
+assert.ok(loadCallback && (ts.isArrowFunction(loadCallback) || ts.isFunctionExpression(loadCallback)), "load should be a callback");
+let loadEffectCallback;
+const visitLoadEffect = (node) => {
+  if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+    && node.arguments[0] && (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+    && node.arguments[1] && ts.isArrayLiteralExpression(node.arguments[1])
+    && node.arguments[1].elements.some((element) => element.getText(sourceFile) === "load")) {
+    loadEffectCallback = node.arguments[0];
+  }
+  ts.forEachChild(node, visitLoadEffect);
+};
+visitLoadEffect(sourceFile);
+assert.ok(loadEffectCallback, "project changes should be wired through the load effect");
+const loadHarnessCompiled = ts.transpileModule(
+  `exports.load = ${loadCallback.getText(sourceFile)}; exports.startLoadEffect = ${loadEffectCallback.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise; });
+  return { promise, resolve, reject };
+}
+
+function createLoadHarness(projectId = "project-A") {
+  const requests = [];
+  const loadPromises = [];
+  const state = { items: [], loadState: null, requestSequence: { current: 0 }, loadController: { current: null } };
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    requestSequence: state.requestSequence,
+    loadController: state.loadController,
+    AbortController,
+    ApiError: class ApiError extends Error {},
+    setItems(items) { state.items = items; },
+    setLoadState(loadState) { state.loadState = loadState; },
+    api(url, options) {
+      const pending = deferred();
+      requests.push({ url, options, ...pending });
+      return pending.promise;
+    },
+  };
+  vm.runInNewContext(loadHarnessCompiled, runtime);
+  const load = (...args) => {
+    const pending = runtime.exports.load(...args);
+    loadPromises.push(pending);
+    return pending;
+  };
+  runtime.load = load;
+  return { requests, loadPromises, runtime, state, load, startLoadEffect: runtime.exports.startLoadEffect };
+}
+
 test("recovery candidates distinguish loading, read failure, empty results, and available results", () => {
   assert.match(source, /status: "loading" \| "failed" \| "ready"/);
   assert.match(source, /setLoadState\(\{ projectId, status: "failed", error:/);
@@ -52,10 +109,74 @@ test("recovery candidates distinguish loading, read failure, empty results, and 
 
 test("project changes and later responses cannot publish stale recovery candidates", () => {
   assert.match(source, /const requestId = \+\+requestSequence\.current/);
-  assert.match(source, /if \(requestId !== requestSequence\.current\) return;[\s\S]*setItems\(nextItems\)/);
-  assert.match(source, /if \(requestId !== requestSequence\.current\) return;[\s\S]*status: "failed"/);
-  assert.match(source, /return \(\) => \{ requestSequence\.current \+= 1; \};/);
+  assert.match(source, /if \(controller\.signal\.aborted \|\| requestId !== requestSequence\.current\) return;[\s\S]*setItems\(nextItems\)/);
+  assert.match(source, /if \(controller\.signal\.aborted \|\| requestId !== requestSequence\.current\) return;[\s\S]*status: "failed"/);
+  assert.match(source, /return \(\) => \{[\s\S]*requestSequence\.current \+= 1;[\s\S]*loadController\.current\?\.abort\(\)/);
   assert.match(source, /loadState\.projectId === params\.id \? loadState : \{ projectId: params\.id, status: "loading" as const \}/);
+});
+
+test("a new list read aborts the older request and only its result becomes ready", async () => {
+  const harness = createLoadHarness("project-A");
+  const oldLoad = harness.load();
+  const oldRequest = harness.requests[0];
+  assert.equal(oldRequest.url, "/projects/project-A/recovery-candidates");
+  assert.equal(oldRequest.options.method, undefined, "candidate list reads remain GET requests");
+  assert.ok(oldRequest.options.signal instanceof AbortSignal);
+
+  harness.runtime.params.id = "project-B";
+  const newLoad = harness.load();
+  const newRequest = harness.requests[1];
+  assert.equal(oldRequest.options.signal.aborted, true, "starting the next project read aborts the older GET");
+  assert.equal(newRequest.url, "/projects/project-B/recovery-candidates");
+  assert.equal(newRequest.options.method, undefined);
+  assert.equal(newRequest.options.signal.aborted, false);
+
+  newRequest.resolve([{ candidate: { id: "candidate-B" }, available_actions: ["retry"] }]);
+  await newLoad;
+  oldRequest.resolve([{ candidate: { id: "candidate-A" }, available_actions: ["retry"] }]);
+  await oldLoad;
+
+  assert.deepEqual(Array.from(harness.state.items, (item) => item.candidate.id), ["candidate-B"]);
+  assert.equal(harness.state.loadState.projectId, "project-B");
+  assert.equal(harness.state.loadState.status, "ready");
+});
+
+test("route cleanup aborts the old list GET while the new project's request can complete", async () => {
+  const harness = createLoadHarness("project-A");
+  const cleanupA = harness.startLoadEffect();
+  const requestA = harness.requests[0];
+  assert.equal(requestA.options.signal.aborted, false);
+  assert.equal(typeof cleanupA, "function");
+
+  harness.runtime.params.id = "project-B";
+  cleanupA();
+  assert.equal(requestA.options.signal.aborted, true, "the route effect cleanup aborts the in-flight GET");
+  assert.equal(harness.state.requestSequence.current, 2, "cleanup invalidates the old response generation");
+
+  const cleanupB = harness.startLoadEffect();
+  const requestB = harness.requests[1];
+  requestA.reject(new Error("synthetic late failure"));
+  requestB.resolve([{ candidate: { id: "candidate-B" }, available_actions: ["retry"] }]);
+  await Promise.all(harness.loadPromises);
+
+  assert.deepEqual(Array.from(harness.state.items, (item) => item.candidate.id), ["candidate-B"]);
+  assert.equal(harness.state.loadState.projectId, "project-B");
+  assert.equal(harness.state.loadState.status, "ready", "the late A failure cannot replace project B's successful state");
+  cleanupB();
+});
+
+test("unmount cleanup aborts the active list GET and prevents its late success from publishing", async () => {
+  const harness = createLoadHarness("project-A");
+  const cleanup = harness.startLoadEffect();
+  const request = harness.requests[0];
+  cleanup();
+
+  assert.equal(request.options.signal.aborted, true, "unmount cleanup aborts the in-flight GET");
+  request.resolve([{ candidate: { id: "candidate-after-unmount" }, available_actions: ["retry"] }]);
+  await harness.loadPromises[0];
+
+  assert.equal(harness.state.items.length, 0, "a cancelled success cannot publish list items after unmount");
+  assert.equal(harness.state.loadState.status, "loading");
 });
 
 test("the heading exposes a manual refresh that is disabled while loading", () => {

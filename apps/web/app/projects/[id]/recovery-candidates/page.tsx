@@ -16,24 +16,34 @@ export default function RecoveryCandidatesPage({ params }: { params: { id: strin
   const [filter, setFilter] = useState<"all" | "actionable">("all");
   const [loadState, setLoadState] = useState<{ projectId: string; status: "loading" | "failed" | "ready"; error?: string }>({ projectId: params.id, status: "loading" });
   const requestSequence = useRef(0);
+  const loadController = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     const projectId = params.id;
     const requestId = ++requestSequence.current;
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     setItems([]);
     setLoadState({ projectId, status: "loading" });
     try {
-      const nextItems = await api(`/projects/${projectId}/recovery-candidates`) as RecoveryCandidateResponse[];
-      if (requestId !== requestSequence.current) return;
+      const nextItems = await api(`/projects/${projectId}/recovery-candidates`, { signal: controller.signal }) as RecoveryCandidateResponse[];
+      if (controller.signal.aborted || requestId !== requestSequence.current) return;
       setItems(nextItems);
       setLoadState({ projectId, status: "ready" });
     } catch (reason) {
-      if (requestId !== requestSequence.current) return;
+      if (controller.signal.aborted || requestId !== requestSequence.current) return;
       setLoadState({ projectId, status: "failed", error: reason instanceof ApiError ? reason.message : "暂时无法读取恢复候选。" });
+    } finally {
+      if (loadController.current === controller) loadController.current = null;
     }
   }, [params.id]);
   useEffect(() => {
     void load();
-    return () => { requestSequence.current += 1; };
+    return () => {
+      requestSequence.current += 1;
+      loadController.current?.abort();
+      loadController.current = null;
+    };
   }, [load]);
 
   const state = loadState.projectId === params.id ? loadState : { projectId: params.id, status: "loading" as const };
