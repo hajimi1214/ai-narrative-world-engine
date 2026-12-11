@@ -19,6 +19,7 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
   const routeKey = `${params.id}\u0000${params.candidateId}`;
   const currentRouteKey = useRef(routeKey); currentRouteKey.current = routeKey;
   const requestSequence = useRef(0);
+  const loadController = useRef<AbortController | null>(null);
   const actionSequence = useRef(0);
   const activeAction = useRef<{ id: number; routeKey: string; kind: string } | null>(null);
   const [actionState, setActionState] = useState<{ id: number; routeKey: string; kind: string } | null>(null);
@@ -28,18 +29,26 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
     const projectId = params.id; const candidateId = params.candidateId; const requestRouteKey = `${projectId}\u0000${candidateId}`;
     if (requestRouteKey !== currentRouteKey.current) return;
     const requestId = ++requestSequence.current;
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     setData(undefined); setVersions([]); setError(undefined); setLoadState({ routeKey: requestRouteKey, status: "loading" });
     try {
       const [candidate, history] = await Promise.all([
-        api(`/projects/${projectId}/recovery-candidates/${candidateId}`),
-        api(`/projects/${projectId}/recovery-candidates/${candidateId}/versions`),
+        api(`/projects/${projectId}/recovery-candidates/${candidateId}`, { signal: controller.signal }),
+        api(`/projects/${projectId}/recovery-candidates/${candidateId}/versions`, { signal: controller.signal }),
       ]);
+      if (controller.signal.aborted) return;
       if (requestId !== requestSequence.current || requestRouteKey !== currentRouteKey.current) return;
       setData(candidate); setVersions(history); setLoadState({ routeKey: requestRouteKey, status: "ready" });
       setAiRepairReconciliationRouteKey(null);
     } catch (reason) {
+      if (controller.signal.aborted) return;
+      controller.abort();
       if (requestId !== requestSequence.current || requestRouteKey !== currentRouteKey.current) return;
       setLoadState({ routeKey: requestRouteKey, status: "failed", error: reason instanceof Error ? reason.message : "暂时无法读取恢复候选详情。" });
+    } finally {
+      if (loadController.current === controller) loadController.current = null;
     }
   }, [params.id, params.candidateId]);
   useEffect(() => {
@@ -47,6 +56,8 @@ export default function RecoveryCandidateDetail({ params }: { params: { id: stri
     return () => {
       requestSequence.current += 1;
       actionSequence.current += 1;
+      loadController.current?.abort();
+      loadController.current = null;
       activeAction.current = null;
     };
   }, [load]);

@@ -37,6 +37,19 @@ const findLoadCallback = (node) => {
   ts.forEachChild(node, findLoadCallback);
 };
 findLoadCallback(sourceFile);
+const loadEffect = sourceFile.statements
+  .find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "RecoveryCandidateDetail")
+  ?.body?.statements
+  .find((statement) => ts.isExpressionStatement(statement)
+    && ts.isCallExpression(statement.expression)
+    && statement.expression.expression.getText(sourceFile) === "useEffect")
+  ?.expression;
+const cleanupStatement = loadEffect?.arguments[0]?.body?.statements
+  .find((statement) => ts.isReturnStatement(statement) && statement.expression && ts.isArrowFunction(statement.expression));
+assert.ok(cleanupStatement?.expression, "candidate detail effect should expose its request cleanup");
+const cleanupCompiled = ts.transpileModule(`exports.cleanup = ${cleanupStatement.expression.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
 assert.ok(actionDeclaration, "candidate operation freshness should stay testable");
 assert.ok(jsonValidationDeclaration, "manual JSON validation should stay testable");
 assert.ok(patchesErrorDeclaration?.initializer, "the inline JSON error should remain derived from current input");
@@ -111,6 +124,9 @@ function createCandidateLoadHarness(projectId = "project-a", candidateId = "cand
   const requestSequence = { current: 0 };
   const routeKey = `${projectId}\u0000${candidateId}`;
   const currentRouteKey = { current: routeKey };
+  const loadController = { current: null };
+  const actionSequence = { current: 0 };
+  const activeAction = { current: null };
   const reconciliationRouteKey = { current: needsReconciliation ? routeKey : null };
   const exports = {};
   const compiled = ts.transpileModule(`exports.load = ${loadCallback.getText(sourceFile)};`, {
@@ -123,19 +139,29 @@ function createCandidateLoadHarness(projectId = "project-a", candidateId = "cand
     params,
     currentRouteKey,
     requestSequence,
+    loadController,
+    AbortController,
     setData(value) { calls.data.push(value); },
     setVersions(value) { calls.versions.push(value); },
     setError(value) { calls.errors.push(value); },
     setLoadState(value) { calls.loadStates.push(value); },
     setAiRepairReconciliationRouteKey(value) { calls.reconciliationRouteKeys.push(value); reconciliationRouteKey.current = value; },
-    api(path) {
+    api(path, options) {
       const request = deferred();
-      calls.requests.push(path);
+      calls.requests.push({ path, options });
       calls.pendingRequests.push(request);
       return request.promise;
     },
   });
-  return { calls, load: exports.load, routeKey, reconciliationRouteKey };
+  const cleanupExports = {};
+  vm.runInNewContext(cleanupCompiled, {
+    exports: cleanupExports,
+    requestSequence,
+    actionSequence,
+    loadController,
+    activeAction,
+  });
+  return { calls, load: exports.load, cleanup: cleanupExports.cleanup, loadController, routeKey, reconciliationRouteKey };
 }
 
 async function flushPromises() {
@@ -157,7 +183,7 @@ test("project or candidate changes and stale requests cannot publish old detail"
   assert.match(source, /const requestId = \+\+requestSequence\.current/);
   assert.match(source, /if \(requestId !== requestSequence\.current \|\| requestRouteKey !== currentRouteKey\.current\) return;[\s\S]*setData\(candidate\); setVersions\(history\)/);
   assert.match(source, /if \(requestId !== requestSequence\.current \|\| requestRouteKey !== currentRouteKey\.current\) return;[\s\S]*status: "failed"/);
-  assert.match(source, /return \(\) => \{\s*requestSequence\.current \+= 1;\s*actionSequence\.current \+= 1;\s*activeAction\.current = null;\s*\};/);
+  assert.match(source, /return \(\) => \{\s*requestSequence\.current \+= 1;\s*actionSequence\.current \+= 1;\s*loadController\.current\?\.abort\(\);\s*loadController\.current = null;\s*activeAction\.current = null;\s*\};/);
 });
 
 test("only the current candidate operation may publish completion state", () => {
@@ -289,10 +315,12 @@ test("successful reconciliation clears the gate and respects the latest availabl
     await t.test(availableActions.join(","), async () => {
       const harness = createCandidateLoadHarness();
       const pending = harness.load();
-      assert.deepEqual(harness.calls.requests, [
+      assert.deepEqual(harness.calls.requests.map((request) => request.path), [
         "/projects/project-a/recovery-candidates/candidate-a",
         "/projects/project-a/recovery-candidates/candidate-a/versions",
       ], "reconciliation reloads both candidate and version history");
+      assert.equal(harness.calls.requests[0].options.signal, harness.calls.requests[1].options.signal,
+        "candidate and version history reads should share one abort signal");
 
       const candidate = { available_actions: availableActions };
       const history = [{ id: "version-current" }];
@@ -307,6 +335,58 @@ test("successful reconciliation clears the gate and respects the latest availabl
       assert.equal(availableActions.includes("AI_REPAIR"), harness.calls.data.at(-1).available_actions.includes("AI_REPAIR"));
     });
   }
+});
+
+test("a repeated same-route load aborts old reads and ignores their late failure", async () => {
+  const harness = createCandidateLoadHarness();
+  const oldLoad = harness.load();
+  const oldSignal = harness.calls.requests[0].options.signal;
+  assert.equal(harness.calls.requests.length, 2);
+  assert.equal(oldSignal, harness.calls.requests[1].options.signal,
+    "the first candidate and history reads should share one controller");
+
+  const currentLoad = harness.load();
+  const currentSignal = harness.calls.requests[2].options.signal;
+  assert.equal(oldSignal.aborted, true, "a replacement load should abort both older reads");
+  assert.notEqual(currentSignal, oldSignal, "the replacement load should own a fresh signal");
+  assert.equal(harness.calls.requests[2].options.signal, harness.calls.requests[3].options.signal);
+
+  const currentCandidate = { id: "candidate-current", available_actions: ["ADOPT"] };
+  const currentHistory = [{ id: "history-current" }];
+  harness.calls.pendingRequests[2].resolve(currentCandidate);
+  harness.calls.pendingRequests[3].resolve(currentHistory);
+  await currentLoad;
+  const currentLoadState = JSON.parse(JSON.stringify(harness.calls.loadStates.at(-1)));
+
+  harness.calls.pendingRequests[0].reject(new Error("old candidate read failed"));
+  harness.calls.pendingRequests[1].resolve([{ id: "history-old" }]);
+  await oldLoad;
+
+  assert.equal(harness.calls.data.at(-1), currentCandidate, "an old failure must not replace current candidate data");
+  assert.equal(harness.calls.versions.at(-1), currentHistory, "an old failure must not replace current version history");
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.calls.loadStates.at(-1))), currentLoadState,
+    "an old failure must not replace the current ready state");
+  assert.equal(currentLoadState.status, "ready");
+  assert.equal(currentSignal.aborted, false, "settling the old load must not abort the current load");
+});
+
+test("candidate detail cleanup aborts its in-flight reads", async () => {
+  const harness = createCandidateLoadHarness();
+  const pendingLoad = harness.load();
+  const signal = harness.calls.requests[0].options.signal;
+  const dataBeforeCleanup = harness.calls.data.slice();
+  const versionsBeforeCleanup = harness.calls.versions.slice();
+
+  harness.cleanup();
+
+  assert.equal(signal.aborted, true, "unmount cleanup should abort the active controller");
+  assert.equal(harness.loadController.current, null, "cleanup should release the active controller ref");
+  harness.calls.pendingRequests[0].resolve({ id: "late candidate" });
+  harness.calls.pendingRequests[1].resolve([{ id: "late history" }]);
+  await pendingLoad;
+
+  assert.deepEqual(harness.calls.data, dataBeforeCleanup, "late reads after cleanup must not publish candidate state");
+  assert.deepEqual(harness.calls.versions, versionsBeforeCleanup, "late reads after cleanup must not publish version history");
 });
 
 test("failed reconciliation keeps the AI repair gate and exposes another refresh attempt", async (t) => {
@@ -331,6 +411,10 @@ test("failed reconciliation keeps the AI repair gate and exposes another refresh
       }
       await pending;
 
+      assert.equal(harness.calls.requests[0].options.signal, harness.calls.requests[1].options.signal,
+        "candidate and version history reads should share one cancellation signal");
+      assert.equal(harness.calls.requests[1 - failedIndex].options.signal.aborted, true,
+        "a failed read should abort its still-pending sibling request");
       assert.deepEqual(JSON.parse(JSON.stringify(harness.calls.loadStates.at(-1))), {
         routeKey: harness.routeKey,
         status: "failed",
