@@ -31,10 +31,14 @@ export function buildChapterVersionHistory(projectId: string, chapters: PlannedC
       if (right.version === null) return -1;
       return left.version < right.version ? -1 : left.version > right.version ? 1 : 0;
     });
+    const currentDraftFound = currentDraftId
+      ? versions.some((version) => version.id === currentDraftId)
+      : null;
     return {
       chapter_number: chapter.number,
       title: chapter.title || `第 ${chapter.number} 章`,
       current_draft_id: currentDraftId,
+      current_draft_found: currentDraftFound,
       versions,
     };
   });
@@ -49,6 +53,7 @@ export function buildChapterVersionHistory(projectId: string, chapters: PlannedC
       chapters_with_formal_records: chaptersWithFormalRecords,
       chapters_without_formal_records: entries.length - chaptersWithFormalRecords,
       chapters_with_versions: entries.filter((entry) => entry.versions.length > 0).length,
+      chapters_missing_current_draft: entries.filter((entry) => entry.current_draft_found === false).length,
       total_versions: entries.reduce((count, entry) => count + entry.versions.length, 0),
       metadata_complete: true,
     },

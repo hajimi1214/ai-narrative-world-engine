@@ -21,14 +21,27 @@ test("planned chapters are ordered and the formal current draft is marked", () =
     { id: "draft-current", version: 2 },
   ]]]));
 
-  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map(({ chapter_number, current_draft_id, versions }) => ({
+  assert.deepEqual(JSON.parse(JSON.stringify(result.chapters.map(({ chapter_number, current_draft_id, current_draft_found, versions }) => ({
     chapter_number,
     current_draft_id,
+    current_draft_found,
     current_versions: versions.filter((version) => version.is_current).map((version) => version.id),
   })))), [
-    { chapter_number: 1, current_draft_id: null, current_versions: [] },
-    { chapter_number: 2, current_draft_id: "draft-current", current_versions: ["draft-current"] },
+    { chapter_number: 1, current_draft_id: null, current_draft_found: null, current_versions: [] },
+    { chapter_number: 2, current_draft_id: "draft-current", current_draft_found: true, current_versions: ["draft-current"] },
   ]);
+  assert.equal(result.chapter_coverage.chapters_missing_current_draft, 0);
+});
+
+test("a current draft pointer missing from history is marked and counted", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{
+    number: 3,
+    chapter: { id: "chapter-3", current_writer_draft_id: "missing-current" },
+  }], new Map([[3, [{ id: "older-draft", version: 1 }]]]));
+
+  assert.equal(result.chapters[0].current_draft_id, "missing-current");
+  assert.equal(result.chapters[0].current_draft_found, false);
+  assert.equal(result.chapter_coverage.chapters_missing_current_draft, 1);
 });
 
 test("planned chapters without formal records or version history remain present and empty", () => {
@@ -45,10 +58,11 @@ test("planned chapters without formal records or version history remain present 
       chapters_with_formal_records: 0,
       chapters_without_formal_records: 1,
       chapters_with_versions: 0,
+      chapters_missing_current_draft: 0,
       total_versions: 0,
       metadata_complete: true,
     },
-    chapter: { chapter_number: 1, title: "开篇", current_draft_id: null, versions: [] },
+    chapter: { chapter_number: 1, title: "开篇", current_draft_id: null, current_draft_found: null, versions: [] },
   });
 });
 
