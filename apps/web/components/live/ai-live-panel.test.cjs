@@ -53,20 +53,29 @@ vm.runInNewContext(activeCompiled, { exports: activeHelper });
 const recoverySource = fs.readFileSync(path.join(__dirname, "../../app/run-recovery.ts"), "utf8");
 const recoverySourceFile = ts.createSourceFile("run-recovery.ts", recoverySource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 let recoveryStateNode;
+let budgetPauseInitializer;
 const findRecoveryState = (node) => {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "recoveryState") {
     recoveryStateNode = node;
-    return;
+  }
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "isBudgetPause") {
+    budgetPauseInitializer = node.initializer;
   }
   ts.forEachChild(node, findRecoveryState);
 };
 findRecoveryState(recoverySourceFile);
 assert.ok(recoveryStateNode, "the run recovery state helper should be testable");
+assert.ok(budgetPauseInitializer, "the existing budget-pause predicate should stay testable");
 const recoveryStateCompiled = ts.transpileModule(`${recoveryStateNode.getText(recoverySourceFile)}\nexports.recoveryState = recoveryState;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const recoveryStateHelper = {};
 vm.runInNewContext(recoveryStateCompiled, { exports: recoveryStateHelper });
+const budgetPauseCompiled = ts.transpileModule(`const isBudgetPause = ${budgetPauseInitializer.getText(recoverySourceFile)};\nexports.isBudgetPause = isBudgetPause;`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const budgetPauseHelper = {};
+vm.runInNewContext(budgetPauseCompiled, { exports: budgetPauseHelper });
 
 const recordFilterDeclarations = new Map();
 const recordFilterNames = new Set(["needsAttention", "visibleAutoRuns", "visibleLiveSessions", "visibleTraces", "hasVisibleRecords"]);
@@ -87,7 +96,11 @@ const recordFilterCompiled = ts.transpileModule(`
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const recordFilterHelper = {};
-vm.runInNewContext(recordFilterCompiled, { exports: recordFilterHelper, recoveryState: recoveryStateHelper.recoveryState });
+vm.runInNewContext(recordFilterCompiled, {
+  exports: recordFilterHelper,
+  recoveryState: recoveryStateHelper.recoveryState,
+  isBudgetPause: budgetPauseHelper.isBudgetPause,
+});
 
 test("a paused, failed, or blocked parent maps leftover in-progress steps to the parent status", () => {
   for (const status of ["PAUSED", "FAILED", "BLOCKED"]) {
@@ -148,6 +161,29 @@ test("needs-attention includes runs whose recovery state needs the author", () =
 
   assert.equal(recoveryStateHelper.recoveryState(run), "NEEDS_AUTHOR");
   assert.deepEqual(Array.from(selection.visibleAutoRuns, (item) => item.id), ["author-run"]);
+});
+
+test("needs-attention includes runs paused at a chapter, token, or model-call budget", () => {
+  const autoRuns = ["RUN_CHAPTER_BUDGET_REACHED", "TOKEN_BUDGET_EXCEEDED", "MODEL_CALL_BUDGET_EXCEEDED"]
+    .map((pause_reason) => ({ id: pause_reason, status: "PAUSED", pause_reason }));
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION", autoRuns, liveSessions: [], execution: [], traces: [],
+  });
+
+  assert.deepEqual(Array.from(selection.visibleAutoRuns, (item) => item.id), autoRuns.map((run) => run.id));
+});
+
+test("needs-attention excludes ordinary pauses, cost-budget pauses, and completed runs", () => {
+  const autoRuns = [
+    { id: "ordinary-pause", status: "PAUSED", pause_reason: "USER_PAUSED" },
+    { id: "cost-pause", status: "PAUSED", pause_reason: "COST_BUDGET_EXCEEDED" },
+    { id: "completed-budget-run", status: "COMPLETED", pause_reason: "TOKEN_BUDGET_EXCEEDED" },
+  ];
+  const selection = recordFilterHelper.selectVisibleRecords({
+    recordFilter: "NEEDS_ATTENTION", autoRuns, liveSessions: [], execution: [], traces: [],
+  });
+
+  assert.deepEqual(Array.from(selection.visibleAutoRuns, (item) => item.id), []);
 });
 
 test("needs-attention includes failed live sessions and excludes other session states", () => {

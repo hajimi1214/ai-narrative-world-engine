@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleDot, Clock3, FileText, Layers3, LoaderCircle, Radio, RefreshCw, X } from "lucide-react";
 import { useProjectLive, type Trace } from "./use-project-live";
-import { directorHref, recoveryLabel, recoveryState, recoveryTime } from "../../app/run-recovery";
+import { directorHref, isBudgetPause, recoveryLabel, recoveryState, recoveryTime } from "../../app/run-recovery";
 
 const stageLabels: Record<string, string> = { WRITER: "正文写作", CRITIC: "章节审核", REPAIR: "问题修复", DIRECTOR: "导演规划", CHARACTER_ACTOR: "角色行动", WORLD_RESOLVER: "世界裁定", SCENE_COMMIT: "保存场景", AUTONOMOUS_LOOP: "自动推进", FRAMING: "整书方向", CAST_PREPARATION: "人物准备", WORLD_BUILDING: "世界设定", STORY_MACRO: "故事主线", VOLUME_PLANNING: "卷纲规划", CHAPTER_PLANNING: "章节规划", CHAPTER_DETAIL: "章节任务", CHAPTER_EXECUTION: "正文写作", QUALITY_REVIEW: "质量审核", QUALITY_REPAIR: "问题修复", AUTHOR_ADOPTION: "采用正文", AUTHOR_WINDOW_PLANNING: "当前窗口规划" };
 const statusLabels: Record<string, string> = { STARTED: "进行中", RUNNING: "进行中", PENDING: "等待开始", SUCCEEDED: "已完成", FAILED: "失败", BLOCKED: "已暂停", PAUSED: "已暂停", NOT_RUNNING: "未运行" };
@@ -57,7 +57,7 @@ export function AiLivePanel({ projectId }: { projectId: string }) {
     return [...execution, ...autoTraces].sort((a, b) => (timestamp(b.created_at) || 0) - (timestamp(a.created_at) || 0)).slice(0, 24);
   }, [execution, autoRuns]);
   const needsAttention = recordFilter === "NEEDS_ATTENTION";
-  const visibleAutoRuns = needsAttention ? autoRuns.filter((run) => recoveryState(run) === "NEEDS_AUTHOR") : autoRuns;
+  const visibleAutoRuns = needsAttention ? autoRuns.filter((run) => recoveryState(run) === "NEEDS_AUTHOR" || isBudgetPause(run)) : autoRuns;
   const visibleLiveSessions = needsAttention ? liveSessions.filter((session) => session.status === "FAILED") : liveSessions;
   const visibleTraces = needsAttention
     ? execution.filter((trace) => trace.status === "FAILED" || trace.status === "BLOCKED")
