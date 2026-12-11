@@ -125,6 +125,8 @@ function createChapterJsonExport(options = {}) {
   }
   const context = {
     row: { number: 9, title: "风暴预警" },
+    params: { id: "project-2" },
+    safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
     importingEdit: false,
     editContent: "编辑框中的未保存内容🌊",
     chapterCharacterCount: helper.chapterCharacterCount,
@@ -142,10 +144,11 @@ function createChapterJsonExport(options = {}) {
     setMessage(value) { calls.messages.push(value); },
     ...options,
   };
-  const handler = compileHandler("downloadEditJson", "row, importingEdit, editContent, chapterCharacterCount, Blob, URL, document, window, setError, setMessage");
+  const handler = compileHandler("downloadEditJson", "row, importingEdit, editContent, params, safeOfflineChapterProjectId, chapterCharacterCount, Blob, URL, document, window, setError, setMessage");
   return {
     calls,
-    handler: () => handler(context.row, context.importingEdit, context.editContent, context.chapterCharacterCount,
+    handler: () => handler(context.row, context.importingEdit, context.editContent,
+      context.params, context.safeOfflineChapterProjectId, context.chapterCharacterCount,
       context.Blob, context.URL, context.document, context.window, context.setError, context.setMessage),
     anchor,
   };
@@ -708,7 +711,7 @@ test("delivery package failures can retry the GET download and clear stale error
   assert.ok(deliveryDownload.indexOf("setDeliveryExportError(\"\")") < deliveryDownload.indexOf("fetch(`${apiUrl}/projects/${params.id}/manuscript/delivery-package"), "a new download clears the previous failure before retrying the GET");
 });
 
-test("editing downloads the current editor text locally as a chapter-numbered UTF-8 text file", () => {
+test("editing downloads the current editor text locally as a project-and-chapter-numbered UTF-8 text file", () => {
   const text = "潮汐回声\n未保存的编辑稿。🌊";
   const calls = { blobs: [], urls: [], appended: [], clicked: 0, removed: 0, timers: [] };
   class BlobStub {
@@ -724,6 +727,8 @@ test("editing downloads the current editor text locally as a chapter-numbered UT
     exports: downloadHelper,
     editContent: text,
     row: { number: 7 },
+    params: { id: "project-2" },
+    safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
     Blob: BlobStub,
     URL: {
       createObjectURL(blob) { calls.urls.push(blob); return "blob:chapter-edit"; },
@@ -743,7 +748,7 @@ test("editing downloads the current editor text locally as a chapter-numbered UT
   assert.equal(calls.blobs[0].type, "text/plain;charset=utf-8");
   assert.equal(calls.urls[0], calls.blobs[0]);
   assert.equal(anchor.href, "blob:chapter-edit");
-  assert.equal(anchor.download, "第7章-编辑稿.txt");
+  assert.equal(anchor.download, "project-2-第7章-编辑稿.txt");
   assert.deepEqual(calls.appended, [anchor]);
   assert.equal(calls.clicked, 1);
   assert.equal(calls.removed, 1);
@@ -759,14 +764,14 @@ test("editor download is wired to the local handler without an API request", () 
   assert.match(source, /<button className="secondary" onClick=\{downloadEdit\} disabled=\{importingEdit\}><Download size=\{15\} \/>下载编辑稿 TXT<\/button>/);
 });
 
-test("formal chapter JSON backup contains the current edit, metadata, and a chapter-numbered filename", () => {
+test("formal chapter JSON backup contains the current edit, metadata, and a project-and-chapter-numbered filename", () => {
   const { calls, handler, anchor } = createChapterJsonExport();
 
   handler();
 
   assert.equal(calls.blobs.length, 1);
   assert.equal(calls.blobs[0].type, "application/json;charset=utf-8");
-  assert.equal(anchor.download, "第9章-编辑稿.json");
+  assert.equal(anchor.download, "project-2-第9章-编辑稿.json");
   assert.equal(anchor.href, "blob:chapter-json");
   assert.deepEqual(calls.appended, [anchor]);
   assert.equal(calls.clicked, 1);
@@ -808,6 +813,8 @@ test("oversized formal chapter JSON export is rejected while the TXT download re
     exports: txtExports,
     editContent: longText,
     row: { number: 9 },
+    params: { id: "project-2" },
+    safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
     Blob: class BlobStub { constructor(parts) { this.parts = parts; } },
     URL: { createObjectURL() { return "blob:long-chapter-txt"; }, revokeObjectURL() {} },
     document: {
@@ -846,6 +853,8 @@ test("historical draft comparison downloads a marked UTF-8 diff locally and pres
   vm.runInNewContext(downloadDraftComparisonCompiled, {
     exports: downloadHelper,
     row: { number: 7 },
+    params: { id: "project-2" },
+    safeOfflineChapterProjectId: helper.safeOfflineChapterProjectId,
     draft: { version: 2, content: "开头\n旧句\n\n结尾" },
     compareCurrent: { version: 3, content: "开头\n新句\n\n结尾" },
     compareDraftLines: draftDiffHelper.compareDraftLines,
@@ -868,7 +877,7 @@ test("historical draft comparison downloads a marked UTF-8 diff locally and pres
   assert.equal(Array.from(calls.blobs[0].parts).join(""), "第 7 章版本对比\n历史版本：v2\n当前工作稿：v3\n\n  开头\n- 旧句\n+ 新句\n  \n  结尾");
   assert.equal(calls.urls[0], calls.blobs[0]);
   assert.equal(anchor.href, "blob:chapter-diff");
-  assert.equal(anchor.download, "第7章-版本对比.txt");
+  assert.equal(anchor.download, "project-2-第7章-版本对比.txt");
   assert.deepEqual(calls.appended, [anchor]);
   assert.equal(calls.clicked, 1);
   assert.equal(calls.removed, 1);

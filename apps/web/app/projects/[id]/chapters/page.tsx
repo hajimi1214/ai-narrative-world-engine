@@ -689,7 +689,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const url = URL.createObjectURL(new Blob([editContent], { type: "text/plain;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `第${row.number}章-编辑稿.txt`;
+    anchor.download = `${safeOfflineChapterProjectId(params.id)}-第${row.number}章-编辑稿.txt`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -710,7 +710,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `第${row.number}章-编辑稿.json`;
+    anchor.download = `${safeOfflineChapterProjectId(params.id)}-第${row.number}章-编辑稿.json`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setError("");
@@ -726,7 +726,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `第${row.number}章-版本对比.txt`;
+    anchor.download = `${safeOfflineChapterProjectId(params.id)}-第${row.number}章-版本对比.txt`;
     document.body.appendChild(anchor); anchor.click(); anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
