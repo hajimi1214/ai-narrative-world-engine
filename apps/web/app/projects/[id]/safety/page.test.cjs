@@ -31,11 +31,19 @@ function findVariableInitializer(name) {
 
 const filteredSnapshotsInitializer = findVariableInitializer("filteredSnapshots");
 const filteredSnapshotsCompiled = ts.transpileModule(
-  `exports.filter = (snapshots, snapshotFilter) => (${filteredSnapshotsInitializer.getText(sourceFile)});`,
+  `exports.filter = (snapshots, snapshotFilter, snapshotTypeFilter = "all") => (${filteredSnapshotsInitializer.getText(sourceFile)});`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 const filteredSnapshotsHelper = {};
 vm.runInNewContext(filteredSnapshotsCompiled, { exports: filteredSnapshotsHelper, Array });
+
+const emptySnapshotMessageInitializer = findVariableInitializer("emptySnapshotMessage");
+const emptySnapshotMessageCompiled = ts.transpileModule(
+  `exports.message = (snapshotFilter, snapshotTypeFilter) => (${emptySnapshotMessageInitializer.getText(sourceFile)});`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const emptySnapshotMessageHelper = {};
+vm.runInNewContext(emptySnapshotMessageCompiled, { exports: emptySnapshotMessageHelper, snapshotTypeLabel: helper.snapshotTypeLabel });
 
 const pageComponent = sourceFile.statements.find((statement) =>
   ts.isFunctionDeclaration(statement) && statement.name?.text === "SafetyPage");
@@ -103,7 +111,7 @@ function deferred() {
 }
 
 function createActionHarness(projectId = "project-a", includePageLoad = false) {
-  const state = { projectId, actionId: 0, lock: null, errorRetryAction: "load", requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
+  const state = { projectId, actionId: 0, lock: null, errorRetryAction: "load", snapshotFilter: "all", snapshotTypeFilter: "all", snapshotsExpanded: false, requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
   const actionLock = { current: null };
   const actionSequence = { current: 0 };
   const currentProjectId = { current: projectId };
@@ -126,6 +134,9 @@ function createActionHarness(projectId = "project-a", includePageLoad = false) {
     setErrorRetryAction(value) { state.errorRetryAction = value; },
     setStatus() {},
     setSnapshots() {},
+    setSnapshotsExpanded(value) { state.snapshotsExpanded = value; },
+    setSnapshotFilter(value) { state.snapshotFilter = value; },
+    setSnapshotTypeFilter(value) { state.snapshotTypeFilter = value; },
     setLoadedProjectId() {},
     load,
     api(path, options) {
@@ -347,7 +358,7 @@ test("late safety status requests and actions cannot publish across a project sw
   assert.match(source, /if \(isCurrentAction\(\)\) setMessage\("备份已下载到本机/);
   assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("当前作品状态已记为恢复点/);
   assert.match(source, /if \(!isCurrentAction\(\)\)\s*return;\s*setMessage\("恢复副本已创建/);
-  assert.match(source, /if \(isCurrentAction\(\)\) setError\(`\$\{reason instanceof ApiError \? reason\.message : "导入失败/);
+  assert.match(source, /if \(isCurrentAction\(\)\) \{ setError\(`\$\{reason instanceof ApiError \? reason\.message : "导入失败/);
   assert.match(source, /finally \{\s*const current = isCurrentAction\(\); releaseAction\(lock\);\s*if \(current\) \{ setBusy\(false\); setActiveAction\(null\); \}[^}]*\}/g);
 });
 
@@ -639,7 +650,8 @@ test("snapshot filter defaults to all and keeps every snapshot in all mode", () 
   const snapshots = [baseline, system];
 
   assert.match(source, /useState<"all" \| "baseline">\("all"\)/);
-  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter(snapshots, "all")), snapshots);
+  assert.match(source, /useState\("all"\)/);
+  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter(snapshots, "all", "all")), snapshots);
 });
 
 test("snapshot filter keeps only BASELINE entries and handles an empty result", () => {
@@ -650,17 +662,59 @@ test("snapshot filter keeps only BASELINE entries and handles an empty result", 
   ];
 
   assert.deepEqual(
-    Array.from(filteredSnapshotsHelper.filter(snapshots, "baseline"), (snapshot) => snapshot.id),
+    Array.from(filteredSnapshotsHelper.filter(snapshots, "baseline", "all"), (snapshot) => snapshot.id),
     ["baseline-a", "baseline-b"],
   );
-  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter([{ id: "system", snapshot_type: "POST_SCENE_COMMIT" }], "baseline")), []);
+  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter([{ id: "system", snapshot_type: "POST_SCENE_COMMIT" }], "baseline", "all")), []);
   assert.match(source, /当前没有作品恢复点/);
+});
+
+test("snapshot type filter selects one type, composes with baseline, and restores all", () => {
+  const snapshots = [
+    { id: "baseline-a", snapshot_type: "BASELINE" },
+    { id: "pre-revision", snapshot_type: "PRE_REVISION" },
+    { id: "post-revision", snapshot_type: "POST_REVISION" },
+    { id: "baseline-b", snapshot_type: "BASELINE" },
+  ];
+
+  assert.deepEqual(
+    Array.from(filteredSnapshotsHelper.filter(snapshots, "all", "POST_REVISION"), (snapshot) => snapshot.id),
+    ["post-revision"],
+    "choosing a snapshot type should retain only snapshots with that exact type",
+  );
+  assert.deepEqual(
+    Array.from(filteredSnapshotsHelper.filter(snapshots, "baseline", "BASELINE"), (snapshot) => snapshot.id),
+    ["baseline-a", "baseline-b"],
+    "the existing baseline filter should remain compatible with the type filter",
+  );
+  assert.deepEqual(
+    Array.from(filteredSnapshotsHelper.filter(snapshots, "all", "all"), (snapshot) => snapshot.id),
+    ["baseline-a", "pre-revision", "post-revision", "baseline-b"],
+    "returning both filters to all should restore every snapshot",
+  );
+  assert.deepEqual(Array.from(filteredSnapshotsHelper.filter(snapshots, "all", "ROLLBACK_POINT")), []);
+  assert.equal(emptySnapshotMessageHelper.message("all", "ROLLBACK_POINT"), "当前没有“回滚点”类型的快照。");
+  assert.equal(emptySnapshotMessageHelper.message("baseline", "all"), "当前没有作品恢复点。");
+  assert.match(source, /<p className="muted safety-empty">\{emptySnapshotMessage\}<\/p>/);
+});
+
+test("snapshot type choices use stable labels and resets on project change or reload", () => {
+  assert.match(source, /const snapshotTypes = Array\.from\(new Set\(snapshots\.map\(\(snapshot\) => snapshot\.snapshot_type\)\)\)\.sort\(\)/);
+  assert.match(source, /aria-label="按快照类型筛选" value=\{snapshotTypeFilter\} onChange=\{\(event\) => selectSnapshotTypeFilter\(event\.target\.value\)\}/);
+  assert.match(source, /snapshotTypes\.map\(\(type\) => <option key=\{type\} value=\{type\}>\{snapshotTypeLabel\(type\)\}<\/option>/);
+  assert.match(source, /const selectSnapshotTypeFilter = \(type: string\) => \{\s*setSnapshotTypeFilter\(type\);\s*setSnapshotsExpanded\(false\);\s*\}/);
+  assert.match(source, /setSnapshotsExpanded\(false\); setSnapshotFilter\("all"\); setSnapshotTypeFilter\("all"\);/,
+    "loading another snapshot list should clear type and baseline filters");
+  assert.match(source, /setStatus\(null\); setSnapshots\(\[\]\); setSnapshotsExpanded\(false\); setSnapshotFilter\("all"\); setLoadedProjectId\(null\);/,
+    "changing projects should clear stale snapshot display while loading");
+  assert.match(source, /useEffect\(\(\) => \{[\s\S]*?void load\(\);[\s\S]*?\}, \[params\.id\]\)/,
+    "changing projects reloads through the path that resets snapshot filters");
 });
 
 test("snapshot expansion uses the filtered list and resets when the filter changes", () => {
   assert.match(source, /visibleSnapshots\(filteredSnapshots, snapshotsExpanded\)/);
   assert.match(source, /filteredSnapshots\.length > 8/);
-  assert.match(source, /const selectSnapshotFilter = \(filter: "all" \| "baseline"\) => \{\s*setSnapshotFilter\(filter\);\s*setSnapshotsExpanded\(false\);\s*\}/);
+  assert.match(source, /const selectSnapshotFilter = \(filter: "all" \| "baseline"\) => \{\s*setSnapshotFilter\(filter\);\s*if \(filter === "all"\) setSnapshotTypeFilter\("all"\);\s*setSnapshotsExpanded\(false\);\s*\}/);
   assert.match(source, /aria-label="筛选状态快照"/);
   assert.match(source, /作品恢复点/);
 });

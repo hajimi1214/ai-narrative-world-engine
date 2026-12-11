@@ -34,6 +34,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [snapshotsExpanded, setSnapshotsExpanded] = useState(false);
   const [snapshotFilter, setSnapshotFilter] = useState<"all" | "baseline">("all");
+  const [snapshotTypeFilter, setSnapshotTypeFilter] = useState("all");
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [message, setMessage] = useState("");
   const [errorRetryAction, setErrorRetryAction] = useState<"load" | "download">("load");
   const [activeAction, setActiveAction] = useState<"download" | "checkpoint" | "import" | null>(null);
@@ -54,6 +55,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
   const load = async () => {
     const projectId = params.id;
     const requestId = ++requestSequence.current;
+    setSnapshotsExpanded(false); setSnapshotFilter("all"); setSnapshotTypeFilter("all");
     setError(""); setErrorRetryAction("load");
     try {
       const [safety, history] = await Promise.all([api(`/projects/${projectId}/backup/status`) as Promise<SafetyStatus>, api(`/projects/${projectId}/snapshots`) as Promise<Snapshot[]>]);
@@ -139,19 +141,28 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
     }
   };
   if (loadedProjectId !== params.id || (!status && !error)) return <LoadingState />;
-  const filteredSnapshots = snapshotFilter === "baseline"
-    ? snapshots.filter((snapshot) => snapshot.snapshot_type === "BASELINE")
-    : snapshots;
+  const snapshotTypes = Array.from(new Set(snapshots.map((snapshot) => snapshot.snapshot_type))).sort();
+  const filteredSnapshots = snapshots.filter((snapshot) =>
+    (snapshotFilter !== "baseline" || snapshot.snapshot_type === "BASELINE")
+    && (snapshotTypeFilter === "all" || snapshot.snapshot_type === snapshotTypeFilter));
   const selectSnapshotFilter = (filter: "all" | "baseline") => {
     setSnapshotFilter(filter);
+    if (filter === "all") setSnapshotTypeFilter("all");
     setSnapshotsExpanded(false);
   };
+  const selectSnapshotTypeFilter = (type: string) => {
+    setSnapshotTypeFilter(type);
+    setSnapshotsExpanded(false);
+  };
+  const emptySnapshotMessage = snapshotTypeFilter !== "all"
+    ? `当前没有“${snapshotTypeLabel(snapshotTypeFilter)}”类型的快照。`
+    : snapshotFilter === "baseline" ? "当前没有作品恢复点。" : "当前筛选下没有状态快照。";
   const actionStatusMessage = activeAction === "download" ? "正在导出备份…" : activeAction === "checkpoint" ? "正在记录恢复点…" : activeAction === "import" ? "正在导入备份…" : null;
   return <main className="stack safety-page"><PageHeader title="小说安全" description="把作品保存成可带走的副本，导入时也不会覆盖当前小说。" action={<button className="secondary" onClick={() => void load()} disabled={busy}><RotateCcw size={15} />刷新状态</button>} />
     {error && <ErrorState message={error} retryLabel={errorRetryAction === "download" ? "重新下载" : "重新加载"} retry={errorRetryAction === "download" ? () => void download() : () => void load()} />}{actionStatusMessage && <p className="muted" role="status">{actionStatusMessage}</p>}{message && <div role="status" className="success-state"><CheckCircle2 size={16} />{message}</div>}
     <section className="safety-hero"><div className="safety-hero-icon"><ShieldCheck size={25} /></div><div><p className="eyebrow">LOCAL & PRIVATE</p><h2>你的小说留在本机</h2><p>{status?.message || "导出的备份不包含模型密钥。"}</p></div><StatusBadge value={status ? status.safe ? "安全" : "需要检查" : "状态未知"} /></section>
     <section className="safety-actions"><SectionCard title="保存一份备份" description="包含整本规划、人物、世界设定、研究资料、章节正文和写作规则。"><div className="safety-action-row"><div><strong>下载项目备份</strong><p>生成一个可以放进云盘、移动硬盘或另一台电脑的小说文件。</p></div><button onClick={download} disabled={busy}><Download size={16} />{activeAction === "download" ? "正在导出…" : "下载备份"}</button></div></SectionCard><SectionCard title="从备份恢复" description="会创建新的小说副本，当前作品不会被替换。"><div className="safety-action-row"><div><strong>导入小说备份</strong><p>选择之前下载的 `.json` 备份文件，恢复后可以继续写作。</p></div><input ref={inputRef} type="file" accept=".json,application/json" hidden onChange={importBackup} /><button className="secondary" onClick={() => inputRef.current?.click()} disabled={busy}><Upload size={16} />{activeAction === "import" ? "正在导入…" : "选择备份文件"}</button></div></SectionCard></section>
-    <SectionCard title="状态快照" description="快照记录不同操作前后的作品状态；可在这里记录作者恢复点并查看历史快照。"><div className="checkpoint-toolbar"><div><strong>{status?.snapshot_count ?? "—"}</strong><span> 个快照</span><small>最近一次：{status ? dateText(status.last_snapshot_at) : "暂不可用"}</small><small>当前恢复点：{status?.current_checkpoint === true ? "已有" : status?.current_checkpoint === false ? "尚无" : "状态未知"}</small></div><button className="secondary" onClick={checkpoint} disabled={busy}><FileCheck2 size={16} />{activeAction === "checkpoint" ? "正在记录…" : "记录当前状态"}</button></div>{snapshots.length ? <><div className="filter-chips" role="group" aria-label="筛选状态快照"><button type="button" className={snapshotFilter === "all" ? "active" : "secondary"} aria-pressed={snapshotFilter === "all"} onClick={() => selectSnapshotFilter("all")}>全部</button><button type="button" className={snapshotFilter === "baseline" ? "active" : "secondary"} aria-pressed={snapshotFilter === "baseline"} onClick={() => selectSnapshotFilter("baseline")}>作品恢复点</button></div>{filteredSnapshots.length ? <><div id="recovery-snapshot-list" className="snapshot-list">{visibleSnapshots(filteredSnapshots, snapshotsExpanded).map((snapshot) => <div key={snapshot.id}><History size={15} /><div><strong>{snapshotTypeLabel(snapshot.snapshot_type)}</strong><small>{dateText(snapshot.created_at)}</small></div><StatusBadge value="已保存" /></div>)}</div>{filteredSnapshots.length > 8 && <button type="button" className="secondary" aria-expanded={snapshotsExpanded} aria-controls="recovery-snapshot-list" onClick={() => setSnapshotsExpanded((expanded) => !expanded)}>{snapshotsExpanded ? "收起较早的快照" : `展开较早的 ${filteredSnapshots.length - 8} 个快照`}</button>}</> : <p className="muted safety-empty">当前没有作品恢复点。</p>}</> : status ? <p className="muted safety-empty">{status.snapshot_count > 0 ? "已有快照，但暂未读取到具体记录。请刷新核对。" : "还没有状态快照。下载备份时也会保留当前作品内容。"}</p> : <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态。</p>}</SectionCard>
+    <SectionCard title="状态快照" description="快照记录不同操作前后的作品状态；可在这里记录作者恢复点并查看历史快照。"><div className="checkpoint-toolbar"><div><strong>{status?.snapshot_count ?? "—"}</strong><span> 个快照</span><small>最近一次：{status ? dateText(status.last_snapshot_at) : "暂不可用"}</small><small>当前恢复点：{status?.current_checkpoint === true ? "已有" : status?.current_checkpoint === false ? "尚无" : "状态未知"}</small></div><button className="secondary" onClick={checkpoint} disabled={busy}><FileCheck2 size={16} />{activeAction === "checkpoint" ? "正在记录…" : "记录当前状态"}</button></div>{snapshots.length ? <><div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end" }}><div className="filter-chips" role="group" aria-label="筛选状态快照"><button type="button" className={snapshotFilter === "all" ? "active" : "secondary"} aria-pressed={snapshotFilter === "all"} onClick={() => selectSnapshotFilter("all")}>全部</button><button type="button" className={snapshotFilter === "baseline" ? "active" : "secondary"} aria-pressed={snapshotFilter === "baseline"} onClick={() => selectSnapshotFilter("baseline")}>作品恢复点</button></div><label className="field" style={{ minWidth: 0, flex: "1 1 220px", maxWidth: 360 }}><span>按快照类型筛选</span><select aria-label="按快照类型筛选" value={snapshotTypeFilter} onChange={(event) => selectSnapshotTypeFilter(event.target.value)}><option value="all">全部类型</option>{snapshotTypes.map((type) => <option key={type} value={type}>{snapshotTypeLabel(type)}</option>)}</select></label></div>{filteredSnapshots.length ? <><div id="recovery-snapshot-list" className="snapshot-list">{visibleSnapshots(filteredSnapshots, snapshotsExpanded).map((snapshot) => <div key={snapshot.id}><History size={15} /><div><strong>{snapshotTypeLabel(snapshot.snapshot_type)}</strong><small>{dateText(snapshot.created_at)}</small></div><StatusBadge value="已保存" /></div>)}</div>{filteredSnapshots.length > 8 && <button type="button" className="secondary" aria-expanded={snapshotsExpanded} aria-controls="recovery-snapshot-list" onClick={() => setSnapshotsExpanded((expanded) => !expanded)}>{snapshotsExpanded ? "收起较早的快照" : `展开较早的 ${filteredSnapshots.length - 8} 个快照`}</button>}</> : <p className="muted safety-empty">{emptySnapshotMessage}</p>}</> : status ? <p className="muted safety-empty">{status.snapshot_count > 0 ? "已有快照，但暂未读取到具体记录。请刷新核对。" : "还没有状态快照。下载备份时也会保留当前作品内容。"}</p> : <p className="muted safety-empty" role="status">无法读取快照列表，请重试刷新状态。</p>}</SectionCard>
     <section className="safety-note"><Archive size={18} /><div><strong>小建议</strong><p>每完成一卷、一次大改或一次满意的章节质量检查，就下载一次备份。恢复副本会出现在小说库中，原稿始终保留。</p></div></section>
   </main>;
 }
