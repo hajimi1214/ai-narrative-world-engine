@@ -26,7 +26,7 @@ const labels: Record<string, string> = { IDEA: "灵感", FRAMING: "方向评分"
 export default function AutoDirectorPage({ params, searchParams }: { params: { id: string }; searchParams?: { run_id?: string | string[] } }) {
   const router = useRouter();
   const requestedRunId = typeof searchParams?.run_id === "string" ? searchParams.run_id : searchParams?.run_id?.[0];
-  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [startOutcomeUnknown, setStartOutcomeUnknown] = useState(false); const [reconcilingStart, setReconcilingStart] = useState(false); const [unknownStartKey, setUnknownStartKey] = useState<string | null>(null); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const currentProjectId = useRef(params.id); currentProjectId.current = params.id; const startRequestSequence = useRef(0); const reconcileRequestSequence = useRef(0); const reconcileController = useRef<AbortController | null>(null); const projectSettingsRequestSequence = useRef(0); const projectSettingsController = useRef<AbortController | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
+  const [run, setRun] = useState<Run>(); const [draft, setDraft] = useState<Record<string, any>>(); const [quality, setQuality] = useState<Record<string, any>>(); const [task, setTask] = useState<Record<string, any>>(); const [chapters, setChapters] = useState<Array<Record<string, any>>>([]); const [directionOpen, setDirectionOpen] = useState(false); const [showStarter, setShowStarter] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [startOutcomeUnknown, setStartOutcomeUnknown] = useState(false); const [reconcilingStart, setReconcilingStart] = useState(false); const [unknownStartKey, setUnknownStartKey] = useState<string | null>(null); const [sync, setSync] = useState<LiveSyncState>({ status: "paused", lastUpdatedAt: null, retryAt: null, failures: 0 }); const pollerRef = useRef<ReturnType<typeof createLivePoller> | null>(null); const currentProjectId = useRef(params.id); currentProjectId.current = params.id; const currentRequestedRunId = useRef(requestedRunId); currentRequestedRunId.current = requestedRunId; const currentRunId = useRef(run?.id); currentRunId.current = run?.id; const startRequestSequence = useRef(0); const reconcileRequestSequence = useRef(0); const actionRequestSequence = useRef(0); const reconcileController = useRef<AbortController | null>(null); const projectSettingsRequestSequence = useRef(0); const projectSettingsController = useRef<AbortController | null>(null); const [start, setStart] = useState({ inspiration: "", target_chapters: 450, max_chapters: 10, max_tokens: 50000, target_words_per_chapter: 2800, tone: "" }); const [tokenBudgetIncrease, setTokenBudgetIncrease] = useState("");
   const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [qualityLoading, setQualityLoading] = useState(false);
@@ -37,6 +37,10 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
   const draftGeneration = useRef(0);
   const chapterDetailGeneration = useRef(0);
   const chapterDetailController = useRef<AbortController | null>(null);
+  useEffect(() => {
+    actionRequestSequence.current += 1;
+    setBusy(false);
+  }, [params.id, requestedRunId, run?.id]);
   useEffect(() => {
     const endpoint = `/projects/${params.id}/auto-director/runs`;
     let followedRunId = requestedRunId;
@@ -167,7 +171,36 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
       }
     }
   }
-  async function action(name: string, body?: unknown) { if (!run || !canOperate) return; actionRevision.current += 1; setBusy(true); setError(""); try { const next = await api(`/projects/${params.id}/auto-director/runs/${run.id}/${name}`, { method: "POST", body: body ? JSON.stringify(body) : undefined }) as Run; actionRevision.current += 1; setRun(next); pollerRef.current?.refresh(); if (name === "takeover") window.location.href = `/projects/${params.id}/director`; } catch (reason: unknown) { setError(reason instanceof ApiError ? reason.message : "操作失败"); } finally { setBusy(false); } }
+  async function action(name: string, body?: unknown) {
+    if (!run || !canOperate) return;
+    const projectId = params.id;
+    const runId = run.id;
+    const requestId = ++actionRequestSequence.current;
+    const isCurrentAction = () => requestId === actionRequestSequence.current
+      && projectId === currentProjectId.current
+      && projectId === params.id
+      && requestedRunId === currentRequestedRunId.current
+      && runId === currentRunId.current;
+
+    actionRevision.current += 1;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await api(`/projects/${projectId}/auto-director/runs/${runId}/${name}`, {
+        method: "POST",
+        body: body ? JSON.stringify(body) : undefined,
+      }) as Run;
+      if (!isCurrentAction()) return;
+      actionRevision.current += 1;
+      setRun(next);
+      pollerRef.current?.refresh();
+      if (name === "takeover") window.location.href = `/projects/${projectId}/director`;
+    } catch (reason: unknown) {
+      if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "操作失败");
+    } finally {
+      if (isCurrentAction()) setBusy(false);
+    }
+  }
   async function startRun() {
     if (startOutcomeUnknown || reconcilingStart) return;
     const projectId = params.id;

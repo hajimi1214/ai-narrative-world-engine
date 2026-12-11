@@ -158,6 +158,48 @@ function createReconcileHarness({ projectId = "project-a", key = "request-key" }
   return { state, requests, runtime, reconcile };
 }
 
+function createActionHarness({ projectId = "project-a", runId = "run-a" } = {}) {
+  const initialRun = { id: runId, current_stage: "CHAPTER_EXECUTION" };
+  const state = { run: initialRun, busy: false, error: "previous error", refreshes: 0, navigations: [] };
+  const requests = [];
+  const runtime = {
+    exports: {},
+    params: { id: projectId },
+    currentProjectId: { current: projectId },
+    requestedRunId: undefined,
+    currentRequestedRunId: { current: undefined },
+    currentRunId: { current: runId },
+    run: initialRun,
+    canOperate: true,
+    actionRevision: { current: 0 },
+    actionRequestSequence: { current: 0 },
+    setBusy(value) { state.busy = value; },
+    setError(value) { state.error = value; },
+    setRun(value) { state.run = value; runtime.run = value; },
+    api(path, options) {
+      const deferred = createDeferred();
+      requests.push({ path, options, ...deferred });
+      return deferred.promise;
+    },
+    pollerRef: { current: { refresh() { state.refreshes += 1; } } },
+    window: { location: { href: "" } },
+    ApiError: class ApiError extends Error {},
+  };
+  const action = compileHandler("action", runtime);
+  function switchTo(nextProjectId, nextRunId) {
+    const nextRun = { id: nextRunId, current_stage: "CHAPTER_EXECUTION" };
+    runtime.params.id = nextProjectId;
+    runtime.currentProjectId.current = nextProjectId;
+    runtime.requestedRunId = nextRunId;
+    runtime.currentRequestedRunId.current = nextRunId;
+    runtime.currentRunId.current = nextRunId;
+    runtime.run = nextRun;
+    state.run = nextRun;
+    return nextRun;
+  }
+  return { action, requests, runtime, state, switchTo };
+}
+
 test("failed start creation retains its idempotency key and marks the outcome unknown", async () => {
   const harness = createStartHarness();
   const completion = harness.startRun();
@@ -346,6 +388,64 @@ test("project-run effect cleanup invalidates pending start and reconciliation re
   assert.match(cleanup, /startRequestSequence\.current\s*\+=\s*1/);
   assert.match(cleanup, /reconcileRequestSequence\.current\s*\+=\s*1/);
   assert.match(cleanup, /reconcileController\.current\?\.abort\(\)/);
+});
+
+test("a late project A action success cannot overwrite project B or clear its pending action", async () => {
+  const harness = createActionHarness();
+  const oldCompletion = harness.action("resume");
+  assert.equal(harness.requests[0].path, "/projects/project-a/auto-director/runs/run-a/resume");
+
+  harness.switchTo("project-b", "run-b");
+  harness.state.busy = false;
+  const currentCompletion = harness.action("pause");
+  const currentError = "project B validation message";
+  harness.state.error = currentError;
+  assert.equal(harness.requests[1].path, "/projects/project-b/auto-director/runs/run-b/pause");
+  assert.equal(harness.state.busy, true);
+
+  const staleRun = { id: "stale-run-a", current_stage: "QUALITY_REVIEW" };
+  harness.requests[0].resolve(staleRun);
+  await oldCompletion;
+
+  assert.equal(harness.state.run.id, "run-b");
+  assert.equal(harness.state.error, currentError);
+  assert.equal(harness.state.busy, true, "a stale finally must not clear project B's pending action");
+  assert.equal(harness.state.refreshes, 0);
+
+  const currentRun = { id: "run-b-paused", current_stage: "PAUSED" };
+  harness.requests[1].resolve(currentRun);
+  await currentCompletion;
+  assert.equal(harness.state.run, currentRun, "the current project's action should still update the run");
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.state.refreshes, 1);
+});
+
+test("a late rejection from another run in the same project cannot overwrite current state", async () => {
+  const harness = createActionHarness({ projectId: "project-a", runId: "run-a1" });
+  const oldCompletion = harness.action("retry");
+  assert.equal(harness.requests[0].path, "/projects/project-a/auto-director/runs/run-a1/retry");
+
+  harness.switchTo("project-a", "run-a2");
+  harness.state.busy = false;
+  const currentCompletion = harness.action("resume");
+  const currentError = "run A2 remains available";
+  harness.state.error = currentError;
+  assert.equal(harness.requests[1].path, "/projects/project-a/auto-director/runs/run-a2/resume");
+
+  harness.requests[0].reject(new Error("stale run A1 failure"));
+  await oldCompletion;
+
+  assert.equal(harness.state.run.id, "run-a2");
+  assert.equal(harness.state.error, currentError, "a stale failure must not replace the current message");
+  assert.equal(harness.state.busy, true, "a stale finally must not clear run A2's pending action");
+  assert.equal(harness.state.refreshes, 0);
+
+  const currentRun = { id: "run-a2-resumed", current_stage: "CHAPTER_EXECUTION" };
+  harness.requests[1].resolve(currentRun);
+  await currentCompletion;
+  assert.equal(harness.state.run, currentRun);
+  assert.equal(harness.state.busy, false);
+  assert.equal(harness.state.refreshes, 1);
 });
 
 function projectSettingsEffect() {
