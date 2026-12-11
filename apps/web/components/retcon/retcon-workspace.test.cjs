@@ -123,6 +123,64 @@ function mutationCallbacks(name) {
     .map((property) => [property.name.getText(sourceFile), property.initializer.getText(sourceFile)]));
 }
 
+function componentInitializer(name) {
+  const component = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "RetconWorkspace",
+  );
+  let initializer;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) initializer = node.initializer;
+    if (!initializer) ts.forEachChild(node, visit);
+  };
+  visit(component);
+  assert.ok(initializer, `${name} should remain inspectable in the Retcon workspace`);
+  return initializer.getText(sourceFile);
+}
+
+function replayCallbacksHarness(projectId = "project-a", pendingReplayLocks = { current: new Set() }) {
+  const replayCallbacks = mutationCallbacks("replay");
+  const callbackCode = ts.transpileModule(`exports.callbacks = {
+    onSuccess: ${replayCallbacks.get("onSuccess")},
+    onError: ${replayCallbacks.get("onError")},
+    onSettled: ${replayCallbacks.get("onSettled")},
+  };`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const events = { successes: [], errors: [], routes: [], settled: [] };
+  const exports = {};
+  vm.runInNewContext(callbackCode, {
+    exports,
+    projectId,
+    replaySessionHref: helper.replaySessionHref,
+    router: { push(href) { events.routes.push(href); } },
+    toast: {
+      success(message) { events.successes.push(message); },
+      error(message) { events.errors.push(message); },
+    },
+    pendingReplayLocks,
+    Error,
+  });
+  return { events, pendingReplayLocks, ...exports.callbacks };
+}
+
+function startReplayHarness(projectId = "project-a") {
+  const code = ts.transpileModule(`exports.startReplay = ${componentInitializer("startReplay")};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const pendingReplayLocks = { current: new Set() };
+  const pendingReplayApplicationIds = [];
+  const calls = [];
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports,
+    projectId,
+    pendingReplayLocks,
+    pendingReplayApplicationIds,
+    replay: { mutate(applicationId) { calls.push(applicationId); } },
+  });
+  return { startReplay: exports.startReplay, pendingReplayLocks, pendingReplayApplicationIds, calls };
+}
+
 function assertPendingButton(button, mutation, pendingLabel, idleLabel) {
   assert.ok(button, `the button for ${idleLabel} should remain identifiable`);
   const disabled = button.openingElement.attributes.properties.find((property) =>
@@ -192,9 +250,74 @@ test("impact analysis downloads the loaded plan and items as a versioned local J
   assert.doesNotMatch(downloadDeclaration.getText(sourceFile), /\bapi\s*\(|\bfetch\s*\(|localStorage/, "the export helper must stay local and read-only");
 });
 
-test("pending applications expose replay action and route to its created session", () => {
-  assert.match(source, /item\.status==="APPLIED_PENDING_REPLAY"&&<button onClick=\{\(\)=>replay\.mutate\(item\.id\)\} disabled=\{replay\.isPending\}/);
-  assert.match(source, /replaySessionHref\(projectId,session\?\.id\);if\(href\)router\.push\(href\)/);
+test("replay pending feedback is isolated to the application that is starting", () => {
+  const button = findButtonContaining("startReplay(item.id)");
+  assert.ok(button, "the applied history row should expose its replay action");
+  assert.match(button.getText(sourceFile), /正在启动…/);
+  assert.match(button.getText(sourceFile), /开始历史重演/);
+  const disabled = jsxAttribute(button, "disabled");
+  assert.ok(disabled, "the replay action should be disabled while its application is pending");
+  assert.ok(ts.isJsxExpression(disabled.initializer) && disabled.initializer.expression,
+    "the disabled state should be driven by an inspectable row expression");
+
+  const pendingCode = ts.transpileModule(`exports.pending = (pendingReplayApplicationIds, item) => (${disabled.initializer.expression.getText(sourceFile)});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const labelExpression = button.children.find((child) => ts.isJsxExpression(child) && child.expression)?.expression;
+  assert.ok(labelExpression && ts.isConditionalExpression(labelExpression), "the row label should derive from its pending state");
+  const labelCode = ts.transpileModule(`exports.label = (pendingReplayApplicationIds, item) => (${labelExpression.getText(sourceFile)});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const pending = {};
+  const label = {};
+  vm.runInNewContext(pendingCode, { exports: pending });
+  vm.runInNewContext(labelCode, { exports: label });
+
+  assert.equal(pending.pending(["application-a"], { id: "application-a" }), true);
+  assert.equal(pending.pending(["application-a"], { id: "application-b" }), false,
+    "a different replay row remains enabled while this application is pending");
+  assert.equal(label.label(["application-a"], { id: "application-a" }), "正在启动…");
+  assert.equal(label.label(["application-a"], { id: "application-b" }), "开始历史重演");
+});
+
+test("synchronous duplicate replay starts are blocked per application while other rows can proceed", () => {
+  assert.match(source, /mutationKey: \["retcon-replay", projectId\]/);
+  assert.match(source, /const pendingReplayApplicationIds = useMutationState\([\s\S]*?mutationKey: \["retcon-replay", projectId\][\s\S]*?\) as string\[\]/);
+  const harness = startReplayHarness();
+
+  harness.startReplay("application-a");
+  harness.startReplay("application-a");
+  harness.startReplay("application-b");
+
+  assert.deepEqual(harness.calls, ["application-a", "application-b"],
+    "same-render duplicate clicks should send one request per application ID");
+  assert.deepEqual([...harness.pendingReplayLocks.current], ["project-a\u0000application-a", "project-a\u0000application-b"]);
+
+  const callbacks = replayCallbacksHarness("project-a", harness.pendingReplayLocks);
+  callbacks.onSettled(undefined, undefined, "application-a");
+  harness.startReplay("application-a");
+  assert.deepEqual(harness.calls, ["application-a", "application-b", "application-a"],
+    "settled replay actions should release the same application lock for a later retry");
+});
+
+test("valid replay responses navigate to the current project's replay session", () => {
+  const callbacks = replayCallbacksHarness("project-a");
+  callbacks.onSuccess({ id: "session-a" });
+
+  assert.deepEqual(callbacks.events.routes, ["/projects/project-a/retcon/replay/session-a"]);
+  assert.deepEqual(callbacks.events.successes, ["历史重演已开始"]);
+  assert.deepEqual(callbacks.events.errors, []);
+});
+
+test("missing replay session IDs show retry guidance without navigating", () => {
+  for (const session of [{}, { id: " " }, { id: null }, null]) {
+    const callbacks = replayCallbacksHarness("project-a");
+    callbacks.onSuccess(session);
+
+    assert.deepEqual(callbacks.events.routes, [], "an invalid replay response must not navigate");
+    assert.deepEqual(callbacks.events.successes, [], "an invalid replay response must not announce success");
+    assert.deepEqual(callbacks.events.errors, ["无法开始历史重演：未收到有效会话 ID，请重试。"]);
+  }
 });
 
 test("applied history read failures show a separate accessible error instead of an empty state", () => {
