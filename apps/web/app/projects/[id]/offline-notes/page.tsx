@@ -22,6 +22,12 @@ function offlineNoteExportFilename(projectId: string, extension: "txt" | "json",
   return `offline-writing-note-${safeProjectId}-${timestamp}-${String(offlineNoteExportSequence).padStart(3, "0")}.${extension}`;
 }
 
+function offlineNoteMatches(body: string, query: string): { start: number; end: number }[] {
+  if (!query) return [];
+  const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  return Array.from(body.matchAll(pattern), (match) => ({ start: match.index!, end: match.index! + match[0].length }));
+}
+
 export default function OfflineNotesPage({ params }: { params: { id: string } }) {
   const [title, setTitle] = useState("写作便笺");
   const [body, setBody] = useState("");
@@ -34,6 +40,9 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchIndex, setSearchIndex] = useState(-1);
+  const bodyInput = useRef<HTMLTextAreaElement>(null);
   const importInput = useRef<HTMLInputElement>(null);
   const importRequestSequence = useRef(0);
   const autosaveTimer = useRef<number | null>(null);
@@ -112,9 +121,12 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   useEffect(() => {
     const projectId = params.id;
+    setSearchQuery("");
     loadLocalNote(projectId);
     return () => { importRequestSequence.current += 1; clearPendingAutosave(); };
   }, [params.id]);
+
+  useEffect(() => { setSearchIndex(-1); }, [params.id, body, searchQuery]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -166,6 +178,18 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
 
   const projectLoaded = loadedProjectId === params.id;
   const fieldsDisabled = !projectLoaded || importing || loadState === "loading" || loadState === "unavailable" || (loadState === "corrupt" && !replaceCorrupt);
+  const searchMatches = offlineNoteMatches(projectLoaded ? body : "", projectLoaded ? searchQuery : "");
+
+  function navigateSearch(direction: 1 | -1) {
+    if (fieldsDisabled || projectIdChanged() || searchMatches.length === 0 || !bodyInput.current) return;
+    const index = searchIndex < 0
+      ? (direction === 1 ? 0 : searchMatches.length - 1)
+      : (searchIndex + direction + searchMatches.length) % searchMatches.length;
+    const match = searchMatches[index];
+    setSearchIndex(index);
+    bodyInput.current.focus();
+    bodyInput.current.setSelectionRange(match.start, match.end);
+  }
 
   function downloadText() {
     if (!projectLoaded || projectIdChanged()) return;
@@ -347,8 +371,19 @@ export default function OfflineNotesPage({ params }: { params: { id: string } })
             <input aria-label="便笺标题" value={projectLoaded ? title : "写作便笺"} onChange={(event) => editTitle(event.target.value)} disabled={fieldsDisabled} maxLength={120} />
           </label>
           <label className="field full">
+            <span>正文查找</span>
+            <input type="search" aria-label="正文查找" aria-controls="offline-note-body" value={projectLoaded ? searchQuery : ""} onChange={(event) => setSearchQuery(event.target.value)} disabled={fieldsDisabled} placeholder="输入要定位的词句，英文不区分大小写" />
+          </label>
+          <div className="field full">
+            <div className="row">
+              <button type="button" className="secondary" onClick={() => navigateSearch(-1)} disabled={fieldsDisabled || searchMatches.length === 0} aria-controls="offline-note-body">上一处</button>
+              <button type="button" className="secondary" onClick={() => navigateSearch(1)} disabled={fieldsDisabled || searchMatches.length === 0} aria-controls="offline-note-body">下一处</button>
+              <span className="muted" role="status" aria-live="polite">{!projectLoaded || !searchQuery ? "仅在当前便笺正文中查找" : searchMatches.length === 0 ? "没有匹配内容" : searchIndex < 0 ? `共 ${searchMatches.length} 处匹配` : `第 ${searchIndex + 1} / ${searchMatches.length} 处`}</span>
+            </div>
+          </div>
+          <label className="field full">
             <span>想法与写作记录 <small>{offlineNoteCharacterCount(projectLoaded ? body : "").toLocaleString("zh-CN")} 字符</small></span>
-            <textarea aria-label="想法与写作记录" value={projectLoaded ? body : ""} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
+            <textarea id="offline-note-body" ref={bodyInput} aria-label="想法与写作记录" value={projectLoaded ? body : ""} onChange={(event) => editBody(event.target.value)} disabled={fieldsDisabled} rows={18} placeholder="记录灵感、问题、待核实线索或写作安排……" />
           </label>
         </div>
         <div className="row">

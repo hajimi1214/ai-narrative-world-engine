@@ -26,6 +26,15 @@ vm.runInNewContext(ts.transpileModule(
   `${exportFilenameState.map((declaration) => `let ${declaration.getText(pageSourceFile)};`).join("\n")}\n${projectIdSanitizerDeclaration.getText(pageSourceFile)}\n${exportFilenameDeclaration.getText(pageSourceFile)}\nexports.offlineNoteExportFilename = offlineNoteExportFilename;\nexports.safeOfflineNoteProjectId = safeOfflineNoteProjectId;`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText, { exports: filenameModule, Date });
+const matchesDeclaration = pageSourceFile.statements.find((statement) =>
+  ts.isFunctionDeclaration(statement) && statement.name?.text === "offlineNoteMatches",
+);
+assert.ok(matchesDeclaration, "offline note search should expose a page-local matching function");
+const searchModule = {};
+vm.runInNewContext(ts.transpileModule(
+  `${matchesDeclaration.getText(pageSourceFile)}\nexports.offlineNoteMatches = offlineNoteMatches;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText, { exports: searchModule });
 const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -182,6 +191,45 @@ test("project-scoped export filenames do not change TXT contents or the JSON env
 
 test("offline note character count uses Unicode characters, including emoji", () => {
   assert.equal(api.offlineNoteCharacterCount("潮汐🌊"), 3);
+});
+
+test("offline note search matches English without case sensitivity", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("Alpha alpha ALPHA", "aLpHa"))), [
+    { start: 0, end: 5 }, { start: 6, end: 11 }, { start: 12, end: 17 },
+  ]);
+});
+
+test("offline note search returns original UTF-16 offsets for Chinese and emoji", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("🌊潮汐\n潮汐🌊", "潮汐"))), [
+    { start: 2, end: 4 }, { start: 5, end: 7 },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("İ🌊Alpha ALPHA", "alpha"))), [
+    { start: 3, end: 8 }, { start: 9, end: 14 },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("潮汐🌊🌊", "🌊"))), [
+    { start: 2, end: 4 }, { start: 4, end: 6 },
+  ]);
+});
+
+test("offline note search treats regex symbols and multiline queries as literal text", () => {
+  for (const query of [".", "*", "+", "?", "^", "$", "{", "}", "(", ")", "|", "[", "]", "\\", "a.b", "潮汐\n线索"]) {
+    const body = `${query} / other / ${query}`;
+    assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches(body, query))), [
+      { start: 0, end: query.length }, { start: body.lastIndexOf(query), end: body.length },
+    ], `query ${JSON.stringify(query)} must not be interpreted as a pattern`);
+  }
+});
+
+test("offline note search handles empty inputs and returns ordered non-overlapping matches", () => {
+  for (const [body, query] of [["", ""], ["潮汐", ""], ["", "潮汐"], ["潮汐", "不存在"]]) {
+    assert.equal(searchModule.offlineNoteMatches(body, query).length, 0);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("aaaaa", "aa"))), [
+    { start: 0, end: 2 }, { start: 2, end: 4 },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(searchModule.offlineNoteMatches("  ", " "))), [
+    { start: 0, end: 1 }, { start: 1, end: 2 },
+  ]);
 });
 
 test("TXT import preserves UTF-8 paragraphs and uses the filename as its title", async () => {
@@ -346,6 +394,12 @@ function createImportPageHarness(options = {}) {
   const writes = [];
   const imports = [];
   const downloads = [];
+  const selections = [];
+  let bodyFocusCount = 0;
+  const bodyEditor = {
+    focus() { bodyFocusCount += 1; },
+    setSelectionRange(start, end) { selections.push({ start, end }); },
+  };
   const timers = new Map();
   const blobsByUrl = new Map();
   let nextBlobUrl = 1;
@@ -511,12 +565,16 @@ function createImportPageHarness(options = {}) {
     refIndex = 0;
     effectIndex = 0;
     const tree = Page({ params: { id: projectId } });
+    const body = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+    if (body?.props.ref) body.props.ref.current = bodyEditor;
     return tree;
   }
 
   return {
     imports,
     downloads,
+    selections,
+    bodyFocusCount() { return bodyFocusCount; },
     render,
     writes,
     listeners,
@@ -626,6 +684,77 @@ async function loadOfflineNotePage(page, projectId) {
   await Promise.resolve();
   return page.render(projectId);
 }
+
+test("offline note search cycles focus and selection, resets on edits, and never writes storage", async () => {
+  const projectNote = { title: "查找测试", body: "🌊潮汐 alpha 潮汐 ALPHA" };
+  const savedAt = "2026-12-10T01:02:03.000Z";
+  const projectKey = api.offlineNoteKey("search-project");
+  const rawNote = api.serializeOfflineNote(projectNote, savedAt);
+  const page = createImportPageHarness({ initialStorage: { [projectKey]: rawNote } });
+  let tree = await loadOfflineNotePage(page, "search-project");
+  let queryInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  const searchStatus = () => findElement(page.render("search-project"), (node) => node.type === "span" && node.props.role === "status" && node.props["aria-live"] === "polite");
+  const nextButton = () => findElement(page.render("search-project"), (node) => node.type === "button" && visibleText(node).includes("下一处"));
+  const previousButton = () => findElement(page.render("search-project"), (node) => node.type === "button" && visibleText(node).includes("上一处"));
+  const setQuery = async (value) => {
+    queryInput.props.onChange({ target: { value } });
+    tree = page.render("search-project");
+    await Promise.resolve();
+    tree = page.render("search-project");
+    queryInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  };
+
+  assert.match(visibleText(tree), /仅在当前便笺正文中查找/);
+  await setQuery("潮汐");
+  assert.match(visibleText(tree), /共 2 处匹配/);
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), []);
+
+  nextButton().props.onClick();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /第 1 \/ 2 处/);
+  nextButton().props.onClick();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /第 2 \/ 2 处/);
+  nextButton().props.onClick();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /第 1 \/ 2 处/, "next wraps to the first match");
+  previousButton().props.onClick();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /第 2 \/ 2 处/, "previous wraps to the last match");
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), [
+    { start: 2, end: 4 }, { start: 11, end: 13 }, { start: 2, end: 4 }, { start: 11, end: 13 },
+  ]);
+  assert.equal(page.bodyFocusCount(), 4, "each navigation focuses the body editor before selecting its match");
+
+  await setQuery("missing");
+  const missingButtons = [previousButton(), nextButton()];
+  assert.match(visibleText(tree), /没有匹配内容/);
+  assert.ok(missingButtons.every((button) => button.props.disabled), "no-match navigation stays disabled");
+
+  await setQuery("alpha");
+  assert.match(visibleText(tree), /共 2 处匹配/);
+  nextButton().props.onClick();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /第 1 \/ 2 处/);
+  const bodyInput = findElement(tree, (node) => node.type === "textarea" && node.props["aria-label"] === "想法与写作记录");
+  bodyInput.props.onChange({ target: { value: "alpha only" } });
+  tree = page.render("search-project");
+  await Promise.resolve();
+  tree = page.render("search-project");
+  assert.match(visibleText(tree), /共 1 处匹配/, "body changes reset selection and recompute the count");
+  assert.deepEqual(JSON.parse(JSON.stringify(page.selections)), [
+    { start: 2, end: 4 }, { start: 11, end: 13 }, { start: 2, end: 4 }, { start: 11, end: 13 }, { start: 5, end: 10 },
+  ]);
+  assert.equal(page.writes.length, 0, "search and body edit must not persist note contents");
+  assert.equal(page.storageValue(projectKey), rawNote, "the original local note remains untouched");
+
+  tree = page.render("other-project");
+  await Promise.resolve();
+  tree = page.render("other-project");
+  queryInput = findElement(tree, (node) => node.type === "input" && node.props["aria-label"] === "正文查找");
+  assert.equal(queryInput.props.value, "", "switching projects clears the query");
+  assert.match(visibleText(tree), /仅在当前便笺正文中查找/);
+});
 
 test("Ctrl+S and Meta+S prevent browser save and store the latest note title and body", async () => {
   const page = createImportPageHarness();
