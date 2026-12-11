@@ -10,6 +10,7 @@ const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Lates
 const declaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "advanceRequestPayload");
 const progressDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "committedSceneSummary");
 const stopReasonDeclaration = sourceFile.statements.find((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text === "worldRunStopReasonMessage");
+let directorRecoveryLinkCondition;
 let actionDeclaration;
 let createDeclaration;
 let acquireMutationLockInitializer;
@@ -22,9 +23,20 @@ const findActionDeclaration = (node) => {
   ts.forEachChild(node, findActionDeclaration);
 };
 findActionDeclaration(sourceFile);
+const findDirectorRecoveryLinkCondition = (node) => {
+  if (ts.isJsxExpression(node) && node.expression) {
+    const expression = node.expression.getText(sourceFile);
+    if (expression.includes("AUTONOMY_AUTHOR_INTERVENTION_REQUIRED") && expression.includes("打开导演台处理")) {
+      directorRecoveryLinkCondition = node.expression;
+    }
+  }
+  ts.forEachChild(node, findDirectorRecoveryLinkCondition);
+};
+findDirectorRecoveryLinkCondition(sourceFile);
 assert.ok(declaration, "advance request payload should stay testable");
 assert.ok(progressDeclaration, "committed-scene progress summary should stay testable");
 assert.ok(stopReasonDeclaration, "world-run stop reasons should stay testable");
+assert.ok(directorRecoveryLinkCondition, "author-intervention runs should expose a conditional director recovery link");
 assert.ok(actionDeclaration, "world run actions should stay testable through their real handler");
 assert.ok(createDeclaration, "world run creation should stay testable through its real handler");
 assert.ok(acquireMutationLockInitializer, "run mutations should share the synchronous project-scoped lock helper");
@@ -33,6 +45,16 @@ const compiled = ts.transpileModule(`exports.advanceRequestPayload = ${declarati
 }).outputText;
 const helper = {};
 vm.runInNewContext(compiled, { exports: helper });
+const compiledDirectorRecoveryLink = ts.transpileModule(
+  `exports.render = (run, params) => (${directorRecoveryLinkCondition.getText(sourceFile)});`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.React } },
+).outputText;
+const directorRecoveryLinkHelper = {};
+vm.runInNewContext(compiledDirectorRecoveryLink, {
+  exports: directorRecoveryLinkHelper,
+  Link: "NextLink",
+  React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children }) },
+});
 const compiledMutations = ts.transpileModule(`const acquireMutationLock = ${acquireMutationLockInitializer.getText(sourceFile)};\n${createDeclaration.getText(sourceFile)}\n${actionDeclaration.getText(sourceFile)}\nexports.create = create;\nexports.action = action;`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -373,6 +395,24 @@ test("success feedback is announced as status only when a message exists", () =>
   assert.match(source, /\{message && <div role="status" className="success-state">\{message\}<\/div>\}/);
   assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => \{ void load\(\); \}\} \/>\}/,
     "operation errors should retain their existing error presentation");
+});
+
+test("author intervention runs expose a project-specific director link", () => {
+  const link = directorRecoveryLinkHelper.render(
+    { stop_reason: "AUTONOMY_AUTHOR_INTERVENTION_REQUIRED" },
+    { id: "project-a" },
+  );
+
+  assert.equal(link.type, "NextLink");
+  assert.equal(link.props.href, "/projects/project-a/director");
+  assert.deepEqual(link.children, ["打开导演台处理"]);
+});
+
+test("other stop reasons do not expose the director recovery link", () => {
+  assert.equal(directorRecoveryLinkHelper.render(
+    { stop_reason: "WORLD_INFORMATION_MISSING" },
+    { id: "project-a" },
+  ), false);
 });
 
 test("failed run creation requires a fresh status read before creation can be retried", () => {
