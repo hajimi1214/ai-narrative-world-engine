@@ -46,6 +46,10 @@ export default function RecoveryCandidatesPage({ params }: { params: { id: strin
       loadController.current = null;
     };
   }, [load]);
+  useEffect(() => {
+    setSearch("");
+    setFilter("all");
+  }, [params.id]);
 
   const state = loadState.projectId === params.id ? loadState : { projectId: params.id, status: "loading" as const };
   const normalizedSearch = search.trim().toLowerCase();

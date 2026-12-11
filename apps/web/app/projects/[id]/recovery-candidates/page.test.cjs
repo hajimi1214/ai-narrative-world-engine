@@ -66,6 +66,44 @@ const loadHarnessCompiled = ts.transpileModule(
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 
+let projectFilterResetEffect;
+let projectFilterResetDependencies;
+const findProjectFilterResetEffect = (node) => {
+  if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === "useEffect"
+    && node.arguments[1]?.getText(sourceFile) === "[params.id]") {
+    projectFilterResetEffect = node.arguments[0];
+    projectFilterResetDependencies = node.arguments[1];
+  }
+  ts.forEachChild(node, findProjectFilterResetEffect);
+};
+findProjectFilterResetEffect(sourceFile);
+assert.ok(projectFilterResetEffect, "recovery search and filter reset should track project changes");
+const projectFilterResetCompiled = ts.transpileModule(
+  `exports.reset = ${projectFilterResetEffect.getText(sourceFile)};`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+
+function createProjectFilterHarness(initialProjectId = "project-A") {
+  const state = { projectId: initialProjectId, search: "candidate-A", filter: "actionable" };
+  const runtime = {
+    exports: {},
+    setSearch(value) { state.search = value; },
+    setFilter(value) { state.filter = value; },
+  };
+  vm.runInNewContext(projectFilterResetCompiled, runtime);
+  let previousProjectId = initialProjectId;
+  return {
+    state,
+    renderProject(projectId) {
+      if (projectId !== previousProjectId) {
+        previousProjectId = projectId;
+        state.projectId = projectId;
+        runtime.exports.reset();
+      }
+    },
+  };
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -115,6 +153,21 @@ test("project changes and later responses cannot publish stale recovery candidat
   assert.match(source, /if \(controller\.signal\.aborted \|\| requestId !== requestSequence\.current\) return;[\s\S]*status: "failed"/);
   assert.match(source, /return \(\) => \{[\s\S]*requestSequence\.current \+= 1;[\s\S]*loadController\.current\?\.abort\(\)/);
   assert.match(source, /loadState\.projectId === params\.id \? loadState : \{ projectId: params\.id, status: "loading" as const \}/);
+});
+
+test("changing projects clears the recovery candidate search and actionable filter", () => {
+  const harness = createProjectFilterHarness("project-A");
+  harness.renderProject("project-B");
+
+  assert.deepEqual(harness.state, { projectId: "project-B", search: "", filter: "all" });
+  assert.equal(projectFilterResetDependencies.getText(sourceFile), "[params.id]");
+});
+
+test("refreshing the same project preserves recovery candidate filters", () => {
+  const harness = createProjectFilterHarness("project-A");
+  harness.renderProject("project-A");
+
+  assert.deepEqual(harness.state, { projectId: "project-A", search: "candidate-A", filter: "actionable" });
 });
 
 test("a new list read aborts the older request and only its result becomes ready", async () => {
