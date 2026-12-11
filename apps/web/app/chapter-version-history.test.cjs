@@ -60,6 +60,7 @@ test("planned chapters without formal records or version history remain present 
       chapters_with_versions: 0,
       chapters_missing_current_draft: 0,
       total_versions: 0,
+      versions_with_parent_not_included: 0,
       metadata_complete: true,
     },
     chapter: { chapter_number: 1, title: "开篇", current_draft_id: null, current_draft_found: null, versions: [] },
@@ -119,6 +120,55 @@ test("draft versions sort by valid version while ties and invalid rows remain st
   assert.equal(result.chapter_coverage.total_versions, drafts.length);
 });
 
+test("root versions with missing, null, or empty parent ids have null parent inclusion", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [
+    { id: "root-missing", version: 1 },
+    { id: "root-null", version: 2, parent_draft_id: null },
+    { id: "root-empty", version: 3, parent_draft_id: "" },
+  ]]]));
+
+  assert.deepEqual(result.chapters[0].versions.map(({ parent_draft_included }) => parent_draft_included), [null, null, null]);
+});
+
+test("a parent included in the same chapter is found regardless of version order", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [
+    { id: "child", version: 1, parent_draft_id: "parent" },
+    { id: "parent", version: 2 },
+  ]]]));
+
+  assert.equal(result.chapters[0].versions[0].parent_draft_included, true);
+});
+
+test("a parent absent from the exported versions is marked not included", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [
+    { id: "child", version: 1, parent_draft_id: "not-exported" },
+  ]]]));
+
+  assert.equal(result.chapters[0].versions[0].parent_draft_included, false);
+});
+
+test("a parent exported only in another chapter is not included in the child's chapter", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }, { number: 2 }], new Map([
+    [1, [{ id: "child", version: 1, parent_draft_id: "other-chapter-parent" }]],
+    [2, [{ id: "other-chapter-parent", version: 1 }]],
+  ]));
+
+  assert.equal(result.chapters[0].versions[0].parent_draft_included, false);
+});
+
+test("coverage counts only versions whose parent is not included across all chapters", () => {
+  const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }, { number: 2 }, { number: 3 }], new Map([
+    [1, [
+      { id: "root", version: 1, parent_draft_id: null },
+      { id: "child", version: 2, parent_draft_id: "root" },
+      { id: "not-included-1", version: 3, parent_draft_id: "not-exported" },
+    ]],
+    [2, [{ id: "not-included-2", version: 1, parent_draft_id: "root" }]],
+  ]));
+
+  assert.equal(result.chapter_coverage.versions_with_parent_not_included, 2);
+});
+
 test("version export uses a metadata allowlist and excludes prose and request diagnostics", () => {
   const result = helper.buildChapterVersionHistory("project-1", [{ number: 1 }], new Map([[1, [{
     id: "draft-1",
@@ -147,10 +197,10 @@ test("version export uses a metadata allowlist and excludes prose and request di
     source_scene_ids: ["PRIVATE_SOURCE_SCENE"],
   }]]]));
 
-  assert.deepEqual(Object.keys(result.chapters[0].versions[0]), [
+  assert.deepEqual(Object.keys(result.chapters[0].versions[0]).sort(), [
     "id", "version", "status", "origin", "provider", "model", "word_count",
-    "content_fingerprint", "parent_draft_id", "created_at", "completed_at",
+    "content_fingerprint", "parent_draft_id", "parent_draft_included", "created_at", "completed_at",
     "adopted_at", "stale_at", "is_current",
-  ]);
+  ].sort());
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/);
 });
