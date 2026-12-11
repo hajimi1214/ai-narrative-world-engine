@@ -283,7 +283,8 @@ export default function PlanningPage({ params }: { params: { id: string } }) {
       const blob = new Blob([JSON.stringify(buildApprovedPlanExport(params.id, plan), null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = `approved-story-plan-v${plan.version}.json`;
+      const safeProjectId = params.id.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+      anchor.href = url; anchor.download = `approved-story-plan-${safeProjectId}-v${plan.version}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage(`第 ${plan.version} 版已审批全书规划 JSON 已下载。`);

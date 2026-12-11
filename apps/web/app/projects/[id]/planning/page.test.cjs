@@ -325,6 +325,101 @@ function planningFunction(name) {
   return found.getText(sourceFile);
 }
 
+const planExportSource = fs.readFileSync(path.join(__dirname, "../../../planning-export.ts"), "utf8");
+const planExportHelpers = {};
+vm.runInNewContext(ts.transpileModule(planExportSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText, { exports: planExportHelpers, Date });
+const compiledDownloadApprovedPlan = ts.transpileModule(`exports.downloadApprovedPlan = ${planningFunction("downloadApprovedPlan")};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+function createPlanDownloadHarness(projectId, plan) {
+  const calls = { blobs: [], errors: [], messages: [], clicked: 0, appended: 0 };
+  const anchor = {
+    href: "",
+    download: "",
+    click() { calls.clicked += 1; },
+    remove() {},
+  };
+  class TestBlob {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; calls.blobs.push(this); }
+  }
+  const exports = {};
+  vm.runInNewContext(compiledDownloadApprovedPlan, {
+    exports,
+    params: { id: projectId },
+    plan,
+    Blob: TestBlob,
+    URL: {
+      createObjectURL() { return `blob:${calls.blobs.length}`; },
+      revokeObjectURL() {},
+    },
+    document: {
+      createElement(name) { assert.equal(name, "a"); return anchor; },
+      body: { appendChild() { calls.appended += 1; } },
+    },
+    setTimeout() {},
+    buildApprovedPlanExport: planExportHelpers.buildApprovedPlanExport,
+    setError(value) { calls.errors.push(value); },
+    setMessage(value) { calls.messages.push(value); },
+    JSON,
+    Date,
+  });
+  return { calls, anchor, download: exports.downloadApprovedPlan };
+}
+
+function downloadedPlanPayload(harness) {
+  assert.equal(harness.calls.blobs.length, 1);
+  return JSON.parse(harness.calls.blobs[0].parts[0]);
+}
+
+test("approved plan downloads include a safe project id so same-version projects remain distinguishable", () => {
+  const plan = { id: "plan-1", version: 4, status: "APPROVED", macro_plan: { logline: "沿海城的合成规划" } };
+  const first = createPlanDownloadHarness("tidal-echo", plan);
+  const second = createPlanDownloadHarness("glass-harbor", plan);
+
+  first.download();
+  second.download();
+
+  assert.equal(first.anchor.download, "approved-story-plan-tidal-echo-v4.json");
+  assert.equal(second.anchor.download, "approved-story-plan-glass-harbor-v4.json");
+  assert.notEqual(first.anchor.download, second.anchor.download);
+  for (const [harness, projectId] of [[first, "tidal-echo"], [second, "glass-harbor"]]) {
+    const payload = downloadedPlanPayload(harness);
+    assert.equal(payload.schema_version, "approved-story-plan.v1");
+    assert.equal(payload.project_id, projectId);
+    assert.deepEqual(payload.plan, plan);
+    assert.equal(harness.calls.blobs[0].type, "application/json;charset=utf-8");
+  }
+});
+
+test("approved plan filenames strip path and unsafe project id characters and fall back for an empty safe id", () => {
+  const plan = { id: "plan-2", version: 7, status: "APPROVED" };
+  const pathLike = createPlanDownloadHarness("../books/潮汐?", plan);
+  const noSafeCharacters = createPlanDownloadHarness("../潮汐/..", plan);
+
+  pathLike.download();
+  noSafeCharacters.download();
+
+  assert.equal(pathLike.anchor.download, "approved-story-plan-books-v7.json");
+  assert.doesNotMatch(pathLike.anchor.download, /[\\/]/);
+  assert.equal(noSafeCharacters.anchor.download, "approved-story-plan-project-v7.json");
+  assert.doesNotMatch(noSafeCharacters.anchor.download, /\.\./);
+});
+
+test("unapproved plan export keeps the approval gate and does not create a download", () => {
+  const harness = createPlanDownloadHarness("tidal-echo", { id: "plan-3", version: 2, status: "DRAFT" });
+
+  harness.download();
+
+  assert.deepEqual(harness.calls.errors, ["", "仅已审批的全书规划可以导出。"]);
+  assert.deepEqual(harness.calls.messages, [""]);
+  assert.equal(harness.calls.blobs.length, 0);
+  assert.equal(harness.calls.appended, 0);
+  assert.equal(harness.calls.clicked, 0);
+});
+
 test("planning mutations capture project request ownership before updating page state", () => {
   for (const name of ["generate", "saveMacro", "saveChapter", "saveNode", "regenerate", "approve"]) {
     const operation = planningFunction(name);
