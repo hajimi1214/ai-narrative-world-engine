@@ -513,6 +513,20 @@ test("impact plan query cache key includes the project ID", () => {
   assert.match(source.slice(planViewStart), /query=useQuery\(\{queryKey:\["retcon-plan",projectId,planId\]/);
 });
 
+test("impact plan detail returns to the current project's history rewrite list in every query state", () => {
+  const planView = sourceFile.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "RetconPlanView",
+  );
+  assert.ok(planView, "the impact plan detail should remain identifiable");
+  const planViewSource = planView.getText(sourceFile);
+
+  assert.match(planViewSource, /const backToRetcon = <Link className="button secondary" href=\{`\/projects\/\$\{projectId\}\/retcon`\}>返回历史改写<\/Link>/);
+  assert.match(planViewSource, /if\(query\.isLoading\)return <main className="stack">\{backToRetcon\}<LoadingState\/>/);
+  assert.match(planViewSource, /if\(query\.isError\)return <main className="stack">\{backToRetcon\}<ErrorState/);
+  assert.match(planViewSource, /action=\{<span className="actions">\{backToRetcon\}/,
+    "the loaded plan heading should keep the same return link alongside its actions");
+});
+
 test("rollback success closes and refreshes while failure leaves the confirmation retryable", () => {
   const callbacks = mutationCallbacks("rollback");
   const onSuccess = callbacks.get("onSuccess");
