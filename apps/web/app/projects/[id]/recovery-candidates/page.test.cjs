@@ -85,8 +85,12 @@ const visitLoadEffect = (node) => {
 };
 visitLoadEffect(sourceFile);
 assert.ok(loadEffectCallback, "project changes should be wired through the load effect");
+const loadHelperSource = sourceFile.statements
+  .filter((statement) => ts.isFunctionDeclaration(statement) && statement.name?.text !== "RecoveryCandidatesPage")
+  .map((statement) => statement.getText(sourceFile))
+  .join("\n");
 const loadHarnessCompiled = ts.transpileModule(
-  `exports.load = ${loadCallback.getText(sourceFile)}; exports.startLoadEffect = ${loadEffectCallback.getText(sourceFile)};`,
+  `${loadHelperSource}\nexports.load = ${loadCallback.getText(sourceFile)}; exports.startLoadEffect = ${loadEffectCallback.getText(sourceFile)};`,
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
 ).outputText;
 
@@ -138,7 +142,7 @@ function deferred() {
 function createLoadHarness(projectId = "project-A") {
   const requests = [];
   const loadPromises = [];
-  const state = { items: [], loadState: null, requestSequence: { current: 0 }, loadController: { current: null } };
+  const state = { items: [], itemWrites: [], loadState: null, requestSequence: { current: 0 }, loadController: { current: null } };
   const runtime = {
     exports: {},
     params: { id: projectId },
@@ -146,7 +150,7 @@ function createLoadHarness(projectId = "project-A") {
     loadController: state.loadController,
     AbortController,
     ApiError: class ApiError extends Error {},
-    setItems(items) { state.items = items; },
+    setItems(items) { state.items = items; state.itemWrites.push(items); },
     setLoadState(loadState) { state.loadState = loadState; },
     api(url, options) {
       const pending = deferred();
@@ -278,6 +282,87 @@ test("a non-array list response fails safely and a retry restores the candidate 
     ["candidate-restored"],
     "the recovered array should be safe for the existing filter/render selector",
   );
+});
+
+const malformedCandidateEntries = [
+  ["null entry", null],
+  ["array entry", []],
+  ["missing candidate", { available_actions: [] }],
+  ["null candidate", { candidate: null, available_actions: [] }],
+  ["array candidate", { candidate: [], available_actions: [] }],
+  ["missing candidate id", { candidate: {}, available_actions: [] }],
+  ["empty candidate id", { candidate: { id: "" }, available_actions: [] }],
+  ["blank candidate id", { candidate: { id: " \t" }, available_actions: [] }],
+  ["candidate id with surrounding whitespace", { candidate: { id: " candidate-a " }, available_actions: [] }],
+  ["non-string candidate id", { candidate: { id: 7 }, available_actions: [] }],
+  ["missing actions", { candidate: { id: "invalid-actions" } }],
+  ["null actions", { candidate: { id: "invalid-actions" }, available_actions: null }],
+  ["string actions", { candidate: { id: "invalid-actions" }, available_actions: "MANUAL_EDIT" }],
+  ["object actions", { candidate: { id: "invalid-actions" }, available_actions: {} }],
+  ["mixed actions", { candidate: { id: "invalid-actions" }, available_actions: ["MANUAL_EDIT", null] }],
+  ["numeric actions", { candidate: { id: "invalid-actions" }, available_actions: [1] }],
+];
+
+for (const [caseName, malformedEntry] of malformedCandidateEntries) {
+  test(`candidate list rejects a ${caseName} before publishing any response items`, async () => {
+    const harness = createLoadHarness("project-A");
+    const load = harness.load();
+    harness.requests[0].resolve([
+      { candidate: { id: "valid-neighbor" }, available_actions: ["MANUAL_EDIT"] },
+      malformedEntry,
+    ]);
+
+    await assert.doesNotReject(load, "malformed entries should use the handled read failure path");
+    assert.equal(harness.state.loadState.status, "failed");
+    assert.equal(harness.state.loadState.error, "暂时无法读取恢复候选。");
+    assert.equal(harness.state.items.length, 0, "a malformed entry must reject the complete response");
+    assert.ok(harness.state.itemWrites.every((items) => items.length === 0),
+      "neither malformed entries nor a partial success may enter the filtering/rendering state");
+  });
+}
+
+test("a candidate-entry failure can retry successfully and preserve the detail destination", async () => {
+  const harness = createLoadHarness("project-A");
+  const failedLoad = harness.load();
+  harness.requests[0].resolve([{ candidate: { id: "bad-actions" }, available_actions: "MANUAL_EDIT" }]);
+  await failedLoad;
+  assert.equal(harness.state.loadState.status, "failed");
+
+  const retry = harness.load();
+  assert.equal(harness.state.loadState.status, "loading");
+  const recoveredItem = {
+    candidate: {
+      id: "candidate-recovered",
+      candidate_type: "WORLD_RULE",
+      status: "READY",
+      current_version_number: 1,
+      source_trace_id: "trace-recovered",
+      created_at: "2026-12-11T00:00:00Z",
+    },
+    available_actions: ["MANUAL_EDIT"],
+  };
+  harness.requests[1].resolve([recoveredItem]);
+  await retry;
+
+  assert.equal(harness.state.loadState.status, "ready");
+  assert.equal(harness.state.items[0], recoveredItem, "valid candidates should retain the original record");
+  const visibleItems = visibleItemsHelper.selectVisibleItems(harness.state.items, "actionable", "candidate-recovered");
+  assert.deepEqual(Array.from(visibleItems, (item) => item.candidate.id), ["candidate-recovered"]);
+  assert.equal(resultCountHelper.render(visibleItems, harness.state.items), "1 / 1");
+  assert.match(source, /href=\{`\/projects\/\$\{params\.id\}\/recovery-candidates\/\$\{item\.candidate\.id\}`\}/,
+    "the recovered candidate should keep the existing detail-page destination");
+});
+
+test("a valid empty candidate list remains a successful empty read", async () => {
+  const harness = createLoadHarness("project-A");
+  const load = harness.load();
+  harness.requests[0].resolve([]);
+  await load;
+
+  assert.equal(harness.state.loadState.status, "ready");
+  assert.equal(harness.state.items.length, 0);
+  assert.equal(harness.state.loadState.error, undefined);
+  assert.match(source, /<EmptyState title="当前没有待处理的恢复候选"/);
 });
 
 test("unmount cleanup aborts the active list GET and prevents its late success from publishing", async () => {

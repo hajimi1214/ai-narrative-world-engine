@@ -7,9 +7,22 @@ import { term } from "../../../terminology";
 import { EmptyState, ErrorState, LoadingState } from "../../../../components/ui/primitives";
 
 type RecoveryCandidateResponse = {
-  candidate: { id: string; candidate_type: string; status: string; initial_error_code?: string; current_version_number: number; source_trace_id: string; created_at: string };
+  candidate: { id: string; candidate_type?: string | null; status?: string | null; initial_error_code?: string | null; current_version_number?: number | string | null; source_trace_id?: string | null; created_at?: string };
   available_actions: string[];
 };
+
+function isRecoveryCandidateResponse(value: unknown): value is RecoveryCandidateResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  if (!item.candidate || typeof item.candidate !== "object" || Array.isArray(item.candidate)) return false;
+  const candidate = item.candidate as Record<string, unknown>;
+  const textFields = [candidate.candidate_type, candidate.status, candidate.initial_error_code, candidate.source_trace_id];
+  const version = candidate.current_version_number;
+  return typeof candidate.id === "string" && candidate.id.length > 0 && candidate.id.trim() === candidate.id
+    && Array.isArray(item.available_actions) && item.available_actions.every((action) => typeof action === "string")
+    && textFields.every((field) => field === undefined || field === null || typeof field === "string")
+    && (version === undefined || version === null || typeof version === "number" || typeof version === "string");
+}
 
 export default function RecoveryCandidatesPage({ params }: { params: { id: string } }) {
   const [items, setItems] = useState<RecoveryCandidateResponse[]>([]);
@@ -29,8 +42,8 @@ export default function RecoveryCandidatesPage({ params }: { params: { id: strin
     try {
       const response = await api(`/projects/${projectId}/recovery-candidates`, { signal: controller.signal });
       if (controller.signal.aborted || requestId !== requestSequence.current) return;
-      if (!Array.isArray(response)) throw new Error("暂时无法读取恢复候选。");
-      const nextItems = response as RecoveryCandidateResponse[];
+      if (!Array.isArray(response) || !response.every(isRecoveryCandidateResponse)) throw new Error("暂时无法读取恢复候选。");
+      const nextItems = response;
       setItems(nextItems);
       setLoadState({ projectId, status: "ready" });
     } catch (reason) {
