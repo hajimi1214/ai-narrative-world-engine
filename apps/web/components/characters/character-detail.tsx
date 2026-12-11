@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Brain, BriefcaseBusiness, HeartHandshake, MessageCircle, Package, Save, Sparkles, UserRound } from "lucide-react";
+import Link from "next/link";
 import { api } from "../../app/lib";
 import { displayStatus, term } from "../../app/terminology";
 import { DeveloperData, EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "../ui/primitives";
@@ -46,6 +47,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
   const character = useQuery({ queryKey:["character", projectId, characterId], queryFn:() => api(`/characters/${characterId}`) as Promise<any> });
   const data = character.data;
   const characterBelongsToProject = isCharacterInProject(data, projectId, characterId);
+  const backToLibrary = <Link className="button secondary" href={`/projects/${projectId}/characters`}>返回人物库</Link>;
   const knowledge = useQuery({ queryKey:["knowledge", projectId, characterId], queryFn:() => api(`/characters/${characterId}/knowledge`) as Promise<any[]>, enabled: characterBelongsToProject });
   const memories = useQuery({ queryKey:["memories", projectId, characterId], queryFn:() => api(`/characters/${characterId}/memories`) as Promise<any[]>, enabled: characterBelongsToProject });
   useEffect(() => {
@@ -137,9 +139,9 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
       document.removeEventListener("click", guardInternalNavigation, true);
     };
   }, [voiceDirty]);
-  if (character.isLoading) return <LoadingState />;
-  if (character.isError || !characterBelongsToProject) return <ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} />;
-  if (tab === "voice" && !voiceDraftMatchesCurrentCharacter) return <LoadingState />;
+  if (character.isLoading) return <main className="stack">{backToLibrary}<LoadingState /></main>;
+  if (character.isError || !characterBelongsToProject) return <main className="stack">{backToLibrary}<ErrorState message="暂时无法读取人物数据。" retry={() => void character.refetch()} /></main>;
+  if (tab === "voice" && !voiceDraftMatchesCurrentCharacter) return <main className="stack">{backToLibrary}<LoadingState /></main>;
   async function saveVoiceProfile() {
     if (!characterBelongsToProject || !voiceDraftMatchesCurrentCharacter) return;
     const requestProjectId = projectId;
@@ -169,7 +171,7 @@ export function CharacterDetail({ projectId, characterId }: { projectId: string;
   const facts = [["当前位置", data.current_state?.location_id], ["当前目标", data.goals?.current], ["当前情绪", data.emotional_state?.current || data.emotional_state?.mood], ["身体状态", data.physical_state?.status]];
   const renderList = (title:string, records:unknown, empty:string) => <SectionCard title={title}>{Array.isArray(records) && records.length ? <div className="detail-list">{records.map((item:any, index) => <div className="detail-line" key={item.id || index}><strong>{item.name || item.title || item.description || String(item)}</strong>{typeof item === "object" && <span>{present(item.status || item.cost || item.quantity)}</span>}</div>)}</div> : <EmptyState title={empty} description="随着世界演出和角色发展，这里会逐步出现记录。" />}</SectionCard>;
   return <main className="stack">
-    <PageHeader title={data.name} description={data.profile?.role || data.profile?.identity || "人物档案"} action={<StatusBadge value={displayStatus(data.active === false ? "PAUSED" : "ACTIVE")} />} />
+    <PageHeader title={data.name} description={data.profile?.role || data.profile?.identity || "人物档案"} action={<div className="row">{backToLibrary}<StatusBadge value={displayStatus(data.active === false ? "PAUSED" : "ACTIVE")} /></div>} />
     <section className="character-hero"><div className="avatar-placeholder" aria-hidden="true">{data.name?.slice(0, 1)}</div><div className="state-grid">{facts.map(([label, value]) => <div key={label}><small>{label}</small><strong>{present(value)}</strong></div>)}</div></section>
     <nav className="detail-tabs" aria-label="人物详情导航">{tabs.map(([key, label, Icon]) => <button key={key} className={tab === key ? "active" : ""} aria-current={tab === key ? "page" : undefined} onClick={() => setTab(key)}><Icon size={15} /> {label}</button>)}</nav>
     {tab === "overview" && <SectionCard title="人物概览"><p>{data.profile?.description || data.profile?.summary || "暂无人物简介。"}</p><div className="key-value-grid">{Object.entries(data.profile || {}).filter(([,value]) => typeof value !== "object").slice(0,8).map(([key,value]) => <div key={key}><small>{key}</small><span>{String(value)}</span></div>)}</div></SectionCard>}

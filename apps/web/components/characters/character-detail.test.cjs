@@ -273,6 +273,14 @@ test("project character route passes both project and character IDs", () => {
   assert.match(routeSource, /<CharacterDetail projectId=\{params\.id\} characterId=\{params\.characterId\} \/>/);
 });
 
+test("character detail returns to the current project's character library from all page states", () => {
+  assert.match(source, /const backToLibrary = <Link className="button secondary" href=\{`\/projects\/\$\{projectId\}\/characters`\}>返回人物库<\/Link>/);
+  assert.match(source, /if \(character\.isLoading\) return <main className="stack">\{backToLibrary\}<LoadingState \/><\/main>/);
+  assert.match(source, /if \(character\.isError \|\| !characterBelongsToProject\) return <main className="stack">\{backToLibrary\}<ErrorState message="暂时无法读取人物数据。" retry=\{\(\) => void character\.refetch\(\)\} \/><\/main>/);
+  assert.match(source, /if \(tab === "voice" && !voiceDraftMatchesCurrentCharacter\) return <main className="stack">\{backToLibrary\}<LoadingState \/><\/main>/);
+  assert.match(source, /<PageHeader[^\n]*action=\{<div className="row">\{backToLibrary\}<StatusBadge/);
+});
+
 test("character ownership accepts only an exact project and character match", () => {
   const character = { id: "character-a", project_id: "project-a", name: "Synthetic character" };
   assert.equal(ownershipHelpers.isCharacterInProject(character, "project-a", "character-a"), true);
@@ -305,7 +313,7 @@ test("character detail isolates all query caches and delays dependent reads unti
 });
 
 test("mismatched character ownership uses a generic retry state before rendering entity details", () => {
-  assert.match(source, /if \(character\.isError \|\| !characterBelongsToProject\) return <ErrorState message="暂时无法读取人物数据。" retry=\{\(\) => void character\.refetch\(\)\} \/>/);
+  assert.match(source, /if \(character\.isError \|\| !characterBelongsToProject\) return <main className="stack">\{backToLibrary\}<ErrorState message="暂时无法读取人物数据。" retry=\{\(\) => void character\.refetch\(\)\} \/><\/main>/);
   const guard = source.indexOf("if (character.isError || !characterBelongsToProject)");
   const renderDetails = source.indexOf("<PageHeader title={data.name}");
   assert.ok(guard >= 0 && renderDetails > guard, "unowned response must be rejected before rendering the character name");
@@ -503,6 +511,19 @@ test("cancelling same-origin navigation stops Next navigation and retains the di
   assert.equal(click.defaultPrevented, true);
   assert.equal(click.immediatePropagationStopped, true, "cancel must stop later Next navigation handlers");
   assert.equal(nextNavigationCalls, 0);
+});
+
+test("unsaved voice changes guard navigation to the character library", () => {
+  const page = createVoiceLeaveGuardHarness({ savedSnapshot: "older-profile-snapshot", confirmResult: false });
+  page.runtime.guard();
+  const click = page.clickEvent("http://localhost/projects/project-a/characters");
+
+  page.dispatchDocument("click", click);
+
+  assert.equal(page.confirmCalls.length, 1);
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(click.immediatePropagationStopped, true);
+  assert.match(source, /href=\{`\/projects\/\$\{projectId\}\/characters`\}>返回人物库<\/Link>/);
 });
 
 test("confirming same-origin navigation allows the original route change", () => {
