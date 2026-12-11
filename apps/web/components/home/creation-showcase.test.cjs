@@ -51,12 +51,19 @@ function createShowcaseHarness() {
     }
   }
 
-  const iconNames = ["ArrowRight", "BookOpen", "Check", "ChevronLeft", "ChevronRight", "CircleCheck", "FileText", "GitBranch", "Radio", "ShieldCheck", "Sparkles", "Users"];
+  function useRef(initialValue) {
+    const index = hookIndex++;
+    if (!(index in slots)) slots[index] = { kind: "ref", value: { current: initialValue } };
+    return slots[index].value;
+  }
+
+  const iconNames = ["ArrowRight", "BookOpen", "Check", "ChevronLeft", "ChevronRight", "CircleCheck", "FileText", "GitBranch", "LoaderCircle", "Radio", "ShieldCheck", "Sparkles", "Users"];
   const icons = Object.fromEntries(iconNames.map((name) => [name, function MockIcon() {}]));
   const jsx = (type, props) => ({ type, props: props || {} });
   const react = {
     useEffect,
     useId: () => `showcase-${++nextId}`,
+    useRef,
     useState,
   };
   const runtime = {
@@ -80,20 +87,23 @@ function createShowcaseHarness() {
       if (specifier === "../live/live-poller") return {
         createLivePoller(options) {
           const controllers = new Set();
+          let inFlight = false;
           const poller = {
             options,
             disposed: false,
             paused: true,
             setPaused(value) { this.paused = value; },
             refresh() {
+              if (this.disposed || this.paused || inFlight) return Promise.resolve();
+              inFlight = true;
               const controller = new AbortController();
               controllers.add(controller);
               options.onState({ status: "syncing", lastUpdatedAt: null, retryAt: null, failures: 0 });
               return options.load(controller.signal).then(() => {
-                if (!this.disposed && !controller.signal.aborted) options.onState({ status: "ready", lastUpdatedAt: null, retryAt: null, failures: 0 });
+                if (!this.disposed && !controller.signal.aborted) options.onState({ status: "ready", lastUpdatedAt: Date.now(), retryAt: null, failures: 0 });
               }).catch(() => {
                 if (!this.disposed && !controller.signal.aborted) options.onState({ status: "offline", lastUpdatedAt: null, retryAt: null, failures: 1 });
-              }).finally(() => controllers.delete(controller));
+              }).finally(() => { inFlight = false; controllers.delete(controller); });
             },
             dispose() {
               this.disposed = true;
@@ -139,7 +149,11 @@ function createShowcaseHarness() {
     }
   }
 
-  return { render, commitEffects, pollers, requests, documentListeners };
+  function unmount() {
+    for (const slot of slots) slot?.cleanup?.();
+  }
+
+  return { render, commitEffects, unmount, pollers, requests, documentListeners };
 }
 
 function childrenText(node) {
@@ -155,6 +169,17 @@ function findNodes(root, predicate, found = []) {
   if (predicate(root)) found.push(root);
   findNodes(root.props?.children, predicate, found);
   return found;
+}
+
+function liveRetryButton(view) {
+  return findNodes(view, (node) => node.type === "button"
+    && ["立即重试", "正在重试…"].includes(childrenText(node)))[0];
+}
+
+function clickButton(button) {
+  assert.ok(button, "expected the retry action to be visible");
+  assert.notEqual(button.props.disabled, true, "a disabled retry action cannot be activated");
+  button.props.onClick();
 }
 
 function props(projectId, runId) {
@@ -211,4 +236,95 @@ test("project switch hides old run data before B's effect and ignores A's late H
   assert.equal(childrenText(finalBView).includes("late-run-a"), false, "late A completion must not replace B's run");
   const finalLinks = findNodes(finalBView, (node) => node.type === "a");
   assert.equal(finalLinks.some((link) => link.props.href?.includes("late-run-a")), false);
+});
+
+test("offline creation status shows accessible retry guidance without exposing API errors", async () => {
+  const harness = createShowcaseHarness();
+  harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+
+  const refresh = harness.pollers[0].refresh();
+  const apiError = "private provider error detail";
+  harness.requests[0].reject(new Error(apiError));
+  await refresh;
+
+  const offlineView = harness.render(props("project-a", "run-a"));
+  const alert = findNodes(offlineView, (node) => node.props?.role === "alert")[0];
+  assert.ok(alert, "offline state should be announced through an accessible alert");
+  assert.match(childrenText(alert), /创作实况暂时无法同步/);
+  assert.equal(childrenText(offlineView).includes(apiError), false, "raw API errors must not be rendered");
+  assert.ok(liveRetryButton(offlineView), "offline state should offer an immediate retry");
+});
+
+test("manual retry remains disabled while pending and restores the live run on success", async () => {
+  const harness = createShowcaseHarness();
+  harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+
+  const failedRefresh = harness.pollers[0].refresh();
+  harness.requests[0].reject(new Error("synthetic network error"));
+  await failedRefresh;
+
+  const offlineView = harness.render(props("project-a", "run-a"));
+  clickButton(liveRetryButton(offlineView));
+  const pendingView = harness.render(props("project-a", "run-a"));
+  const pendingButton = liveRetryButton(pendingView);
+  assert.ok(pendingButton, "retry affordance remains visible while the refresh is running");
+  assert.equal(childrenText(pendingButton), "正在重试…");
+  assert.equal(pendingButton.props.disabled, true);
+  assert.equal(pendingButton.props["aria-busy"], true);
+  assert.equal(harness.requests.length, 2, "clicking retry should start exactly one new request");
+  pendingButton.props.onClick();
+  assert.equal(harness.requests.length, 2, "a second activation while pending must not start another request");
+
+  harness.requests[1].resolve({ id: "run-a", status: "RUNNING" });
+  await flush();
+
+  const readyView = harness.render(props("project-a", "run-a"));
+  assert.equal(findNodes(readyView, (node) => node.props?.role === "alert").length, 0);
+  assert.match(childrenText(readyView), /运行标记:run-a/);
+  assert.match(childrenText(readyView), /已连接本地工作区/);
+  assert.equal(liveRetryButton(readyView), undefined, "the retry action should disappear after success");
+  assert.ok(findNodes(readyView, (node) => node.type === "a")
+    .some((link) => link.props.href === "/projects/project-a/director?run_id=run-a"));
+  const syncLabel = findNodes(readyView, (node) => node.type === "small" && node.props.title?.startsWith("最近同步"))[0];
+  assert.ok(syncLabel, "successful sync should expose the latest sync time");
+  assert.match(syncLabel.props.title, /最近同步 \d{2}:\d{2}:\d{2}/);
+});
+
+test("project changes and unmount abort pending manual retries and ignore late results", async () => {
+  const harness = createShowcaseHarness();
+  harness.render(props("project-a", "run-a"));
+  harness.commitEffects();
+
+  const firstRefresh = harness.pollers[0].refresh();
+  harness.requests[0].reject(new Error("synthetic offline state"));
+  await firstRefresh;
+  clickButton(liveRetryButton(harness.render(props("project-a", "run-a"))));
+  const lateRequest = harness.requests[1];
+
+  harness.render(props("project-b", "run-b"));
+  harness.commitEffects();
+  const pollerB = harness.pollers[1];
+  assert.equal(harness.pollers[0].disposed, true);
+  assert.equal(lateRequest.options.signal.aborted, true, "switching projects should abort A's in-flight retry");
+
+  const refreshB = pollerB.refresh();
+  harness.requests[2].resolve({ id: "run-b", status: "RUNNING" });
+  await refreshB;
+  lateRequest.resolve({ id: "late-run-a", status: "FAILED" });
+  await flush();
+  const viewB = harness.render(props("project-b", "run-b"));
+  assert.match(childrenText(viewB), /运行标记:run-b/);
+  assert.equal(childrenText(viewB).includes("late-run-a"), false);
+  assert.equal(findNodes(viewB, (node) => node.props?.role === "alert").length, 0);
+
+  const pendingRefresh = pollerB.refresh();
+  const unmountRequest = harness.requests[3];
+  harness.unmount();
+  assert.equal(pollerB.disposed, true);
+  assert.equal(unmountRequest.options.signal.aborted, true, "unmount should abort the pending refresh");
+  assert.equal(harness.documentListeners.has("visibilitychange"), false, "unmount should remove visibility polling listener");
+  unmountRequest.reject(new Error("late failure after unmount"));
+  await pendingRefresh;
 });
