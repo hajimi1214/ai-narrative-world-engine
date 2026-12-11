@@ -290,6 +290,12 @@ test("safety actions expose one accessible status message for the active operati
   assert.match(source, /actionStatusMessage && <p className="muted" role="status">\{actionStatusMessage\}<\/p>/);
 });
 
+test("success feedback is announced as status only when a message exists", () => {
+  assert.match(source, /\{message && <div role="status" className="success-state"><CheckCircle2 size=\{16\} \/>\{message\}<\/div>\}/);
+  assert.match(source, /\{error && <ErrorState message=\{error\} retry=\{\(\) => void load\(\)\} \/>\}/,
+    "errors should keep their existing error presentation");
+});
+
 test("failed safety reads keep recovery point values unknown instead of showing a false empty state", () => {
   assert.match(source, /<StatusBadge value=\{status \? status\.safe \? "安全" : "需要检查" : "状态未知"\} \/>/);
   assert.match(source, /\{status\?\.snapshot_count \?\? "—"\}/);
