@@ -6,6 +6,9 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "story-bible-export.ts"), "utf8");
+const pagePath = path.join(__dirname, "projects", "[id]", "continuity", "page.tsx");
+const pageSource = fs.readFileSync(pagePath, "utf8");
+const pageSourceFile = ts.createSourceFile(pagePath, pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -201,4 +204,82 @@ test("export does not mutate frozen input resource groups", () => {
   build("project-tidal-echo", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
 
   assert.equal(JSON.stringify(input), before);
+});
+
+test("Story Bible Markdown contains all four resource groups and preserves Chinese values", () => {
+  const input = fixtures();
+  const report = build("project-tidal-echo", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
+  const markdown = helper.storyBibleExportMarkdown(report);
+
+  for (const expected of [
+    "人物与世界设定集",
+    "人物",
+    "世界实体",
+    "已核实事实",
+    "剧情线程",
+    "林遥",
+    "工程师",
+    "查明预警来源",
+    "母亲曾参与灾后档案整理",
+    "潮镜市",
+    "海上城市",
+    "预警系统于 2042 年正式建成。",
+    "提前二十年的警报",
+    "追查警报生成源头",
+  ]) assert.ok(markdown.includes(expected), `Markdown export should preserve ${expected}`);
+  assert.doesNotMatch(markdown, /PRIVATE_/);
+});
+
+test("Story Bible Markdown escapes untrusted headings, links, HTML, and backticks without dropping secrets", () => {
+  const input = fixtures();
+  input.characters[0].name = "林遥\n# 恶意标题 <img src=x onerror=alert(1)> `code`";
+  input.characters[0].secrets = ["作者设定：母亲参与过档案整理"];
+  input.worldEntities[0].profile = { setting: "潮镜市\n[跳转](javascript:alert(1)) <svg onload=alert(1)>" };
+  const report = build("project-safe", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
+  const markdown = helper.storyBibleExportMarkdown(report);
+  const outsideInlineCode = markdown.replace(/`[^`]*`/g, "");
+
+  assert.doesNotMatch(markdown, /\n# 恶意标题/);
+  assert.doesNotMatch(markdown, /<img\b|<svg\b/i);
+  assert.doesNotMatch(outsideInlineCode, /\]\(javascript:/i);
+  assert.match(markdown, /&lt;|&#60;/i);
+  assert.match(markdown, /作者设定：母亲参与过档案整理/, "the user-requested Story Bible export retains allowlisted secret fields");
+});
+
+test("Story Bible Markdown excludes unapproved credentials and does not mutate its report", () => {
+  const input = fixtures();
+  const report = build("project-tidal-echo", input.characters, input.worldEntities, input.canonFacts, input.storyThreads);
+  const deepFreeze = (value) => {
+    if (value && typeof value === "object" && !Object.isFrozen(value)) {
+      Object.freeze(value);
+      for (const child of Object.values(value)) deepFreeze(child);
+    }
+    return value;
+  };
+  deepFreeze(report);
+  const before = JSON.stringify(report);
+  const markdown = helper.storyBibleExportMarkdown(report);
+
+  assert.doesNotMatch(markdown, /PRIVATE_/);
+  assert.equal(JSON.stringify(report), before, "Markdown rendering must not mutate the exported Story Bible");
+});
+
+test("JSON and Markdown Story Bible downloads share one four-read handler with format-specific files", () => {
+  let handler;
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "downloadStoryBible") handler = node;
+    ts.forEachChild(node, visit);
+  };
+  visit(pageSourceFile);
+  assert.ok(handler, "the continuity page should keep a testable Story Bible download handler");
+  const sourceText = handler.getText(pageSourceFile);
+
+  assert.match(sourceText, /format:\s*["']json["']\s*\|\s*["']md["']\s*=\s*["']json["']/i, "JSON remains the default");
+  assert.match(sourceText, /storyBibleExportMarkdown\(data\)/);
+  assert.match(sourceText, /text\/markdown;charset=utf-8/);
+  assert.match(sourceText, /application\/json;charset=utf-8/);
+  assert.match(sourceText, /story-bible-\$\{safeContinuityProjectId\(projectId\)\}-\$\{new Date\(\)\.toISOString\(\)\.slice\(0, 10\)\}\.\$\{format\}/);
+  assert.equal((sourceText.match(/\bapi\(/g) || []).length, 4, "both formats should reuse one handler's existing four reads");
+  assert.match(pageSource, /<button[^>]*onClick=\{\(\) => void downloadStoryBible\(\)\}[^>]*>[\s\S]*?下载人物与世界设定集 JSON[\s\S]*?<\/button>/);
+  assert.match(pageSource, /<button[^>]*onClick=\{\(\) => void downloadStoryBible\(["']md["']\)\}[^>]*>[\s\S]*?下载人物与世界设定集 Markdown[\s\S]*?<\/button>/);
 });

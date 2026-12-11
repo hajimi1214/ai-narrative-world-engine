@@ -40,3 +40,43 @@ export function buildStoryBibleExport(
     story_threads: selectFields(storyThreads, storyThreadFields),
   };
 }
+
+function markdownValue(value: unknown) {
+  const raw = typeof value === "string" ? value : value == null ? "未提供" : JSON.stringify(value) ?? String(value);
+  return `\`${raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/`/g, "&#96;").replace(/[\r\n]+/g, " ↵ ")}\``;
+}
+
+function markdownRecords(title: string, rows: unknown, fields: readonly string[], labelField: string) {
+  const records = Array.isArray(rows) ? rows.filter(isRecord) : [];
+  return [
+    `## ${title}`,
+    "",
+    ...(records.length
+      ? records.flatMap((record) => {
+        const label = record[labelField] ?? record.id;
+        const lines = [`### ${markdownValue(label)}`, ""];
+        for (const field of fields) {
+          if (Object.prototype.hasOwnProperty.call(record, field)) {
+            lines.push(`- ${markdownValue(field)}：${markdownValue(record[field])}`);
+          }
+        }
+        return [...lines, ""];
+      })
+      : ["- 无记录", ""]),
+  ].join("\n");
+}
+
+export function storyBibleExportMarkdown(report: unknown) {
+  const value = isRecord(report) ? report : {};
+  return [
+    "# 人物与世界设定集",
+    "",
+    `- 项目 ID：${markdownValue(value.project_id)}`,
+    `- 导出时间：${markdownValue(value.exported_at)}`,
+    "",
+    markdownRecords("人物档案", value.characters, characterFields, "name"),
+    markdownRecords("世界实体", value.world_entities, worldEntityFields, "name"),
+    markdownRecords("已核实事实", value.canon_facts, canonFactFields, "proposition"),
+    markdownRecords("剧情线程", value.story_threads, storyThreadFields, "title"),
+  ].join("\n");
+}
