@@ -10,6 +10,7 @@ import { EmptyState, ErrorState, LoadingState, PageHeader, SectionCard, StatusBa
 import { AutoCrossVolumeSetting } from "../../../../components/author/auto-cross-volume-setting";
 import { continuityEvidenceChapterHref } from "../../../continuity-evidence-links";
 import { continuitySceneFocusKey, continuitySceneHref, continuitySceneIdFromSearchParam, continuityTimelineEventsForScene, type ContinuitySceneEvent } from "../../../continuity-scene-links";
+import { buildContinuityReviewWorklist, readContinuityReviewDocument, saveContinuityReviewItem, type ContinuityReviewDocument, type ContinuityReviewEntry, type ContinuityReviewItem, type ContinuityReviewStatus } from "../../../continuity-review-worklist";
 
 type Volume = { id: string; volume_number: number; title?: string; status: string; progress?: Record<string, any>; next_volume_hooks?: unknown[] };
 type VolumeListState = { projectId: string; retry: number; status: "loading" | "failed" | "ready"; error?: string };
@@ -68,6 +69,76 @@ function isValidContinuitySnapshot(value: unknown): value is Record<string, any>
     && typeof (value as Record<string, unknown>).id === "string"
     && (value as Record<string, unknown>).id);
 }
+function ContinuityReviewWorklist({ projectId, items, readingSnapshot, onDirtyChange }: { projectId: string; items: ContinuityReviewItem[]; readingSnapshot: boolean; onDirtyChange: (dirty: boolean) => void }) {
+  const [storedReview, setStoredReview] = useState<{ projectId: string; document: ContinuityReviewDocument | null; failed: boolean }>({ projectId, document: null, failed: false });
+  const [draftReviews, setDraftReviews] = useState<Record<string, ContinuityReviewEntry>>({});
+  const dirtyReviewKeys = useRef(new Set<string>());
+  const [saveFeedback, setSaveFeedback] = useState<{ key: string; failed: boolean } | null>(null);
+  const review = storedReview.projectId === projectId ? storedReview : { projectId, document: null, failed: false };
+
+  function loadReviews() {
+    try {
+      const document = readContinuityReviewDocument(window.localStorage, projectId);
+      setStoredReview({ projectId, document, failed: false });
+    } catch {
+      setStoredReview({ projectId, document: null, failed: true });
+    }
+  }
+
+  useEffect(() => { loadReviews(); }, [projectId]);
+
+  function changeReview(key: string, saved: ContinuityReviewEntry, patch: Partial<ContinuityReviewEntry>) {
+    if (readingSnapshot) return;
+    dirtyReviewKeys.current.add(key);
+    onDirtyChange(true);
+    setDraftReviews((previous) => ({ ...previous, [key]: { ...(previous[key] || saved), ...patch } }));
+    setSaveFeedback(null);
+  }
+
+  function saveReview(item: ContinuityReviewItem, key: string, entry: ContinuityReviewEntry) {
+    if (readingSnapshot || !review.document || review.failed || !item.id) return;
+    try {
+      const document = saveContinuityReviewItem(window.localStorage, projectId, item, entry);
+      setStoredReview({ projectId, document, failed: false });
+      setDraftReviews((previous) => {
+        const remaining = { ...previous };
+        delete remaining[key];
+        return remaining;
+      });
+      dirtyReviewKeys.current.delete(key);
+      onDirtyChange(dirtyReviewKeys.current.size > 0);
+      setSaveFeedback({ key, failed: false });
+    } catch {
+      setSaveFeedback({ key, failed: true });
+    }
+  }
+
+  return <section className="stack" aria-label="世界时间审读清单" aria-busy={readingSnapshot} data-no-page-draft>
+    <div><h3>世界时间审读清单</h3><p className="muted">按条记录人工审读状态与备注，点击保存后保留在本机当前项目。这里只记录人工复核进度，不改变正式世界状态。“已核实”不代表整本连续性验收通过。“仍未知”继续保持未知。</p></div>
+    {readingSnapshot && <p className="muted" role="status">正在读取封存快照，当前审读编辑暂时锁定。</p>}
+    {review.failed ? <div className="error-state" role="alert"><span>无法读取本机审读记录，请重试后再保存。</span><button type="button" className="secondary" onClick={loadReviews} disabled={readingSnapshot}>重试读取本机记录</button></div>
+      : !review.document ? <p className="muted" role="status">正在读取本机审读记录…</p> : null}
+    <div className="resource-list">{items.map((item, index) => {
+      const key = item.id || `unlocated-${index}`;
+      const saved = item.id ? review.document?.items[item.id] : undefined;
+      const entry = draftReviews[key] || saved || { status: "STILL_UNKNOWN" as const, note: "" };
+      const chapterHref = continuityEvidenceChapterHref(projectId, item.chapterNumber);
+      const label = `第 ${item.chapterNumber ?? "未知"} 章 · 场景 ${item.sequence ?? item.sceneId ?? "未定位"}`;
+      const feedback = saveFeedback?.key === key ? saveFeedback : null;
+      return <article className="resource-row" key={key} style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+        <strong className="resource-title">{label}</strong>
+        <span>世界时间缺失或无效{chapterHref ? <> · <Link href={chapterHref}>打开对应章节</Link></> : " · 缺少章节定位"}</span>
+        {!item.id && <small className="muted">未定位条目，缺少稳定的快照或场景标识，当前审读编辑仅保留在本页。</small>}
+        <label className="field"><span>人工审读状态</span><select aria-label={`审读状态 ${label}`} value={entry.status} disabled={readingSnapshot || !review.document || review.failed} onChange={(event) => changeReview(key, entry, { status: event.target.value as ContinuityReviewStatus })}>
+          <option value="STILL_UNKNOWN">仍未知</option><option value="VERIFIED">已核实</option><option value="NEEDS_REVISION">需要修订</option>
+        </select></label>
+        <label className="field"><span>审读备注</span><textarea rows={3} value={entry.note} disabled={readingSnapshot || !review.document || review.failed} aria-label={`审读备注 ${label}`} onChange={(event) => changeReview(key, entry, { note: event.target.value })} /></label>
+        <div className="row"><button type="button" className="secondary" disabled={readingSnapshot || !item.id || !review.document || review.failed} onClick={() => saveReview(item, key, entry)}>{feedback?.failed ? "重试保存本机记录" : "保存本机审读记录"}</button><small className="muted">{draftReviews[key] ? "有未保存的编辑" : saved ? "已载入本机记录" : "尚未保存审读记录"}</small></div>
+        {feedback && <p className={feedback.failed ? "field-error" : "muted"} role={feedback.failed ? "alert" : "status"}>{feedback.failed ? "本机保存失败，当前编辑仍在本页，请重试。" : "审读记录已保存到本机。"}</p>}
+      </article>;
+    })}</div>
+  </section>;
+}
 export default function ContinuityPage({ params, searchParams }: { params: { id: string }; searchParams?: { scene_id?: string | string[] } }) {
   const [volumeList, setVolumeList] = useState<{ projectId: string; values: Volume[] } | null>(null);
   const volumes = volumeList?.projectId === params.id ? volumeList.values : [];
@@ -98,6 +169,8 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   currentProjectId.current = params.id;
   const volumeListRequestSequence = useRef(0);
   const snapshotRequestSequence = useRef(0);
+  const reviewDirty = useRef({ projectId: params.id, dirty: false });
+  const reviewSnapshotGeneration = useRef(0);
   const exportRequestSequence = useRef(0);
   const sceneFocusRequestSequence = useRef(0);
   const [sceneFocus, setSceneFocus] = useState<{ key: string; events: ContinuitySceneEvent[]; status: "idle" | "loading" | "failed" | "empty" | "ready" }>({ key: "", events: [], status: "idle" });
@@ -129,6 +202,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
     setStoredVolumeListState({ projectId, retry, status: "loading" });
     setVolumeList(null);
     setSnapshotState(null);
+    reviewDirty.current = { projectId, dirty: false };
     setSnapshotReadError(null);
     setError(""); setMessage(""); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setCharacterStateQuery(""); setLoadingVolumeId(null);
     void api(`/projects/${projectId}/volumes`)
@@ -196,12 +270,16 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   }, [params.id, activeWorldTimeRetry]);
   async function read(volume: Volume) {
     const projectId = params.id;
+    if (reviewDirty.current.projectId === projectId && reviewDirty.current.dirty
+      && !window.confirm("审读清单有未保存的编辑。切换或重新读取快照后将放弃这些编辑，是否继续？")) return;
     const requestId = ++snapshotRequestSequence.current;
     setLoadingVolumeId(volume.id);
-    setError(""); setSnapshotReadError(null); setSnapshotState(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setCharacterStateQuery("");
+    setError(""); setSnapshotReadError(null); setUnresolvedForeshadowingQuery(""); setTimelineEventQuery(""); setCharacterStateQuery("");
     try {
       const nextSnapshot = await api(`/projects/${projectId}/volumes/${volume.id}/continuity`) as Record<string, any>;
       if (isCurrentSnapshotRequest(requestId, snapshotRequestSequence.current) && currentProjectId.current === projectId) {
+        reviewDirty.current = { projectId, dirty: false };
+        reviewSnapshotGeneration.current += 1;
         setSnapshotState({ projectId, value: nextSnapshot });
         setSnapshotReadError(null);
       }
@@ -318,6 +396,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
   const worldTimeCompleteness = snapshot?.snapshot?.timeline_end
     ? summarizePublishedSceneWorldTime(publishedScenes, snapshot.snapshot.timeline_end.scene_count)
     : null;
+  const reviewWorklist = buildContinuityReviewWorklist(params.id, continuitySnapshot?.id, publishedScenes, worldTimeCompleteness);
   const activeWorldTime = activeWorldTimeState.projectId === params.id && activeWorldTimeState.retry === activeWorldTimeRetry
     ? activeWorldTimeState
     : { projectId: params.id, retry: activeWorldTimeRetry, status: "loading" as const };
@@ -358,6 +437,7 @@ export default function ContinuityPage({ params, searchParams }: { params: { id:
           {worldTimeCompleteness?.status === "UNVERIFIABLE" && <div className="preview-warning" role="status"><Archive size={16} /><span>{worldTimeCompleteness.reason === "NO_SCENES" ? "暂无发布场景，无法核验世界时间覆盖。" : "发布场景快照数量与记录不一致，无法核验世界时间覆盖。"}</span></div>}
           {worldTimeCompleteness?.status === "COMPLETE" && <div className="success-state" role="status"><Archive size={16} /><span>发布场景世界时间字段完整（{worldTimeCompleteness.withWorldTime}/{worldTimeCompleteness.total}）。这只代表时间字段覆盖，不代表时间顺序或整本连续性验收通过。</span></div>}
           {worldTimeCompleteness?.status === "INCOMPLETE" && <div className="preview-warning" role="status"><Archive size={16} /><div><span>{worldTimeCompleteness.withWorldTime}/{worldTimeCompleteness.total} 个发布场景有有效世界时间（{worldTimeCompleteness.coveragePercent}%）；缺失 {worldTimeCompleteness.missing.length} 个场景。</span><small>{worldTimeCompleteness.missing.map((item, index) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <span key={item.scene_id || `${item.sequence ?? "scene"}-${index}`}>{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章</Link> : `第 ${item.chapter_number ?? "?"} 章`}·场景 {item.sequence ?? "?"}{index < worldTimeCompleteness.missing.length - 1 ? "、" : ""}</span>; })}</small></div></div>}
+          {worldTimeCompleteness?.status === "INCOMPLETE" && <ContinuityReviewWorklist key={`${params.id}:${reviewSnapshotGeneration.current}`} projectId={params.id} items={reviewWorklist} readingSnapshot={loadingVolumeId !== null} onDirtyChange={(dirty) => { if (currentProjectId.current === params.id) reviewDirty.current = { projectId: params.id, dirty }; }} />}
           <details><summary>发布场景与检查点（{publishedScenes.length}）</summary><div className="resource-list">{publishedScenes.map((item) => { const chapterHref = continuityEvidenceChapterHref(params.id, item.chapter_number); return <article className="resource-row" key={item.scene_id}><strong className="resource-title">{chapterHref ? <Link href={chapterHref}>第 {item.chapter_number} 章 · 场景 {item.sequence}</Link> : `第 ${item.chapter_number} 章 · 场景 ${item.sequence}`}</strong><span>{item.world_time || "未设世界时间"} · 地点 {item.location_id || "未记录"}</span><small>提交 {item.scene_commit_id}</small><small>检查点 {item.checkpoint_id} · {item.checkpoint_fingerprint}</small><small>正式世界 {item.pre_world_fingerprint} → {item.post_world_fingerprint}</small></article>; })}</div></details>
           <details><summary>时间线事件（{timelineEvents.length}）</summary><div className="stack"><div className="row"><label className="field" style={{ flex: "1 1 240px", maxWidth: 420 }}><span>筛选时间线事件</span><input type="search" value={timelineEventQuery} onChange={(event) => setTimelineEventQuery(event.target.value)} aria-label="筛选时间线事件" /></label><small className="muted" role="status" aria-live="polite">匹配 {visibleTimelineEvents.length} / {timelineEvents.length} 条</small></div>{visibleTimelineEvents.length ? <div className="resource-list">{visibleTimelineEvents.map((item) => { const chapterNumber = timelineEventChapterNumber(item, chapterBySceneId); const chapterHref = continuityEvidenceChapterHref(params.id, chapterNumber); return <article className="resource-row" key={item.timeline_event_id}><strong className="resource-title">{item.event_type} · {item.sequence ?? "-"}.{item.ordinal ?? "-"}</strong><span>场景 {item.scene_id || "-"} · {item.world_time || "无世界时间"}{chapterHref ? <> · <Link href={chapterHref}>第 {chapterNumber} 章</Link></> : null}</span><small>{item.target_type && item.target_id ? `${item.target_type} ${item.target_id} ${item.path || ""}` : item.source_type}</small><small>{JSON.stringify(item.before_value)} → {JSON.stringify(item.after_value)}</small><small>{item.event_fingerprint}</small></article>; })}</div> : timelineEventQuery.trim() && timelineEvents.length > 0 ? <div className="stack"><p role="status" className="muted">没有匹配的时间线事件。</p><button type="button" className="secondary" onClick={() => setTimelineEventQuery("")}>清除筛选</button></div> : <p className="muted" role="status">暂无时间线事件。</p>}</div></details>
           <details><summary>人物状态（{characterStates.length}）</summary><div className="stack"><div className="row"><label className="field" style={{ flex: "1 1 240px", maxWidth: 420, minWidth: 0 }}><span>筛选人物状态</span><input type="search" value={characterStateQuery} onChange={(event) => setCharacterStateQuery(event.target.value)} aria-label="筛选人物状态" placeholder="姓名、人物 ID 或已知事实" /></label><small className="muted" role="status" aria-live="polite">匹配 {visibleCharacterStates.length} / {characterStates.length} 位</small></div>{visibleCharacterStates.length ? <div className="resource-list">{visibleCharacterStates.map(([id, item]) => {

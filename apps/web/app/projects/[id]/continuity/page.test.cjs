@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
+const reviewWorklistSource = fs.readFileSync(path.join(__dirname, "../../../continuity-review-worklist.ts"), "utf8");
 const sceneLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-scene-links.ts"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const compiledSceneLinks = ts.transpileModule(sceneLinkSource, {
@@ -37,7 +38,7 @@ test("only the latest volume snapshot request may update result or error state",
   assert.equal(helper.isCurrentSnapshotRequest(firstRequest, latestRequest), false);
   assert.equal(helper.isCurrentSnapshotRequest(latestRequest, latestRequest), true);
   assert.match(source, /const requestId = \+\+snapshotRequestSequence\.current/);
-  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) \{\s*setSnapshotState\(\{ projectId, value: nextSnapshot \}\);\s*setSnapshotReadError\(null\);\s*\}/);
+  assert.match(source, /if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) \{\s*reviewDirty\.current = \{ projectId, dirty: false \};\s*reviewSnapshotGeneration\.current \+= 1;\s*setSnapshotState\(\{ projectId, value: nextSnapshot \}\);\s*setSnapshotReadError\(null\);\s*\}/);
   assert.match(source, /catch \{\s*if \(isCurrentSnapshotRequest\(requestId, snapshotRequestSequence\.current\) && currentProjectId\.current === projectId\) \{\s*setSnapshotReadError\(\{ projectId, volume, message: "无法读取该卷的封存快照，请重试。" \}\);\s*\}/);
   assert.match(source, /useEffect\(\(\) => \(\) => \{ snapshotRequestSequence\.current \+= 1; \}, \[params\.id\]\)/);
 });
@@ -79,6 +80,7 @@ function createVolumeListEffectRuntime(projectId = "project-a") {
     currentProjectId: { current: projectId },
     volumeListRetry: 0,
     volumeListRequestSequence: { current: 0 },
+    reviewDirty: { current: { projectId, dirty: false } },
     setVolumeList(value) { state.volumeList = value; },
     setStoredVolumeListState(value) { state.volumeListState = value; state.volumeListStates.push(value); },
     setSnapshotState(value) { state.snapshot = value; },
@@ -244,7 +246,7 @@ test("incomplete world-time entries link valid chapters and preserve scene numbe
   assert.match(section, /场景 \{item\.sequence \?\? "\?"\}/, "each missing entry should retain its scene sequence");
 });
 
-function createSnapshotReadHarness(initialSnapshotReadError = null) {
+function createSnapshotReadHarness(initialSnapshotReadError = null, options = {}) {
   let readDeclaration;
   const visit = (node) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "read") readDeclaration = node;
@@ -259,7 +261,9 @@ function createSnapshotReadHarness(initialSnapshotReadError = null) {
   const state = {
     loadingVolumeId: null,
     snapshotReadError: initialSnapshotReadError,
-    snapshot: null,
+    snapshot: options.snapshot ?? null,
+    confirmAnswer: options.confirmAnswer ?? true,
+    confirmations: [],
     errors: [],
     snapshotReadErrors: [],
     characterQuery: "old character query",
@@ -268,7 +272,12 @@ function createSnapshotReadHarness(initialSnapshotReadError = null) {
     exports: {},
     params: { id: "test-project" },
     currentProjectId: { current: "test-project" },
+    window: {
+      confirm(message) { state.confirmations.push(message); return state.confirmAnswer; },
+    },
     snapshotRequestSequence: { current: 0 },
+    reviewDirty: options.reviewDirty || { current: { projectId: "test-project", dirty: options.dirty ?? false } },
+    reviewSnapshotGeneration: { current: 0 },
     setLoadingVolumeId(value) { state.loadingVolumeId = value; },
     setError(value) { state.errors.push(value); },
     setSnapshotReadError(value) { state.snapshotReadError = value; state.snapshotReadErrors.push(value); },
@@ -340,6 +349,104 @@ test("retrying the same volume clears its failure and stores the returned snapsh
   assert.equal(state.snapshotReadError, null);
   assert.equal(state.snapshot.value.snapshot.summary, "recovered");
   assert.equal(state.snapshotReadErrors.filter((value) => value === null).length, 3, "the initial read, retry start, and successful completion all clear the read error");
+});
+
+test("canceling a dirty review read preserves the snapshot and sends no request", async () => {
+  const key = "review:test-project:snapshot-a:scene:scene-1";
+  const draft = { status: "NEEDS_REVISION", note: "保留这条未保存备注" };
+  const dirtyReviewKeys = { current: new Set() };
+  const reviewDirty = { current: { projectId: "test-project", dirty: false } };
+  const drafts = {};
+  runReviewFunction("changeReview", { key, saved: { status: "STILL_UNKNOWN", note: "" }, patch: draft }, null, {
+    dirtyReviewKeys,
+    onDirtyChange(dirty) { reviewDirty.current = { projectId: "test-project", dirty }; },
+    setDraftReviews(update) { Object.assign(drafts, update(drafts)); },
+  });
+  const currentSnapshot = { projectId: "test-project", value: { volume: { id: "volume-a" }, snapshot: { id: "snapshot-a" } } };
+  const { runtime, requests, state } = createSnapshotReadHarness(null, {
+    snapshot: currentSnapshot,
+    confirmAnswer: false,
+    reviewDirty,
+  });
+
+  await runtime.exports.read({ id: "volume-b" });
+
+  assert.equal(state.confirmations.length, 1);
+  assert.deepEqual(state.confirmations, ["审读清单有未保存的编辑。切换或重新读取快照后将放弃这些编辑，是否继续？"]);
+  assert.equal(requests.length, 0);
+  assert.equal(state.snapshot, currentSnapshot);
+  assert.equal(runtime.snapshotRequestSequence.current, 0);
+  assert.equal(runtime.reviewSnapshotGeneration.current, 0);
+  assert.equal(reviewDirty.current.dirty, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(drafts[key])), draft);
+});
+
+test("confirming a dirty review read follows the normal snapshot request and replacement", async () => {
+  const currentSnapshot = { projectId: "test-project", value: { volume: { id: "volume-a" }, snapshot: { id: "snapshot-a" } } };
+  const { runtime, requests, state } = createSnapshotReadHarness(null, {
+    snapshot: currentSnapshot,
+    dirty: true,
+    confirmAnswer: true,
+  });
+
+  const read = runtime.exports.read({ id: "volume-b" });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/projects/test-project/volumes/volume-b/continuity");
+  assert.equal(state.snapshot, currentSnapshot, "the current snapshot stays visible while the next one loads");
+  requests[0].resolve({ volume: { id: "volume-b" }, snapshot: { id: "snapshot-b" } });
+  await read;
+
+  assert.equal(state.snapshot.value.snapshot.id, "snapshot-b");
+  assert.equal(runtime.reviewSnapshotGeneration.current, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(runtime.reviewDirty.current)), { projectId: "test-project", dirty: false });
+});
+
+test("a failed confirmed dirty read retains the snapshot and requires confirmation again", async () => {
+  const currentSnapshot = { projectId: "test-project", value: { volume: { id: "volume-a" }, snapshot: { id: "snapshot-a" } } };
+  const { runtime, requests, state } = createSnapshotReadHarness(null, {
+    snapshot: currentSnapshot,
+    dirty: true,
+    confirmAnswer: true,
+  });
+
+  const read = runtime.exports.read({ id: "volume-b" });
+  assert.equal(requests.length, 1);
+  requests[0].reject(new Error("synthetic read failure"));
+  await read;
+
+  assert.equal(state.snapshot, currentSnapshot);
+  assert.equal(runtime.reviewDirty.current.dirty, true);
+  assert.equal(runtime.reviewSnapshotGeneration.current, 0);
+  assert.equal(runtime.snapshotRequestSequence.current, 1);
+  assert.equal(state.loadingVolumeId, null);
+  assert.equal(state.snapshotReadError.message, "无法读取该卷的封存快照，请重试。");
+
+  state.confirmAnswer = false;
+  await runtime.exports.read({ id: "volume-b" });
+
+  assert.equal(state.confirmations.length, 2);
+  assert.equal(requests.length, 1, "canceling the retry confirmation must not issue another read");
+  assert.equal(state.snapshot, currentSnapshot);
+  assert.equal(runtime.reviewDirty.current.dirty, true);
+  assert.equal(runtime.reviewSnapshotGeneration.current, 0);
+});
+
+test("review edits are frozen while another snapshot is loading", () => {
+  const key = "review:project-a:snapshot-1:scene:scene-1";
+  const dirtyReviewKeys = { current: new Set() };
+  const changes = [];
+  const drafts = { [key]: { status: "NEEDS_REVISION", note: "keep this draft" } };
+
+  runReviewFunction("changeReview", { key, saved: { status: "STILL_UNKNOWN", note: "" }, patch: { note: "overwrite" } }, null, {
+    readingSnapshot: true,
+    dirtyReviewKeys,
+    onDirtyChange(value) { changes.push(value); },
+    setDraftReviews(update) { Object.assign(drafts, update(drafts)); },
+  });
+
+  assert.equal(dirtyReviewKeys.current.size, 0);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(drafts[key], { status: "NEEDS_REVISION", note: "keep this draft" });
 });
 
 test("a stale snapshot failure cannot replace the newer selected volume state", async () => {
@@ -1154,4 +1261,204 @@ test("snapshot version metadata without a snapshot id cannot trigger a download"
   assert.equal(harness.state.downloads.length, 0, "a version marker without a snapshot id is not a valid snapshot");
   assert.equal(harness.state.blobs.length, 0, "invalid snapshot metadata must not allocate a blob");
   assert.deepEqual(harness.state.errors, [], "invalid snapshot metadata should not produce misleading download feedback");
+});
+
+test("the saved review worklist is rendered only for incomplete snapshot coverage", () => {
+  const worklistSection = namedFunctionSource("ContinuityReviewWorklist");
+  assert.match(source, /buildContinuityReviewWorklist\(params\.id, continuitySnapshot\?\.id, publishedScenes, worldTimeCompleteness\)/);
+  assert.match(source, /worldTimeCompleteness\?\.status === "INCOMPLETE" && <ContinuityReviewWorklist key=\{`\$\{params\.id\}:\$\{reviewSnapshotGeneration\.current\}`\} projectId=\{params\.id\} items=\{reviewWorklist\} readingSnapshot=\{loadingVolumeId !== null\} onDirtyChange=/);
+  assert.match(worklistSection, /continuityEvidenceChapterHref\(projectId, item\.chapterNumber\)/,
+    "worklist rows should reuse the existing safe chapter-link helper");
+  assert.match(worklistSection, /chapterHref \? <> · <Link href=\{chapterHref\}>打开对应章节<\/Link><\/> : " · 缺少章节定位"/);
+  assert.match(worklistSection, /aria-label="世界时间审读清单"/);
+  assert.match(worklistSection, /<option value="STILL_UNKNOWN">[\s\S]*?<option value="VERIFIED">[\s\S]*?<option value="NEEDS_REVISION">/);
+  assert.match(worklistSection, /审读备注/);
+  assert.match(worklistSection, /disabled=\{readingSnapshot \|\| !review\.document \|\| review\.failed\}/);
+  assert.match(worklistSection, /if \(readingSnapshot\) return;/);
+  assert.match(worklistSection, /data-no-page-draft/,
+    "local review notes should not be captured by the generic page draft mechanism");
+});
+
+test("review rows use the existing chapter workbench route for valid chapter numbers", () => {
+  const linkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-evidence-links.ts"), "utf8");
+  const compiledLinks = ts.transpileModule(linkSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const links = {};
+  vm.runInNewContext(compiledLinks, { exports: links });
+
+  assert.equal(links.continuityEvidenceChapterHref("project-a", 4), "/projects/project-a/chapters?chapter_number=4");
+  assert.equal(links.continuityEvidenceChapterHref("project-a", 0), null);
+});
+
+function isolatedReviewFunctionSource(name) {
+  const declaration = namedFunctionSource(name);
+  if (name === "loadReviews") {
+    return `exports.run = () => { ${declaration} return loadReviews(); };`;
+  }
+  if (name === "changeReview") {
+    return `exports.run = (context) => {
+      const { key, saved, patch } = context;
+      ${declaration}
+      return changeReview(key, saved, patch);
+    };`;
+  }
+  return `exports.run = (context) => {
+    const { projectId, review, item, key, entry } = context;
+    ${declaration}
+    return saveReview(item, key, entry);
+  };`;
+}
+
+function runReviewFunction(name, context = {}, storage, overrides = {}) {
+  const functionCode = ts.transpileModule(isolatedReviewFunctionSource(name), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports: {},
+    projectId: context.projectId || "project-a",
+    window: { localStorage: storage },
+    readContinuityReviewDocument,
+    saveContinuityReviewItem,
+    readingSnapshot: false,
+    dirtyReviewKeys: { current: new Set() },
+    onDirtyChange() {},
+    setStoredReview: overrides.setStoredReview || (() => {}),
+    setDraftReviews: overrides.setDraftReviews || (() => {}),
+    setSaveFeedback: overrides.setSaveFeedback || (() => {}),
+    ...overrides,
+  };
+  vm.runInNewContext(functionCode, runtime);
+  return runtime.exports.run(context);
+}
+
+const compiledReviewWorklist = ts.transpileModule(reviewWorklistSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+const reviewWorklist = {};
+vm.runInNewContext(compiledReviewWorklist, { exports: reviewWorklist });
+const readContinuityReviewDocument = (...args) => reviewWorklist.readContinuityReviewDocument(...args);
+const saveContinuityReviewItem = (...args) => reviewWorklist.saveContinuityReviewItem(...args);
+
+test("failed review saves preserve the draft and retry the same project-local entry", () => {
+  const state = {
+    drafts: { "review:project-a:snapshot-1:scene:scene-1": { status: "NEEDS_REVISION", note: "检查后修订" } },
+    stored: null,
+    feedback: null,
+  };
+  let failWrites = true;
+  const values = new Map();
+  const storage = {
+    getItem(key) { return values.has(key) ? values.get(key) : null; },
+    setItem(key, value) {
+      if (failWrites) throw new Error("synthetic storage denial");
+      values.set(key, value);
+    },
+  };
+  const key = "review:project-a:snapshot-1:scene:scene-1";
+  const context = {
+    projectId: "project-a",
+    review: { document: { schema_version: 1, project_id: "project-a", items: {} }, failed: false },
+    item: { id: key, chapterNumber: 4, sceneId: "scene-1", sequence: 9, timeStatus: "MISSING_OR_INVALID" },
+    key,
+    entry: state.drafts[key],
+  };
+  const setters = {
+    setStoredReview(value) { state.stored = value; },
+    setDraftReviews(update) { state.drafts = update(state.drafts); },
+    setSaveFeedback(value) { state.feedback = value; },
+  };
+
+  runReviewFunction("saveReview", context, storage, setters);
+  assert.deepEqual(state.drafts[key], { status: "NEEDS_REVISION", note: "检查后修订" });
+  assert.deepEqual(JSON.parse(JSON.stringify(state.feedback)), { key, failed: true });
+
+  failWrites = false;
+  runReviewFunction("saveReview", context, storage, setters);
+  assert.equal(state.drafts[key], undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(state.feedback)), { key, failed: false });
+  assert.deepEqual(JSON.parse(values.get("nwe-continuity-review:v1:project-a")).items[key], context.entry);
+});
+
+test("editing marks reviews dirty and only a successful save clears the discard guard", async () => {
+  const key = "review:project-a:snapshot-1:scene:scene-1";
+  const dirtyReviewKeys = { current: new Set() };
+  const reviewDirty = { current: { projectId: "test-project", dirty: false } };
+  const dirtyChanges = [];
+  const drafts = {};
+  const entry = { status: "NEEDS_REVISION", note: "补充核对" };
+  const item = { id: key, chapterNumber: 4, sceneId: "scene-1", sequence: 9, timeStatus: "MISSING_OR_INVALID" };
+
+  runReviewFunction("changeReview", { key, saved: { status: "STILL_UNKNOWN", note: "" }, patch: entry }, null, {
+    dirtyReviewKeys,
+    onDirtyChange(dirty) {
+      dirtyChanges.push(dirty);
+      reviewDirty.current = { projectId: "test-project", dirty };
+    },
+    setDraftReviews(update) { Object.assign(drafts, update(drafts)); },
+  });
+  assert.equal(dirtyReviewKeys.current.has(key), true);
+  assert.equal(reviewDirty.current.dirty, true);
+
+  let failWrites = true;
+  const values = new Map();
+  const storage = {
+    getItem(storageKey) { return values.get(storageKey) ?? null; },
+    setItem(storageKey, value) {
+      if (failWrites) throw new Error("synthetic storage denial");
+      values.set(storageKey, value);
+    },
+  };
+  const context = {
+    projectId: "project-a",
+    review: { document: { schema_version: 1, project_id: "project-a", items: {} }, failed: false },
+    item,
+    key,
+    entry,
+  };
+  const saveOverrides = {
+    dirtyReviewKeys,
+    onDirtyChange(dirty) {
+      dirtyChanges.push(dirty);
+      reviewDirty.current = { projectId: "test-project", dirty };
+    },
+    setDraftReviews(update) { Object.assign(drafts, update(drafts)); },
+  };
+
+  runReviewFunction("saveReview", context, storage, saveOverrides);
+  assert.equal(dirtyReviewKeys.current.has(key), true, "a failed write must remain protected from discard");
+  assert.equal(reviewDirty.current.dirty, true);
+  failWrites = false;
+  runReviewFunction("saveReview", context, storage, saveOverrides);
+  assert.equal(dirtyReviewKeys.current.has(key), false);
+  assert.deepEqual(dirtyChanges, [true, false]);
+
+  const readHarness = createSnapshotReadHarness(null, { reviewDirty, snapshot: { volume: { id: "volume-a" } } });
+  const read = readHarness.runtime.exports.read({ id: "volume-b" });
+  assert.equal(readHarness.state.confirmations.length, 0, "saved review edits must not prompt before reading another volume");
+  assert.equal(readHarness.requests.length, 1);
+  readHarness.requests[0].resolve({ volume: { id: "volume-b" }, snapshot: { id: "snapshot-b" } });
+  await read;
+});
+
+test("failed review reads expose retry without discarding draft edits", () => {
+  const state = { stored: null, drafts: { draft: { status: "VERIFIED", note: "仍保留" } } };
+  let failReads = true;
+  const storage = {
+    getItem() {
+      if (failReads) throw new Error("synthetic storage denial");
+      return null;
+    },
+  };
+  runReviewFunction("loadReviews", {}, storage, { setStoredReview(value) { state.stored = value; } });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(state.stored)), { projectId: "project-a", document: null, failed: true });
+  assert.deepEqual(state.drafts.draft, { status: "VERIFIED", note: "仍保留" });
+
+  failReads = false;
+  runReviewFunction("loadReviews", {}, storage, { setStoredReview(value) { state.stored = value; } });
+  assert.equal(state.stored.failed, false);
+  assert.equal(state.stored.document.project_id, "project-a");
+  assert.deepEqual(state.drafts.draft, { status: "VERIFIED", note: "仍保留" });
+  assert.match(source, /重试读取本机记录/);
 });
