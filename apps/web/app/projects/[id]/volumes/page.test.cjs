@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject", "isCurrentVolumeProjectRequest"].includes(statement.name?.text));
-assert.equal(declarations.length, 3, "volume action feedback and project ownership should stay testable");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["volumeActionSubmittedMessage", "volumesForProject", "isCurrentVolumeProjectRequest", "filterVolumesByQuery"].includes(statement.name?.text));
+assert.equal(declarations.length, 4, "volume action feedback, project ownership, and local search should stay testable");
 const compiled = ts.transpileModule(`const noVolumes = []; ${declarations.map((declaration) => `exports.${declaration.name.text} = ${declaration.getText(sourceFile)}`).join("; ")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -476,6 +476,70 @@ test("volume data is hidden until it belongs to the current project and draft re
   assert.match(source, /if \(loadedProjectId !== params\.id && !\(syncProjectId === params\.id && projectSync\.status === "offline"\)\) return <LoadingState \/>/);
   assert.match(source, /if \(!cancelled\) \{ setSync\(state\); setSyncProjectId\(projectId\); \}/);
   assert.match(source, /const projectSync = syncProjectId === params\.id \? sync : initialSyncState/);
+});
+
+test("volume search matches Chinese title, status, and goal without changing volume identity or order", () => {
+  const volumes = [
+    { id: "volume-a", volume_number: 1, title: "潮汐初响", status: "DRAFT", volume_goal: "找到风暴预警来源" },
+    { id: "volume-b", volume_number: 2, title: "远岸来信", status: "RUNNING", volume_goal: "修复旧港通讯" },
+    { id: "volume-c", volume_number: 3, title: "终章回声", status: "SEALED", volume_goal: "等待潮汐" },
+  ];
+
+  for (const query of ["初响", "RUNNING", "旧港"]) {
+    const matches = Array.from(helper.filterVolumesByQuery(volumes, query), (volume) => volume.id);
+    assert.deepEqual(matches.length > 0 ? matches : [], [
+      "初响".includes(query) ? "volume-a" : "volume-b",
+    ], `the query ${query} should match the intended volume field`);
+  }
+  assert.deepEqual(
+    Array.from(helper.filterVolumesByQuery(volumes, "远岸"), (volume) => volume.id),
+    ["volume-b"],
+  );
+  assert.deepEqual(
+    Array.from(helper.filterVolumesByQuery(volumes, ""), (volume) => volume.id),
+    ["volume-a", "volume-b", "volume-c"],
+    "an empty query should restore all volumes in their original order",
+  );
+});
+
+test("volume search is case-insensitive for English and trims surrounding whitespace", () => {
+  const volumes = [
+    { id: "volume-a", title: "North Gate", status: "RUNNING", volume_goal: "Find the Archive" },
+    { id: "volume-b", title: "South Gate", status: "DRAFT", volume_goal: "Wait for the tide" },
+  ];
+
+  assert.deepEqual(
+    Array.from(helper.filterVolumesByQuery(volumes, "  nOrTh gAtE  "), (volume) => volume.id),
+    ["volume-a"],
+  );
+  assert.deepEqual(
+    Array.from(helper.filterVolumesByQuery(volumes, "aRcHiVe"), (volume) => volume.id),
+    ["volume-a"],
+  );
+});
+
+test("no-match volume search offers a clear action and preserves the original volume IDs for actions", () => {
+  const noMatch = helper.filterVolumesByQuery([
+    { id: "volume-a", title: "潮汐初响", status: "DRAFT", volume_goal: "找到来源" },
+  ], "不存在的目标");
+  assert.equal(Array.from(noMatch).length, 0);
+  assert.match(source, /没有匹配的卷。请更换关键词或[\s\S]*?清除搜索/,
+    "a non-empty search with no result should explain how to restore the list");
+  assert.match(source, /aria-label="搜索卷"/);
+  assert.match(source, /onClick=\{\(\) => setVolumeSearch\(""\)\}/,
+    "the empty state should clear the search query");
+  assert.match(source, /\{filteredVolumes\.length \? filteredVolumes\.map\(\(volume\) => \(/);
+  assert.match(source, /key=\{volume\.id\}/,
+    "filtering should retain the original volume object as each card's key");
+  assert.match(source, /void action\(volume, "extend"/,
+    "actions inside a filtered card should still receive the original volume object and id");
+  assert.match(source, /void resumeSuccessorRun\(volume, false\)/,
+    "successor continuation should remain bound to the original volume object");
+});
+
+test("project changes reset the volume search query", () => {
+  assert.match(source, /setLoadedProjectId\(null\);\s*setVolumes\(\[\]\);\s*setVolumeSearch\(""\)/,
+    "switching projects should not carry the previous volume query into the new project");
 });
 
 test("plan draft storage failure keeps the edited content and exposes an accessible warning", () => {

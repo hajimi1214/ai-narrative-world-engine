@@ -102,6 +102,16 @@ function volumesForProject(projectId: string, loadedProjectId: string | null, vo
   return loadedProjectId === projectId ? volumes : noVolumes;
 }
 
+function filterVolumesByQuery(volumes: Volume[], query: string) {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return volumes;
+  return volumes.filter((volume) =>
+    [volume.title, volume.status, volume.volume_goal].some(
+      (value) => typeof value === "string" && value.toLowerCase().includes(normalizedQuery),
+    ),
+  );
+}
+
 type VolumeProjectScope = { projectId: string; generation: number };
 type VolumeActionLock = {
   requestScope: VolumeProjectScope;
@@ -123,6 +133,7 @@ const initialSyncState: LiveSyncState = {
 export default function VolumesPage({ params }: { params: { id: string } }) {
   const [volumes, setVolumes] = useState<Volume[]>([]);
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const [volumeSearch, setVolumeSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -154,6 +165,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   const [sync, setSync] = useState<LiveSyncState>(initialSyncState);
   const [syncProjectId, setSyncProjectId] = useState<string | null>(null);
   const projectVolumes = volumesForProject(params.id, loadedProjectId, volumes);
+  const filteredVolumes = filterVolumesByQuery(projectVolumes, volumeSearch);
   const projectSync = syncProjectId === params.id ? sync : initialSyncState;
   const activePlanDraftStorageScope = `${params.id}\u0000${editingVolumeId}\u0000${planDraftStorageScope.current.generation}`;
   const visiblePlanDraftStorageError = planDraftStorageError?.scope === activePlanDraftStorageScope
@@ -170,6 +182,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     }
     setLoadedProjectId(null);
     setVolumes([]);
+    setVolumeSearch("");
     setEditingVolumeId(null);
     setSealConfirmationVolumeId(null);
     setPlanDraft({ goal: "", conflict: "", closingState: "{}" });
@@ -541,7 +554,17 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
         </p>
       ) : (
         <div className="stack">
-          {projectVolumes.map((volume) => (
+          <label className="field">
+            <span>搜索卷标题、状态或目标</span>
+            <input
+              type="search"
+              aria-label="搜索卷"
+              value={volumeSearch}
+              onChange={(event) => setVolumeSearch(event.target.value)}
+              placeholder="输入卷名、状态或目标关键词"
+            />
+          </label>
+          {filteredVolumes.length ? filteredVolumes.map((volume) => (
             <SectionCard
               key={volume.id}
               title={`第 ${volume.volume_number} 卷 · ${volume.title || "未命名"}`}
@@ -929,7 +952,15 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
                 </div>
               ) : null}
             </SectionCard>
-          ))}
+          )) : (
+            <p className="muted" role="status">
+              没有匹配的卷。请更换关键词或
+              <button type="button" className="secondary" onClick={() => setVolumeSearch("")}>
+                清除搜索
+              </button>
+              。
+            </p>
+          )}
         </div>
       )}
     </main>
