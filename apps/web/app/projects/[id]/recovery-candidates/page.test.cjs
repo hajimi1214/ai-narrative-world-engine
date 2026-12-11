@@ -45,6 +45,30 @@ const visibleItemsCompiled = ts.transpileModule(
 const visibleItemsHelper = {};
 vm.runInNewContext(visibleItemsCompiled, { exports: visibleItemsHelper, Array });
 
+let resultCountNode;
+const findResultCount = (node) => {
+  if (ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "small"
+    && node.getText(sourceFile).includes("匹配 ")) {
+    resultCountNode = node;
+    return;
+  }
+  ts.forEachChild(node, findResultCount);
+};
+findResultCount(sourceFile);
+assert.ok(resultCountNode, "the loaded candidate list should expose its matching result count");
+const resultCountExpressions = resultCountNode.children
+  .filter(ts.isJsxExpression)
+  .map((child) => child.expression?.getText(sourceFile));
+assert.deepEqual(resultCountExpressions, ["visibleItems.length", "items.length"]);
+const resultCountTemplate = resultCountExpressions.map((expression) => `\${${expression}}`).join(" / ");
+const resultCountCompiled = ts.transpileModule(
+  `exports.render = (visibleItems, items) => \`${resultCountTemplate}\`;`,
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+).outputText;
+const resultCountHelper = {};
+vm.runInNewContext(resultCountCompiled, { exports: resultCountHelper });
+
 const loadDeclaration = findVariable("load");
 assert.ok(loadDeclaration?.initializer && ts.isCallExpression(loadDeclaration.initializer), "candidate loading should remain testable through its real callback");
 const loadCallback = loadDeclaration.initializer.arguments[0];
@@ -344,6 +368,29 @@ test("no search matches show a clear action while an actually empty list keeps i
   assert.match(source, /items\.length \? <section className="stack">[\s\S]*visibleItems\.length \? visibleItems\.map\([\s\S]*<EmptyState title="没有匹配结果"[\s\S]*setSearch\(""\); setFilter\("all"\); \}\}>清除搜索与筛选/);
   assert.match(source, /<EmptyState title="当前没有待处理的恢复候选"/);
   assert.match(source, /: normalizedSearch \? <EmptyState title="没有匹配结果"[\s\S]*: <EmptyState title="当前没有可处理的恢复候选" description="所有候选当前都没有可执行操作。"/);
+});
+
+test("the result count follows the current search and actionable filter", () => {
+  const allMatches = visibleItemsHelper.selectVisibleItems(searchableCandidates, "all");
+  const actionableMatches = visibleItemsHelper.selectVisibleItems(searchableCandidates, "actionable");
+  const searchedMatches = visibleItemsHelper.selectVisibleItems(searchableCandidates, "all", "trace-alpha");
+
+  assert.equal(resultCountHelper.render(allMatches, searchableCandidates), "2 / 2");
+  assert.equal(resultCountHelper.render(actionableMatches, searchableCandidates), "1 / 2");
+  assert.equal(resultCountHelper.render(searchedMatches, searchableCandidates), "1 / 2");
+});
+
+test("zero matching candidates keep the zero count visible beside the existing empty state", () => {
+  const noMatches = visibleItemsHelper.selectVisibleItems(searchableCandidates, "all", "not-present");
+
+  assert.equal(resultCountHelper.render(noMatches, searchableCandidates), "0 / 2");
+  assert.match(source, /<small className="muted" role="status" aria-live="polite">匹配 \{visibleItems\.length\} \/ \{items\.length\} 个恢复候选<\/small>\{visibleItems\.length \? visibleItems\.map/);
+  assert.match(source, /normalizedSearch \? <EmptyState title="没有匹配结果"/);
+  assert.match(source, /setSearch\(""\); setFilter\("all"\); \}\}>清除搜索与筛选/);
+});
+
+test("loading and failed list reads do not show a candidate result count", () => {
+  assert.match(source, /state\.status === "loading" \? <LoadingState \/> : state\.status === "failed" \? <ErrorState[^>]+retry=\{\(\) => void load\(\)\} \/> : items\.length \? <section className="stack">[\s\S]*?<small className="muted" role="status" aria-live="polite">匹配/);
 });
 
 test("candidate search input has an accessible visible label", () => {
