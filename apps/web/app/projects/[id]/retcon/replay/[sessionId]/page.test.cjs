@@ -307,16 +307,33 @@ test("a completed replay explains its terminal state and hides the next-step act
     "a completed session must not imply a second adoption action");
 });
 
-test("non-completed replay states do not show a return-to-list completion link", () => {
-  for (const status of ["RUNNING", "BLOCKED", "ABORTED"]) {
-    const page = createReplayPage(status, status === "RUNNING" ? 0 : 1);
+test("blocked and aborted replays offer a return link while a running replay does not", () => {
+  const running = createReplayPage("RUNNING", 0);
+  assert.equal(
+    renderedLinks(running).some((link) => renderedText(link).includes("返回历史改写列表")),
+    false,
+    "a replay that can still advance should not show a terminal-state return link",
+  );
 
-    assert.equal(
-      renderedLinks(page).some((link) => renderedText(link).includes("返回历史改写列表")),
-      false,
-      `${status} replay should not show the completed-state return link`,
-    );
+  for (const status of ["BLOCKED", "ABORTED"]) {
+    const page = createReplayPage(status, 1);
+    const returnLink = renderedLinks(page).find((link) => renderedText(link).includes("返回历史改写列表"));
+    assert.ok(returnLink, `${status} replay should offer a way back to the retcon list`);
+    assert.equal(returnLink.props.href, "/projects/synthetic-project/retcon");
+    assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
   }
+});
+
+test("a ready running replay keeps its adopt action and no terminal return link", () => {
+  const page = createReplayPage("RUNNING", 1);
+
+  assert.equal(
+    renderedLinks(page).some((link) => renderedText(link).includes("返回历史改写列表")),
+    false,
+  );
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("执行下一步")), false);
+  assert.equal(renderedButtons(page).some((button) => renderedText(button).includes("采用新的历史")), true,
+    "a fully processed running replay should preserve its existing author adoption action");
 });
 
 test("a blocked replay keeps its existing stopped-state explanation and hides the next-step action", () => {

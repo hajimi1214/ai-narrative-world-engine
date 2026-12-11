@@ -14,8 +14,9 @@ export default function ReplayWorkspace({ params }: { params: { id: string; sess
   const data = query.data; const total = data.queue?.length || 0; const ready = data.cursor >= total && data.status === "RUNNING"; const terminal = ["COMPLETED", "ABORTED", "BLOCKED"].includes(data.status);
   return <main className="stack"><header className="page-header"><div><h1>历史重演</h1><p>按照冻结的因果计划逐场验证和重演历史。</p></div><span className="status-badge">{data.status === "BLOCKED" ? "重演已阻断" : data.status === "COMPLETED" ? "重演已完成" : data.status === "ABORTED" ? "重演已中止" : `${data.cursor} / ${total}`}</span></header>
     {data.status === "BLOCKED" && <section className="preview-warning"><strong>历史重演已停止</strong><p>{data.failure_report?.code || "需要人工检查"}</p></section>}
-    {data.status === "COMPLETED" && <><p className="success-note" role="status">历史重演已完成。</p><p><Link className="button secondary" href={`/projects/${params.id}/retcon`}>返回历史改写列表</Link></p></>}
+    {data.status === "COMPLETED" && <p className="success-note" role="status">历史重演已完成。</p>}
     {data.status === "ABORTED" && <p className="preview-warning" role="status">历史重演已中止。</p>}
+    {terminal && <p><Link className="button secondary" href={`/projects/${params.id}/retcon`}>返回历史改写列表</Link></p>}
     <section className="section-card"><h2>重演队列</h2><div className="resource-list">{(data.queue || []).map((item: any, index: number) => <article className="resource-row" key={`${item.scene_id}-${index}`}><div><strong>场景 {item.sequence}</strong><small>{item.mode === "REPLAY" ? "重新演出" : "验证保留"} · {item.reason}</small></div><span>{index < data.cursor ? "已完成" : index === data.cursor ? "当前" : "等待"}</span></article>)}</div></section>
     {stepError && <p className="field-error" role="alert">{stepError}</p>}
     <div className="actions">{!terminal && !ready && <button onClick={() => step.mutate()} disabled={step.isPending}>{step.isPending ? "正在执行下一步…" : stepError ? "重试下一步" : "执行下一步"}</button>}{ready && <button onClick={() => setConfirm(true)}>采用新的历史</button>}</div>
