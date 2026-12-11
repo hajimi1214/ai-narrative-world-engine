@@ -58,6 +58,21 @@ function variableInitializer(name) {
   return initializer;
 }
 
+function compileVisibleQualityFindings() {
+  const initializer = variableInitializer("visibleQualityFindings");
+  const compiledFilter = ts.transpileModule(
+    `exports.filter = (qualityFindings, qualityFindingSeverity, qualityFindingSearch) => ${initializer.getText(sourceFile)};`,
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } },
+  ).outputText;
+  const exports = {};
+  vm.runInNewContext(compiledFilter, {
+    exports,
+    useMemo: (callback) => callback(),
+    String,
+  });
+  return exports.filter;
+}
+
 function compileHandler(name, parameters, globals = {}) {
   const initializer = variableInitializer(name);
   const handlerCompiled = ts.transpileModule(`exports.run = (${parameters}) => (${initializer.getText(sourceFile)})();`, {
@@ -1824,10 +1839,66 @@ test("severity filtering is local, displays only matching findings, and explains
   assert.ok(filterStart >= 0 && filterEnd > filterStart, "severity filtering should stay a local memoized projection");
   const filter = source.slice(filterStart, filterEnd);
   assert.match(filter, /qualityFindings\.filter\(\(finding\)/);
-  assert.match(filter, /qualityFindingSeverity === "ALL" \|\| severity === qualityFindingSeverity/);
+  assert.match(filter, /qualityFindingSeverity !== "ALL" && severity !== qualityFindingSeverity/);
   assert.doesNotMatch(filter, /\bapi\s*\(/, "changing severity should not request assessment data");
-  assert.match(source, /visibleQualityFindings\.length === 0 \? <p className="muted" role="status">没有符合此等级的审阅意见。/);
+  assert.match(filter, /qualityFindingSearch\.trim\(\)\.toLocaleLowerCase\(\)/);
+  assert.match(filter, /finding\.(message|excerpt|rule_code)/);
+  assert.match(source, /qualityFindingSearch\.trim\(\) \? "没有匹配的审阅意见。" : "没有符合此等级的审阅意见。"/);
   assert.match(source, /visibleQualityFindings\.map\(\(finding\)/, "visible cards should render from the filtered findings");
+});
+
+test("finding search matches message, excerpt, and rule code, with blank input retaining the severity-filtered list", () => {
+  const filterFindings = compileVisibleQualityFindings();
+  const findings = [
+    { id: "message-match", severity: "BLOCKING", message: "警报逻辑前后矛盾", excerpt: "主角查看控制台。", rule_code: "FACT-01" },
+    { id: "excerpt-match", severity: "MAJOR", message: "信息交代不足", excerpt: "潮汐警报互相矛盾", rule_code: "POV-02" },
+    { id: "rule-match", severity: "MINOR", message: "可调整节奏", excerpt: "工程师停下脚步。", rule_code: "STYLE-TIDE-7" },
+    { id: "other-severity", severity: "INFO", message: "无关参考", excerpt: "海面平静。", rule_code: "INFO-01" },
+  ];
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(filterFindings(findings, "ALL", "逻辑前后").map((finding) => finding.id))),
+    ["message-match"],
+    "finding message text should be searchable",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(filterFindings(findings, "ALL", "警报互相矛盾").map((finding) => finding.id))),
+    ["excerpt-match"],
+    "quoted excerpt text should be searchable",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(filterFindings(findings, "ALL", "style-tide").map((finding) => finding.id))),
+    ["rule-match"],
+    "rule code search should ignore English letter case",
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(filterFindings(findings, "MAJOR", "   ").map((finding) => finding.id))),
+    ["excerpt-match"],
+    "blank search should leave the selected severity filter in effect",
+  );
+});
+
+test("finding search remains combined with severity and can clear a no-match query", () => {
+  const filterFindings = compileVisibleQualityFindings();
+  const findings = [
+    { id: "blocking", severity: "BLOCKING", message: "控制台证据缺失", excerpt: "缺少记录", rule_code: "EVIDENCE-1" },
+    { id: "major", severity: "MAJOR", message: "控制台细节需要补充", excerpt: "补充细节", rule_code: "STYLE-2" },
+  ];
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(filterFindings(findings, "BLOCKING", "控制台").map((finding) => finding.id))),
+    ["blocking"],
+    "matching query results must still honor severity",
+  );
+  assert.deepEqual(filterFindings(findings, "ALL", "not present"), [], "an unmatched query should produce no findings");
+  const sectionStart = source.indexOf('<SectionCard title="逐条审阅意见"');
+  const sectionEnd = source.indexOf("</SectionCard>", sectionStart);
+  assert.ok(sectionStart >= 0 && sectionEnd > sectionStart, "review findings should retain a bounded search section");
+  const section = source.slice(sectionStart, sectionEnd);
+  assert.match(section, /type="search"[^>]*aria-label="搜索审阅意见"|aria-label="搜索审阅意见"[^>]*type="search"/);
+  assert.match(section, /没有匹配的审阅意见/);
+  assert.match(section, /onClick=\{\(\) => setQualityFindingSearch\(""\)\}>清除搜索/,
+    "the no-match state should offer a way to clear the query");
 });
 
 test("selecting another chapter resets the findings severity filter without adding a request", () => {
@@ -1836,6 +1907,7 @@ test("selecting another chapter resets the findings severity filter without addi
   assert.ok(start >= 0 && end > start, "chapter selection should remain a bounded handler");
   const select = source.slice(start, end);
   assert.match(select, /setQualityFindingSeverity\("ALL"\)/);
+  assert.match(select, /setQualityFindingSearch\(""\)/, "changing chapter should clear its previous finding query");
   assert.doesNotMatch(select, /\bapi\s*\(/, "resetting the local filter should not add a request");
 });
 
@@ -1845,10 +1917,11 @@ test("loading chapter context resets severity before handling absent chapters or
   assert.ok(start >= 0 && end > start, "chapter-context loading should remain a bounded operation");
   const loadChapterData = source.slice(start, end);
   const reset = loadChapterData.indexOf('setQualityFindingSeverity("ALL")');
+  const searchReset = loadChapterData.indexOf('setQualityFindingSearch("")');
   const emptyChapter = loadChapterData.indexOf("if (!selectedChapterId)");
   const requests = loadChapterData.indexOf("await Promise.all(");
-  assert.ok(reset >= 0 && emptyChapter > reset && requests > reset,
-    "every new chapter/project loading context should clear the prior severity before early return or reads");
+  assert.ok(reset >= 0 && searchReset >= 0 && emptyChapter > reset && emptyChapter > searchReset && requests > reset && requests > searchReset,
+    "every new chapter/project loading context should clear severity and query before early return or reads");
 });
 
 test("whole-book literary evidence export requires and maps current assessment findings details", () => {

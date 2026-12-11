@@ -178,6 +178,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
   const [qualityFindings, setQualityFindings] = useState<any[]>([]);
   const [qualityFindingsStatus, setQualityFindingsStatus] = useState<"idle" | "loading" | "failed" | "empty" | "ready">("idle");
   const [qualityFindingSeverity, setQualityFindingSeverity] = useState<"ALL" | "BLOCKING" | "MAJOR" | "MINOR" | "INFO">("ALL");
+  const [qualityFindingSearch, setQualityFindingSearch] = useState("");
   const [approvalConfirmation, setApprovalConfirmation] = useState<{ projectId: string; chapterId: string; assessmentId: string } | null>(null);
   const [writerPreview, setWriterPreview] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -343,8 +344,11 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     const severity = ["BLOCKING", "MAJOR", "MINOR"].includes(String(finding.severity))
       ? String(finding.severity)
       : "INFO";
-    return qualityFindingSeverity === "ALL" || severity === qualityFindingSeverity;
-  }), [qualityFindings, qualityFindingSeverity]);
+    if (qualityFindingSeverity !== "ALL" && severity !== qualityFindingSeverity) return false;
+    const query = qualityFindingSearch.trim().toLocaleLowerCase();
+    return !query || [finding.message, finding.excerpt, finding.rule_code, finding.category]
+      .some((value) => String(value || "").toLocaleLowerCase().includes(query));
+  }), [qualityFindings, qualityFindingSeverity, qualityFindingSearch]);
   const qualityFreshness = describeQualityFreshness(quality?.freshness_reasons, quality?.freshness_component_mismatches);
   const eventReviews = list(quality?.current_assessment?.critic_report?.mandatory_event_reviews);
   const eventEvidence = requiredEventEvidenceRows(task, eventReviews);
@@ -402,7 +406,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     chapterRequest.current = controller;
     ++draftLoad.current;
     setTask(selectedRow ? plan?.chapters?.find((item: PlanChapter) => item.number === selectedRow.number) || null : null);
-    setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingsStatus("idle"); setQualityFindingSeverity("ALL"); setSelectedFinding(null); setWriterPreview(null); setError("");
+    setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingsStatus("idle"); setQualityFindingSeverity("ALL"); setQualityFindingSearch(""); setSelectedFinding(null); setWriterPreview(null); setError("");
     if (!selectedChapterId) { setEditing(false); setEditBase(null); setBusy(false); return; }
     setBusy(true); setError("");
     try {
@@ -482,7 +486,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++taskBriefCopyRequest.current; taskBriefCopyScope.current = { projectId: params.id, planChapterId: plan?.chapters?.find((item: PlanChapter) => item.number === number)?.id || "" }; setCopyingTaskBrief(false); setTaskBriefStatus(""); setTaskBriefError(""); ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setWriterPreview(null); setTask(null); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
+  const selectChapter = (number: number, alreadyConfirmed = false, preserveExportBlockers = false) => { if (!alreadyConfirmed && !leaveEditor()) return; ++taskBriefCopyRequest.current; taskBriefCopyScope.current = { projectId: params.id, planChapterId: plan?.chapters?.find((item: PlanChapter) => item.number === number)?.id || "" }; setCopyingTaskBrief(false); setTaskBriefStatus(""); setTaskBriefError(""); ++offlineImportGeneration.current; setApprovalConfirmation(null); setImportingOfflineWriting(false); setOfflineImportPendingSave(false); setOfflineDiffOpen(false); ++draftLoad.current; ++actionGeneration.current; chapterRequest.current?.abort(); setEditing(false); setEditBase(null); setRestoringVersion(false); setOfflineWriting(false); setOfflineContent(""); setOfflineSavedContent(""); setOfflineError(""); setOfflineMessage(""); setCompareCurrent(null); setShowDiff(false); setSelectedFinding(null); setDraft(null); setDrafts([]); setQuality(null); setQualityFindings([]); setQualityFindingSeverity("ALL"); setQualityFindingSearch(""); setWriterPreview(null); setTask(null); if (!preserveExportBlockers) { setExportBlockers(null); setExportBlockerListLong(false); } setSelectedNumber(number); router.replace(`/projects/${params.id}/chapters?chapter_number=${number}`, { scroll: false }); };
   useEffect(() => {
     if (!projectLoaded || !evaluation) return;
     const fallbackNumber = next?.task?.number || evaluation.chapters[0]?.number || null;
@@ -1020,7 +1024,8 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
           {qualityFindingsStatus === "empty" && <p className="muted" role="status">本次评估没有逐条审阅意见。</p>}
           {qualityFindingsStatus === "ready" && <>
             <label className="field"><span>筛选审阅意见严重级别</span><select aria-label="筛选审阅意见严重级别" value={qualityFindingSeverity} onChange={(event) => setQualityFindingSeverity(event.target.value as typeof qualityFindingSeverity)}><option value="ALL">全部</option><option value="BLOCKING">必须修改</option><option value="MAJOR">建议修复</option><option value="MINOR">小建议</option><option value="INFO">参考</option></select></label>
-            {visibleQualityFindings.length === 0 ? <p className="muted" role="status">没有符合此等级的审阅意见。</p> : <div className={styles.findingsList}>{visibleQualityFindings.map((finding) => {
+            <label className="field"><span>搜索审阅意见</span><input type="search" aria-label="搜索审阅意见" placeholder="意见内容、正文摘录或规则代码" value={qualityFindingSearch} onChange={(event) => setQualityFindingSearch(event.target.value)} /></label>
+            {visibleQualityFindings.length === 0 ? <div className="stack"><p className="muted" role="status">{qualityFindingSearch.trim() ? "没有匹配的审阅意见。" : "没有符合此等级的审阅意见。"}</p>{qualityFindingSearch.trim() && <button type="button" className="secondary" onClick={() => setQualityFindingSearch("")}>清除搜索</button>}</div> : <div className={styles.findingsList}>{visibleQualityFindings.map((finding) => {
             const span = mapFindingSpan(draft?.content, finding.start_offset, finding.end_offset, finding.excerpt);
             const severity = String(finding.severity || "INFO");
             return <article key={finding.id} className={styles.findingCard}><div className={styles.findingTitle}><StatusBadge value={severity === "BLOCKING" ? "必须修改" : severity === "MAJOR" ? "建议修复" : severity === "MINOR" ? "小建议" : "参考"} /><strong>{finding.message}</strong></div>{finding.excerpt ? <blockquote className={styles.findingExcerpt}>{finding.excerpt}</blockquote> : null}<div className={styles.findingFooter}><small>{finding.source === "DETERMINISTIC" ? "规则检查" : "模型审核"} · {finding.rule_code}</small>{span && qualityAssessmentIsStale ? <small>质量评估已过期，请先对当前稿重新运行质量检查后再定位。</small> : span && isCurrentDraft && qualityFindingsCanLocateDraft ? <button className="secondary" onClick={() => locateFinding(finding)} disabled={busy}><MapPin size={13} />跳到正文</button> : span && !findingsMatchDraft ? <small>质量意见对应的稿件版本已变化，请刷新并重新运行质量检查。</small> : span ? <small>当前正在查看历史版本；请先回到工作稿再定位。</small> : !draft && quality?.current_assessment?.writer_draft_id ? <small>正在读取正文并核对审阅版本。</small> : <small>没有可验证的正文原句，需根据意见手动查看。</small>}</div></article>;
