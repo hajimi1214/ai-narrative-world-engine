@@ -8,6 +8,9 @@ import { ErrorState, LoadingState, PageHeader, SectionCard, StatusBadge } from "
 type SafetyStatus = { safe: boolean; snapshot_count: number; last_snapshot_at?: string | null; current_checkpoint: boolean; message: string };
 type Snapshot = { id: string; snapshot_type: string; state_fingerprint: string; created_at?: string };
 
+function safeSafetyProjectId(projectId: string) {
+  return projectId.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "project";
+}
 const dateText = (value?: string | null) => value ? new Date(value).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "尚未建立";
 function visibleSnapshots(snapshots: Snapshot[], expanded: boolean): Snapshot[] { return expanded ? snapshots : snapshots.slice(0, 8); }
 function snapshotTypeLabel(type: string) {
@@ -84,7 +87,7 @@ export default function SafetyPage({ params }: { params: { id: string } }) {
       const response = await fetch(`${apiUrl}/projects/${projectId}/backup/export`);
       if (!response.ok) throw new Error("备份导出失败");
       const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
-      anchor.href = url; anchor.download = `小说备份-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      anchor.href = url; anchor.download = `小说备份-${safeSafetyProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(anchor); anchor.click(); anchor.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       if (isCurrentAction()) setMessage("备份已下载到本机。建议保存在云盘或移动硬盘中。");
     } catch (reason) {
       if (isCurrentAction()) setError(reason instanceof Error ? reason.message : "备份导出失败");

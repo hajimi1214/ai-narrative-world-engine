@@ -7,8 +7,8 @@ const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "page.tsx"), "utf8");
 const sourceFile = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["visibleSnapshots", "snapshotTypeLabel", "isCurrentSafetyRequest"].includes(statement.name?.text));
-assert.equal(declarations.length, 3, "snapshot visibility, type labels, and request ownership helpers should stay testable");
+const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDeclaration(statement) && ["safeSafetyProjectId", "visibleSnapshots", "snapshotTypeLabel", "isCurrentSafetyRequest"].includes(statement.name?.text));
+assert.equal(declarations.length, 4, "project filename safety, snapshot visibility, type labels, and request ownership helpers should stay testable");
 const compiled = ts.transpileModule(declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
@@ -73,7 +73,7 @@ function deferred() {
 }
 
 function createActionHarness(projectId = "project-a") {
-  const state = { projectId, actionId: 0, lock: null, requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
+  const state = { projectId, actionId: 0, lock: null, requests: [], fetches: [], textReads: 0, confirmations: 0, downloads: 0, anchorDownloads: [], objectUrls: [], revoked: [], busy: [], active: [], errors: [], messages: [], loads: 0, location: { href: "" } };
   const actionLock = { current: null };
   const actionSequence = { current: 0 };
   const currentProjectId = { current: projectId };
@@ -86,6 +86,7 @@ function createActionHarness(projectId = "project-a") {
     actionSequence,
     currentProjectId,
     isCurrentSafetyRequest: helper.isCurrentSafetyRequest,
+    safeSafetyProjectId: helper.safeSafetyProjectId,
     setBusy(value) { state.busy.push(value); },
     setActiveAction(value) { state.active.push(value); },
     setError(value) { state.errors.push(value); },
@@ -104,12 +105,16 @@ function createActionHarness(projectId = "project-a") {
       return request.promise;
     },
     URL: {
-      createObjectURL() { return "blob:backup"; },
+      createObjectURL(blob) { state.objectUrls.push(blob); return "blob:backup"; },
       revokeObjectURL(url) { state.revoked.push(url); },
     },
     document: {
       body: { appendChild() {} },
-      createElement() { return { click() { state.downloads += 1; }, remove() {} }; },
+      createElement() {
+        const anchor = { href: "", download: "", click() { state.downloads += 1; }, remove() {} };
+        state.anchorDownloads.push(anchor);
+        return anchor;
+      },
     },
     window: {
       confirm() { state.confirmations += 1; return true; },
@@ -250,6 +255,34 @@ test("backup download keeps its object URL alive until after the browser handles
   assert.ok(steps.every((step) => step >= 0), "download should attach, click, remove, then defer object URL cleanup");
   assert.ok(steps.every((step, index) => index === 0 || steps[index - 1] < step), "download steps should happen in browser-safe order");
   assert.doesNotMatch(downloadHandler, /URL\.revokeObjectURL\(url\)\s*;/, "the object URL must not be revoked synchronously");
+});
+
+test("backup filename sanitizes the project id and uses a safe fallback", () => {
+  assert.equal(helper.safeSafetyProjectId("--project/章-1__--"), "project--1__");
+  assert.equal(helper.safeSafetyProjectId(" !!! "), "project");
+});
+
+test("backup downloads distinguish projects without changing the request URL or response bytes", async () => {
+  const projectIds = ["project-a", "project-b"];
+  const backups = ["synthetic backup A", "synthetic backup B"];
+  const filenames = [];
+
+  for (let index = 0; index < projectIds.length; index += 1) {
+    const harness = createActionHarness(projectIds[index]);
+    const download = harness.download();
+    assert.equal(harness.state.fetches.length, 1, "one backup request should be issued");
+    assert.equal(harness.state.fetches[0].url, `http://local.test/api/projects/${projectIds[index]}/backup/export`, "the existing project export URL should remain unchanged");
+    harness.state.fetches[0].resolve({ ok: true, async blob() { return backups[index]; } });
+    await download;
+
+    assert.equal(harness.state.downloads, 1, "the successful backup should still download once");
+    assert.deepEqual(harness.state.objectUrls, [backups[index]], "the original response blob should be downloaded without rewriting");
+    const filename = harness.state.anchorDownloads[0].download;
+    assert.match(filename, new RegExp(`^小说备份-${projectIds[index]}-\\d{4}-\\d{2}-\\d{2}\\.json$`));
+    filenames.push(filename);
+  }
+
+  assert.notEqual(filenames[0], filenames[1], "same-day backups from different projects should have distinguishable names");
 });
 
 test("safety actions expose one accessible status message for the active operation", () => {
