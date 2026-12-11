@@ -67,10 +67,17 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
   const loadRequestSequence = useRef(0); const loadController = useRef<AbortController | null>(null); const currentProjectId = useRef(params.id);
   const memoryActionSequence = useRef(0); const memoryActionLock = useRef<{ projectId: string; loadRequestId: number; actionId: number } | null>(null);
   const saveRequestSequence = useRef(0); const saveRequestLock = useRef<{ projectId: string; loadRequestId: number; requestId: number } | null>(null);
+  const reportRequestSequence = useRef(0); const reportController = useRef<AbortController | null>(null);
   currentProjectId.current = params.id;
   const load = () => {
     const projectId = params.id;
     const requestId = ++loadRequestSequence.current;
+    reportRequestSequence.current += 1;
+    if (reportController.current) {
+      reportController.current.abort();
+      reportController.current = null;
+      setSaving(false);
+    }
     if (saveRequestLock.current) {
       saveRequestLock.current = null;
       setSaving(false);
@@ -166,6 +173,9 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
     loadRequestSequence.current += 1;
     loadController.current?.abort();
     loadController.current = null;
+    reportRequestSequence.current += 1;
+    reportController.current?.abort();
+    reportController.current = null;
   }, []);
   const update = (name: string, value: unknown) => setConfig((current) => ({ ...current, [name]: value }));
   function applyOneModel() {
@@ -276,14 +286,34 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
       if (isCurrentRequest()) setSaving(false);
     }
   }
+  function beginReportDownload() {
+    reportController.current?.abort();
+    const request = {
+      projectId: params.id,
+      loadRequestId: loadRequestSequence.current,
+      requestId: ++reportRequestSequence.current,
+      controller: new AbortController(),
+    };
+    reportController.current = request.controller;
+    return request;
+  }
+  function isCurrentReportDownload(request: ReturnType<typeof beginReportDownload>) {
+    return !request.controller.signal.aborted
+      && request.requestId === reportRequestSequence.current
+      && isCurrentModelConfigLoad(request.loadRequestId, loadRequestSequence.current, request.projectId, currentProjectId.current);
+  }
   async function downloadRealModelReport() {
+    const request = beginReportDownload();
+    const projectId = request.projectId;
+    const isCurrentRequest = () => isCurrentReportDownload(request);
     setSaving(true); setError(""); setMessage("");
     try {
       const [telemetry, traces, spendSummary] = await Promise.all([
-        api(`/projects/${params.id}/model-config/usage?limit=200`),
-        api(`/projects/${params.id}/execution-traces?limit=200`),
-        api(`/projects/${params.id}/model-config/spend-summary`),
+        api(`/projects/${projectId}/model-config/usage?limit=200`, { signal: request.controller.signal }),
+        api(`/projects/${projectId}/execution-traces?limit=200`, { signal: request.controller.signal }),
+        api(`/projects/${projectId}/model-config/spend-summary`, { signal: request.controller.signal }),
       ]);
+      if (!isCurrentRequest()) return;
       if (
         !telemetry || typeof telemetry !== "object" || Array.isArray(telemetry)
         || !telemetry.summary || typeof telemetry.summary !== "object" || Array.isArray(telemetry.summary)
@@ -311,12 +341,12 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         || typeof spendSummary.provider_account_limit_changed !== "boolean"
         || typeof spendSummary.price_schedule_fresh !== "boolean"
       )) throw new Error("Invalid spend summary response");
-      const report = buildRealModelExecutionReport(params.id, telemetry, traces, spendSummary);
+      const report = buildRealModelExecutionReport(projectId, telemetry, traces, spendSummary);
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `real-model-execution-report-${safeModelConfigProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `real-model-execution-report-${safeModelConfigProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       const tokenMessage = spendSummary.token_usage_summary.completeness === "UNKNOWN"
@@ -328,18 +358,25 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         ? `真实模型运行报告已下载，${tokenMessage}；费用为本地估算与预留（不是供应商账单），未知用量继续占用额度，导出不授权后续请求。`
         : `真实模型运行报告已下载；费用闸门摘要不可用，${tokenMessage}，供应商账单仍未知。`);
     } catch {
-      setError("无法导出真实模型运行报告。请检查服务连接后重试；未生成下载文件。");
+      if (isCurrentRequest()) setError("无法导出真实模型运行报告。请检查服务连接后重试；未生成下载文件。");
     } finally {
-      setSaving(false);
+      const current = isCurrentRequest();
+      request.controller.abort();
+      if (current) setSaving(false);
+      if (reportController.current === request.controller) reportController.current = null;
     }
   }
   async function downloadEngineeringRoadmap() {
+    const request = beginReportDownload();
+    const projectId = request.projectId;
+    const isCurrentRequest = () => isCurrentReportDownload(request);
     setSaving(true); setError(""); setMessage("");
     try {
       const [evaluation, traces] = await Promise.all([
-        api(`/projects/${params.id}/long-form/evaluation`),
-        api(`/projects/${params.id}/execution-traces?limit=200`),
+        api(`/projects/${projectId}/long-form/evaluation`, { signal: request.controller.signal }),
+        api(`/projects/${projectId}/execution-traces?limit=200`, { signal: request.controller.signal }),
       ]);
+      if (!isCurrentRequest()) return;
       if (
         !evaluation || typeof evaluation !== "object" || Array.isArray(evaluation)
         || typeof evaluation.status !== "string"
@@ -349,19 +386,22 @@ export default function ModelConfigPage({ params }: { params: { id: string } }) 
         || !Array.isArray(evaluation.continuity.quality_errors)
         || !Array.isArray(traces) || traces.some((item: unknown) => !item || typeof item !== "object" || Array.isArray(item))
       ) throw new Error("Invalid engineering evidence response");
-      const report = buildEngineeringRoadmapExport(params.id, evaluation, traces);
+      const report = buildEngineeringRoadmapExport(projectId, evaluation, traces);
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `engineering-upgrade-evidence-${safeModelConfigProjectId(params.id)}-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `engineering-upgrade-evidence-${safeModelConfigProjectId(projectId)}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(anchor); anchor.click(); anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setMessage("工程问题清单与升级路线图证据已下载。它仅整理当前评估与最多 200 条近期记录；P0-P3 分类和建议仍需人工分诊。");
     } catch {
-      setError("无法导出工程升级证据。请检查服务连接后重试；未生成下载文件。");
+      if (isCurrentRequest()) setError("无法导出工程升级证据。请检查服务连接后重试；未生成下载文件。");
     } finally {
-      setSaving(false);
+      const current = isCurrentRequest();
+      request.controller.abort();
+      if (current) setSaving(false);
+      if (reportController.current === request.controller) reportController.current = null;
     }
   }
   async function indexMemories(rebuild = false) {

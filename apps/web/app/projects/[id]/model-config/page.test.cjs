@@ -60,6 +60,17 @@ function compileNamedFunction(name, globals = {}) {
   return exports.run;
 }
 
+function compileModelConfigReportDownload(name, globals) {
+  const declarations = ["beginReportDownload", "isCurrentReportDownload", name]
+    .map((functionName) => functionSource(functionName)).join("\n");
+  const compiled = ts.transpileModule(`${declarations}\nexports.run = ${name};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  globals.exports = {};
+  vm.runInNewContext(compiled, globals);
+  return globals.exports.run;
+}
+
 test("generation connection failures expose only generic error text and safe diagnostics", () => {
   const messages = [];
   const errors = [];
@@ -209,6 +220,8 @@ function createModelConfigLoadHarness(projectId = "project-a", loadedProjectId =
     memoryActionLock: { current: null },
     saveRequestSequence: { current: 0 },
     saveRequestLock: { current: null },
+    reportRequestSequence: { current: 0 },
+    reportController: { current: null },
     defaults: { provider: "disabled", base_url: "", shared_model: "" },
     Error,
     AbortController,
@@ -342,6 +355,89 @@ function modelConfigLoadSnapshot(state) {
     connectionMessage: state.connectionMessage,
     loadedProjectId: state.loadedProjectId,
   }));
+}
+
+const reportTelemetry = { summary: { calls: 1 }, recent: [{ id: "synthetic-call" }] };
+const reportTraces = [{ id: "synthetic-trace" }];
+const reportSpendSummary = {
+  schema_version: "tidal-echo-spend-summary.v1",
+  available: false,
+  token_usage_summary: {
+    completeness: "NOT_RECORDED", scope: "recorder_reported_known_recorded_subtotal_only",
+    usage_records: 0, unknown_usage_calls: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+  },
+};
+const roadmapEvaluation = {
+  status: "READY", summary: { chapters: 1 }, continuity: { timeline_errors: [], quality_errors: [] },
+};
+
+function createReportDownloadHarness(projectId = "project-a") {
+  const harness = createModelConfigLoadHarness(projectId, projectId);
+  const { runtime, requests, state } = harness;
+  state.saving = false;
+  state.message = "";
+  const anchors = [];
+  const blobs = [];
+  const helperArguments = [];
+  runtime.safeModelConfigProjectId = compileNamedFunction("safeModelConfigProjectId");
+  runtime.isCurrentModelConfigLoad = compileNamedFunction("isCurrentModelConfigLoad");
+  runtime.buildRealModelExecutionReport = (...args) => { helperArguments.push(args); return { kind: "real-report", projectId: args[0] }; };
+  runtime.buildEngineeringRoadmapExport = (...args) => { helperArguments.push(args); return { kind: "roadmap", projectId: args[0] }; };
+  runtime.Blob = class {
+    constructor(parts, options) { this.parts = parts; this.type = options.type; blobs.push(this); }
+  };
+  runtime.URL = {
+    createObjectURL(blob) { return `blob:${blobs.indexOf(blob)}`; },
+    revokeObjectURL(url) { state.revokedUrl = url; },
+  };
+  runtime.document = {
+    createElement(tag) {
+      const anchor = { tag, href: "", download: "", clicked: false, click() { this.clicked = true; }, remove() {} };
+      anchors.push(anchor);
+      return anchor;
+    },
+    body: { appendChild() {} },
+  };
+  runtime.window = { setTimeout(callback) { callback(); } };
+  runtime.downloadRealModelReport = compileModelConfigReportDownload("downloadRealModelReport", runtime);
+  runtime.downloadEngineeringRoadmap = compileModelConfigReportDownload("downloadEngineeringRoadmap", runtime);
+  return { ...harness, anchors, blobs, helperArguments, beginReport(name) { const start = requests.length; const promise = runtime[name](); return { start, end: requests.length, promise }; } };
+}
+
+function resolveReportDownloadRequests(harness, start, end = harness.requests.length) {
+  for (const request of harness.requests.slice(start, end)) {
+    if (request.path.endsWith("/model-config/usage?limit=200")) request.resolve(reportTelemetry);
+    else if (request.path.endsWith("/model-config/spend-summary")) request.resolve(reportSpendSummary);
+    else if (request.path.endsWith("/long-form/evaluation")) request.resolve(roadmapEvaluation);
+    else if (request.path.endsWith("/execution-traces?limit=200")) request.resolve(reportTraces);
+    else assert.fail(`unexpected report download request ${request.path}`);
+  }
+}
+
+function rejectReportDownloadRequests(harness, start, end = harness.requests.length) {
+  const requests = harness.requests.slice(start, end);
+  assert.ok(requests.length, "the report export should issue at least one request");
+  requests[0].reject(new Error("synthetic report request failure"));
+  resolveReportDownloadRequests(harness, start, end);
+}
+
+function reportDownloadSnapshot(harness) {
+  return JSON.parse(JSON.stringify({
+    saving: harness.state.saving,
+    message: harness.state.message,
+    error: harness.state.error,
+    downloads: harness.anchors.map(({ download, clicked }) => ({ download, clicked })),
+    helperArguments: harness.helperArguments,
+  }));
+}
+
+async function switchReportHarnessProject(harness, projectId) {
+  harness.runtime.params.id = projectId;
+  harness.runtime.currentProjectId.current = projectId;
+  const start = harness.requests.length;
+  harness.runtime.load();
+  resolveModelConfigLoad(harness.requests.slice(start), projectId);
+  await flushModelConfigLoad();
 }
 
 function compileModelConfigMemoryAction(name, runtime) {
@@ -941,8 +1037,14 @@ test("model-config evidence exports include the safe project ID without changing
       const messages = [];
       const errors = [];
       const state = { saving: false };
-      const compiledExport = compileNamedFunction(scenario.name, {
+      const compiledExport = compileModelConfigReportDownload(scenario.name, {
         params: { id: project.id },
+        currentProjectId: { current: project.id },
+        loadRequestSequence: { current: 0 },
+        reportRequestSequence: { current: 0 },
+        reportController: { current: null },
+        AbortController,
+        isCurrentModelConfigLoad: compileNamedFunction("isCurrentModelConfigLoad"),
         safeModelConfigProjectId: compileNamedFunction("safeModelConfigProjectId"),
         api(path) {
           requests.push(path);
@@ -997,4 +1099,98 @@ test("model-config evidence exports include the safe project ID without changing
       );
     }
   }
+});
+
+for (const name of ["downloadRealModelReport", "downloadEngineeringRoadmap"]) {
+  for (const outcome of ["success", "failure"]) {
+    test(`late project A ${name} ${outcome} cannot affect project B report state`, async () => {
+      const harness = createReportDownloadHarness();
+      const stale = harness.beginReport(name);
+      await switchReportHarnessProject(harness, "project-b");
+      assert.ok(harness.requests.slice(stale.start, stale.end).every(({ signal }) => signal?.aborted),
+        "switching projects should abort the old report requests");
+
+      const current = harness.beginReport(name);
+      assert.ok(harness.requests.slice(current.start).every(({ path }) => path.startsWith("/projects/project-b/")),
+        "the current export should use project B endpoints");
+      const pendingState = reportDownloadSnapshot(harness);
+
+      if (outcome === "success") resolveReportDownloadRequests(harness, stale.start, stale.end);
+      else rejectReportDownloadRequests(harness, stale.start, stale.end);
+      await stale.promise;
+      assert.deepEqual(reportDownloadSnapshot(harness), pendingState,
+        "the stale report must not download, replace feedback, or clear project B's saving state");
+
+      resolveReportDownloadRequests(harness, current.start, current.end);
+      await current.promise;
+      assert.equal(harness.state.saving, false);
+      assert.equal(harness.anchors.length, 1);
+      assert.match(harness.anchors[0].download, /project-b-/);
+    });
+  }
+}
+
+test("a project A report remains stale after switching A to B and back to A", async () => {
+  const harness = createReportDownloadHarness();
+  const stale = harness.beginReport("downloadRealModelReport");
+  await switchReportHarnessProject(harness, "project-b");
+  await switchReportHarnessProject(harness, "project-a");
+
+  const current = harness.beginReport("downloadEngineeringRoadmap");
+  const pendingState = reportDownloadSnapshot(harness);
+  assert.ok(harness.requests.slice(stale.start, stale.end).every(({ signal }) => signal?.aborted),
+    "both project transitions should invalidate the original report request");
+
+  resolveReportDownloadRequests(harness, stale.start, stale.end);
+  await stale.promise;
+  assert.deepEqual(reportDownloadSnapshot(harness), pendingState,
+    "matching the project ID again must not revive a request from the previous load generation");
+
+  resolveReportDownloadRequests(harness, current.start, current.end);
+  await current.promise;
+  assert.equal(harness.anchors.length, 1);
+  assert.match(harness.anchors[0].download, /engineering-upgrade-evidence-project-a-/);
+  assert.equal(harness.state.saving, false);
+});
+
+for (const [name, outcome] of [
+  ["downloadRealModelReport", "success"],
+  ["downloadEngineeringRoadmap", "failure"],
+]) {
+  test(`unmounted ${name} ignores a late ${outcome} response`, async () => {
+    const harness = createReportDownloadHarness();
+    const pending = harness.beginReport(name);
+    const pendingState = reportDownloadSnapshot(harness);
+
+    const cleanup = harness.runtime.unmount();
+    cleanup();
+    assert.ok(harness.requests.slice(pending.start).every(({ signal }) => signal?.aborted),
+      "unmount should abort report requests");
+    if (outcome === "success") resolveReportDownloadRequests(harness, pending.start, pending.end);
+    else rejectReportDownloadRequests(harness, pending.start, pending.end);
+    await pending.promise;
+
+    assert.deepEqual(reportDownloadSnapshot(harness), pendingState,
+      "a late response after unmount must not create a download or update component state");
+  });
+}
+
+test("a stale same-project report failure cannot clear feedback or saving for the newer export", async () => {
+  const harness = createReportDownloadHarness();
+  const stale = harness.beginReport("downloadRealModelReport");
+  const current = harness.beginReport("downloadEngineeringRoadmap");
+  const pendingState = reportDownloadSnapshot(harness);
+  assert.ok(harness.requests.slice(stale.start, stale.end).every(({ signal }) => signal?.aborted),
+    "starting a newer report should abort the earlier report requests");
+
+  rejectReportDownloadRequests(harness, stale.start, stale.end);
+  await stale.promise;
+  assert.deepEqual(reportDownloadSnapshot(harness), pendingState,
+    "the stale failure and finally must not replace current feedback or clear saving");
+
+  resolveReportDownloadRequests(harness, current.start, current.end);
+  await current.promise;
+  assert.equal(harness.anchors.length, 1);
+  assert.match(harness.anchors[0].download, /engineering-upgrade-evidence-project-a-/);
+  assert.equal(harness.state.saving, false);
 });
