@@ -87,6 +87,39 @@ function compileHandler(name, runtime) {
   return runtime.exports[name];
 }
 
+function compileStartRun(runtime) {
+  const rangeDeclaration = functionDeclaration("integerRangeError");
+  const validationDeclaration = functionDeclaration("autoDirectorStartErrors");
+  const declaration = functionDeclaration("startRun");
+  const compiled = ts.transpileModule(`${rangeDeclaration.getText(sourceFile)}\n${validationDeclaration.getText(sourceFile)}\n${declaration.getText(sourceFile)}\nexports.startRun = startRun;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  vm.runInNewContext(compiled, runtime);
+  return runtime.exports.startRun;
+}
+
+function compileStartValidation() {
+  const rangeDeclaration = functionDeclaration("integerRangeError");
+  const validationDeclaration = functionDeclaration("autoDirectorStartErrors");
+  const compiled = ts.transpileModule(`${rangeDeclaration.getText(sourceFile)}\n${validationDeclaration.getText(sourceFile)}\nexports.validate = autoDirectorStartErrors;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = { exports: {} };
+  vm.runInNewContext(compiled, runtime);
+  return runtime.exports.validate;
+}
+
+function validStartValues() {
+  return {
+    inspiration: "synthetic story seed",
+    target_chapters: 450,
+    max_chapters: 10,
+    target_words_per_chapter: 2800,
+    max_tokens: 50000,
+    tone: "",
+  };
+}
+
 function createDeferred() {
   let resolve;
   let reject;
@@ -94,8 +127,9 @@ function createDeferred() {
   return { promise, resolve, reject };
 }
 
-function createStartHarness({ projectId = "project-a" } = {}) {
+function createStartHarness({ projectId = "project-a", start } = {}) {
   const key = `auto-ui-${projectId}-1700000000000`;
+  const startValues = start || validStartValues();
   const state = { unknown: false, unknownKey: null, busy: false, error: "", run: undefined, showStarter: true };
   const requests = [];
   const apiResult = createDeferred();
@@ -106,7 +140,7 @@ function createStartHarness({ projectId = "project-a" } = {}) {
     startRequestSequence: { current: 0 },
     startOutcomeUnknown: false,
     reconcilingStart: false,
-    start: { inspiration: "synthetic story seed" },
+    start: startValues,
     Date: { now: () => 1700000000000 },
     setBusy(value) { state.busy = value; },
     setError(value) { state.error = value; },
@@ -120,7 +154,7 @@ function createStartHarness({ projectId = "project-a" } = {}) {
     ApiError: class ApiError extends Error {},
   };
   runtime.exports = {};
-  const startRun = compileHandler("startRun", runtime);
+  const startRun = compileStartRun(runtime);
   return { state, requests, apiResult, runtime, startRun, key };
 }
 
@@ -218,6 +252,65 @@ test("failed start creation retains its idempotency key and marks the outcome un
   assert.equal(harness.requests.length, 1, "unknown creation outcome must block a direct retry POST");
 });
 
+test("start configuration validation accepts each advertised lower and upper boundary", () => {
+  const validate = compileStartValidation();
+  const ranges = [
+    ["target_chapters", 1, 100000],
+    ["max_chapters", 1, 100000],
+    ["target_words_per_chapter", 500, 20000],
+    ["max_tokens", 1, 10000000],
+  ];
+
+  for (const [field, minimum, maximum] of ranges) {
+    for (const value of [minimum, maximum]) {
+      const errors = validate({ ...validStartValues(), [field]: value });
+      assert.equal(errors[field], "", `${field}=${value} should be accepted`);
+    }
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(validate(validStartValues()))), {
+    target_chapters: "", max_chapters: "", target_words_per_chapter: "", max_tokens: "",
+  }, "the default start configuration should be valid");
+});
+
+test("start configuration validation rejects empty, noninteger, zero, and out-of-range values per field", () => {
+  const validate = compileStartValidation();
+  const cases = [
+    ["target_chapters", 1, 100000],
+    ["max_chapters", 1, 100000],
+    ["target_words_per_chapter", 500, 20000],
+    ["max_tokens", 1, 10000000],
+  ];
+
+  for (const [field, minimum, maximum] of cases) {
+    for (const value of ["", minimum - 1, maximum + 1, 0, 1.5]) {
+      const errors = validate({ ...validStartValues(), [field]: value });
+      assert.match(errors[field], /整数/, `${field}=${JSON.stringify(value)} should be rejected`);
+    }
+  }
+});
+
+test("invalid start configuration is blocked by the handler before any POST", async () => {
+  for (const invalidValue of ["", 0, 1.5, 100001]) {
+    const harness = createStartHarness({ start: { ...validStartValues(), target_chapters: invalidValue } });
+    await harness.startRun();
+    assert.equal(harness.requests.length, 0, `invalid target_chapters=${JSON.stringify(invalidValue)} must not POST`);
+    assert.equal(harness.state.busy, false, "invalid local values must not enter the pending state");
+  }
+});
+
+test("valid start configuration remains numeric in the creation request", async () => {
+  const harness = createStartHarness();
+  const completion = harness.startRun();
+  assert.equal(harness.requests.length, 1);
+  const body = JSON.parse(harness.requests[0].options.body);
+  for (const field of ["target_chapters", "max_chapters", "target_words_per_chapter", "max_tokens"]) {
+    assert.equal(typeof body[field], "number", `${field} should be sent as a number`);
+    assert.equal(body[field], harness.runtime.start[field]);
+  }
+  harness.apiResult.resolve({ id: "run-started", status: "RUNNING", steps: [] });
+  await completion;
+});
+
 test("start button is disabled while the creation outcome is unknown", () => {
   const button = findNodes(sourceFile, (node) =>
     ts.isJsxElement(node)
@@ -238,11 +331,53 @@ test("start button is disabled while the creation outcome is unknown", () => {
   const compiled = ts.transpileModule(`exports.isDisabled = () => (${expression.getText(sourceFile)});`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
-  const runtime = { exports: {}, busy: false, startOutcomeUnknown: true, reconcilingStart: false, start: { inspiration: "synthetic seed" } };
+  const runtime = { exports: {}, busy: false, startOutcomeUnknown: true, reconcilingStart: false, start: validStartValues(), hasInvalidStartNumbers: false };
   vm.runInNewContext(compiled, runtime);
   assert.equal(runtime.exports.isDisabled(), true, "an unresolved POST must disable another start");
   runtime.startOutcomeUnknown = false;
   assert.equal(runtime.exports.isDisabled(), false, "a confirmed empty result should enable a new start");
+});
+
+test("start inputs expose validation hints and the button disables when any setting is invalid", () => {
+  const expectedFields = [
+    ["target_chapters", "整本规划章节数"],
+    ["max_chapters", "本次自动生成正文"],
+    ["target_words_per_chapter", "每章目标字数"],
+    ["max_tokens", "本次 token 预算"],
+  ];
+  for (const [field, labelText] of expectedFields) {
+    const label = findNodes(sourceFile, (node) => ts.isJsxElement(node)
+      && node.openingElement.tagName.getText(sourceFile) === "label"
+      && node.getText(sourceFile).includes(labelText))[0];
+    assert.ok(label, `${field} label should remain present`);
+    const input = findNodes(label, (node) => ts.isJsxSelfClosingElement(node)
+      && node.tagName.getText(sourceFile) === "input")[0];
+    assert.ok(input, `${field} input should remain present`);
+    const attributes = input.attributes.properties.map((property) => property.getText(sourceFile)).join(" ");
+    assert.match(attributes, /aria-invalid=\{Boolean\(startErrors\./, `${field} must expose invalid state to assistive technology`);
+    assert.match(attributes, /aria-describedby=/, `${field} must reference its help or error text`);
+    assert.match(label.getText(sourceFile), new RegExp(`startErrors\\.${field} \\|\\|`), `${field} should show its own error or its valid-range hint`);
+  }
+
+  const button = findNodes(sourceFile, (node) => ts.isJsxElement(node)
+    && node.openingElement.tagName.getText(sourceFile) === "button"
+    && node.getText(sourceFile).includes("启动自动导演"))[0];
+  const disabled = button.openingElement.attributes.properties.find((property) =>
+    ts.isJsxAttribute(property) && property.name.text === "disabled",
+  );
+  assert.match(disabled?.getText(sourceFile) || "", /hasInvalidStartNumbers/);
+  const expression = disabled?.initializer && ts.isJsxExpression(disabled.initializer) ? disabled.initializer.expression : null;
+  const compiled = ts.transpileModule(`exports.isDisabled = () => (${expression.getText(sourceFile)});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const runtime = {
+    exports: {}, busy: false, startOutcomeUnknown: false, reconcilingStart: false,
+    start: validStartValues(), hasInvalidStartNumbers: false,
+  };
+  vm.runInNewContext(compiled, runtime);
+  assert.equal(runtime.exports.isDisabled(), false, "valid configuration should leave the start CTA enabled");
+  runtime.hasInvalidStartNumbers = true;
+  assert.equal(runtime.exports.isDisabled(), true, "any invalid numeric setting should disable the start CTA");
 });
 
 test("the token budget input updates max_tokens without changing max_chapters", () => {
@@ -261,7 +396,8 @@ test("the token budget input updates max_tokens without changing max_chapters", 
     ts.isJsxAttribute(property) && property.name.text === "onChange",
   );
   assert.ok(onChange?.initializer && ts.isJsxExpression(onChange.initializer) && onChange.initializer.expression, "the token budget input should expose an update handler");
-  const compiled = ts.transpileModule(`exports.update = ${onChange.initializer.expression.getText(sourceFile)};`, {
+  const integerValue = functionDeclaration("startIntegerValue");
+  const compiled = ts.transpileModule(`${integerValue.getText(sourceFile)}\nexports.update = ${onChange.initializer.expression.getText(sourceFile)};`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   let nextStart;
@@ -275,6 +411,31 @@ test("the token budget input updates max_tokens without changing max_chapters", 
 
   assert.equal(nextStart.max_tokens, 90000);
   assert.equal(nextStart.max_chapters, 10, "editing the token budget must not change the chapter count");
+});
+
+test("numeric starter handlers preserve cleared fields as empty values instead of zero", () => {
+  const integerValue = functionDeclaration("startIntegerValue");
+  for (const field of ["target_chapters", "max_chapters", "target_words_per_chapter", "max_tokens"]) {
+    const input = findNodes(sourceFile, (node) => ts.isJsxSelfClosingElement(node)
+      && node.tagName.getText(sourceFile) === "input"
+      && node.getText(sourceFile).includes(`value={start.${field}}`))[0];
+    assert.ok(input, `${field} input should remain present`);
+    const onChange = input.attributes.properties.find((property) =>
+      ts.isJsxAttribute(property) && property.name.text === "onChange",
+    );
+    const compiled = ts.transpileModule(`${integerValue.getText(sourceFile)}\nexports.update = ${onChange.initializer.expression.getText(sourceFile)};`, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    }).outputText;
+    let nextStart;
+    const runtime = {
+      exports: {}, start: validStartValues(),
+      projectSettingsEdited: { current: { inspiration: false, targetWords: false } },
+      setStart(value) { nextStart = value; },
+    };
+    vm.runInNewContext(compiled, runtime);
+    runtime.exports.update({ target: { value: "" } });
+    assert.equal(nextStart[field], "", `clearing ${field} must keep an empty, invalid field`);
+  }
 });
 
 test("authoritative reconciliation finds and routes each matching FULL_AUTO run", async () => {
@@ -625,7 +786,7 @@ test("stale project settings rejection and cleanup do not mutate current form st
 test("starter field handlers mark only the fields the author edits", () => {
   assert.match(page, /projectSettingsEdited\.current\.inspiration = true; setStart\(\{ \.\.\.start, inspiration: event\.target\.value \}\)/,
     "manual inspiration must be protected from a later settings response");
-  assert.match(page, /projectSettingsEdited\.current\.targetWords = true; setStart\(\{ \.\.\.start, target_words_per_chapter: Number\(event\.target\.value\) \}\)/,
+  assert.match(page, /projectSettingsEdited\.current\.targetWords = true; setStart\(\{ \.\.\.start, target_words_per_chapter: startIntegerValue\(event\.target\.value\) \}\)/,
     "manual chapter word target must be protected from a later settings response");
 });
 
