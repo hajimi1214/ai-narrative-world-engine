@@ -103,6 +103,11 @@ function volumesForProject(projectId: string, loadedProjectId: string | null, vo
 }
 
 type VolumeProjectScope = { projectId: string; generation: number };
+type VolumeActionLock = {
+  requestScope: VolumeProjectScope;
+  volumeId: string;
+  action: string;
+};
 
 function isCurrentVolumeProjectRequest(requestScope: VolumeProjectScope, currentScope: VolumeProjectScope) {
   return requestScope.projectId === currentScope.projectId && requestScope.generation === currentScope.generation;
@@ -144,6 +149,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   if (currentProjectScope.current.projectId !== params.id) {
     currentProjectScope.current = { projectId: params.id, generation: currentProjectScope.current.generation + 1 };
   }
+  const volumeActionLock = useRef<VolumeActionLock | null>(null);
   const [sync, setSync] = useState<LiveSyncState>(initialSyncState);
   const [syncProjectId, setSyncProjectId] = useState<string | null>(null);
   const projectVolumes = volumesForProject(params.id, loadedProjectId, volumes);
@@ -155,6 +161,9 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   useEffect(() => {
     let cancelled = false;
     const projectId = params.id;
+    if (volumeActionLock.current && !isCurrentVolumeProjectRequest(volumeActionLock.current.requestScope, currentProjectScope.current)) {
+      volumeActionLock.current = null;
+    }
     setLoadedProjectId(null);
     setVolumes([]);
     setEditingVolumeId(null);
@@ -239,12 +248,26 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
   function showActionError(reason: unknown, fallback: string) {
     setError(reason instanceof ApiError ? reason.message : fallback);
   }
+  function beginVolumeAction(volumeId: string, actionName: string) {
+    const requestScope = currentProjectScope.current;
+    if (requestScope.projectId !== params.id) return null;
+    if (volumeActionLock.current && isCurrentVolumeProjectRequest(volumeActionLock.current.requestScope, requestScope)) return null;
+
+    const lock = { requestScope, volumeId, action: actionName };
+    volumeActionLock.current = lock;
+    return lock;
+  }
+  function releaseVolumeAction(lock: VolumeActionLock) {
+    if (volumeActionLock.current === lock) volumeActionLock.current = null;
+  }
   async function action(
     volume: Volume,
     path: "start" | "continue" | "extend" | "seal",
     body: Record<string, unknown> = {},
   ) {
-    const requestScope = currentProjectScope.current;
+    const lock = beginVolumeAction(volume.id, path);
+    if (!lock) return;
+    const requestScope = lock.requestScope;
     setBusy(true);
     setError("");
     setMessage("");
@@ -260,6 +283,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     } catch (reason: unknown) {
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "卷操作失败");
     } finally {
+      releaseVolumeAction(lock);
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }
@@ -268,7 +292,9 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     void action(volume, "seal", { author_confirmed: true });
   }
   async function startNextVolume(volume: Volume) {
-    const requestScope = currentProjectScope.current;
+    const lock = beginVolumeAction(volume.id, "start-next");
+    if (!lock) return;
+    const requestScope = lock.requestScope;
     setBusy(true);
     setError("");
     setMessage("");
@@ -288,6 +314,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     } catch (reason: unknown) {
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "无法开始下一卷");
     } finally {
+      releaseVolumeAction(lock);
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }
@@ -312,9 +339,11 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     setPlanDraft(savedDraft || initialDraft);
   }
   async function resumeSuccessorRun(volume: Volume, savePlan: boolean) {
-    const requestScope = currentProjectScope.current;
     const checkpoint = volume.auto_cross_volume_checkpoint;
     if (!checkpoint) return;
+    const lock = beginVolumeAction(volume.id, savePlan ? "resume-save-plan" : "resume");
+    if (!lock) return;
+    const requestScope = lock.requestScope;
     setBusy(true);
     setError("");
     setPlanError("");
@@ -369,6 +398,7 @@ export default function VolumesPage({ params }: { params: { id: string } }) {
     } catch (reason: unknown) {
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) showActionError(reason, "无法恢复原自动运行");
     } finally {
+      releaseVolumeAction(lock);
       if (isCurrentVolumeProjectRequest(requestScope, currentProjectScope.current)) setBusy(false);
     }
   }

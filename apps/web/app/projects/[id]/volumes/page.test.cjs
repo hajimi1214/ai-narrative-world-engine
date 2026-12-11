@@ -89,12 +89,36 @@ function findFunctionDeclaration(name) {
 
 const volumeActionDeclaration = findFunctionDeclaration("action");
 assert.ok(volumeActionDeclaration, "the existing volume action should remain testable");
-const volumeActionCompiled = ts.transpileModule(`exports.action = ${volumeActionDeclaration.getText(sourceFile)};`, {
+const beginVolumeActionDeclaration = findFunctionDeclaration("beginVolumeAction");
+const releaseVolumeActionDeclaration = findFunctionDeclaration("releaseVolumeAction");
+assert.ok(beginVolumeActionDeclaration && releaseVolumeActionDeclaration, "volume action locks should remain testable");
+const volumeActionCompiled = ts.transpileModule([
+  beginVolumeActionDeclaration.getText(sourceFile),
+  releaseVolumeActionDeclaration.getText(sourceFile),
+  volumeActionDeclaration.getText(sourceFile),
+  "exports.action = action;",
+].join("\n"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const confirmSealDeclaration = findFunctionDeclaration("confirmSeal");
 assert.ok(confirmSealDeclaration, "explicit seal confirmation should remain testable");
 const confirmSealCompiled = ts.transpileModule(`exports.confirmSeal = ${confirmSealDeclaration.getText(sourceFile)};`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText;
+
+const volumeSingleFlightFunctionNames = [
+  "beginVolumeAction",
+  "releaseVolumeAction",
+  "action",
+  "startNextVolume",
+  "resumeSuccessorRun",
+];
+const volumeSingleFlightFunctions = volumeSingleFlightFunctionNames.map((name) => {
+  const declaration = findFunctionDeclaration(name);
+  assert.ok(declaration, `${name} should remain testable through the actual page function`);
+  return declaration.getText(sourceFile);
+}).join("\n") + `\nexports.actions = { ${volumeSingleFlightFunctionNames.join(", ")} };`;
+const volumeSingleFlightCompiled = ts.transpileModule(volumeSingleFlightFunctions, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 
@@ -153,11 +177,31 @@ function createPlanDraftPersistenceHarness({ fail = false, previous = "stored-be
 function createVolumeActionHarness() {
   const request = deferred();
   const scope = { projectId: "project-a", generation: 1 };
+  const params = { id: "project-a" };
+  const volumeActionLock = { current: null };
   const state = { busy: false, errors: [], messages: [], confirmationVolumeIds: [], refreshes: 0, requests: [] };
   class TestApiError extends Error {}
   const runtime = {
     exports: {},
+    params,
     currentProjectScope: { current: scope },
+    volumeActionLock,
+    beginVolumeAction(volumeId, actionName) {
+      if (volumeActionLock.current && helper.isCurrentVolumeProjectRequest(volumeActionLock.current.requestScope, scope)) return null;
+      const lock = { requestScope: scope, volumeId, action: actionName };
+      volumeActionLock.current = lock;
+      return lock;
+    },
+    releaseVolumeAction(lock) {
+      if (volumeActionLock.current === lock) volumeActionLock.current = null;
+    },
+    beginVolumeAction(volumeId, actionName) {
+      if (volumeActionLock.current && helper.isCurrentVolumeProjectRequest(volumeActionLock.current.requestScope, scope)) return null;
+      const lock = { requestScope: scope, volumeId, action: actionName };
+      volumeActionLock.current = lock;
+      return lock;
+    },
+    releaseVolumeAction(lock) { if (volumeActionLock.current === lock) volumeActionLock.current = null; },
     setBusy(value) { state.busy = value; },
     setError(value) { state.errors.push(value); },
     setMessage(value) { state.messages.push(value); },
@@ -170,7 +214,73 @@ function createVolumeActionHarness() {
     api(path, options) { state.requests.push({ path, options }); return request.promise; },
   };
   vm.runInNewContext(volumeActionCompiled, runtime);
-  return { state, action: runtime.exports.action, request };
+  return { state, action: runtime.exports.action, request, params, volumeActionLock };
+}
+
+function createVolumeSingleFlightHarness() {
+  const state = {
+    busy: [],
+    errors: [],
+    messages: [],
+    planErrors: [],
+    confirmationVolumeIds: [],
+    editingVolumeIds: [],
+    storageErrors: [],
+    refreshes: 0,
+    requests: [],
+  };
+  const currentProjectScope = { current: { projectId: "project-a", generation: 1 } };
+  const volumeActionLock = { current: null };
+  const params = { id: "project-a" };
+  const planDraft = { goal: "下一卷目标", conflict: "下一卷冲突", closingState: '{"world.status":"resolved"}' };
+  class TestApiError extends Error {}
+  const runtime = {
+    exports: {},
+    currentProjectScope,
+    currentProjectId: { current: "project-a" },
+    volumeActionLock,
+    params,
+    planDraft,
+    JSON,
+    Promise,
+    ApiError: TestApiError,
+    isCurrentVolumeProjectRequest: helper.isCurrentVolumeProjectRequest,
+    volumeActionSubmittedMessage: helper.volumeActionSubmittedMessage,
+    setBusy(value) { state.busy.push(value); },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    setPlanError(value) { state.planErrors.push(value); },
+    setPlanDraftStorageError(value) { state.storageErrors.push(value); },
+    setSealConfirmationVolumeId(value) { state.confirmationVolumeIds.push(value); },
+    setEditingVolumeId(value) { state.editingVolumeIds.push(value); },
+    showActionError(reason, fallback) { state.errors.push(reason instanceof TestApiError ? reason.message : fallback); },
+    pollerRef: { current: { refresh() { state.refreshes += 1; } } },
+    volumePlanDraftStorageKey() { return null; },
+    api(path, options) {
+      const request = deferred();
+      state.requests.push({ path, options, ...request });
+      return request.promise;
+    },
+  };
+  vm.runInNewContext(volumeSingleFlightCompiled, runtime);
+  return { state, currentProjectScope, volumeActionLock, params, planDraft, ...runtime.exports.actions };
+}
+
+function successorVolume(id = "volume-a", volumeNumber = 1) {
+  return {
+    id,
+    volume_number: volumeNumber,
+    volume_goal: "下一卷目标",
+    core_conflict: "下一卷冲突",
+    target_closing_state: { "world.status": "resolved" },
+    auto_cross_volume_checkpoint: {
+      status: "AWAITING_AUTHOR_PLAN",
+      run_id: "run-a",
+      source_snapshot_id: "snapshot-a",
+      next_volume_id: "volume-next",
+      missing_fields: ["volume_goal"],
+    },
+  };
 }
 
 const chapterLinkSource = fs.readFileSync(path.join(__dirname, "../../../continuity-evidence-links.ts"), "utf8");
@@ -263,11 +373,12 @@ test("volume action success, error, and cleanup only update the captured project
   const end = source.indexOf("async function startNextVolume", start);
   const action = source.slice(start, end);
   assert.ok(start >= 0 && end > start, "volume action should remain a bounded function");
-  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /const requestScope = lock\.requestScope/);
+  assert.match(action, /const lock = beginVolumeAction\(volume\.id, path\)/);
   assert.match(action, /await api\(`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/\$\{path\}`/);
   assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(volumeActionSubmittedMessage/);
   assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
-  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+  assert.match(action, /finally\s*\{\s*releaseVolumeAction\(lock\);\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
 });
 
 test("the first eligible seal click only opens confirmation and sends no request", () => {
@@ -357,17 +468,124 @@ test("failed seal stays retryable and reports the action error", async () => {
   assert.match(source, /sealConfirmationVolumeId === volume\.id/);
 });
 
+test("a synchronous duplicate volume action sends one request and allows a later retry", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volume = { id: "volume-a", volume_number: 1 };
+  const first = harness.action(volume, "continue");
+  const duplicate = harness.action(volume, "continue");
+
+  assert.equal(harness.state.requests.length, 1, "the same volume action must be single-flight");
+  assert.equal(harness.volumeActionLock.current.volumeId, "volume-a");
+  assert.equal(harness.volumeActionLock.current.action, "continue");
+  harness.state.requests[0].resolve({ ok: true });
+  await Promise.all([first, duplicate]);
+  assert.equal(harness.volumeActionLock.current, null, "the lock must release after success");
+
+  const retry = harness.action(volume, "continue");
+  assert.equal(harness.state.requests.length, 2, "a settled action must be retryable");
+  harness.state.requests[1].resolve({ ok: true });
+  await retry;
+});
+
+test("a failed volume action releases its lock for retry", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volume = { id: "volume-a", volume_number: 1 };
+  const failed = harness.action(volume, "extend", { window_size: 5 });
+  harness.state.requests[0].reject(new Error("synthetic action failure"));
+  await failed;
+
+  assert.equal(harness.volumeActionLock.current, null, "a failed action must release its lock");
+  assert.equal(harness.state.errors.at(-1), "卷操作失败");
+  const retry = harness.action(volume, "extend", { window_size: 5 });
+  assert.equal(harness.state.requests.length, 2);
+  harness.state.requests[1].resolve({ ok: true });
+  await retry;
+});
+
+test("duplicate start-next-volume calls share both POST requests and can retry after settling", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volume = successorVolume("sealed-volume", 1);
+  const first = harness.startNextVolume(volume);
+  const duplicate = harness.startNextVolume(volume);
+
+  assert.equal(harness.state.requests.length, 1, "duplicate calls must share the next-volume creation request");
+  harness.state.requests[0].resolve({ volume: { id: "volume-next", volume_number: 2 } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.requests.length, 2, "the shared call must issue one start request after creation");
+  assert.match(harness.state.requests[1].path, /\/volumes\/volume-next\/start$/);
+  harness.state.requests[1].resolve({ status: "RUNNING" });
+  await Promise.all([first, duplicate]);
+  assert.equal(harness.volumeActionLock.current, null);
+
+  const retry = harness.startNextVolume(volume);
+  assert.equal(harness.state.requests.length, 3, "a settled two-step action must be retryable");
+  harness.state.requests[2].resolve({ volume: { id: "volume-next-2", volume_number: 2 } });
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.state.requests[3].resolve({ status: "RUNNING" });
+  await retry;
+});
+
+test("duplicate successor-plan resume calls share PATCH and continue and can retry", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volume = successorVolume();
+  const first = harness.resumeSuccessorRun(volume, true);
+  const duplicate = harness.resumeSuccessorRun(volume, true);
+
+  assert.equal(harness.state.requests.length, 1, "duplicate resume calls must share the contract PATCH");
+  assert.equal(harness.volumeActionLock.current.action, "resume-save-plan");
+  harness.state.requests[0].resolve({ ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.state.requests.length, 2, "the shared resume must continue the original run once");
+  assert.match(harness.state.requests[1].path, /author-guided-volume\/runs\/run-a\/continue$/);
+  harness.state.requests[1].resolve({ status: "RUNNING" });
+  await Promise.all([first, duplicate]);
+  assert.equal(harness.volumeActionLock.current, null);
+
+  const retry = harness.resumeSuccessorRun(volume, true);
+  assert.equal(harness.state.requests.length, 3, "a settled resume must be retryable");
+  harness.state.requests[2].resolve({ ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  harness.state.requests[3].resolve({ status: "RUNNING" });
+  await retry;
+});
+
+test("an old project's volume action finally cannot release the current project's lock", async () => {
+  const harness = createVolumeSingleFlightHarness();
+  const volumeA = { id: "volume-a", volume_number: 1 };
+  const volumeB = { id: "volume-b", volume_number: 2 };
+  const oldAction = harness.action(volumeA, "continue");
+  assert.equal(harness.state.requests.length, 1);
+
+  harness.params.id = "project-b";
+  harness.currentProjectScope.current = { projectId: "project-b", generation: 2 };
+  const currentAction = harness.action(volumeB, "continue");
+  assert.equal(harness.state.requests.length, 2);
+  assert.deepEqual(harness.volumeActionLock.current.requestScope, { projectId: "project-b", generation: 2 });
+  assert.equal(harness.volumeActionLock.current.volumeId, "volume-b");
+
+  harness.state.requests[0].resolve({ ok: true });
+  await oldAction;
+  assert.deepEqual(harness.volumeActionLock.current.requestScope, { projectId: "project-b", generation: 2 }, "stale finally must preserve the current project's lock");
+  const duplicateCurrent = harness.action(volumeB, "continue");
+  assert.equal(harness.state.requests.length, 2, "the current project's lock must still block duplicates");
+
+  harness.state.requests[1].resolve({ ok: true });
+  await Promise.all([currentAction, duplicateCurrent]);
+  assert.equal(harness.volumeActionLock.current, null);
+});
+
 test("starting the next volume gates success, error, and cleanup by the captured project", () => {
   const start = source.indexOf("async function startNextVolume");
   const end = source.indexOf("function editSuccessorPlan", start);
   const action = source.slice(start, end);
   assert.ok(start >= 0 && end > start, "start-next-volume action should remain bounded");
-  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /const requestScope = lock\.requestScope/);
+  assert.match(action, /const lock = beginVolumeAction\(volume\.id, "start-next"\)/);
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/next`/);
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{result\.volume\.id\}\/start`/);
   assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setMessage\(/);
   assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
-  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+  assert.match(action, /finally\s*\{\s*releaseVolumeAction\(lock\);\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
 });
 
 test("resuming an automatic run gates success, error, and cleanup by the captured project", () => {
@@ -375,12 +593,13 @@ test("resuming an automatic run gates success, error, and cleanup by the capture
   const end = source.indexOf("const syncLabel", start);
   const action = source.slice(start, end);
   assert.ok(start >= 0 && end > start, "resume-successor action should remain bounded");
-  assert.match(action, /const requestScope = currentProjectScope\.current/);
+  assert.match(action, /const requestScope = lock\.requestScope/);
+  assert.match(action, /const lock = beginVolumeAction\(volume\.id, savePlan \? "resume-save-plan" : "resume"\)/);
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/volumes\/\$\{volume\.id\}\/contract`/);
   assert.match(action, /`\/projects\/\$\{requestScope\.projectId\}\/author-guided-volume\/runs\/\$\{checkpoint\.run_id\}\/continue`/);
   assert.match(action, /if \(!isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) return;[\s\S]*?setEditingVolumeId\(null\)/);
   assert.match(action, /catch \(reason: unknown\)\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) showActionError/);
-  assert.match(action, /finally\s*\{\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
+  assert.match(action, /finally\s*\{\s*releaseVolumeAction\(lock\);\s*if \(isCurrentVolumeProjectRequest\(requestScope, currentProjectScope\.current\)\) setBusy\(false\)/);
 });
 
 test("volume action clears stale feedback and reports success before refreshing", () => {
