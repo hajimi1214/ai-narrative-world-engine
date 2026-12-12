@@ -20,6 +20,7 @@ import { filterChapterList, filterChapterQuality } from "../../../chapter-list-f
 import { summarizeTimelineErrors } from "../../../timeline-error-summary";
 import { continuitySceneHref } from "../../../continuity-scene-links";
 import { chapterMarkdownExport } from "../../../chapter-markdown-export";
+import { offlineBookMaxBytes, parseOfflineBook } from "../../../offline-book";
 import { OfflineProseSearch } from "../../../../components/chapters/offline-prose-search";
 
 type PlanChapter = Record<string, any> & { id: string; number: number; title: string };
@@ -67,7 +68,7 @@ function parseOfflineChapterDraftJsonFile(
   expectedPlanChapterId?: string,
 ) {
   if (!fileName.toLowerCase().endsWith(".json")) throw new Error("只能导入 .json 离线稿备份。");
-  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_CHAPTER_IMPORT_BYTES) throw new Error("JSON 文件不能超过 5 MiB。");
+  if (!Number.isSafeInteger(size) || size < 0 || size > offlineBookMaxBytes || buffer.byteLength > offlineBookMaxBytes) throw new Error("JSON 文件不能超过 16 MiB。");
   let raw: string;
   try {
     raw = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
@@ -83,6 +84,15 @@ function parseOfflineChapterDraftJsonFile(
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JSON 不是有效的本机章节备份。");
   const record = value as Record<string, unknown>;
+  if (record.schema_version === "offline-book.v1") {
+    if (!Number.isInteger(chapterNumber) || chapterNumber < 1 || chapterNumber > 12) throw new Error("当前章节编号无效，未导入整书备份。");
+    const chapter = parseOfflineBook(raw).chapters.find((item) => item.number === chapterNumber);
+    if (!chapter) throw new Error(`整书备份缺少第 ${chapterNumber} 章，未导入。`);
+    if (!chapter.body.trim()) throw new Error(`整书备份第 ${chapterNumber} 章正文为空，未导入。`);
+    if (chapterCharacterCount(chapter.body) > 500_000) throw new Error("整书备份所选章节超过 500,000 字符，未导入。");
+    return chapter.body;
+  }
+  if (size > MAX_CHAPTER_IMPORT_BYTES || buffer.byteLength > MAX_CHAPTER_IMPORT_BYTES) throw new Error("JSON 文件不能超过 5 MiB。");
   const hasProjectId = Object.prototype.hasOwnProperty.call(record, "project_id");
   const hasPlanChapterId = Object.prototype.hasOwnProperty.call(record, "plan_chapter_id");
   const ownershipMatches = (!hasProjectId || (
@@ -101,6 +111,7 @@ function parseOfflineChapterDraftJsonFile(
     || !Number.isFinite(Date.parse(record.saved_at))) {
     throw new Error("JSON 备份格式无效或不属于当前章节，未导入。");
   }
+  if (!record.content.trim()) throw new Error("JSON 离线稿正文为空，未导入。");
   if (chapterCharacterCount(record.content) > 500_000) throw new Error("JSON 离线稿超过 500,000 字符，未导入。");
   return record.content;
 }
@@ -817,8 +828,9 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
     input.value = "";
     if (!file || !canImportEdit || !editBase || !chapterId || !row) return;
     const isJsonBackup = file.name.toLowerCase().endsWith(".json");
-    if (!isJsonBackup && !file.name.toLowerCase().endsWith(".txt")) { setError("只能导入 .txt 或同章节 .json 备份。"); return; }
-    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_CHAPTER_IMPORT_BYTES) { setError(`${isJsonBackup ? "JSON" : "TXT"} 文件不能超过 5 MiB。`); return; }
+    if (!isJsonBackup && !file.name.toLowerCase().endsWith(".txt")) { setError("只能导入 .txt、同章节或整书 .json 备份。"); return; }
+    const maxImportBytes = isJsonBackup ? offlineBookMaxBytes : MAX_CHAPTER_IMPORT_BYTES;
+    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > maxImportBytes) { setError(`${isJsonBackup ? "JSON 文件不能超过 16 MiB" : "TXT 文件不能超过 5 MiB"}。`); return; }
 
     const importChapterId = chapterId;
     const importChapterNumber = row.number;
@@ -845,7 +857,7 @@ export default function ChaptersPage({ params }: { params: { id: string } }) {
       ) return;
       setEditContent(content);
       setSelectedFinding(null);
-      setMessage(`${isJsonBackup ? "本机 JSON 备份" : "本地 TXT"} 已载入编辑框；内容尚未保存，点击“保存工作稿”才会创建新版本。`);
+      setMessage(`${isJsonBackup ? "本机 JSON 备份" : "本地 TXT"} 已载入第 ${importChapterNumber} 章编辑框；内容尚未保存，点击“保存工作稿”才会创建新版本。`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法读取 TXT 文件，原有编辑内容保持不变。");
     } finally {

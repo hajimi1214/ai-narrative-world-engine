@@ -32,11 +32,22 @@ const declarations = sourceFile.statements.filter((statement) => ts.isFunctionDe
 assert.equal(declarations.length, 13, "shared chapter calculations, project ownership, navigation, TXT/JSON validation, local-draft helpers, and task-brief formatting should stay available");
 const importSizeConstant = sourceFile.statements.find((statement) => ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => declaration.name.getText(sourceFile) === "MAX_CHAPTER_IMPORT_BYTES"));
 assert.ok(importSizeConstant, "the TXT input size cap should stay explicit");
+const offlineNotesHelper = {};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, "../../../offline-notes.ts"), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText, { exports: offlineNotesHelper, TextEncoder, TextDecoder, Error });
+const offlineBookHelper = {};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, "../../../offline-book.ts"), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+}).outputText, {
+  exports: offlineBookHelper, TextEncoder, Error,
+  require(name) { assert.equal(name, "./offline-notes"); return offlineNotesHelper; },
+});
 const compiled = ts.transpileModule(`${importSizeConstant.getText(sourceFile)}\n${declarations.map((declaration) => `export ${declaration.getText(sourceFile)}`).join("\n")}`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText;
 const helper = {};
-vm.runInNewContext(compiled, { exports: helper, TextDecoder });
+vm.runInNewContext(compiled, { exports: helper, TextDecoder, Error, ...offlineBookHelper });
 const chapterVersionHistorySource = fs.readFileSync(path.join(__dirname, "../../../chapter-version-history.ts"), "utf8");
 const chapterVersionHistoryCompiled = ts.transpileModule(chapterVersionHistorySource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
@@ -110,6 +121,8 @@ function createChapterEditorImport(file, overrides = {}) {
   const input = { files: [file], value: file.name };
   const handler = compileEventHandler("importEdit", {
     MAX_CHAPTER_IMPORT_BYTES: 5 * 1024 * 1024,
+    offlineBookMaxBytes: offlineBookHelper.offlineBookMaxBytes,
+    Error,
     canImportEdit: true,
     editBase: { draftId: "draft-9" },
     chapterId: "chapter-9",
@@ -131,9 +144,25 @@ function createChapterEditorImport(file, overrides = {}) {
     setSelectedFinding(value) { events.push(["finding", value]); },
     api() { events.push(["api"]); throw new Error("chapter file import must not call API"); },
     fetch() { events.push(["fetch"]); throw new Error("chapter file import must not call fetch"); },
+    run() { events.push(["run"]); throw new Error("chapter file import must not start a mutation"); },
+    saveEdit() { events.push(["save"]); throw new Error("chapter file import must require explicit save"); },
     ...overrides,
   });
   return { events, handler, input, refs };
+}
+
+function syntheticOfflineBook() {
+  return {
+    schema_version: "offline-book.v1",
+    title: "合成整书导入夹具",
+    exported_at: "2026-12-10T01:02:03.000Z",
+    chapters: Array.from({ length: 12 }, (_, index) => ({
+      number: index + 1,
+      title: `合成第${index + 1}章`,
+      body: `合成第${index + 1}章正文。\r\n\n第二段🌊`,
+      saved_at: "2026-12-10T01:02:03.000Z",
+    })),
+  };
 }
 
 function createChapterJsonExport(options = {}) {
@@ -1595,6 +1624,135 @@ test("offline chapter JSON backup enforces the byte and character caps", () => {
   assert.throws(() => helper.parseOfflineChapterDraftJsonFile("chapter.txt", bytes.byteLength, bytes.buffer, 9), /只能导入 \.json/);
 });
 
+test("full-book JSON import extracts the selected chapter body unchanged", () => {
+  const book = syntheticOfflineBook();
+  const bytes = new TextEncoder().encode(JSON.stringify(book));
+
+  assert.equal(helper.parseOfflineChapterDraftJsonFile(
+    "book.json", bytes.byteLength, bytes.buffer, 9, "project-2", "plan-chapter-9",
+  ), book.chapters[8].body);
+});
+
+test("full-book JSON import selects by chapter number when backup entries are reordered", () => {
+  const book = syntheticOfflineBook();
+  const expected = book.chapters[8].body;
+  book.chapters.reverse();
+  const bytes = new TextEncoder().encode(JSON.stringify(book));
+
+  assert.equal(helper.parseOfflineChapterDraftJsonFile("book.json", bytes.byteLength, bytes.buffer, 9), expected);
+});
+
+for (const [name, change] of [
+  ["missing selected chapter", (book) => { book.chapters.splice(8, 1); }],
+  ["missing another chapter", (book) => { book.chapters.pop(); }],
+  ["an extra chapter", (book) => { book.chapters.push({ ...book.chapters[0], number: 13 }); }],
+  ["duplicate chapter numbers", (book) => { book.chapters[0].number = 9; }],
+  ["malformed chapter body", (book) => { book.chapters[0].body = null; }],
+  ["empty selected chapter", (book) => { book.chapters[8].body = ""; }],
+  ["whitespace-only selected chapter", (book) => { book.chapters[8].body = " \r\n\t"; }],
+]) {
+  test(`full-book JSON import rejects ${name}`, () => {
+    const book = syntheticOfflineBook();
+    change(book);
+    const bytes = new TextEncoder().encode(JSON.stringify(book));
+
+    assert.throws(() => helper.parseOfflineChapterDraftJsonFile("book.json", bytes.byteLength, bytes.buffer, 9), /未导入/);
+  });
+}
+
+for (const size of [5 * 1024 * 1024 + 1, 16 * 1024 * 1024]) {
+  test(`full-book JSON import accepts ${size} declared bytes without the single-chapter cap`, () => {
+    const book = syntheticOfflineBook();
+    const bytes = new TextEncoder().encode(JSON.stringify(book));
+
+    assert.equal(helper.parseOfflineChapterDraftJsonFile("book.json", size, bytes.buffer, 9), book.chapters[8].body);
+  });
+}
+
+test("chapter JSON and TXT imports still accept their exact 5 MiB boundary", () => {
+  const backup = {
+    schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "合成单章",
+    content: "合成单章正文", saved_at: "2026-12-10T01:02:03.000Z",
+  };
+  const json = new TextEncoder().encode(JSON.stringify(backup));
+  const txt = new TextEncoder().encode(backup.content);
+
+  assert.deepEqual([
+    helper.parseOfflineChapterDraftJsonFile("chapter.json", 5 * 1024 * 1024, json.buffer, 9),
+    helper.decodeChapterTextFile("chapter.txt", 5 * 1024 * 1024, txt.buffer),
+  ], [backup.content, backup.content]);
+});
+
+for (const [name, size, limit] of [
+  ["book.json", 16 * 1024 * 1024 + 1, /16 MiB/],
+  ["chapter.txt", 5 * 1024 * 1024 + 1, /5 MiB/],
+]) {
+  test(`chapter editor rejects oversized ${name} before reading file content`, async () => {
+    let reads = 0;
+    const { events, handler, input } = createChapterEditorImport({
+      name, size, arrayBuffer: async () => { reads += 1; return new ArrayBuffer(0); },
+    });
+
+    await handler({ currentTarget: input });
+
+    assert.deepEqual({
+      reads,
+      staged: events.some(([kind]) => kind === "content" || kind === "confirm" || kind === "importing"),
+      errorMatches: events.some(([kind, message]) => kind === "error" && limit.test(message)),
+    }, { reads: 0, staged: false, errorMatches: true });
+  });
+}
+
+test("chapter JSON import keeps the 5 MiB schema limit after reading the envelope", async () => {
+  const bytes = new TextEncoder().encode(JSON.stringify({
+    schema_version: "offline-chapter-draft.v1", chapter_number: 9, title: "合成单章",
+    content: "应保留原编辑", saved_at: "2026-12-10T01:02:03.000Z",
+  }));
+  let reads = 0;
+  const { events, handler, input } = createChapterEditorImport({
+    name: "chapter.json", size: 5 * 1024 * 1024 + 1,
+    arrayBuffer: async () => { reads += 1; return bytes.buffer; },
+  });
+
+  await handler({ currentTarget: input });
+
+  assert.deepEqual({
+    reads,
+    staged: events.some(([kind]) => kind === "content" || kind === "confirm"),
+    errorMatches: events.some(([kind, message]) => kind === "error" && /5 MiB/.test(message)),
+  }, { reads: 1, staged: false, errorMatches: true });
+});
+
+test("full-book import over 5 MiB stages only the selected chapter and still requires explicit save", async () => {
+  const book = syntheticOfflineBook();
+  const bytes = new TextEncoder().encode(JSON.stringify(book));
+  const { events, handler, input } = createChapterEditorImport({
+    name: "book.json", size: 16 * 1024 * 1024, arrayBuffer: async () => bytes.buffer,
+  });
+
+  await handler({ currentTarget: input });
+
+  assert.deepEqual(events.filter(([kind]) => ["content", "api", "fetch", "run", "save"].includes(kind)), [["content", book.chapters[8].body]], "import must stage one chapter without persistence or a server request");
+  assert.match(events.filter(([kind]) => kind === "message").at(-1)[1], /第 9 章.*尚未保存.*保存工作稿/);
+});
+
+test("a delayed full-book read cannot replace the editor after chapter selection changes", async () => {
+  const bytes = new TextEncoder().encode(JSON.stringify(syntheticOfflineBook()));
+  let finishRead;
+  const { events, handler, input, refs } = createChapterEditorImport({
+    name: "book.json", size: bytes.byteLength,
+    arrayBuffer: () => new Promise((resolve) => { finishRead = () => resolve(bytes.buffer); }),
+  });
+
+  const pending = handler({ currentTarget: input });
+  refs.currentChapterId.current = "chapter-10";
+  refs.chapterLoad.current += 1;
+  finishRead();
+  await pending;
+
+  assert.deepEqual(events.filter(([kind]) => ["confirm", "content", "api", "fetch", "run", "save"].includes(kind)), []);
+});
+
 test("the formal chapter editor imports a matching JSON backup only after validation and confirmation", async () => {
   const backup = {
     schema_version: "offline-chapter-draft.v1",
@@ -1934,9 +2092,9 @@ test("chapter TXT selection stages editor text locally and requires explicit sav
   const handler = source.slice(start, end);
   assert.match(handler, /if \(!file \|\| !canImportEdit \|\| !editBase \|\| !chapterId(?: \|\| !row)?\) return;/);
   assert.match(handler, /hasUnsavedChanges && !window\.confirm\(/);
-  assert.doesNotMatch(handler, /\b(?:api|fetch|run)\s*\(/);
+  assert.doesNotMatch(handler, /\b(?:api|fetch|run|saveEdit)\s*\(/);
   assert.ok(handler.indexOf("decodeChapterTextFile(") < handler.indexOf("setEditContent(content)"), "validate the local file before staging it in the editor");
-  assert.match(handler, /setMessage\(`\$\{isJsonBackup \? "本机 JSON 备份" : "本地 TXT"\} 已载入编辑框；内容尚未保存/);
+  assert.match(handler, /setMessage\(`\$\{isJsonBackup \? "本机 JSON 备份" : "本地 TXT"\} 已载入第 \$\{importChapterNumber\} 章编辑框；内容尚未保存/);
   assert.match(source, /const saveEdit = async \(\) => \{[\s\S]*await run\(`\/projects\/\$\{params\.id\}\/chapters\/\$\{chapterId\}\/writer\/edit`/);
 });
 
