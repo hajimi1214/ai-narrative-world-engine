@@ -1,0 +1,407 @@
+"""Synthetic tests for the offline delivery ZIP validator."""
+
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import unittest
+import warnings
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+if __package__:
+    from . import validate_offline_delivery as validator
+else:
+    import validate_offline_delivery as validator
+
+
+SCRIPT_PATH = Path(__file__).with_name("validate_offline_delivery.py")
+DELIVERY_NAMES = (
+    "manuscript.txt",
+    "manuscript.md",
+    "book.json",
+    "delivery-check.json",
+)
+INVALID_RESULT = {
+    "status": "INVALID_ARCHIVE",
+    "check_type": "STRUCTURE_ONLY",
+    "planned_chapter_count": 12,
+    "saved_chapter_count": 0,
+    "missing_chapter_count": 0,
+    "saved_character_count": 0,
+    "literary_quality_status": "NOT_ASSESSED",
+    "quality_approval": "NOT_GRANTED",
+}
+
+
+def _han_count(text):
+    return sum(
+        1
+        for character in text
+        if (name := unicodedata.name(character, "")).startswith(
+            ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")
+        )
+    )
+
+
+def _make_book(bodies=None):
+    bodies = bodies or [f"合成正文第{number}章🌊" for number in range(1, 13)]
+    chapters = [
+        {
+            "number": number,
+            "title": f"合成第{number}章",
+            "body": body,
+            "saved_at": "2026-12-12T01:00:00.000Z" if body else None,
+        }
+        for number, body in enumerate(bodies, start=1)
+    ]
+    return {
+        "schema_version": "offline-book.v1",
+        "title": "PRIVATE_SYNTHETIC_TITLE",
+        "exported_at": "2026-12-12T01:00:00.000Z",
+        "chapters": chapters,
+    }
+
+
+def _chapter_title(chapter):
+    return chapter["title"].strip() or f"第{chapter['number']}章"
+
+
+def _manuscript_text(book):
+    return (
+        f"{book['title']}\n\n本机工作稿\n\n"
+        + "\n\n\n".join(
+            f"{_chapter_title(chapter)}\n\n{chapter['body']}"
+            for chapter in sorted(book["chapters"], key=lambda item: item["number"])
+        )
+    )
+
+
+def _manuscript_markdown(book):
+    return (
+        f"# {book['title']}\n\n本机工作稿\n\n"
+        + "\n\n".join(
+            f"## {_chapter_title(chapter)}\n\n{chapter['body']}"
+            for chapter in sorted(book["chapters"], key=lambda item: item["number"])
+        )
+    )
+
+
+def _make_check(book):
+    rows = []
+    for chapter in book["chapters"]:
+        body = chapter["body"]
+        han_count = _han_count(body)
+        rows.append({
+            "number": chapter["number"],
+            "title": chapter["title"],
+            "has_body": bool(body.strip(validator.TRIM_CHARS)),
+            "saved_character_count": len(body),
+            "han_character_count": han_count,
+            "length_reference_status": (
+                "BELOW_REFERENCE" if han_count < 2500
+                else "ABOVE_REFERENCE" if han_count > 3500
+                else "WITHIN_REFERENCE"
+            ),
+            "saved_at": chapter["saved_at"],
+        })
+    missing = [row["number"] for row in rows if not row["has_body"]]
+    character_count = sum(row["saved_character_count"] for row in rows)
+    total_han_count = sum(row["han_character_count"] for row in rows)
+    return {
+        "schema_version": "offline-book-delivery-check.v1",
+        "check_type": "STRUCTURE_ONLY",
+        "status": "INCOMPLETE" if missing else "READY_FOR_STRUCTURAL_HANDOFF",
+        "title": book["title"],
+        "planned_chapter_count": 12,
+        "chapters": rows,
+        "missing_chapters": missing,
+        "missing_chapter_count": len(missing),
+        "saved_character_count": character_count,
+        "total_saved_character_count": character_count,
+        "count_method": "Unicode code points (offlineNoteCharacterCount)",
+        "total_han_character_count": total_han_count,
+        "han_count_method": "Unicode Unified_Ideograph + CJK compatibility ranges",
+        "chapter_length_reference": {
+            "min_han_characters": 2500,
+            "max_han_characters": 3500,
+            "advisory_only": True,
+        },
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+        "formal_quality_approval": "NOT_GRANTED",
+        "notice": "仅结构检查，不代表文学批准。",
+    }
+
+
+def _patch_utf8_flags(archive_path):
+    """Match the TypeScript writer, which marks even ASCII member names UTF-8."""
+    data = bytearray(archive_path.read_bytes())
+    cursor = 0
+    while data[cursor:cursor + 4] == b"PK\x03\x04":
+        struct.pack_into("<H", data, cursor + 6, 0x0800)
+        name_length, extra_length = struct.unpack_from("<HH", data, cursor + 26)
+        compressed_size = struct.unpack_from("<I", data, cursor + 18)[0]
+        cursor += 30 + name_length + extra_length + compressed_size
+
+    central_end = data.rfind(b"PK\x05\x06")
+    while cursor < central_end and data[cursor:cursor + 4] == b"PK\x01\x02":
+        struct.pack_into("<H", data, cursor + 8, 0x0800)
+        name_length, extra_length, comment_length = struct.unpack_from("<HHH", data, cursor + 28)
+        cursor += 46 + name_length + extra_length + comment_length
+    archive_path.write_bytes(data)
+
+
+class OfflineDeliveryValidatorTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="offline-validator-")
+        self.directory = Path(self.temporary_directory.name)
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    def _write_archive(self, book=None, check=None, entries=None, compression=zipfile.ZIP_STORED):
+        book = book or _make_book()
+        check = check or _make_check(book)
+        if entries is None:
+            entries = [
+                ("manuscript.txt", _manuscript_text(book)),
+                ("manuscript.md", _manuscript_markdown(book)),
+                ("book.json", json.dumps(book, ensure_ascii=False)),
+                ("delivery-check.json", json.dumps(check, ensure_ascii=False)),
+            ]
+        path = self.directory / "synthetic-delivery.zip"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(path, "w", compression=compression) as archive:
+                for name, content in entries:
+                    archive.writestr(name, content)
+        _patch_utf8_flags(path)
+        return path
+
+    def _assert_invalid(self, path):
+        self.assertEqual(validator.validate_archive(path), INVALID_RESULT)
+
+    def _assert_cli_invalid_without_leak(self, path):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), INVALID_RESULT)
+        self.assertEqual(set(json.loads(result.stdout)), {
+            "status",
+            "check_type",
+            "planned_chapter_count",
+            "saved_chapter_count",
+            "missing_chapter_count",
+            "saved_character_count",
+            "literary_quality_status",
+            "quality_approval",
+        })
+        self.assertNotIn(str(path), result.stdout)
+        self.assertNotIn(path.name, result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+        self.assertNotIn("合成正文", result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        self.assertNotIn("Error", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_complete_archive_returns_structural_ready_summary(self):
+        path = self._write_archive()
+
+        result = validator.validate_archive(path)
+
+        self.assertEqual(result, {
+            "status": "READY_FOR_STRUCTURAL_HANDOFF",
+            "check_type": "STRUCTURE_ONLY",
+            "planned_chapter_count": 12,
+            "saved_chapter_count": 12,
+            "missing_chapter_count": 0,
+            "saved_character_count": sum(len(chapter["body"]) for chapter in _make_book()["chapters"]),
+            "literary_quality_status": "NOT_ASSESSED",
+            "quality_approval": "NOT_GRANTED",
+        })
+
+    def test_tampered_plain_text_manifest_with_valid_crc_is_rejected_safely(self):
+        original = self._write_archive()
+        self.assertEqual(validator.validate_archive(original)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        with zipfile.ZipFile(original) as archive:
+            entries = [(item.filename, archive.read(item)) for item in archive.infolist()]
+        tampered_entries = [
+            (name, payload + b"\nPRIVATE_SYNTHETIC_BODY_TAMPER" if name == "manuscript.txt" else payload)
+            for name, payload in entries
+        ]
+        tampered = self._write_archive(entries=tampered_entries)
+
+        # Rebuilding the Store ZIP recomputes local and central CRCs for every entry.
+        with zipfile.ZipFile(tampered) as archive:
+            self.assertEqual(archive.namelist(), list(DELIVERY_NAMES))
+            self.assertEqual(archive.testzip(), None)
+            self.assertEqual(archive.getinfo("manuscript.txt").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(
+                archive.read("manuscript.txt"),
+                next(payload for name, payload in tampered_entries if name == "manuscript.txt"),
+            )
+        self.assertEqual(
+            [(name, payload) for name, payload in tampered_entries if name != "manuscript.txt"],
+            [(name, payload) for name, payload in entries if name != "manuscript.txt"],
+        )
+        self._assert_cli_invalid_without_leak(tampered)
+
+    def test_tampered_markdown_manifest_with_valid_crc_is_rejected_safely(self):
+        original = self._write_archive()
+        self.assertEqual(validator.validate_archive(original)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        with zipfile.ZipFile(original) as archive:
+            entries = [(item.filename, archive.read(item)) for item in archive.infolist()]
+        tampered_entries = [
+            (name, payload + b"\nPRIVATE_SYNTHETIC_BODY_TAMPER" if name == "manuscript.md" else payload)
+            for name, payload in entries
+        ]
+        tampered = self._write_archive(entries=tampered_entries)
+
+        # Rebuilding the Store ZIP recomputes local and central CRCs for every entry.
+        with zipfile.ZipFile(tampered) as archive:
+            self.assertEqual(archive.namelist(), list(DELIVERY_NAMES))
+            self.assertEqual(archive.testzip(), None)
+            self.assertEqual(archive.getinfo("manuscript.md").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(
+                archive.read("manuscript.md"),
+                next(payload for name, payload in tampered_entries if name == "manuscript.md"),
+            )
+        self.assertEqual(
+            [(name, payload) for name, payload in tampered_entries if name != "manuscript.md"],
+            [(name, payload) for name, payload in entries if name != "manuscript.md"],
+        )
+        self._assert_cli_invalid_without_leak(tampered)
+
+    def test_empty_and_whitespace_chapters_are_reported_as_missing(self):
+        bodies = [f"合成正文第{number}章" for number in range(1, 13)]
+        bodies[1] = ""
+        bodies[2] = "\u3000"
+        book = _make_book(bodies)
+        path = self._write_archive(book, _make_check(book))
+
+        result = validator.validate_archive(path)
+
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertEqual(result["saved_chapter_count"], 10)
+        self.assertEqual(result["missing_chapter_count"], 2)
+        self.assertEqual(result["saved_character_count"], sum(map(len, bodies)))
+
+    def test_han_counts_and_length_reference_boundaries_are_checked(self):
+        bodies = ["甲" * count for count in (2499, 2500, 3500, 3501)]
+        bodies.extend(f"合成正文第{number}章" for number in range(5, 13))
+        book = _make_book(bodies)
+        check = _make_check(book)
+        self.assertEqual(
+            [row["length_reference_status"] for row in check["chapters"][:4]],
+            ["BELOW_REFERENCE", "WITHIN_REFERENCE", "WITHIN_REFERENCE", "ABOVE_REFERENCE"],
+        )
+        path = self._write_archive(book, check)
+
+        result = validator.validate_archive(path)
+
+        self.assertEqual(result["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+
+    def test_tampered_han_count_is_rejected(self):
+        book = _make_book(["汉" for _ in range(12)])
+        check = _make_check(book)
+        check["chapters"][0]["han_character_count"] += 1
+        path = self._write_archive(book, check)
+
+        self._assert_invalid(path)
+
+    def test_tampered_length_reference_status_is_rejected(self):
+        bodies = ["汉" * 2499] + [f"合成正文第{number}章" for number in range(2, 13)]
+        book = _make_book(bodies)
+        check = _make_check(book)
+        check["chapters"][0]["length_reference_status"] = "WITHIN_REFERENCE"
+        path = self._write_archive(book, check)
+
+        self._assert_invalid(path)
+
+    def test_invalid_entry_manifests_are_rejected(self):
+        standard_entries = [
+            ("manuscript.txt", "text"),
+            ("manuscript.md", "markdown"),
+            ("book.json", "{}"),
+            ("delivery-check.json", "{}"),
+        ]
+        invalid_manifests = [
+            standard_entries[:-1],
+            standard_entries + [("extra.json", "{}")],
+            standard_entries + [("book.json", "{}")],
+            [("nested/book.json" if name == "book.json" else name, value) for name, value in standard_entries],
+            [("../book.json" if name == "book.json" else name, value) for name, value in standard_entries],
+        ]
+
+        for entries in invalid_manifests:
+            with self.subTest(names=[name for name, _ in entries]):
+                self._assert_invalid(self._write_archive(entries=entries))
+
+    def test_crc_damage_truncation_and_oversize_are_rejected(self):
+        path = self._write_archive()
+        damaged = bytearray(path.read_bytes())
+        book_entry = next(entry for entry in zipfile.ZipFile(path).infolist() if entry.filename == "book.json")
+        name_length, extra_length = struct.unpack_from("<HH", damaged, book_entry.header_offset + 26)
+        content_offset = book_entry.header_offset + 30 + name_length + extra_length
+        damaged[content_offset] ^= 1
+        damaged_path = self.directory / "damaged.zip"
+        damaged_path.write_bytes(damaged)
+        self._assert_invalid(damaged_path)
+
+        truncated_path = self.directory / "truncated.zip"
+        truncated_path.write_bytes(path.read_bytes()[:-1])
+        self._assert_invalid(truncated_path)
+
+        oversized_path = self.directory / "oversized.zip"
+        oversized_path.write_bytes(b"x" * 101)
+        with patch.object(validator, "MAX_BYTES", 100):
+            self._assert_invalid(oversized_path)
+
+    def test_cli_outputs_only_fixed_summary_and_never_archive_content_or_path(self):
+        path = self._write_archive()
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary, validator.validate_archive(path))
+        self.assertNotIn(str(path), result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_invalid_cli_input_has_fixed_nonzero_result_without_details(self):
+        path = self.directory / "secret-path.zip"
+        path.write_bytes(b"not a zip PRIVATE_SYNTHETIC_BODY")
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), INVALID_RESULT)
+        self.assertNotIn(str(path), result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+
+if __name__ == "__main__":
+    unittest.main()
