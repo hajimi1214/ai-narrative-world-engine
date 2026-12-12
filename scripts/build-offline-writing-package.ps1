@@ -33,6 +33,39 @@ function Assert-RegularAncestors([string] $Path) {
   }
 }
 
+function Get-NormalizedFullPath([string] $Path) {
+  $fullPath = [IO.Path]::GetFullPath($Path)
+  $root = [IO.Path]::GetPathRoot($fullPath)
+  $trimmed = $fullPath.TrimEnd([char[]]@("\", "/"))
+  $trimmedRoot = $root.TrimEnd([char[]]@("\", "/"))
+  if ($trimmed.Equals($trimmedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    return $root
+  }
+  return $trimmed
+}
+
+function Test-PathsOverlap([string] $First, [string] $Second) {
+  $firstPath = Get-NormalizedFullPath $First
+  $secondPath = Get-NormalizedFullPath $Second
+  if ($firstPath.Equals($secondPath, [StringComparison]::OrdinalIgnoreCase)) {
+    return $true
+  }
+
+  $separator = [IO.Path]::DirectorySeparatorChar
+  $firstPrefix = if ($firstPath.EndsWith([string]$separator, [StringComparison]::Ordinal)) {
+    $firstPath
+  } else {
+    $firstPath + $separator
+  }
+  $secondPrefix = if ($secondPath.EndsWith([string]$separator, [StringComparison]::Ordinal)) {
+    $secondPath
+  } else {
+    $secondPath + $separator
+  }
+  return $firstPath.StartsWith($secondPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+    $secondPath.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix) {
   Assert-RegularItem $Directory $true
   foreach ($item in Get-ChildItem -LiteralPath $Directory -Force) {
@@ -54,10 +87,14 @@ function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix) {
 
 try {
   $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
-  $staticRoot = Join-Path $repoRoot "apps\web\.offline-writing-build\out"
+  $buildRoot = Join-Path $repoRoot "apps\web\.offline-writing-build"
+  $staticRoot = Join-Path $buildRoot "out"
   $runtimeRoot = Join-Path $repoRoot "distribution\offline-writing"
   $packageRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
   $zipPath = $packageRoot.TrimEnd([char[]]@("\", "/")) + ".zip"
+  if ((Test-PathsOverlap $packageRoot $buildRoot) -or (Test-PathsOverlap $zipPath $buildRoot)) {
+    throw "Package destination overlaps the isolated static build cache."
+  }
   foreach ($sourceRoot in @($staticRoot, $runtimeRoot, (Join-Path $repoRoot "scripts"))) {
     $prefix = $sourceRoot.TrimEnd([char[]]@("\", "/")) + [IO.Path]::DirectorySeparatorChar
     if ($packageRoot.Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase) -or
