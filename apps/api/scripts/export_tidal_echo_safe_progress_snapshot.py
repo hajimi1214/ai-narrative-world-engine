@@ -60,7 +60,12 @@ LATEST_RUN_SQL = text("""
         COALESCE(
             c.number,
             CASE WHEN json_valid(r.context)
-                 THEN CAST(json_extract(r.context, '$.current_chapter_number') AS INTEGER)
+                 THEN CASE
+                     WHEN json_type(r.context, '$.current_chapter_number') = 'integer'
+                      AND typeof(json_extract(r.context, '$.current_chapter_number')) = 'integer'
+                      AND json_extract(r.context, '$.current_chapter_number') > 0
+                     THEN json_extract(r.context, '$.current_chapter_number')
+                 END
             END
         ) AS current_chapter_number,
         r.total_calls,

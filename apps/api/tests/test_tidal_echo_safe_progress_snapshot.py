@@ -158,17 +158,51 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
         assert private_value not in serialized
 
 
-def test_safe_snapshot_uses_run_context_chapter_number_without_exposing_context(tmp_path):
+@pytest.mark.parametrize("chapter_number", [9, 13])
+def test_safe_snapshot_uses_run_context_chapter_number_without_exposing_context(tmp_path, chapter_number):
     workspace, database_path = _synthetic_workspace(tmp_path)
     with sqlite3.connect(database_path) as connection:
         connection.execute(
             "UPDATE auto_director_runs SET current_chapter_id = NULL, context = ? WHERE id = ?",
+            (json.dumps({"current_chapter_number": chapter_number, "private_marker": "PRIVATE_RUN_CONTEXT_SENTINEL"}), "run-1"),
+        )
+
+    result = snapshot_module.build_safe_progress_snapshot(workspace)
+
+    assert result["latest_auto_director_run"]["current_chapter_number"] == chapter_number
+    assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "chapter_number",
+    [None, True, False, 0, -1, 1.5, "9", "bad", [], {}],
+    ids=["null", "true", "false", "zero", "negative", "fraction", "numeric-string", "text", "array", "object"],
+)
+def test_safe_snapshot_ignores_invalid_run_context_chapter_number(tmp_path, chapter_number):
+    workspace, database_path = _synthetic_workspace(tmp_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE auto_director_runs SET current_chapter_id = NULL, context = ? WHERE id = ?",
+            (json.dumps({"current_chapter_number": chapter_number, "private_marker": "PRIVATE_RUN_CONTEXT_SENTINEL"}), "run-1"),
+        )
+
+    result = snapshot_module.build_safe_progress_snapshot(workspace)
+
+    assert result["latest_auto_director_run"]["current_chapter_number"] is None
+    assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
+
+
+def test_safe_snapshot_prefers_linked_chapter_number_over_run_context(tmp_path):
+    workspace, database_path = _synthetic_workspace(tmp_path)
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE auto_director_runs SET context = ? WHERE id = ?",
             (json.dumps({"current_chapter_number": 9, "private_marker": "PRIVATE_RUN_CONTEXT_SENTINEL"}), "run-1"),
         )
 
     result = snapshot_module.build_safe_progress_snapshot(workspace)
 
-    assert result["latest_auto_director_run"]["current_chapter_number"] == 9
+    assert result["latest_auto_director_run"]["current_chapter_number"] == 2
     assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
 
 
