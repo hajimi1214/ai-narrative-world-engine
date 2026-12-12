@@ -34,6 +34,9 @@ function compileModule(source, filename, imports = {}, globals = {}) {
     TextEncoder,
     Date,
     Error,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
     ...globals,
   });
   return exports;
@@ -273,6 +276,11 @@ function readStoredZipFiles(arrayBuffer) {
   }
   assert.equal(bytes.readUInt32LE(offset), 0x02014b50, "download must contain a ZIP central directory");
   return files;
+}
+
+const backupInput = (harness, tree) => harness.find(tree, (node) => node.type === "input" && node.props.type === "file");
+async function settleImport() {
+  for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
 
 test("local route validates book/chapter and is independent of project-shell and API modules", () => {
@@ -575,7 +583,9 @@ test("backup import writes a new copy and offers an explicit link without replac
   const sourceRaw = notes.serializeOfflineNote({ title: "原书合成稿", body: "保持不变。" }, workingCopy.chapters[0].saved_at);
   const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
   const tree = harness.render();
-  const input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "恢复整书 JSON 备份");
+  const input = backupInput(harness, tree);
+  assert.match(input.props.accept, /\.json/);
+  assert.match(input.props.accept, /\.zip|application\/zip/);
   assert.ok(input);
   await input.props.onChange({
     currentTarget: {
@@ -601,7 +611,7 @@ test("backup import can open a restored copy when randomUUID is unavailable", as
     getRandomValues(bytes) { bytes.set([1, 2, 3, 4]); return bytes; },
   });
   const tree = harness.render();
-  const input = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "恢复整书 JSON 备份");
+  const input = backupInput(harness, tree);
   assert.ok(input);
   input.props.onChange({
     currentTarget: {
@@ -622,6 +632,89 @@ test("backup import can open a restored copy when randomUUID is unavailable", as
   const reopenedEditor = harness.find(reopened, (node) => node.type === "OfflineNotesPage");
   assert.equal(reopenedEditor.props.params.id, book.offlineBookChapterId(bookId, 1));
   assert.equal(notes.parseOfflineNote(harness.localStorage.getItem(notes.offlineNoteKey(reopenedEditor.props.params.id))).body, workingCopy.chapters[0].body);
+  harness.cleanup();
+});
+
+test("downloaded delivery ZIP restores a new editable copy without changing the source or unsaved editor", async () => {
+  const sourceKey = notes.offlineNoteKey(localChapterId);
+  const sourceBody = "留在原书的已保存章节🌊";
+  const sourceRaw = notes.serializeOfflineNote({ title: "原书第一章", body: sourceBody }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
+  harness.render();
+  let tree = harness.render();
+  const editor = harness.find(tree, (node) => node.type === "OfflineNotesPage");
+  const unsavedBody = editor.props.simulatedUnsavedText;
+  const exportButton = harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP");
+  exportButton.props.onClick();
+  assert.equal(harness.downloads.length, 1);
+  const downloaded = harness.downloads[0];
+  assert.equal(downloaded.blob.type, "application/zip");
+  const beforeRestore = Array.from(harness.storage.entries());
+  const input = backupInput(harness, tree);
+  const zipFile = {
+    name: "local-book-package.zip",
+    size: downloaded.blob.bytes.length,
+    async arrayBuffer() { return downloaded.blob.arrayBuffer(); },
+  };
+  await input.props.onChange({ currentTarget: { files: [zipFile], value: zipFile.name } });
+  await settleImport();
+  const restoredId = "restored-synthetic-copy-id";
+  const restoredKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 1));
+  assert.equal(notes.parseOfflineNote(harness.storage.get(restoredKey)).body, sourceBody);
+  assert.equal(harness.storage.get(sourceKey), sourceRaw, "restoring must preserve the source book's saved chapter bytes");
+  assert.equal(harness.storage.get(book.offlineBookMetadataKey("local")), undefined);
+  assert.equal(harness.storage.get(restoredKey).includes(unsavedBody), false, "ZIP imports only saved chapters");
+
+  tree = harness.render();
+  assert.equal(harness.find(tree, (node) => node.type === "OfflineNotesPage").props.simulatedUnsavedText, unsavedBody, "the currently edited source chapter remains mounted as-is");
+  const link = harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本"));
+  assert.equal(link.props.href, "/offline-writing?book=restored-synthetic-copy-id&chapter=1");
+  const reopened = harness.route({ searchParams: { book: restoredId, chapter: "1" } });
+  const reopenedEditor = harness.find(reopened, (node) => node.type === "OfflineNotesPage");
+  assert.equal(reopenedEditor.props.params.id, book.offlineBookChapterId(restoredId, 1));
+  assert.equal(notes.parseOfflineNote(harness.localStorage.getItem(notes.offlineNoteKey(reopenedEditor.props.params.id))).body, sourceBody);
+  assert.equal(harness.storage.get(sourceKey), sourceRaw);
+  assert.ok(harness.storage.size > beforeRestore.length, "the restored copy is stored separately from the original");
+  harness.cleanup();
+});
+
+test("ZIP restore rejects corrupt bytes without writing storage and keeps the source copy intact", async () => {
+  const sourceKey = notes.offlineNoteKey(localChapterId);
+  const sourceRaw = notes.serializeOfflineNote({ title: "原书合成章", body: "原书仍有效🌊" }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
+  let tree = harness.render();
+  harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP").props.onClick();
+  const bytes = Buffer.from(harness.downloads[0].blob.bytes);
+  const firstNameLength = bytes.readUInt16LE(26);
+  const firstExtraLength = bytes.readUInt16LE(28);
+  bytes[30 + firstNameLength + firstExtraLength] ^= 1;
+  const before = Array.from(harness.storage.entries());
+  const file = { name: "broken.zip", size: bytes.length, async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); } };
+  const input = backupInput(harness, tree);
+  await input.props.onChange({ currentTarget: { files: [file], value: file.name } });
+  await settleImport();
+  tree = harness.render();
+  assert.deepEqual(Array.from(harness.storage.entries()), before, "a failed archive parse must not create a partial copy");
+  assert.equal(harness.downloads.length, 1);
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "alert").some((node) => /恢复失败/.test(harness.text(node))));
+  assert.doesNotMatch(harness.text(tree), /CRC|checksum|损坏细节/);
+  harness.cleanup();
+});
+
+test("oversized JSON and ZIP files are rejected before reading their bytes", async () => {
+  const harness = createWorkspaceHarness();
+  const tree = harness.render();
+  const input = backupInput(harness, tree);
+  for (const [name, size] of [["large.json", 16 * 1024 * 1024 + 1], ["large.zip", 49 * 1024 * 1024 + 1]]) {
+    let read = false;
+    const file = { name, size, async arrayBuffer() { read = true; return new ArrayBuffer(0); } };
+    await input.props.onChange({ currentTarget: { files: [file], value: name } });
+    await settleImport();
+    assert.equal(read, false, `${name} must be rejected without buffering its contents`);
+  }
+  const updated = harness.render();
+  assert.ok(harness.collect(updated, (node) => node.props?.role === "alert").some((node) => /恢复失败/.test(harness.text(node))));
+  assert.equal(Array.from(harness.storage.keys()).some((key) => key.includes("restored-")), false);
   harness.cleanup();
 });
 

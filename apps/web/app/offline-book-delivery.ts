@@ -2,7 +2,9 @@ import { offlineNoteCharacterCount } from "./offline-notes";
 import {
   offlineBookChapterCount,
   offlineBookMarkdown,
+  offlineBookMaxBytes,
   offlineBookText,
+  parseOfflineBook,
   serializeOfflineBook,
   type OfflineBookBackup,
 } from "./offline-book";
@@ -59,6 +61,8 @@ const deliveryFileNames: OfflineBookDeliveryFileName[] = [
   "book.json",
   "delivery-check.json",
 ];
+
+export const offlineBookDeliveryMaxBytes = 3 * offlineBookMaxBytes + 1024 * 1024;
 
 const hanCharacterPattern = new RegExp("[\\p{Unified_Ideograph}\\uF900-\\uFAFF\\u{2F800}-\\u{2FA1F}]", "gu");
 
@@ -160,6 +164,70 @@ export function buildOfflineBookDelivery(book: OfflineBookBackup) {
 export function createOfflineBookDeliveryZip(files: OfflineBookDeliveryFile[]) {
   if (!hasExpectedDeliveryFiles(files)) throw new Error("本机交付包文件清单无效。");
   return createStoredZip(files);
+}
+
+export function parseOfflineBookDeliveryZip(bytes: Uint8Array): OfflineBookBackup {
+  const invalidZip = () => new Error("这不是有效的本机保存稿 ZIP；请选择本工作台导出的 ZIP 或整书 JSON 备份。");
+  if (bytes.byteLength < 22 || bytes.byteLength > offlineBookDeliveryMaxBytes) throw invalidZip();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes.byteLength - 22;
+  if (view.getUint32(end, true) !== 0x06054b50
+    || view.getUint16(end + 4, true) !== 0 || view.getUint16(end + 6, true) !== 0
+    || view.getUint16(end + 8, true) !== deliveryFileNames.length
+    || view.getUint16(end + 10, true) !== deliveryFileNames.length
+    || view.getUint16(end + 20, true) !== 0) throw invalidZip();
+  const directoryOffset = view.getUint32(end + 16, true);
+  if (directoryOffset + view.getUint32(end + 12, true) !== end) throw invalidZip();
+
+  // Only accept the bounded Store layout emitted above; no decompression or filesystem writes.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const seen = new Set<string>();
+  let directoryCursor = directoryOffset;
+  let localCursor = 0;
+  let bookJson: string | null = null;
+  for (let index = 0; index < deliveryFileNames.length; index += 1) {
+    if (directoryCursor + 46 > end || view.getUint32(directoryCursor, true) !== 0x02014b50
+      || view.getUint16(directoryCursor + 6, true) !== 20
+      || view.getUint16(directoryCursor + 8, true) !== 0x0800
+      || view.getUint16(directoryCursor + 10, true) !== 0
+      || view.getUint16(directoryCursor + 30, true) !== 0
+      || view.getUint16(directoryCursor + 32, true) !== 0
+      || view.getUint16(directoryCursor + 34, true) !== 0
+      || view.getUint32(directoryCursor + 42, true) !== localCursor) throw invalidZip();
+    const nameLength = view.getUint16(directoryCursor + 28, true);
+    const nextDirectoryCursor = directoryCursor + 46 + nameLength;
+    if (nextDirectoryCursor > end) throw invalidZip();
+    const name = decoder.decode(bytes.subarray(directoryCursor + 46, nextDirectoryCursor));
+    if (!deliveryFileNames.includes(name as OfflineBookDeliveryFileName) || seen.has(name)) throw invalidZip();
+    seen.add(name);
+    const checksum = view.getUint32(directoryCursor + 16, true);
+    const size = view.getUint32(directoryCursor + 20, true);
+    if (size !== view.getUint32(directoryCursor + 24, true)
+      || (name === "book.json" && size > offlineBookMaxBytes)
+      || localCursor + 30 + nameLength > directoryOffset) throw invalidZip();
+    if (view.getUint32(localCursor, true) !== 0x04034b50
+      || view.getUint16(localCursor + 4, true) !== 20
+      || view.getUint16(localCursor + 6, true) !== 0x0800
+      || view.getUint16(localCursor + 8, true) !== 0
+      || view.getUint16(localCursor + 10, true) !== view.getUint16(directoryCursor + 12, true)
+      || view.getUint16(localCursor + 12, true) !== view.getUint16(directoryCursor + 14, true)
+      || view.getUint32(localCursor + 14, true) !== checksum
+      || view.getUint32(localCursor + 18, true) !== size
+      || view.getUint32(localCursor + 22, true) !== size
+      || view.getUint16(localCursor + 26, true) !== nameLength
+      || view.getUint16(localCursor + 28, true) !== 0) throw invalidZip();
+    const contentOffset = localCursor + 30 + nameLength;
+    const contentEnd = contentOffset + size;
+    if (contentEnd > directoryOffset
+      || decoder.decode(bytes.subarray(localCursor + 30, contentOffset)) !== name) throw invalidZip();
+    const content = bytes.subarray(contentOffset, contentEnd);
+    if (crc32(content) !== checksum) throw invalidZip();
+    if (name === "book.json") bookJson = decoder.decode(content);
+    localCursor = contentEnd;
+    directoryCursor = nextDirectoryCursor;
+  }
+  if (directoryCursor !== end || localCursor !== directoryOffset || bookJson === null) throw invalidZip();
+  return parseOfflineBook(bookJson);
 }
 
 export function createStoredZip(files: { name: string; content: string }[]) {

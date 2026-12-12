@@ -286,3 +286,74 @@ test("delivery filenames keep a safe basename and a fallback for entirely Unicod
     assert.equal(delivery.offlineBookDeliveryFilename(title), expected);
   }
 });
+
+test("the delivered ZIP restores the same twelve saved chapters, Unicode and timestamps", () => {
+  const source = backupFixture();
+  source.chapters.reverse();
+  source.chapters[11].body = "合成🌊\ne\u0301\u{20000}";
+  const { files } = delivery.buildOfflineBookDelivery(source);
+  const bytes = delivery.createOfflineBookDeliveryZip(files);
+  assert.deepEqual(plain(delivery.parseOfflineBookDeliveryZip(bytes)), plain(book.parseOfflineBook(JSON.stringify(source))));
+  assert.equal(delivery.offlineBookDeliveryMaxBytes, 49 * 1024 * 1024);
+});
+
+test("ZIP restore rejects CRC damage in every promised file and truncated archives", () => {
+  const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+  const bytes = delivery.createOfflineBookDeliveryZip(files);
+  for (const entry of readZip(bytes)) {
+    const damaged = Buffer.from(bytes);
+    const dataStart = entry.offset + 30 + damaged.readUInt16LE(entry.offset + 26) + damaged.readUInt16LE(entry.offset + 28);
+    damaged[dataStart] ^= 1;
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(damaged), `${entry.name} checksum damage must reject the entire backup`);
+  }
+  for (const length of [0, 1, 21, bytes.length - 1, bytes.length - 22]) {
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(bytes.slice(0, length)), `truncation to ${length} bytes must not restore a partial book`);
+  }
+});
+
+test("ZIP restore requires a unique root book.json and exactly the delivery file manifest", () => {
+  const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+  for (const invalidFiles of [
+    files.filter((file) => file.name !== "book.json"),
+    files.map((file) => file.name === "manuscript.txt" ? { ...file, name: "book.json" } : file),
+    files.map((file) => file.name === "book.json" ? { ...file, name: "nested/book.json" } : file),
+    [...files, { name: "extra.json", content: "{}" }],
+  ]) {
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(delivery.createStoredZip(invalidFiles)));
+  }
+});
+
+test("ZIP restore rejects unsupported encodings and inconsistent central or local metadata", () => {
+  const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+  const bytes = delivery.createOfflineBookDeliveryZip(files);
+  const eocd = bytes.length - 22;
+  const central = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(eocd + 16, true);
+  const variants = [
+    ["compressed entries", (copy) => { copy.writeUInt16LE(8, 8); copy.writeUInt16LE(8, central + 10); }],
+    ["encrypted entries", (copy) => { copy.writeUInt16LE(0x0801, 6); copy.writeUInt16LE(0x0801, central + 8); }],
+    ["data descriptors", (copy) => { copy.writeUInt16LE(0x0808, 6); copy.writeUInt16LE(0x0808, central + 8); }],
+    ["missing UTF-8 declaration", (copy) => { copy.writeUInt16LE(0, 6); copy.writeUInt16LE(0, central + 8); }],
+    ["local size mismatch", (copy) => { copy.writeUInt32LE(copy.readUInt32LE(18) + 1, 18); }],
+    ["central checksum mismatch", (copy) => { copy.writeUInt32LE((copy.readUInt32LE(central + 16) ^ 1) >>> 0, central + 16); }],
+    ["wrong local offset", (copy) => { copy.writeUInt32LE(1, central + 42); }],
+    ["out-of-bounds central directory", (copy) => { copy.writeUInt32LE(0xffffffff, eocd + 16); }],
+    ["different directory count", (copy) => { copy.writeUInt16LE(5, eocd + 10); }],
+    ["multiple disks", (copy) => { copy.writeUInt16LE(1, eocd + 4); }],
+  ];
+  for (const [label, mutate] of variants) {
+    const copy = Buffer.from(bytes);
+    mutate(copy);
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(copy), label);
+  }
+});
+
+test("ZIP restore validates the extracted JSON schema and its independent size limit", () => {
+  const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+  const invalidBook = backupFixture();
+  invalidBook.chapters[1].number = invalidBook.chapters[0].number;
+  for (const content of ["", "{", "{}", JSON.stringify(invalidBook), " ".repeat(book.offlineBookMaxBytes + 1)]) {
+    const invalidFiles = expectedNames.map((name) => ({ name, content: name === "book.json" ? content : "" }));
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(delivery.createStoredZip(invalidFiles)));
+  }
+  assert.throws(() => delivery.parseOfflineBookDeliveryZip(new Uint8Array(delivery.offlineBookDeliveryMaxBytes + 1)), "archive total size is bounded separately from JSON size");
+});

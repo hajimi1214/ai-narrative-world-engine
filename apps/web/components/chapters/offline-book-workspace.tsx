@@ -4,8 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import OfflineNotesPage from "./offline-note-editor";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
-import { offlineBookChapterId, offlineBookMarkdown, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
-import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookDeliveryFilename } from "../../app/offline-book-delivery";
+import { offlineBookChapterId, offlineBookMarkdown, offlineBookMaxBytes, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
+import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip } from "../../app/offline-book-delivery";
 import { buildOfflineBookEpub, offlineBookEpubFilename } from "../../app/offline-book-epub";
 import { SectionCard } from "../ui/primitives";
 
@@ -212,16 +212,18 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     setError("");
     setMessage("");
     try {
-      if (!file.name.toLowerCase().endsWith(".json") || file.size > 16 * 1024 * 1024) throw new Error("invalid backup");
-      const raw = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+      const name = file.name.toLowerCase();
+      const isZip = name.endsWith(".zip");
+      if ((!isZip && !name.endsWith(".json")) || file.size > (isZip ? offlineBookDeliveryMaxBytes : offlineBookMaxBytes)) throw new Error("invalid backup");
+      const bytes = new Uint8Array(await file.arrayBuffer());
       if (!mounted.current) return;
-      const book = parseOfflineBook(raw);
+      const book = isZip ? parseOfflineBookDeliveryZip(bytes) : parseOfflineBook(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       const newBookId = createRestoredBookId();
       restoreOfflineBook(window.localStorage, book, newBookId);
       setRestoredBookId(newBookId);
       setMessage("十二章备份已恢复为独立本机副本。原稿和当前编辑内容保留；点击下方链接打开副本。");
     } catch {
-      if (mounted.current) { setError("恢复失败：请选择有效的十二章 JSON 备份并确认本机存储可用。原稿未被替换。"); setMessage(""); }
+      if (mounted.current) { setError("恢复失败：请选择有效的整书 JSON 备份或本工作台导出的本机保存稿 ZIP，并确认本机存储可用。原稿未被替换。"); setMessage(""); }
     } finally {
       importInFlight.current = false;
       if (mounted.current) { input.value = ""; setImporting(false); }
@@ -265,13 +267,14 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
         <button type="button" className="secondary" onClick={() => downloadBook("txt")}><Download size={15} />整书 TXT</button>
         <button type="button" className="secondary" onClick={downloadDeliveryPackage}><Download size={15} />下载本机保存稿 ZIP</button>
         <button type="button" className="secondary" onClick={downloadEpub}><Download size={15} />下载 EPUB 阅读版</button>
-        <input ref={importInput} type="file" accept=".json,application/json" aria-label="恢复整书 JSON 备份" hidden disabled={importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importBook(file, input); }} />
-        <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={importing} aria-busy={importing}><FileUp size={15} />{importing ? "正在恢复副本…" : "从 JSON 恢复独立副本"}</button>
+        <input ref={importInput} type="file" accept=".json,application/json,.zip,application/zip" aria-label="恢复整书 JSON 或本机保存稿 ZIP" hidden disabled={importing} onChange={(event) => { const input = event.currentTarget; const file = input.files?.[0]; if (file) void importBook(file, input); }} />
+        <button type="button" className="secondary" onClick={() => importInput.current?.click()} disabled={importing} aria-busy={importing}><FileUp size={15} />{importing ? "正在恢复副本…" : "从 JSON / ZIP 恢复独立副本"}</button>
       </div>
       {error && <p className="field-error" role="alert">{error}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
       {restoredBookId && <a className="button" href={href(1, restoredBookId)}>打开恢复副本</a>}
-      <p className="muted">浏览器清理数据或更换设备会失去本机稿；下载 JSON 后可恢复全部十二章。它与项目正式正文各自独立。</p>
+      <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON 或本工作台导出的本机保存稿 ZIP 均可恢复全部十二章。JSON 上限 16 MiB，ZIP 上限 49 MiB；恢复为新副本，项目正式正文保持独立。</p>
+      <p className="muted">ZIP 仅支持本工作台下载的本机保存稿。其他压缩包请先解压，再选择其中的整书 JSON 备份。</p>
     </SectionCard>
   </div>;
 }
