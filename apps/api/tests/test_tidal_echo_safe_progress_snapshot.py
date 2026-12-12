@@ -131,6 +131,8 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
                 ("PRIVATE_SCENE_ID_INVALID", "synthetic-project", "ACTIVE", "OCCURRED", "INVALID_WORLD_TIME_SENTINEL", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_NOW", "synthetic-project", "ACTIVE", "OCCURRED", "now", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_INVALID_DATE", "synthetic-project", "ACTIVE", "OCCURRED", "2062-99-99T10:00:00Z", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_DAY_OVERFLOW", "synthetic-project", "ACTIVE", "OCCURRED", "2062-04-31", "PRIVATE_SCENE_CONTENT_SENTINEL"),
+                ("PRIVATE_SCENE_ID_FEBRUARY_OVERFLOW", "synthetic-project", "ACTIVE", "OCCURRED", "2062-02-30", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_TIMED", "synthetic-project", "ACTIVE", "OCCURRED", "2062-09-18T10:00:00Z", "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_STAGED", "synthetic-project", "STAGED", "OCCURRED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
                 ("PRIVATE_SCENE_ID_PLANNED", "synthetic-project", "ACTIVE", "PLANNED", None, "PRIVATE_SCENE_CONTENT_SENTINEL"),
@@ -141,14 +143,15 @@ def test_safe_snapshot_counts_only_active_occurred_missing_scene_times(tmp_path)
     result = snapshot_module.build_safe_progress_snapshot(workspace)
 
     assert result["continuity_metadata"] == {
-        "active_scene_count": 7,
-        "active_scenes_without_world_time": 6,
+        "active_scene_count": 9,
+        "active_scenes_without_world_time": 8,
     }
     assert result["content_included"] is False
     serialized = json.dumps(result)
     for private_value in (
         "PRIVATE_SCENE_ID_", "PRIVATE_SCENE_CONTENT_SENTINEL", "2062-09-18T10:00:00Z",
         "INVALID_WORLD_TIME_SENTINEL", "now", "2062-99-99T10:00:00Z",
+        "2062-04-31", "2062-02-30",
     ):
         assert private_value not in serialized
 

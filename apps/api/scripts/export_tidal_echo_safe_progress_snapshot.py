@@ -79,6 +79,7 @@ SCENE_TIME_COUNTS_SQL = text("""
         COUNT(*) - COUNT(CASE
             WHEN trim(world_time) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
              AND julianday(trim(world_time)) IS NOT NULL
+             AND date(substr(trim(world_time), 1, 10), '+0 days') = substr(trim(world_time), 1, 10)
             THEN 1
         END)
             AS active_scenes_without_world_time
