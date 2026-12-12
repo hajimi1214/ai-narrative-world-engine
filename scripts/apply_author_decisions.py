@@ -26,6 +26,9 @@ ISSUE_IDS = tuple(f"C-{number:02d}" for number in range(1, 6))
 RESOLUTIONS = {"UNDECIDED", "DEFER", "KEEP", "REPLACE_CHAPTER"}
 DECISION_MAX_BYTES = 1024 * 1024
 REPLACEMENT_MAX_BYTES = 16 * 1024 * 1024
+HANDOFF_SCHEMA = "offline-candidate-handoff.v1"
+HANDOFF_FILES = ("candidate.zip", "decision-result.json", "candidate-status.json", "README.txt")
+HANDOFF_CANDIDATE_FILES = ("book.json", "delivery-check.json", "manuscript.md", "manuscript.txt")
 def _summary(status, decisions=(), changed_count=0):
     return {
         "status": status,
@@ -83,10 +86,11 @@ def _load_source(path):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             book = validator._json(archive.read("book.json"))
             check = validator._json(archive.read("delivery-check.json"))
+            source_names = tuple(item.filename for item in archive.infolist())
     chapters = {chapter["number"]: chapter for chapter in book["chapters"]}
     if sorted(chapters) != list(range(1, 13)):
         raise ValueError
-    return raw, book, check, chapters
+    return raw, book, check, chapters, source_names
 
 
 def _overlaps(first, second):
@@ -118,7 +122,7 @@ def _publish(output, files):
 
 def _prepare(source_path, output_path):
     output = _new_output(output_path, [source_path])
-    raw, _book, _check, chapters = _load_source(source_path)
+    raw, _book, _check, chapters, _source_names = _load_source(source_path)
     decisions = [{
         "issue_id": issue_id,
         "resolution": "UNDECIDED",
@@ -281,8 +285,54 @@ def _candidate_archive(book):
     return raw
 
 
+def _candidate_handoff_status(source_archive_type, source_hash, candidate_hash, companion_names):
+    return {
+        "schema_version": HANDOFF_SCHEMA,
+        "status": "CANDIDATE_FOR_AUTHOR_REVIEW",
+        "source_archive_type": source_archive_type,
+        "source_archive_sha256": source_hash,
+        "candidate_archive_sha256": candidate_hash,
+        "candidate_file_names": list(HANDOFF_CANDIDATE_FILES),
+        "source_companion_files_not_in_candidate": list(companion_names),
+        "companion_freshness_status": "NOT_REASSESSED" if companion_names else "NOT_INCLUDED",
+        "check_type": "STRUCTURE_ONLY",
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+        "formal_quality_approval": "NOT_GRANTED",
+        "next_action": (
+            "请在本机审阅候选；重新生成并复核相关 EPUB、连续性清单、章节摘要和设定资料。"
+            "完成独立文学审校和正式质量评估前，本候选不构成批准稿。"
+        ),
+    }
+
+
+def _candidate_handoff_readme():
+    return (
+        "作者决定生成的章节候选交接包\n\n"
+        "1. 解压本包。\n"
+        "2. 在浏览器打开 /offline-writing，导入其中的 candidate.zip，恢复为独立本机副本。\n"
+        "3. 打开副本检查章节，并在需要时明确保存，再从工作台重新生成 EPUB。\n"
+        "4. 查看 candidate-status.json。来源包中的连续性清单、摘要、设定资料或旧 EPUB 未随候选更新，须人工复核并按需要重建。\n\n"
+        "本包只完成结构检查。它不代表文学审校、正式质量批准或最终验收；候选也不会自动更新正式项目章节。\n"
+    ).encode("utf-8")
+
+
+def _candidate_handoff_archive(files):
+    if tuple(files) != HANDOFF_FILES:
+        raise ValueError
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name in HANDOFF_FILES:
+            entry = _Utf8ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_STORED
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFREG | 0o600) << 16
+            archive.writestr(entry, files[name])
+    return stream.getvalue()
+
+
 def _apply(source_path, decisions_path, output_path):
-    raw, book, _check, chapters = _load_source(source_path)
+    raw, book, _check, chapters, source_names = _load_source(source_path)
     source_hash = _sha256(raw)
     source_index_path = decisions_path.parent / "source-index.json"
     _validate_source_index(source_index_path, chapters)
@@ -317,6 +367,32 @@ def _apply(source_path, decisions_path, output_path):
         files["candidate.zip"] = candidate
         result["candidate_archive_sha256"] = _sha256(candidate)
     files["decision-result.json"] = _json_bytes(result)
+    if replacements:
+        source_name_set = set(source_names)
+        if source_name_set == validator.NAMES:
+            source_archive_type = "FOUR_FILE_WORKBENCH"
+        elif source_name_set == validator.FULL_BUNDLE_NAMES:
+            source_archive_type = "ELEVEN_FILE_FULL_BUNDLE"
+        else:
+            raise ValueError
+        companion_names = tuple(sorted(source_name_set - validator.NAMES))
+        handoff_status = _candidate_handoff_status(
+            source_archive_type,
+            source_hash,
+            result["candidate_archive_sha256"],
+            companion_names,
+        )
+        candidate_status = _json_bytes(handoff_status)
+        readme = _candidate_handoff_readme()
+        files["candidate-status.json"] = candidate_status
+        files["README.txt"] = readme
+        handoff_files = {
+            "candidate.zip": candidate,
+            "decision-result.json": files["decision-result.json"],
+            "candidate-status.json": candidate_status,
+            "README.txt": readme,
+        }
+        files["candidate-handoff.zip"] = _candidate_handoff_archive(handoff_files)
     _publish(output, files)
     return _summary(status, decisions, len(changed))
 

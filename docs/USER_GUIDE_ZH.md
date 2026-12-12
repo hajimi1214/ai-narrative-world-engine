@@ -162,7 +162,15 @@ python .\scripts\apply_author_decisions.py prepare 'D:\Books\source.zip' 'D:\Boo
 python .\scripts\apply_author_decisions.py apply 'D:\Books\source.zip' 'D:\Books\decisions\author-decisions.json' 'D:\Books\candidate-01'
 ```
 
-有有效替换时，结果目录包含 `candidate.zip` 和 `decision-result.json`。候选 ZIP 只含同步更新的 `book.json`、TXT、Markdown 与结构检查；来源中的 EPUB、摘要和设定资料仍保留在原包，须在复核后另行更新，不能视为新候选的配套资料。可在 `/offline-writing` 恢复候选 ZIP 为独立副本，查看、编辑和明确保存，再下载新的 EPUB 阅读版；原书和正式项目章节不会自动更新。结果记录只含决定状态、章节编号、哈希和计数，不复制正文或作者备注。
+有有效替换时，结果目录包含 `candidate.zip`、`decision-result.json`、`candidate-status.json`、`README.txt` 和 `candidate-handoff.zip`。交接 ZIP 内共四个文件：标准四文件候选包 `candidate.zip`，以及 `decision-result.json`、`candidate-status.json` 和 `README.txt`。候选 ZIP 只含同步更新的 `book.json`、TXT、Markdown 与结构检查。`candidate-status.json` 会列出来源包里未随候选更新的配套文件名，并标记为 `NOT_REASSESSED`；四文件来源没有配套文件时标记为 `NOT_INCLUDED`。这些附件不会被当作新候选的已更新资料。
+
+收到交接 ZIP 后，先解压到新目录，再在浏览器打开 `/offline-writing`，导入其中的 `candidate.zip` 以恢复为独立本机副本。检查并保存候选后，可从工作台重新生成 EPUB。按 `candidate-status.json` 人工复核并按需要重建连续性清单、摘要和设定资料，再用于后续交付。例如可在 PowerShell 解压：
+
+```powershell
+Expand-Archive -LiteralPath 'D:\Books\candidate-handoff.zip' -DestinationPath 'D:\Books\candidate-handoff'
+```
+
+原书和正式项目章节不会自动更新。交接包只完成结构检查，文学评估为 `NOT_ASSESSED`，质量批准为 `NOT_GRANTED`。结果记录不包含正文或作者备注。
 
 没有 `REPLACE_CHAPTER` 时，只生成决定结果，状态为 `DECISIONS_RECORDED`，不制造一份看似修订过的稿件。来源哈希、章节哈希、文件格式或目标目录不合规时，程序以固定错误状态退出，不覆盖原稿或已有结果。命令输出不显示路径、书名、正文或异常详情。生成候选只代表执行了显式替换；未决事项仍未决，文学评估和质量批准仍为 `NOT_ASSESSED`／`NOT_GRANTED`。
 

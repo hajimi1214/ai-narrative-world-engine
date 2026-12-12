@@ -11,9 +11,11 @@ import zipfile
 from pathlib import Path
 
 if __package__:
+    from . import test_validate_full_delivery_bundle as full_bundle_fixtures
     from . import test_validate_offline_delivery as fixtures
     from . import validate_offline_delivery as validator
 else:
+    import test_validate_full_delivery_bundle as full_bundle_fixtures
     import test_validate_offline_delivery as fixtures
     import validate_offline_delivery as validator
 
@@ -129,6 +131,9 @@ class AuthorDecisionCliTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0)
         self.assertEqual(summary["status"], "DECISIONS_RECORDED")
         self.assertFalse((output / "candidate.zip").exists())
+        self.assertFalse((output / "candidate-handoff.zip").exists())
+        self.assertFalse((output / "candidate-status.json").exists())
+        self.assertFalse((output / "README.txt").exists())
         result = (output / "decision-result.json").read_text("utf-8")
         self.assertNotIn(PRIVATE_NOTE, result)
         self.assertNotIn(self.book["title"], result)
@@ -169,6 +174,74 @@ class AuthorDecisionCliTests(unittest.TestCase):
         self.assertNotIn(self.book["title"], result)
         self.assertIn(_sha(candidate.read_bytes()), result)
         self.assertIn(_sha(PRIVATE_BODY.encode("utf-8")), result)
+
+        handoff_path = output / "candidate-handoff.zip"
+        self.assertTrue(handoff_path.is_file())
+        with zipfile.ZipFile(handoff_path) as handoff:
+            self.assertEqual(
+                set(handoff.namelist()),
+                {"candidate.zip", "decision-result.json", "candidate-status.json", "README.txt"},
+            )
+            self.assertEqual(handoff.namelist(), [
+                "candidate.zip", "decision-result.json", "candidate-status.json", "README.txt",
+            ])
+            bundled_candidate = handoff.read("candidate.zip")
+            bundled_result = handoff.read("decision-result.json").decode("utf-8")
+            status_raw = handoff.read("candidate-status.json").decode("utf-8")
+            readme = handoff.read("README.txt").decode("utf-8")
+        self.assertEqual(bundled_candidate, candidate.read_bytes())
+        self.assertEqual(validator.validate_archive(candidate).get("status"), "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual((output / "candidate-status.json").read_text("utf-8"), status_raw)
+        self.assertEqual((output / "README.txt").read_text("utf-8"), readme)
+
+        handoff_status = json.loads(status_raw)
+        self.assertEqual(handoff_status["schema_version"], "offline-candidate-handoff.v1")
+        self.assertEqual(handoff_status["status"], "CANDIDATE_FOR_AUTHOR_REVIEW")
+        self.assertEqual(handoff_status["source_archive_type"], "FOUR_FILE_WORKBENCH")
+        self.assertEqual(handoff_status["source_archive_sha256"], _sha(self.original_source))
+        self.assertEqual(handoff_status["candidate_archive_sha256"], _sha(candidate.read_bytes()))
+        self.assertEqual(handoff_status["candidate_file_names"], [
+            "book.json", "delivery-check.json", "manuscript.md", "manuscript.txt",
+        ])
+        self.assertEqual(handoff_status["source_companion_files_not_in_candidate"], [])
+        self.assertEqual(handoff_status["companion_freshness_status"], "NOT_INCLUDED")
+        self.assertEqual(handoff_status["check_type"], "STRUCTURE_ONLY")
+        self.assertEqual(handoff_status["literary_quality_status"], "NOT_ASSESSED")
+        self.assertEqual(handoff_status["quality_approval"], "NOT_GRANTED")
+        self.assertEqual(handoff_status["formal_quality_approval"], "NOT_GRANTED")
+        self.assertIn("/offline-writing", readme)
+        self.assertIn("candidate.zip", readme)
+        self.assertIn("EPUB", readme)
+        self.assertIn("连续性清单", readme)
+        self.assertIn("不代表文学审校", readme)
+        for sidecar in (bundled_result, status_raw, readme):
+            self.assertNotIn(PRIVATE_NOTE, sidecar)
+            self.assertNotIn(PRIVATE_BODY, sidecar)
+            self.assertNotIn(str(self.directory), sidecar)
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_full_bundle_handoff_lists_unrefreshed_companion_files(self):
+        full_bundle_fixtures._write_full_bundle(self.source, book=self.book)
+        self.original_source = self.source.read_bytes()
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions)
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        self._save_decisions(path, decisions)
+        output = self.directory / "full-bundle-candidate"
+
+        process, summary = self._run("apply", self.source, path, output)
+
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "CANDIDATE_CREATED")
+        with zipfile.ZipFile(output / "candidate-handoff.zip") as handoff:
+            status = json.loads(handoff.read("candidate-status.json"))
+        self.assertEqual(status["source_archive_type"], "ELEVEN_FILE_FULL_BUNDLE")
+        self.assertEqual(status["source_companion_files_not_in_candidate"], sorted(
+            full_bundle_fixtures.FULL_NAMES - full_bundle_fixtures.CORE_NAMES
+        ))
+        self.assertEqual(status["companion_freshness_status"], "NOT_REASSESSED")
+        self.assertEqual(status["quality_approval"], "NOT_GRANTED")
+        self.assertEqual(status["formal_quality_approval"], "NOT_GRANTED")
         self.assertEqual(self.source.read_bytes(), self.original_source)
 
     def test_rejects_replacement_of_frozen_chapter_without_creating_output(self):
