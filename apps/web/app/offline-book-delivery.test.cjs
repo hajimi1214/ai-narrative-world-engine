@@ -128,9 +128,10 @@ function handoffArchive(candidateBook, {
   corruptCandidate = false,
   invalidChangedChapterHash = false,
   sourceArchiveType = "ELEVEN_FILE_FULL_BUNDLE",
+  transformCandidateFiles = (files) => files,
 } = {}) {
   const { files } = delivery.buildOfflineBookDelivery(candidateBook);
-  const candidateZip = Buffer.from(delivery.createOfflineBookDeliveryZip(files));
+  const candidateZip = Buffer.from(delivery.createOfflineBookDeliveryZip(transformCandidateFiles(files)));
   const candidateHash = sha256(candidateZip);
   if (corruptCandidate) candidateZip[40] ^= 1;
   const sourceHash = "a".repeat(64);
@@ -621,6 +622,93 @@ test("the delivered ZIP restores the same twelve saved chapters, Unicode and tim
   const bytes = delivery.createOfflineBookDeliveryZip(files);
   assert.deepEqual(plain(delivery.parseOfflineBookDeliveryZip(bytes)), plain(book.parseOfflineBook(JSON.stringify(source))));
   assert.equal(delivery.offlineBookDeliveryMaxBytes, 49 * 1024 * 1024);
+});
+
+test("ZIP restore accepts candidate check prose from the Python author-decision exporter", () => {
+  const source = backupFixture();
+  const { files } = delivery.buildOfflineBookDelivery(source);
+  const candidateFiles = files.map((file) => {
+    if (file.name !== "delivery-check.json") return file;
+    const check = JSON.parse(file.content);
+    check.han_count_method = "Unicode CJK unified and compatibility ideograph names";
+    check.notice = "仅结构检查；作者决定应用不代表文学审校或质量批准。";
+    return { ...file, content: JSON.stringify(check) };
+  });
+
+  assert.deepEqual(
+    plain(delivery.parseOfflineBookDeliveryZip(delivery.createOfflineBookDeliveryZip(candidateFiles))),
+    plain(book.parseOfflineBook(JSON.stringify(source))),
+    "equivalent structural facts must not depend on exporter-specific explanatory prose",
+  );
+});
+
+for (const filename of ["manuscript.txt", "manuscript.md"]) {
+  test(`ZIP restore rejects a CRC-valid ${filename} that disagrees with book.json`, () => {
+    const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+    const sentinel = "SYNTHETIC_DERIVED_CONTENT_MUST_NOT_LEAK";
+    const mismatchedFiles = files.map((file) => file.name === filename
+      ? { ...file, content: `${file.content}\n${sentinel}` }
+      : file);
+
+    assert.throws(
+      () => delivery.parseOfflineBookDeliveryZip(delivery.createOfflineBookDeliveryZip(mismatchedFiles)),
+      (error) => typeof error?.message === "string" && !error.message.includes(sentinel),
+      "recomputed CRCs must not make mismatched derived manuscript content acceptable",
+    );
+  });
+}
+
+const inconsistentDeliveryChecks = [
+  ["schema", (check) => { check.schema_version = "unknown-check.v1"; }],
+  ["check type", (check) => { check.check_type = "LITERARY_APPROVAL"; }],
+  ["book title", (check) => { check.title = "SYNTHETIC_OTHER_BOOK"; }],
+  ["planned chapter count", (check) => { check.planned_chapter_count = 11; }],
+  ["structural status", (check) => { check.status = "READY_FOR_STRUCTURAL_HANDOFF"; }],
+  ["literary quality", (check) => { check.literary_quality_status = "ASSESSED"; }],
+  ["quality approval", (check) => { check.quality_approval = "GRANTED"; }],
+  ["formal approval", (check) => { check.formal_quality_approval = "GRANTED"; }],
+  ["chapter count", (check) => { check.chapters.pop(); }],
+  ["duplicate chapter number", (check) => { check.chapters[1].number = 1; }],
+  ["chapter title", (check) => { check.chapters[0].title = "SYNTHETIC_OTHER_CHAPTER"; }],
+  ["has-body flag", (check) => { check.chapters[0].has_body = false; }],
+  ["chapter code-point count", (check) => { check.chapters[0].saved_character_count += 1; }],
+  ["chapter Han count", (check) => { check.chapters[0].han_character_count += 1; }],
+  ["chapter length reference", (check) => { check.chapters[0].length_reference_status = "WITHIN_REFERENCE"; }],
+  ["chapter saved time", (check) => { check.chapters[0].saved_at = "2026-12-10T12:00:00.000Z"; }],
+  ["saved code-point count", (check) => { check.saved_character_count += 1; }],
+  ["total code-point count", (check) => { check.total_saved_character_count += 1; }],
+  ["total Han count", (check) => { check.total_han_character_count += 1; }],
+  ["missing chapter count", (check) => { check.missing_chapter_count -= 1; }],
+  ["missing chapter numbers", (check) => { check.missing_chapters = check.missing_chapters.slice(1); }],
+  ["count method", (check) => { check.count_method = "UTF-16 code units"; }],
+  ["length reference minimum", (check) => { check.chapter_length_reference.min_han_characters = 2000; }],
+  ["length reference maximum", (check) => { check.chapter_length_reference.max_han_characters = 4000; }],
+  ["advisory-only flag", (check) => { check.chapter_length_reference.advisory_only = false; }],
+];
+
+for (const [label, changeCheck] of inconsistentDeliveryChecks) {
+  test(`ZIP restore rejects CRC-valid delivery-check ${label} mismatch`, () => {
+    const { files } = delivery.buildOfflineBookDelivery(backupFixture());
+    const mismatchedFiles = files.map((file) => {
+      if (file.name !== "delivery-check.json") return file;
+      const check = JSON.parse(file.content);
+      changeCheck(check);
+      return { ...file, content: JSON.stringify(check) };
+    });
+
+    assert.throws(() => delivery.parseOfflineBookDeliveryZip(delivery.createOfflineBookDeliveryZip(mismatchedFiles)));
+  });
+}
+
+test("candidate handoff rejects derived manuscript mismatches even with refreshed candidate hashes", async () => {
+  const source = backupFixture();
+  const handoff = handoffArchive(source, {
+    transformCandidateFiles: (files) => files.map((file) => file.name === "manuscript.md"
+      ? { ...file, content: `${file.content}\nSYNTHETIC_MISMATCHED_CANDIDATE_MARKDOWN` }
+      : file),
+  });
+
+  await assert.rejects(delivery.parseOfflineCandidateHandoffZip(handoff));
 });
 
 test("candidate handoff ZIP validates candidate hash and reports unrefreshed source companions", async () => {

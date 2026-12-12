@@ -187,6 +187,41 @@ export function createOfflineBookDeliveryZip(files: OfflineBookDeliveryFile[]) {
   return createStoredZip(files);
 }
 
+function matchesDeliveryCheck(value: unknown, expected: OfflineBookDeliveryCheck) {
+  if (!isRecord(value)) return false;
+  const summaryFields = [
+    "schema_version", "check_type", "status", "title", "planned_chapter_count",
+    "missing_chapter_count", "saved_character_count", "total_saved_character_count",
+    "count_method", "total_han_character_count", "literary_quality_status",
+    "quality_approval", "formal_quality_approval",
+  ] as const;
+  if (summaryFields.some((field) => value[field] !== expected[field])
+    || typeof value.han_count_method !== "string" || typeof value.notice !== "string"
+    || !isRecord(value.chapter_length_reference)
+    || value.chapter_length_reference.min_han_characters !== 2500
+    || value.chapter_length_reference.max_han_characters !== 3500
+    || value.chapter_length_reference.advisory_only !== true
+    || !Array.isArray(value.missing_chapters)
+    || value.missing_chapters.length !== expected.missing_chapters.length
+    || value.missing_chapters.some((number, index) => number !== expected.missing_chapters[index])
+    || !Array.isArray(value.chapters) || value.chapters.length !== offlineBookChapterCount) return false;
+
+  const expectedChapters = new Map(expected.chapters.map((chapter) => [chapter.number, chapter]));
+  const seen = new Set<number>();
+  const chapterFields = [
+    "title", "has_body", "saved_character_count", "han_character_count",
+    "length_reference_status", "saved_at",
+  ] as const;
+  for (const chapter of value.chapters) {
+    if (!isRecord(chapter) || typeof chapter.number !== "number" || !Number.isInteger(chapter.number)
+      || seen.has(chapter.number)) return false;
+    const expectedChapter = expectedChapters.get(chapter.number);
+    if (!expectedChapter || chapterFields.some((field) => chapter[field] !== expectedChapter[field])) return false;
+    seen.add(chapter.number);
+  }
+  return seen.size === offlineBookChapterCount;
+}
+
 export function parseOfflineBookDeliveryZip(bytes: Uint8Array): OfflineBookBackup {
   const invalidZip = () => new Error("这不是有效的本机保存稿 ZIP；请选择本工作台导出的 ZIP 或整书 JSON 备份。");
   if (bytes.byteLength < 22 || bytes.byteLength > offlineBookDeliveryMaxBytes) throw invalidZip();
@@ -203,9 +238,9 @@ export function parseOfflineBookDeliveryZip(bytes: Uint8Array): OfflineBookBacku
   // Only accept the bounded Store layout emitted above; no decompression or filesystem writes.
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const seen = new Set<string>();
+  const contents = new Map<string, string>();
   let directoryCursor = directoryOffset;
   let localCursor = 0;
-  let bookJson: string | null = null;
   for (let index = 0; index < deliveryFileNames.length; index += 1) {
     if (directoryCursor + 46 > end || view.getUint32(directoryCursor, true) !== 0x02014b50
       || view.getUint16(directoryCursor + 6, true) !== 20
@@ -243,12 +278,29 @@ export function parseOfflineBookDeliveryZip(bytes: Uint8Array): OfflineBookBacku
       || decoder.decode(bytes.subarray(localCursor + 30, contentOffset)) !== name) throw invalidZip();
     const content = bytes.subarray(contentOffset, contentEnd);
     if (crc32(content) !== checksum) throw invalidZip();
-    if (name === "book.json") bookJson = decoder.decode(content);
+    contents.set(name, decoder.decode(content));
     localCursor = contentEnd;
     directoryCursor = nextDirectoryCursor;
   }
-  if (directoryCursor !== end || localCursor !== directoryOffset || bookJson === null) throw invalidZip();
-  return parseOfflineBook(bookJson);
+  if (directoryCursor !== end || localCursor !== directoryOffset) throw invalidZip();
+  try {
+    const bookJson = contents.get("book.json");
+    if (bookJson === undefined) throw invalidZip();
+    const sourceTitle = (JSON.parse(bookJson) as { title: string }).title;
+    const book = parseOfflineBook(bookJson);
+    const expectedCheck = { ...buildDeliveryCheck(book), title: sourceTitle };
+    const text = offlineBookText(book);
+    const markdown = offlineBookMarkdown(book);
+    // The browser normalizes book titles on restore; Python candidates retain
+    // the source title. Validate its original prefix before returning the copy.
+    if (contents.get("manuscript.txt") !== sourceTitle + text.slice(book.title.length)
+      || contents.get("manuscript.md") !== `# ${sourceTitle}` + markdown.slice(book.title.length + 2)
+      || !matchesDeliveryCheck(JSON.parse(contents.get("delivery-check.json")!), expectedCheck)) throw invalidZip();
+    return book;
+  } catch {
+    // JSON parser diagnostics may contain content from the private manuscript.
+    throw invalidZip();
+  }
 }
 
 function readCandidateHandoffZip(bytes: Uint8Array) {
