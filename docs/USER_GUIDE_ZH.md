@@ -185,6 +185,8 @@ Expand-Archive -LiteralPath 'D:\Books\candidate-handoff.zip' -DestinationPath 'D
 
 没有 `REPLACE_CHAPTER` 时，只生成决定结果，状态为 `DECISIONS_RECORDED`，不制造一份看似修订过的稿件。来源哈希、章节哈希、文件格式或目标目录不合规时，程序以固定错误状态退出，不覆盖原稿或已有结果。命令输出不显示路径、书名、正文或异常详情。生成候选只代表执行了显式替换；未决事项仍未决，文学评估和质量批准仍为 `NOT_ASSESSED`／`NOT_GRANTED`。
 
+CLI 校验所需的短时私有临时文件会建在所选新输出目录的父目录，并在命令结束时自动清理；无需更改 Windows 的 `TEMP`／`TMP` 环境变量。请选择空间充足且可写入的目标目录。
+
 章节工作台可导出整本或当前卷为 UTF-8 TXT 或 Markdown。可以导出全部已保存正文，也可以筛选为仍通过当前质量审核的稿件。对外发布前，请检查章节顺序、标题、未批准草稿和作品中包含的敏感资料。
 
 除数据库和项目备份外，另行保护 `.env` 中的 `AI_CREDENTIAL_MASTER_KEY`。迁移备份不会替代定期异地备份。

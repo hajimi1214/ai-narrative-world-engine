@@ -75,9 +75,9 @@ def _write_private(path, raw):
         destination.write(raw)
 
 
-def _load_source(path):
+def _load_source(path, scratch_parent):
     raw = _regular_bytes(path, validator.MAX_BYTES)
-    with tempfile.TemporaryDirectory(prefix="author-decision-source-") as temporary:
+    with tempfile.TemporaryDirectory(prefix=".author-decision-source-", dir=scratch_parent) as temporary:
         snapshot = Path(temporary) / "source.zip"
         _write_private(snapshot, raw)
         result = validator.validate_archive(snapshot)
@@ -122,7 +122,7 @@ def _publish(output, files):
 
 def _prepare(source_path, output_path):
     output = _new_output(output_path, [source_path])
-    raw, _book, _check, chapters, _source_names = _load_source(source_path)
+    raw, _book, _check, chapters, _source_names = _load_source(source_path, output.parent)
     decisions = [{
         "issue_id": issue_id,
         "resolution": "UNDECIDED",
@@ -257,7 +257,7 @@ class _Utf8ZipInfo(zipfile.ZipInfo):
         return self.filename.encode("utf-8"), self.flag_bits | 0x0800
 
 
-def _candidate_archive(book):
+def _candidate_archive(book, scratch_parent):
     rendered = [(chapter["title"].strip(validator.TRIM_CHARS) or f"第{chapter['number']}章", chapter["body"])
                 for chapter in book["chapters"]]
     text = f"{book['title']}\n\n本机工作稿\n\n" + "\n\n\n".join(f"{title}\n\n{body}" for title, body in rendered)
@@ -277,7 +277,7 @@ def _candidate_archive(book):
             entry.external_attr = (stat.S_IFREG | 0o600) << 16
             archive.writestr(entry, raw)
     raw = stream.getvalue()
-    with tempfile.TemporaryDirectory(prefix="author-decision-candidate-") as temporary:
+    with tempfile.TemporaryDirectory(prefix=".author-decision-candidate-", dir=scratch_parent) as temporary:
         snapshot = Path(temporary) / "candidate.zip"
         _write_private(snapshot, raw)
         if validator.validate_archive(snapshot)["status"] == "INVALID_ARCHIVE":
@@ -332,9 +332,13 @@ def _candidate_handoff_archive(files):
 
 
 def _apply(source_path, decisions_path, output_path):
-    raw, book, _check, chapters, source_names = _load_source(source_path)
-    source_hash = _sha256(raw)
     source_index_path = decisions_path.parent / "source-index.json"
+    # Validate the requested destination before creating any scratch files or
+    # reading source contents. The full overlap check is repeated after the
+    # replacement files have been resolved below.
+    output = _new_output(output_path, [source_path, decisions_path, source_index_path])
+    raw, book, _check, chapters, source_names = _load_source(source_path, output.parent)
+    source_hash = _sha256(raw)
     _validate_source_index(source_index_path, chapters)
     decisions, replacements, replacement_paths = _load_decisions(decisions_path, source_hash, chapters)
     output = _new_output(output_path, [source_path, decisions_path, source_index_path, *replacement_paths])
@@ -363,7 +367,7 @@ def _apply(source_path, decisions_path, output_path):
     files = {}
     if replacements:
         saved_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        candidate = _candidate_archive(_candidate_book(book, replacements, saved_at))
+        candidate = _candidate_archive(_candidate_book(book, replacements, saved_at), output.parent)
         files["candidate.zip"] = candidate
         result["candidate_archive_sha256"] = _sha256(candidate)
     files["decision-result.json"] = _json_bytes(result)

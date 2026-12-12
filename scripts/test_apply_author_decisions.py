@@ -77,6 +77,58 @@ class AuthorDecisionCliTests(unittest.TestCase):
         )), "stdout must not contain paths, source content or author notes")
         return process, summary
 
+    def _run_without_default_tempdir(self, *arguments):
+        environment = os.environ.copy()
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            environment[name] = str(self.directory)
+        trace_path = self.directory / "synthetic-tempdir-trace.json"
+        environment["SYNTHETIC_TEMP_DIR_TRACE"] = str(trace_path)
+        bootstrap = "\n".join((
+            "import json,os,runpy,sys,tempfile",
+            "original=tempfile.TemporaryDirectory",
+            "created=[]",
+            "def guarded(*args, **kwargs):",
+            "    if kwargs.get('dir') is None: raise OSError('SYNTHETIC_DEFAULT_TEMP_DISABLED')",
+            "    value=original(*args, **kwargs)",
+            "    created.append(value.name)",
+            "    return value",
+            "tempfile.TemporaryDirectory=guarded",
+            "script=sys.argv[1]",
+            "sys.path.insert(0,os.path.dirname(script))",
+            "sys.argv=[script,*sys.argv[2:]]",
+            "exit_code=0",
+            "try:",
+            "    runpy.run_path(script, run_name='__main__')",
+            "except SystemExit as error:",
+            "    exit_code=error.code if isinstance(error.code, int) else 0",
+            "with open(os.environ['SYNTHETIC_TEMP_DIR_TRACE'],'w',encoding='utf-8') as trace: json.dump(created,trace)",
+            "raise SystemExit(exit_code)",
+        ))
+        process = subprocess.run(
+            [sys.executable, "-c", bootstrap, str(SCRIPT), *(str(value) for value in arguments)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(process.stderr, "", "CLI must sanitize errors rather than emit a traceback")
+        self.assertEqual(len(process.stdout.splitlines()), 1, "CLI emits one fixed summary only")
+        summary = json.loads(process.stdout)
+        self.assertEqual(summary.get("literary_quality_status"), "NOT_ASSESSED")
+        self.assertEqual(summary.get("quality_approval"), "NOT_GRANTED")
+        self.assertFalse(any(value in process.stdout for value in (
+            str(self.directory), self.source.name, self.book["title"], PRIVATE_NOTE, PRIVATE_BODY,
+            self.book["chapters"][0]["body"], "SYNTHETIC_DEFAULT_TEMP_DISABLED",
+        )), "CLI must not leak local paths, content, or the injected temporary-directory error")
+        self.last_tempdirs = json.loads(trace_path.read_text("utf-8"))
+        return process, summary
+
+    def _assert_tempdirs_under(self, parent):
+        expected_parent = Path(parent).resolve()
+        for temporary in self.last_tempdirs:
+            self.assertEqual(Path(temporary).resolve().parent, expected_parent)
+
     def _prepare(self):
         directory = self.directory / "decisions"
         process, summary = self._run("prepare", self.source, directory)
@@ -435,6 +487,64 @@ class AuthorDecisionCliTests(unittest.TestCase):
                 output = self.directory / kind
                 self._assert_invalid(("apply", self.source, path, output), output)
                 self.assertFalse(output.exists())
+
+    def test_prepare_and_apply_use_destination_parent_when_default_tempdir_is_unavailable(self):
+        existing = self.directory / "guarded-existing-destination"
+        existing.mkdir()
+        marker = existing / "preserve.txt"
+        marker.write_text("SYNTHETIC_PRESERVE_EXISTING", encoding="utf-8")
+        process, summary = self._run_without_default_tempdir("prepare", self.source, existing)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "INVALID_DECISIONS")
+        self.assertEqual(self.last_tempdirs, [], "an invalid destination must be rejected before scratch creation")
+        self.assertEqual(marker.read_text("utf-8"), "SYNTHETIC_PRESERVE_EXISTING")
+
+        decision_directory = self.directory / "guarded-decisions"
+        process, summary = self._run_without_default_tempdir("prepare", self.source, decision_directory)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "DECISIONS_PREPARED")
+        self._assert_tempdirs_under(decision_directory.parent)
+        self.assertFalse(list(self.directory.glob(".author-decision-source-*")))
+
+        decisions_path = decision_directory / "author-decisions.json"
+        decisions = json.loads(decisions_path.read_text("utf-8"))
+        self._replacement(decisions, chapter_number=2)
+        replacement_body = "SYNTHETIC_GUARDED_REPLACEMENT\n第二段🌊。"
+        (decision_directory / "replacement.txt").write_bytes(replacement_body.encode("utf-8"))
+        self._save_decisions(decisions_path, decisions)
+        output = self.directory / "guarded-candidate"
+        process, summary = self._run_without_default_tempdir("apply", self.source, decisions_path, output)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "CANDIDATE_CREATED")
+        self._assert_tempdirs_under(output.parent)
+
+        candidate_path = output / "candidate.zip"
+        self.assertEqual(validator.validate_archive(candidate_path)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        with zipfile.ZipFile(candidate_path) as archive:
+            candidate_book = json.loads(archive.read("book.json"))
+        self.assertEqual(candidate_book["chapters"][1]["body"], replacement_body)
+        self.assertEqual(candidate_book["chapters"][2], self.book["chapters"][2], "the frozen third chapter remains unchanged")
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+        handoff_path = output / "candidate-handoff.zip"
+        with zipfile.ZipFile(handoff_path) as archive:
+            self.assertEqual(set(archive.namelist()), {"candidate.zip", "decision-result.json", "candidate-status.json", "README.txt"})
+            self.assertEqual(archive.read("candidate.zip"), candidate_path.read_bytes())
+        self.assertFalse(list(self.directory.glob(".author-decision-source-*")))
+        self.assertFalse(list(self.directory.glob(".author-decision-candidate-*")))
+
+        altered_index = json.loads((decision_directory / "source-index.json").read_text("utf-8"))
+        altered_index[0]["body_sha256"] = "f" * 64
+        (decision_directory / "source-index.json").write_text(json.dumps(altered_index), encoding="utf-8")
+        failed_output = self.directory / "guarded-failure"
+        process, summary = self._run_without_default_tempdir("apply", self.source, decisions_path, failed_output)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "INVALID_DECISIONS")
+        self._assert_tempdirs_under(failed_output.parent)
+        self.assertFalse(failed_output.exists())
+        self.assertFalse(list(self.directory.glob(".author-decision-source-*")))
+        self.assertFalse(list(self.directory.glob(".author-decision-candidate-*")))
+        self.assertEqual(self.source.read_bytes(), self.original_source)
 
 
 if __name__ == "__main__":

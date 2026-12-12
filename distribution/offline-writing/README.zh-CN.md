@@ -106,6 +106,8 @@ python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\decision-
 
 至少有一项有效替换时，结果目录包含四文件候选 `candidate.zip`、`decision-result.json`、`candidate-status.json`、`README.txt` 和外层交接包 `candidate-handoff.zip`。如果没有 `REPLACE_CHAPTER`，只记录决定，不生成候选。命令只输出固定状态与计数，不输出路径、书名、正文或异常详情。
 
+CLI 校验所需的短时私有临时文件会建在所选新输出目录的父目录，并在命令结束时自动清理；无需调整 Windows 的 `TEMP` 或 `TMP`。请选择空间充足且可写入的目标目录。
+
 在网页工作台继续处理候选时，按以下步骤完成交接。
 
 1. 启动本机工具包，打开 `/offline-writing`，在“从 JSON / ZIP 恢复独立副本”处直接选择 `candidate-handoff.zip`。
