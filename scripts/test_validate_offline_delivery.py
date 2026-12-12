@@ -1,6 +1,7 @@
 """Synthetic tests for the offline delivery ZIP validator."""
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -19,6 +20,7 @@ else:
 
 
 SCRIPT_PATH = Path(__file__).with_name("validate_offline_delivery.py")
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DELIVERY_NAMES = (
     "manuscript.txt",
     "manuscript.md",
@@ -35,6 +37,17 @@ INVALID_RESULT = {
     "literary_quality_status": "NOT_ASSESSED",
     "quality_approval": "NOT_GRANTED",
 }
+WEB_TRIM_CHARS = (
+    "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _web_compatible_chapter_title(chapter):
+    """Model ECMAScript trim exactly, without Python's broader str.strip()."""
+    title = chapter["title"].strip(WEB_TRIM_CHARS)
+    return title or f"第{chapter['number']}章"
 
 
 def _han_count(text):
@@ -67,7 +80,7 @@ def _make_book(bodies=None):
 
 
 def _chapter_title(chapter):
-    return chapter["title"].strip() or f"第{chapter['number']}章"
+    return _web_compatible_chapter_title(chapter)
 
 
 def _manuscript_text(book):
@@ -157,11 +170,17 @@ def _patch_utf8_flags(archive_path):
 
 class OfflineDeliveryValidatorTests(unittest.TestCase):
     def setUp(self):
-        self.temporary_directory = tempfile.TemporaryDirectory(prefix="offline-validator-")
+        self.temporary_directory = tempfile.TemporaryDirectory(
+            prefix=".tmp-offline-validator-", dir=REPOSITORY_ROOT
+        )
+        self.addCleanup(self.temporary_directory.cleanup)
         self.directory = Path(self.temporary_directory.name)
 
-    def tearDown(self):
-        self.temporary_directory.cleanup()
+    def _subprocess_environment(self):
+        environment = os.environ.copy()
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            environment[name] = str(self.directory)
+        return environment
 
     def _write_archive(self, book=None, check=None, entries=None, compression=zipfile.ZIP_STORED):
         book = book or _make_book()
@@ -190,6 +209,7 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
             [sys.executable, str(SCRIPT_PATH), str(path)],
             capture_output=True,
             text=True,
+            env=self._subprocess_environment(),
             check=False,
         )
 
@@ -229,6 +249,36 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
             "literary_quality_status": "NOT_ASSESSED",
             "quality_approval": "NOT_GRANTED",
         })
+
+    def test_chapter_headings_follow_web_trim_boundaries_and_preserve_json_titles(self):
+        book = _make_book()
+        book["chapters"][0]["title"] = "\ufeff \t"
+        book["chapters"][1]["title"] = "\u0085第2章·保留NEL\u0085"
+        book["chapters"][2]["title"] = "\u001c第3章·保留FS\u001c"
+        book["chapters"][3]["title"] = " \ufeff第4章·常规裁边\ufeff "
+        path = self._write_archive(book)
+
+        result = validator.validate_archive(path)
+
+        self.assertEqual(result["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        with zipfile.ZipFile(path) as archive:
+            stored_book = json.loads(archive.read("book.json"))
+            stored_text = archive.read("manuscript.txt").decode("utf-8")
+            stored_markdown = archive.read("manuscript.md").decode("utf-8")
+        self.assertEqual(
+            [chapter["title"] for chapter in stored_book["chapters"][:4]],
+            [chapter["title"] for chapter in book["chapters"][:4]],
+        )
+        expected_headings = [
+            "第1章", "\u0085第2章·保留NEL\u0085", "\u001c第3章·保留FS\u001c", "第4章·常规裁边",
+        ]
+        actual_headings = [_web_compatible_chapter_title(chapter) for chapter in book["chapters"][:4]]
+        self.assertEqual(actual_headings, expected_headings)
+        for heading, chapter in zip(expected_headings, book["chapters"][:4]):
+            self.assertIn(f"{heading}\n\n{chapter['body']}", stored_text)
+            self.assertIn(f"## {heading}\n\n{chapter['body']}", stored_markdown)
+        self.assertEqual(stored_text, _manuscript_text(book))
+        self.assertEqual(stored_markdown, _manuscript_markdown(book))
 
     def test_tampered_plain_text_manifest_with_valid_crc_is_rejected_safely(self):
         original = self._write_archive()
@@ -374,6 +424,7 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
             [sys.executable, str(SCRIPT_PATH), str(path)],
             capture_output=True,
             text=True,
+            env=self._subprocess_environment(),
             check=False,
         )
 
@@ -393,6 +444,7 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
             [sys.executable, str(SCRIPT_PATH), str(path)],
             capture_output=True,
             text=True,
+            env=self._subprocess_environment(),
             check=False,
         )
 

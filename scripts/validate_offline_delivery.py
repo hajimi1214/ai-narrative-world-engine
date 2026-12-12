@@ -406,7 +406,7 @@ def _validate(path):
         raise ValueError
     ordered = [by_number[number] for number in range(1, 13)]
     title = book["title"]
-    rendered = [(chapter["title"].strip() or f"第{chapter['number']}章", chapter["body"]) for chapter in ordered]
+    rendered = [(chapter["title"].strip(TRIM_CHARS) or f"第{chapter['number']}章", chapter["body"]) for chapter in ordered]
     text = f"{title}\n\n本机工作稿\n\n" + "\n\n\n".join(f"{name}\n\n{body}" for name, body in rendered)
     markdown = f"# {title}\n\n本机工作稿\n\n" + "\n\n".join(f"## {name}\n\n{body}" for name, body in rendered)
     if contents["manuscript.txt"].decode("utf-8", "strict") != text or contents["manuscript.md"].decode("utf-8", "strict") != markdown:

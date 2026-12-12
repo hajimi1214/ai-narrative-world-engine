@@ -258,7 +258,7 @@ class _Utf8ZipInfo(zipfile.ZipInfo):
 
 
 def _candidate_archive(book):
-    rendered = [(chapter["title"].strip() or f"第{chapter['number']}章", chapter["body"])
+    rendered = [(chapter["title"].strip(validator.TRIM_CHARS) or f"第{chapter['number']}章", chapter["body"])
                 for chapter in book["chapters"]]
     text = f"{book['title']}\n\n本机工作稿\n\n" + "\n\n\n".join(f"{title}\n\n{body}" for title, body in rendered)
     markdown = f"# {book['title']}\n\n本机工作稿\n\n" + "\n\n".join(f"## {title}\n\n{body}" for title, body in rendered)

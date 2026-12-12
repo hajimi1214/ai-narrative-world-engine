@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ else:
 
 
 SCRIPT = Path(__file__).with_name("apply_author_decisions.py")
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 ISSUE_IDS = [f"C-{number:02d}" for number in range(1, 6)]
 PRIVATE_NOTE = "SYNTHETIC_PRIVATE_AUTHOR_NOTE_DO_NOT_PRINT"
 PRIVATE_BODY = "SYNTHETIC_PRIVATE_REPLACEMENT_DO_NOT_PRINT\n第二段含汉字🌊𠀀。"
@@ -32,7 +34,9 @@ def _sha(raw):
 
 class AuthorDecisionCliTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="author-decisions-synthetic-")
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix=".tmp-author-decisions-", dir=REPOSITORY_ROOT
+        )
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
         self.book = fixtures._make_book()
@@ -49,11 +53,15 @@ class AuthorDecisionCliTests(unittest.TestCase):
         fixtures._patch_utf8_flags(self.source)
 
     def _run(self, *arguments):
+        environment = os.environ.copy()
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            environment[name] = str(self.directory)
         process = subprocess.run(
             [sys.executable, str(SCRIPT), *(str(value) for value in arguments)],
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env=environment,
             check=False,
         )
         self.assertEqual(process.stderr, "", "CLI must sanitize errors rather than emit a traceback")
@@ -218,6 +226,53 @@ class AuthorDecisionCliTests(unittest.TestCase):
             self.assertNotIn(PRIVATE_NOTE, sidecar)
             self.assertNotIn(PRIVATE_BODY, sidecar)
             self.assertNotIn(str(self.directory), sidecar)
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_boundary_titles_survive_author_decision_candidate_rendering(self):
+        self.book["chapters"][0]["title"] = "\ufeff \t"
+        self.book["chapters"][1]["title"] = "\u0085第2章·保留NEL\u0085"
+        self.book["chapters"][2]["title"] = "\u001c第3章·保留FS\u001c"
+        self.book["chapters"][3]["title"] = " \ufeff第4章·常规裁边\ufeff "
+        self._write_source(self.book)
+        self.original_source = self.source.read_bytes()
+        self.assertEqual(validator.validate_archive(self.source)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions, chapter_number=2)
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        self._save_decisions(path, decisions)
+        output = self.directory / "boundary-title-candidate"
+        process, summary = self._run("apply", self.source, path, output)
+
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "CANDIDATE_CREATED")
+        candidate = output / "candidate.zip"
+        self.assertEqual(validator.validate_archive(candidate)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        with zipfile.ZipFile(candidate) as archive:
+            candidate_book = json.loads(archive.read("book.json"))
+            candidate_text = archive.read("manuscript.txt").decode("utf-8")
+            candidate_markdown = archive.read("manuscript.md").decode("utf-8")
+
+        # These expected headings model ECMAScript String.prototype.trim, rather than
+        # duplicating Python's broader default str.strip() behavior.
+        expected_headings = [
+            "第1章", "\u0085第2章·保留NEL\u0085", "\u001c第3章·保留FS\u001c", "第4章·常规裁边",
+        ]
+        actual_headings = [
+            fixtures._web_compatible_chapter_title(chapter) for chapter in candidate_book["chapters"][:4]
+        ]
+        self.assertEqual(actual_headings, expected_headings)
+        self.assertEqual(
+            [chapter["title"] for chapter in candidate_book["chapters"]],
+            [chapter["title"] for chapter in self.book["chapters"]],
+        )
+        self.assertEqual(candidate_book["chapters"][1]["body"], PRIVATE_BODY)
+        self.assertEqual(candidate_book["chapters"][2], self.book["chapters"][2])
+        self.assertEqual(candidate_text, fixtures._manuscript_text(candidate_book))
+        self.assertEqual(candidate_markdown, fixtures._manuscript_markdown(candidate_book))
+        for heading, chapter in zip(expected_headings, candidate_book["chapters"][:4]):
+            self.assertIn(f"{heading}\n\n{chapter['body']}", candidate_text)
+            self.assertIn(f"## {heading}\n\n{chapter['body']}", candidate_markdown)
         self.assertEqual(self.source.read_bytes(), self.original_source)
 
     def test_full_bundle_handoff_lists_unrefreshed_companion_files(self):
