@@ -5,7 +5,7 @@ import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import OfflineNotesPage from "./offline-note-editor";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
 import { offlineBookChapterId, offlineBookMarkdown, offlineBookMaxBytes, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
-import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip } from "../../app/offline-book-delivery";
+import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookCandidateHandoffMaxBytes, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip, parseOfflineCandidateHandoffZip } from "../../app/offline-book-delivery";
 import { buildOfflineBookEpub, offlineBookEpubFilename } from "../../app/offline-book-epub";
 import { SectionCard } from "../ui/primitives";
 
@@ -214,14 +214,31 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     try {
       const name = file.name.toLowerCase();
       const isZip = name.endsWith(".zip");
-      if ((!isZip && !name.endsWith(".json")) || file.size > (isZip ? offlineBookDeliveryMaxBytes : offlineBookMaxBytes)) throw new Error("invalid backup");
+      if ((!isZip && !name.endsWith(".json")) || file.size > (isZip ? offlineBookCandidateHandoffMaxBytes : offlineBookMaxBytes)) throw new Error("invalid backup");
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!mounted.current) return;
-      const book = isZip ? parseOfflineBookDeliveryZip(bytes) : parseOfflineBook(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      let book: ReturnType<typeof parseOfflineBook>;
+      let handoffMessage = "";
+      if (isZip) {
+        try {
+          const handoff = await parseOfflineCandidateHandoffZip(bytes);
+          book = handoff.book;
+          handoffMessage = handoff.sourceCompanionFilesNotInCandidate.length
+            ? `来源包中的配套资料未随候选更新，需人工复核：${handoff.sourceCompanionFilesNotInCandidate.join("、")}。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。`
+            : "此交接包没有附带来源配套资料。候选尚未经过文学审校或质量批准。";
+        } catch {
+          book = parseOfflineBookDeliveryZip(bytes);
+        }
+      } else {
+        book = parseOfflineBook(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      }
+      if (!mounted.current) return;
       const newBookId = createRestoredBookId();
       restoreOfflineBook(window.localStorage, book, newBookId);
       setRestoredBookId(newBookId);
-      setMessage("十二章备份已恢复为独立本机副本。原稿和当前编辑内容保留；点击下方链接打开副本。");
+      setMessage(handoffMessage
+        ? `作者候选已恢复为独立本机副本。原稿和当前编辑内容保留。${handoffMessage}点击下方链接打开副本。`
+        : "十二章备份已恢复为独立本机副本。原稿和当前编辑内容保留；点击下方链接打开副本。");
     } catch {
       if (mounted.current) { setError("恢复失败：请选择有效的整书 JSON 备份或本工作台导出的本机保存稿 ZIP，并确认本机存储可用。原稿未被替换。"); setMessage(""); }
     } finally {
@@ -273,8 +290,8 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       {error && <p className="field-error" role="alert">{error}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
       {restoredBookId && <a className="button" href={href(1, restoredBookId)}>打开恢复副本</a>}
-      <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON 或本工作台导出的本机保存稿 ZIP 均可恢复全部十二章。JSON 上限 16 MiB，ZIP 上限 49 MiB；恢复为新副本，项目正式正文保持独立。</p>
-      <p className="muted">ZIP 仅支持本工作台下载的本机保存稿。其他压缩包请先解压，再选择其中的整书 JSON 备份。</p>
+      <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON、本工作台保存稿 ZIP 或作者候选交接 ZIP 均可恢复为新副本，不覆盖原稿或项目正式正文。JSON 上限 16 MiB，交接 ZIP 上限 51 MiB。</p>
+      <p className="muted">ZIP 仅支持本工作台保存稿 ZIP 或作者候选交接 ZIP。其他压缩包请先解压，再选择其中的整书 JSON 备份。</p>
     </SectionCard>
   </div>;
 }

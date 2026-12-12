@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -23,6 +24,7 @@ function loadTypeScript(filename, imports = {}) {
     TextDecoder,
     Date,
     Uint8Array,
+    crypto: require("node:crypto").webcrypto,
   });
   return exports;
 }
@@ -58,6 +60,131 @@ function crc32(bytes) {
     for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
   }
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createRawStoreZip(entries) {
+  const localEntries = [];
+  const centralEntries = [];
+  let localOffset = 0;
+  for (const { name: entryName, content: entryContent } of entries) {
+    const name = Buffer.from(entryName, "utf8");
+    const content = Buffer.from(entryContent);
+    const checksum = crc32(content);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0x0021, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(content.length, 18);
+    localHeader.writeUInt32LE(content.length, 22);
+    localHeader.writeUInt16LE(name.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localEntries.push(Buffer.concat([localHeader, name, content]));
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0x0021, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(content.length, 20);
+    centralHeader.writeUInt32LE(content.length, 24);
+    centralHeader.writeUInt16LE(name.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(localOffset, 42);
+    centralEntries.push(Buffer.concat([centralHeader, name]));
+    localOffset += localHeader.length + name.length + content.length;
+  }
+
+  const centralDirectory = Buffer.concat(centralEntries);
+  const endRecord = Buffer.alloc(22);
+  endRecord.writeUInt32LE(0x06054b50, 0);
+  endRecord.writeUInt16LE(0, 4);
+  endRecord.writeUInt16LE(0, 6);
+  endRecord.writeUInt16LE(entries.length, 8);
+  endRecord.writeUInt16LE(entries.length, 10);
+  endRecord.writeUInt32LE(centralDirectory.length, 12);
+  endRecord.writeUInt32LE(localOffset, 16);
+  endRecord.writeUInt16LE(0, 20);
+  return Buffer.concat([...localEntries, centralDirectory, endRecord]);
+}
+
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function handoffArchive(candidateBook, {
+  invalidQualityStatus = false,
+  corruptCandidate = false,
+  invalidChangedChapterHash = false,
+  sourceArchiveType = "ELEVEN_FILE_FULL_BUNDLE",
+} = {}) {
+  const { files } = delivery.buildOfflineBookDelivery(candidateBook);
+  const candidateZip = Buffer.from(delivery.createOfflineBookDeliveryZip(files));
+  const candidateHash = sha256(candidateZip);
+  if (corruptCandidate) candidateZip[40] ^= 1;
+  const sourceHash = "a".repeat(64);
+  const companions = sourceArchiveType === "FOUR_FILE_WORKBENCH" ? [] : [
+    "manuscript.epub",
+    "人物设定集.md",
+    "全书连续性审读清单.md",
+    "潮汐回声_十二章离线交付与连续性清单.md",
+    "版本记录.md",
+    "章节摘要.md",
+    "设定·时间线·伏笔索引.md",
+  ];
+  const status = {
+    schema_version: "offline-candidate-handoff.v1",
+    status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+    source_archive_type: sourceArchiveType,
+    source_archive_sha256: sourceHash,
+    candidate_archive_sha256: candidateHash,
+    candidate_file_names: ["book.json", "delivery-check.json", "manuscript.md", "manuscript.txt"],
+    source_companion_files_not_in_candidate: companions,
+    companion_freshness_status: companions.length ? "NOT_REASSESSED" : "NOT_INCLUDED",
+    check_type: "STRUCTURE_ONLY",
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: invalidQualityStatus ? "GRANTED" : "NOT_GRANTED",
+    formal_quality_approval: "NOT_GRANTED",
+    next_action: "合成测试待审查说明。",
+  };
+  const decisionResult = {
+    schema_version: "author-decision-result.v1",
+    status: "CANDIDATE_CREATED",
+    check_type: "STRUCTURE_ONLY",
+    source_archive_sha256: sourceHash,
+    candidate_archive_sha256: candidateHash,
+    decisions: Array.from({ length: 5 }, (_, index) => ({
+      issue_id: `C-0${index + 1}`,
+      resolution: index === 0 ? "REPLACE_CHAPTER" : "UNDECIDED",
+      chapter_number: index === 0 ? 2 : null,
+    })),
+    changed_chapters: [{
+      chapter_number: 2,
+      before_body_sha256: "b".repeat(64),
+      after_body_sha256: invalidChangedChapterHash
+        ? "d".repeat(64)
+        : sha256(Buffer.from(candidateBook.chapters[1].body, "utf8")),
+    }],
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+  };
+  return createRawStoreZip([
+    { name: "candidate.zip", content: candidateZip },
+    { name: "decision-result.json", content: Buffer.from(JSON.stringify(decisionResult), "utf8") },
+    { name: "candidate-status.json", content: Buffer.from(JSON.stringify(status), "utf8") },
+    { name: "README.txt", content: Buffer.from("合成交接说明。", "utf8") },
+  ]);
 }
 
 function readZip(bytes) {
@@ -494,6 +621,59 @@ test("the delivered ZIP restores the same twelve saved chapters, Unicode and tim
   const bytes = delivery.createOfflineBookDeliveryZip(files);
   assert.deepEqual(plain(delivery.parseOfflineBookDeliveryZip(bytes)), plain(book.parseOfflineBook(JSON.stringify(source))));
   assert.equal(delivery.offlineBookDeliveryMaxBytes, 49 * 1024 * 1024);
+});
+
+test("candidate handoff ZIP validates candidate hash and reports unrefreshed source companions", async () => {
+  const source = backupFixture();
+  source.chapters[1].body = "经作者明确替换的合成章节。";
+  const handoff = handoffArchive(source);
+
+  const parsed = await delivery.parseOfflineCandidateHandoffZip(handoff);
+  const receiptBytes = readZip(handoff).find((entry) => entry.name === "decision-result.json").data;
+  const decisionResult = JSON.parse(receiptBytes.toString("utf8"));
+
+  assert.deepEqual(plain(parsed.book), plain(book.parseOfflineBook(JSON.stringify(source))));
+  assert.equal(
+    decisionResult.changed_chapters[0].after_body_sha256,
+    sha256(Buffer.from(parsed.book.chapters[1].body, "utf8")),
+    "a successful handoff receipt must hash the exact candidate chapter body bytes",
+  );
+  assert.equal(parsed.sourceArchiveType, "ELEVEN_FILE_FULL_BUNDLE");
+  assert.deepEqual(plain(parsed.sourceCompanionFilesNotInCandidate), [
+    "manuscript.epub",
+    "人物设定集.md",
+    "全书连续性审读清单.md",
+    "潮汐回声_十二章离线交付与连续性清单.md",
+    "版本记录.md",
+    "章节摘要.md",
+    "设定·时间线·伏笔索引.md",
+  ]);
+});
+
+test("four-file candidate handoff ZIP reports that no companion materials were included", async () => {
+  const parsed = await delivery.parseOfflineCandidateHandoffZip(handoffArchive(backupFixture(), {
+    sourceArchiveType: "FOUR_FILE_WORKBENCH",
+  }));
+
+  assert.equal(parsed.sourceArchiveType, "FOUR_FILE_WORKBENCH");
+  assert.deepEqual(plain(parsed.sourceCompanionFilesNotInCandidate), []);
+});
+
+test("candidate handoff ZIP rejects mismatched nested candidate hash and unapproved state tampering", async () => {
+  const source = backupFixture();
+  const mismatchedHash = handoffArchive(source, { corruptCandidate: true });
+  const approvedStatus = handoffArchive(source, { invalidQualityStatus: true });
+
+  await assert.rejects(delivery.parseOfflineCandidateHandoffZip(mismatchedHash), /哈希不匹配/);
+  await assert.rejects(delivery.parseOfflineCandidateHandoffZip(approvedStatus), /状态与质量标记无效/);
+});
+
+test("candidate handoff ZIP rejects a chapter receipt hash that disagrees with valid candidate content", async () => {
+  const source = backupFixture();
+  source.chapters[1].body = "作者替换后的第二章合成正文。";
+  const handoffWithWrongReceipt = handoffArchive(source, { invalidChangedChapterHash: true });
+
+  await assert.rejects(delivery.parseOfflineCandidateHandoffZip(handoffWithWrongReceipt));
 });
 
 test("ZIP restore rejects CRC damage in every promised file and truncated archives", () => {

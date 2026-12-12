@@ -4,6 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
+const { createHash } = require("node:crypto");
 
 const componentPath = path.join(__dirname, "offline-book-workspace.tsx");
 const pagePath = path.join(__dirname, "../../app/offline-writing/page.tsx");
@@ -56,7 +57,7 @@ const book = compileModule(bookSource, "offline-book.ts", { "./offline-notes": n
 const delivery = compileModule(deliverySource, "offline-book-delivery.ts", {
   "./offline-book": book,
   "./offline-notes": notes,
-});
+}, { crypto: require("node:crypto").webcrypto });
 const epub = compileModule(epubSource, "offline-book-epub.ts", {
   "./offline-book": book,
   "./offline-book-delivery": delivery,
@@ -74,7 +75,136 @@ const workingCopy = {
   })),
 };
 
-function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID: () => "synthetic-copy-id" }) {
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createRawStoreZip(entries) {
+  const localEntries = [];
+  const centralEntries = [];
+  let localOffset = 0;
+  for (const { name: entryName, content: entryContent } of entries) {
+    const name = Buffer.from(entryName, "utf8");
+    const content = Buffer.from(entryContent);
+    const checksum = crc32(content);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0x0021, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(content.length, 18);
+    localHeader.writeUInt32LE(content.length, 22);
+    localHeader.writeUInt16LE(name.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localEntries.push(Buffer.concat([localHeader, name, content]));
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0x0021, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(content.length, 20);
+    centralHeader.writeUInt32LE(content.length, 24);
+    centralHeader.writeUInt16LE(name.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(localOffset, 42);
+    centralEntries.push(Buffer.concat([centralHeader, name]));
+    localOffset += localHeader.length + name.length + content.length;
+  }
+  const centralDirectory = Buffer.concat(centralEntries);
+  const endRecord = Buffer.alloc(22);
+  endRecord.writeUInt32LE(0x06054b50, 0);
+  endRecord.writeUInt16LE(0, 4);
+  endRecord.writeUInt16LE(0, 6);
+  endRecord.writeUInt16LE(entries.length, 8);
+  endRecord.writeUInt16LE(entries.length, 10);
+  endRecord.writeUInt32LE(centralDirectory.length, 12);
+  endRecord.writeUInt32LE(localOffset, 16);
+  endRecord.writeUInt16LE(0, 20);
+  return Buffer.concat([...localEntries, centralDirectory, endRecord]);
+}
+
+function makeCandidateHandoffZip(bookSource, {
+  corruptCandidate = false,
+  invalidQualityStatus = false,
+} = {}) {
+  const candidateBook = JSON.parse(JSON.stringify(bookSource));
+  const files = delivery.buildOfflineBookDelivery(candidateBook).files;
+  const candidateZip = Buffer.from(delivery.createOfflineBookDeliveryZip(files));
+  const expectedCandidateHash = createHash("sha256").update(candidateZip).digest("hex");
+  if (corruptCandidate) candidateZip[40] ^= 1;
+  const sourceHash = "a".repeat(64);
+  const status = {
+    schema_version: "offline-candidate-handoff.v1",
+    status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+    source_archive_type: "ELEVEN_FILE_FULL_BUNDLE",
+    source_archive_sha256: sourceHash,
+    candidate_archive_sha256: expectedCandidateHash,
+    candidate_file_names: ["book.json", "delivery-check.json", "manuscript.md", "manuscript.txt"],
+    source_companion_files_not_in_candidate: [
+      "manuscript.epub",
+      "人物设定集.md",
+      "全书连续性审读清单.md",
+      "潮汐回声_十二章离线交付与连续性清单.md",
+      "版本记录.md",
+      "章节摘要.md",
+      "设定·时间线·伏笔索引.md",
+    ],
+    companion_freshness_status: "NOT_REASSESSED",
+    check_type: "STRUCTURE_ONLY",
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: invalidQualityStatus ? "GRANTED" : "NOT_GRANTED",
+    formal_quality_approval: "NOT_GRANTED",
+    next_action: "合成测试待审查说明。",
+  };
+  const result = {
+    schema_version: "author-decision-result.v1",
+    status: "CANDIDATE_CREATED",
+    check_type: "STRUCTURE_ONLY",
+    source_archive_sha256: sourceHash,
+    candidate_archive_sha256: expectedCandidateHash,
+    decisions: Array.from({ length: 5 }, (_, index) => ({
+      issue_id: `C-0${index + 1}`,
+      resolution: index === 0 ? "REPLACE_CHAPTER" : "UNDECIDED",
+      chapter_number: index === 0 ? 2 : null,
+    })),
+    changed_chapters: [{
+      chapter_number: 2,
+      before_body_sha256: "b".repeat(64),
+      after_body_sha256: createHash("sha256").update(candidateBook.chapters[1].body, "utf8").digest("hex"),
+    }],
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+  };
+  return createRawStoreZip([
+    { name: "candidate.zip", content: candidateZip },
+    { name: "decision-result.json", content: Buffer.from(JSON.stringify(result), "utf8") },
+    { name: "candidate-status.json", content: Buffer.from(JSON.stringify(status), "utf8") },
+    { name: "README.txt", content: Buffer.from("合成交接说明。", "utf8") },
+  ]);
+}
+
+function createWorkspaceHarness(
+  initialStorage = {},
+  cryptoSource = { randomUUID: () => "synthetic-copy-id" },
+  deliveryModule = delivery,
+) {
   const storage = new Map(Object.entries(initialStorage));
   const downloads = [];
   const objectUrls = new Map();
@@ -88,6 +218,7 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
   let nextId = 0;
   let component;
   let tree;
+  let handoffParsing;
 
   const localStorage = {
     getItem(key) { return storage.get(key) ?? null; },
@@ -135,7 +266,13 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     "./offline-note-editor": { default: OfflineNotesPage },
     "../../app/offline-notes": { offlineNoteCharacterCount: notes.offlineNoteCharacterCount },
     "../../app/offline-book": book,
-    "../../app/offline-book-delivery": delivery,
+    "../../app/offline-book-delivery": {
+      ...deliveryModule,
+      parseOfflineCandidateHandoffZip(bytes) {
+        handoffParsing = deliveryModule.parseOfflineCandidateHandoffZip(bytes);
+        return handoffParsing;
+      },
+    },
     "../../app/offline-book-epub": epub,
     "../ui/primitives": { SectionCard: "SectionCard" },
   };
@@ -254,6 +391,11 @@ function createWorkspaceHarness(initialStorage = {}, cryptoSource = { randomUUID
     window,
     urls: TestURL,
     crypto: { randomUUID: () => "synthetic-copy-id" },
+    async finishHandoffParsing() {
+      assert.ok(handoffParsing, "handoff parsing must have started");
+      await handoffParsing;
+      await Promise.resolve();
+    },
     cleanup() { for (const effect of effects) effect?.cleanup?.(); },
   };
 }
@@ -280,6 +422,8 @@ function readStoredZipFiles(arrayBuffer) {
 
 const backupInput = (harness, tree) => harness.find(tree, (node) => node.type === "input" && node.props.type === "file");
 async function settleImport() {
+  for (let index = 0; index < 8; index += 1) await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
 
@@ -678,6 +822,128 @@ test("downloaded delivery ZIP restores a new editable copy without changing the 
   harness.cleanup();
 });
 
+test("author candidate handoff ZIP restores a separate copy and flags unrefreshed companion files", async () => {
+  const sourceKey = notes.offlineNoteKey(localChapterId);
+  const sourceBody = "保留在来源书稿中的合成章节🌊";
+  const sourceRaw = notes.serializeOfflineNote({ title: "原书第一章", body: sourceBody }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
+  let tree = harness.render();
+  const unsavedBody = harness.find(tree, (node) => node.type === "OfflineNotesPage").props.simulatedUnsavedText;
+  const candidateBook = JSON.parse(JSON.stringify(workingCopy));
+  candidateBook.chapters[1].body = "作者候选替换的第二章合成正文。";
+  candidateBook.chapters[1].saved_at = candidateBook.exported_at;
+  const bytes = makeCandidateHandoffZip(candidateBook);
+  const handoffFile = {
+    name: "author-candidate-handoff.zip",
+    size: bytes.length,
+    async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+  };
+  const input = backupInput(harness, tree);
+  await input.props.onChange({ currentTarget: { files: [handoffFile], value: handoffFile.name } });
+  await settleImport();
+  await harness.finishHandoffParsing();
+  tree = harness.render();
+
+  const restoredId = "restored-synthetic-copy-id";
+  const restoredFirstKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 1));
+  const restoredSecondKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 2));
+  assert.equal(notes.parseOfflineNote(harness.storage.get(restoredSecondKey)).body, candidateBook.chapters[1].body);
+  assert.equal(harness.storage.get(sourceKey), sourceRaw, "the existing source book bytes must remain unchanged");
+  assert.equal(harness.storage.get(book.offlineBookMetadataKey("local")), undefined);
+  assert.notEqual(harness.storage.get(restoredFirstKey), sourceRaw, "the candidate is stored under a distinct book id");
+  assert.equal(harness.find(tree, (node) => node.type === "OfflineNotesPage").props.simulatedUnsavedText, unsavedBody,
+    "the active editor's unsaved text must remain mounted and unchanged");
+  const feedback = harness.collect(tree, (node) => node.props?.role === "status")
+    .find((node) => /作者候选已恢复/.test(harness.text(node)));
+  assert.ok(feedback);
+  assert.match(harness.text(feedback), /作者候选已恢复为独立本机副本/);
+  assert.match(harness.text(feedback), /来源包中的配套资料未随候选更新，需人工复核/);
+  assert.match(harness.text(feedback), /章节摘要\.md/);
+  assert.match(harness.text(feedback), /NOT_ASSESSED/);
+  assert.match(harness.text(feedback), /NOT_GRANTED/);
+  const openCopy = harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本"));
+  assert.equal(openCopy.props.href, "/offline-writing?book=restored-synthetic-copy-id&chapter=1");
+  harness.cleanup();
+});
+
+async function assertInvalidCandidateHandoffCreatesNoCopy(options) {
+  const sourceKey = notes.offlineNoteKey(localChapterId);
+  const sourceRaw = notes.serializeOfflineNote({ title: "来源合成章", body: "不得覆盖的来源正文。" }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
+  const tree = harness.render();
+  const before = Array.from(harness.storage.entries());
+  const bytes = makeCandidateHandoffZip(workingCopy, options);
+  const handoffFile = {
+    name: "invalid-author-candidate-handoff.zip",
+    size: bytes.length,
+    async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+  };
+  const input = backupInput(harness, tree);
+  await input.props.onChange({ currentTarget: { files: [handoffFile], value: handoffFile.name } });
+  await settleImport();
+  const updated = harness.render();
+
+  assert.deepEqual(Array.from(harness.storage.entries()), before, "an invalid handoff must not write any restoration keys");
+  assert.equal(Array.from(harness.storage.keys()).some((key) => key.includes("restored-")), false);
+  assert.ok(harness.collect(updated, (node) => node.props?.role === "alert")
+    .some((node) => /恢复失败/.test(harness.text(node))));
+  assert.equal(harness.find(updated, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")), null);
+  harness.cleanup();
+}
+
+test("tampered author handoff candidate hash creates no local copy", async () => {
+  await assertInvalidCandidateHandoffCreatesNoCopy({ corruptCandidate: true });
+});
+
+test("author handoff with changed approval status creates no local copy", async () => {
+  await assertInvalidCandidateHandoffCreatesNoCopy({ invalidQualityStatus: true });
+});
+
+test("unmount during handoff SHA verification prevents restoring the candidate", async () => {
+  let markDigestStarted;
+  let finishDigest;
+  let digestCalls = 0;
+  const digestStarted = new Promise((resolve) => { markDigestStarted = resolve; });
+  const deferredCrypto = {
+    subtle: {
+      digest(algorithm, data) {
+        digestCalls += 1;
+        if (digestCalls > 1) return require("node:crypto").webcrypto.subtle.digest(algorithm, data);
+        markDigestStarted();
+        return new Promise((resolve, reject) => {
+          finishDigest = () => require("node:crypto").webcrypto.subtle.digest(algorithm, data).then(resolve, reject);
+        });
+      },
+    },
+  };
+  const delayedDelivery = compileModule(deliverySource, "offline-book-delivery.ts", {
+    "./offline-book": book,
+    "./offline-notes": notes,
+  }, { crypto: deferredCrypto });
+  const sourceKey = notes.offlineNoteKey(localChapterId);
+  const sourceRaw = notes.serializeOfflineNote({ title: "未卸载来源章", body: "本机来源合成正文。" }, workingCopy.exported_at);
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw }, undefined, delayedDelivery);
+  const tree = harness.render();
+  const before = Array.from(harness.storage.entries());
+  const bytes = makeCandidateHandoffZip(workingCopy);
+  const file = {
+    name: "pending-hash-candidate-handoff.zip",
+    size: bytes.length,
+    async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+  };
+  const input = backupInput(harness, tree);
+  input.props.onChange({ currentTarget: { files: [file], value: file.name } });
+
+  await digestStarted;
+  harness.cleanup();
+  finishDigest();
+  await harness.finishHandoffParsing();
+
+  assert.deepEqual(Array.from(harness.storage.entries()), before,
+    "the unmounted workspace must not restore a candidate after async SHA verification completes");
+  assert.equal(Array.from(harness.storage.keys()).some((key) => key.includes("restored-")), false);
+});
+
 test("ZIP restore rejects corrupt bytes without writing storage and keeps the source copy intact", async () => {
   const sourceKey = notes.offlineNoteKey(localChapterId);
   const sourceRaw = notes.serializeOfflineNote({ title: "原书合成章", body: "原书仍有效🌊" }, workingCopy.exported_at);
@@ -705,7 +971,10 @@ test("oversized JSON and ZIP files are rejected before reading their bytes", asy
   const harness = createWorkspaceHarness();
   const tree = harness.render();
   const input = backupInput(harness, tree);
-  for (const [name, size] of [["large.json", 16 * 1024 * 1024 + 1], ["large.zip", 49 * 1024 * 1024 + 1]]) {
+  for (const [name, size] of [
+    ["large.json", 16 * 1024 * 1024 + 1],
+    ["large.zip", delivery.offlineBookCandidateHandoffMaxBytes + 1],
+  ]) {
     let read = false;
     const file = { name, size, async arrayBuffer() { read = true; return new ArrayBuffer(0); } };
     await input.props.onChange({ currentTarget: { files: [file], value: name } });

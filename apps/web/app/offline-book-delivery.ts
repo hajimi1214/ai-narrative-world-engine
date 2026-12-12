@@ -63,6 +63,27 @@ const deliveryFileNames: OfflineBookDeliveryFileName[] = [
 ];
 
 export const offlineBookDeliveryMaxBytes = 3 * offlineBookMaxBytes + 1024 * 1024;
+export const offlineBookCandidateHandoffMaxBytes = offlineBookDeliveryMaxBytes + 2 * 1024 * 1024;
+
+export type OfflineCandidateSourceArchiveType = "FOUR_FILE_WORKBENCH" | "ELEVEN_FILE_FULL_BUNDLE";
+
+export type OfflineCandidateHandoff = {
+  book: OfflineBookBackup;
+  sourceArchiveType: OfflineCandidateSourceArchiveType;
+  sourceCompanionFilesNotInCandidate: string[];
+};
+
+const candidateHandoffNames = ["candidate.zip", "decision-result.json", "candidate-status.json", "README.txt"] as const;
+const candidateFileNames = ["book.json", "delivery-check.json", "manuscript.md", "manuscript.txt"] as const;
+const sourceCompanionNames = [
+  "manuscript.epub",
+  "人物设定集.md",
+  "全书连续性审读清单.md",
+  "潮汐回声_十二章离线交付与连续性清单.md",
+  "版本记录.md",
+  "章节摘要.md",
+  "设定·时间线·伏笔索引.md",
+].sort();
 
 const hanCharacterPattern = new RegExp("[\\p{Unified_Ideograph}\\uF900-\\uFAFF\\u{2F800}-\\u{2FA1F}]", "gu");
 
@@ -228,6 +249,219 @@ export function parseOfflineBookDeliveryZip(bytes: Uint8Array): OfflineBookBacku
   }
   if (directoryCursor !== end || localCursor !== directoryOffset || bookJson === null) throw invalidZip();
   return parseOfflineBook(bookJson);
+}
+
+function readCandidateHandoffZip(bytes: Uint8Array) {
+  const invalidHandoff = () => new Error("这不是有效的作者候选交接 ZIP；请重新选择完整交接包。");
+  if (bytes.byteLength < 22 || bytes.byteLength > offlineBookCandidateHandoffMaxBytes) throw invalidHandoff();
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes.byteLength - 22;
+  if (view.getUint32(end, true) !== 0x06054b50
+    || view.getUint16(end + 4, true) !== 0
+    || view.getUint16(end + 6, true) !== 0
+    || view.getUint16(end + 8, true) !== candidateHandoffNames.length
+    || view.getUint16(end + 10, true) !== candidateHandoffNames.length
+    || view.getUint16(end + 20, true) !== 0) throw invalidHandoff();
+
+  const directoryOffset = view.getUint32(end + 16, true);
+  const directorySize = view.getUint32(end + 12, true);
+  if (directoryOffset + directorySize !== end) throw invalidHandoff();
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const entries = new Map<string, Uint8Array>();
+  let directoryCursor = directoryOffset;
+  let localCursor = 0;
+  let totalFileBytes = 0;
+
+  for (let index = 0; index < candidateHandoffNames.length; index += 1) {
+    if (directoryCursor + 46 > end || view.getUint32(directoryCursor, true) !== 0x02014b50
+      || view.getUint16(directoryCursor + 6, true) !== 20
+      || view.getUint16(directoryCursor + 8, true) !== 0x0800
+      || view.getUint16(directoryCursor + 10, true) !== 0
+      || view.getUint16(directoryCursor + 30, true) !== 0
+      || view.getUint16(directoryCursor + 32, true) !== 0
+      || view.getUint16(directoryCursor + 34, true) !== 0
+      || view.getUint32(directoryCursor + 42, true) !== localCursor) throw invalidHandoff();
+
+    const nameLength = view.getUint16(directoryCursor + 28, true);
+    const nextDirectoryCursor = directoryCursor + 46 + nameLength;
+    if (nextDirectoryCursor > end) throw invalidHandoff();
+    const name = decoder.decode(bytes.subarray(directoryCursor + 46, nextDirectoryCursor));
+    if (name !== candidateHandoffNames[index] || entries.has(name)) throw invalidHandoff();
+
+    const checksum = view.getUint32(directoryCursor + 16, true);
+    const compressedSize = view.getUint32(directoryCursor + 20, true);
+    const uncompressedSize = view.getUint32(directoryCursor + 24, true);
+    const maxSize = name === "candidate.zip" ? offlineBookDeliveryMaxBytes : name === "README.txt" ? 16 * 1024 : 256 * 1024;
+    if (compressedSize !== uncompressedSize || uncompressedSize > maxSize
+      || localCursor + 30 + nameLength > directoryOffset) throw invalidHandoff();
+
+    if (view.getUint32(localCursor, true) !== 0x04034b50
+      || view.getUint16(localCursor + 4, true) !== 20
+      || view.getUint16(localCursor + 6, true) !== 0x0800
+      || view.getUint16(localCursor + 8, true) !== 0
+      || view.getUint16(localCursor + 10, true) !== view.getUint16(directoryCursor + 12, true)
+      || view.getUint16(localCursor + 12, true) !== view.getUint16(directoryCursor + 14, true)
+      || view.getUint32(localCursor + 14, true) !== checksum
+      || view.getUint32(localCursor + 18, true) !== uncompressedSize
+      || view.getUint32(localCursor + 22, true) !== uncompressedSize
+      || view.getUint16(localCursor + 26, true) !== nameLength
+      || view.getUint16(localCursor + 28, true) !== 0) throw invalidHandoff();
+
+    const contentOffset = localCursor + 30 + nameLength;
+    const contentEnd = contentOffset + uncompressedSize;
+    if (contentEnd > directoryOffset
+      || decoder.decode(bytes.subarray(localCursor + 30, contentOffset)) !== name) throw invalidHandoff();
+    const content = bytes.slice(contentOffset, contentEnd);
+    if (crc32(content) !== checksum) throw invalidHandoff();
+
+    entries.set(name, content);
+    totalFileBytes += uncompressedSize;
+    if (totalFileBytes > offlineBookCandidateHandoffMaxBytes) throw invalidHandoff();
+    localCursor = contentEnd;
+    directoryCursor = nextDirectoryCursor;
+  }
+
+  if (directoryCursor !== end || localCursor !== directoryOffset) throw invalidHandoff();
+  return entries;
+}
+
+function readHandoffJson(entries: Map<string, Uint8Array>, name: string) {
+  const content = entries.get(name);
+  if (!content) throw new Error("候选交接包内容不完整。");
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) as unknown;
+  } catch {
+    throw new Error("候选交接包状态文件无效。");
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isSha256(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function equalStringLists(value: unknown, expected: readonly string[]) {
+  return Array.isArray(value) && value.length === expected.length
+    && value.every((item, index) => item === expected[index]);
+}
+
+async function sha256Hex(bytes: Uint8Array) {
+  if (!globalThis.crypto?.subtle) throw new Error("此浏览器无法验证候选交接包哈希。");
+  const digestInput = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(digestInput).set(bytes);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", digestInput);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Text(value: string) {
+  return sha256Hex(new TextEncoder().encode(value));
+}
+
+export async function parseOfflineCandidateHandoffZip(bytes: Uint8Array): Promise<OfflineCandidateHandoff> {
+  const entries = readCandidateHandoffZip(bytes);
+  const candidateBytes = entries.get("candidate.zip");
+  const readmeBytes = entries.get("README.txt");
+  if (!candidateBytes || !readmeBytes) throw new Error("候选交接包内容不完整。");
+
+  const candidateStatus = readHandoffJson(entries, "candidate-status.json");
+  const decisionResult = readHandoffJson(entries, "decision-result.json");
+  if (!isRecord(candidateStatus) || !isRecord(decisionResult)
+    || candidateStatus.schema_version !== "offline-candidate-handoff.v1"
+    || candidateStatus.status !== "CANDIDATE_FOR_AUTHOR_REVIEW"
+    || candidateStatus.check_type !== "STRUCTURE_ONLY"
+    || candidateStatus.literary_quality_status !== "NOT_ASSESSED"
+    || candidateStatus.quality_approval !== "NOT_GRANTED"
+    || candidateStatus.formal_quality_approval !== "NOT_GRANTED"
+    || candidateStatus.companion_freshness_status !== "NOT_REASSESSED" && candidateStatus.companion_freshness_status !== "NOT_INCLUDED"
+    || candidateStatus.source_archive_type !== "FOUR_FILE_WORKBENCH" && candidateStatus.source_archive_type !== "ELEVEN_FILE_FULL_BUNDLE"
+    || !isSha256(candidateStatus.source_archive_sha256)
+    || !isSha256(candidateStatus.candidate_archive_sha256)
+    || !equalStringLists(candidateStatus.candidate_file_names, candidateFileNames)
+    || typeof candidateStatus.next_action !== "string" || !candidateStatus.next_action
+    || decisionResult.schema_version !== "author-decision-result.v1"
+    || decisionResult.status !== "CANDIDATE_CREATED"
+    || decisionResult.check_type !== "STRUCTURE_ONLY"
+    || decisionResult.literary_quality_status !== "NOT_ASSESSED"
+    || decisionResult.quality_approval !== "NOT_GRANTED"
+    || decisionResult.source_archive_sha256 !== candidateStatus.source_archive_sha256
+    || decisionResult.candidate_archive_sha256 !== candidateStatus.candidate_archive_sha256
+    || !isSha256(decisionResult.source_archive_sha256)
+    || !isSha256(decisionResult.candidate_archive_sha256)
+    || !Array.isArray(candidateStatus.source_companion_files_not_in_candidate)) {
+    throw new Error("候选交接包状态与质量标记无效。");
+  }
+
+  const sourceArchiveType = candidateStatus.source_archive_type as OfflineCandidateSourceArchiveType;
+  const expectedCompanions = sourceArchiveType === "FOUR_FILE_WORKBENCH" ? [] : sourceCompanionNames;
+  if (!equalStringLists(candidateStatus.source_companion_files_not_in_candidate, expectedCompanions)
+    || candidateStatus.companion_freshness_status !== (expectedCompanions.length ? "NOT_REASSESSED" : "NOT_INCLUDED")) {
+    throw new Error("候选交接包的配套资料状态无效。");
+  }
+
+  const decisions = decisionResult.decisions;
+  const changedChapters = decisionResult.changed_chapters;
+  if (!Array.isArray(decisions) || decisions.length !== 5 || !Array.isArray(changedChapters) || changedChapters.length === 0) {
+    throw new Error("候选交接包缺少有效的作者决定记录。");
+  }
+  const decisionIds = new Set<string>();
+  const replacementChapters = new Set<number>();
+  for (const decision of decisions) {
+    if (!isRecord(decision) || typeof decision.issue_id !== "string"
+      || !/^C-0[1-5]$/.test(decision.issue_id) || decisionIds.has(decision.issue_id)
+      || !["UNDECIDED", "DEFER", "KEEP", "REPLACE_CHAPTER"].includes(String(decision.resolution))) {
+      throw new Error("候选交接包的作者决定记录无效。");
+    }
+    decisionIds.add(decision.issue_id);
+    if (decision.resolution === "REPLACE_CHAPTER") {
+      if (typeof decision.chapter_number !== "number" || !Number.isInteger(decision.chapter_number)
+        || decision.chapter_number < 1 || decision.chapter_number > offlineBookChapterCount
+        || decision.chapter_number === 3 || replacementChapters.has(decision.chapter_number)) {
+        throw new Error("候选交接包的替换章节记录无效。");
+      }
+      replacementChapters.add(decision.chapter_number);
+    }
+  }
+  if (decisionIds.size !== 5) throw new Error("候选交接包的作者决定记录不完整。");
+
+  const changedNumbers = new Set<number>();
+  const verifiedChanges: { chapter_number: number; after_body_sha256: string }[] = [];
+  for (const change of changedChapters) {
+    if (!isRecord(change) || typeof change.chapter_number !== "number"
+      || !replacementChapters.has(change.chapter_number) || changedNumbers.has(change.chapter_number)
+      || !isSha256(change.before_body_sha256) || !isSha256(change.after_body_sha256)) {
+      throw new Error("候选交接包的章节变更记录无效。");
+    }
+    changedNumbers.add(change.chapter_number);
+    verifiedChanges.push({
+      chapter_number: change.chapter_number,
+      after_body_sha256: change.after_body_sha256,
+    });
+  }
+  if (changedNumbers.size !== replacementChapters.size) throw new Error("候选交接包的章节变更记录不完整。");
+
+  const candidateHash = candidateStatus.candidate_archive_sha256;
+  if (await sha256Hex(candidateBytes) !== candidateHash) throw new Error("候选交接包中的章节 ZIP 哈希不匹配。");
+  new TextDecoder("utf-8", { fatal: true }).decode(readmeBytes);
+
+  const book = parseOfflineBookDeliveryZip(candidateBytes);
+  const chaptersByNumber = new Map(book.chapters.map((chapter) => [chapter.number, chapter]));
+  for (const change of verifiedChanges) {
+    const chapter = chaptersByNumber.get(change.chapter_number);
+    if (!chapter || await sha256Text(chapter.body) !== change.after_body_sha256) {
+      throw new Error("候选交接包的章节变更哈希与候选正文不匹配。");
+    }
+  }
+
+  return {
+    book,
+    sourceArchiveType,
+    sourceCompanionFilesNotInCandidate: expectedCompanions.slice(),
+  };
 }
 
 export function createStoredZip(files: { name: string; content: string }[]) {
