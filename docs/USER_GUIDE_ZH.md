@@ -131,6 +131,28 @@ validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审�
 
 有待审项时，结果为 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时为 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；无法读取、格式或绑定不合规时为 `INVALID_REVIEW_INPUT` 并以非零状态退出。输出始终保留 `NOT_ASSESSED`／`NOT_GRANTED`，因此台账全部关闭也不等于文学评估、质量批准或最终验收。旧版工具包须重新构建，才包含此命令。
 
+### 将作者决定另存为章节候选
+
+仓库内的 `scripts/apply_author_decisions.py` 可把作者在本机填写的决定与替换章节连接起来。它需要 Python 3.10 或更新版本，接受上述四文件或十一文件整书 ZIP，不使用 API、模型、数据库或费用账本。先从仓库根目录准备一个新的决定目录：
+
+```powershell
+python .\scripts\apply_author_decisions.py prepare 'D:\Books\source.zip' 'D:\Books\decisions'
+```
+
+程序生成 `author-decisions.json` 和 `source-index.json`。前者的 C-01 至 C-05 默认均为 `UNDECIDED`；后者只列章节编号和正文哈希，供填写时核对。来源 ZIP 的 SHA-256 将决定文件绑定到这一版稿件。请在本机阅读来源包内的连续性清单及正文，再填写决定；程序不会替作者推断设定，也不会验证作者填写的依据是否成立。
+
+每项 `resolution` 可填 `UNDECIDED`（尚未决定）、`DEFER`（保留待决）、`KEEP`（作者决定保留现状）或 `REPLACE_CHAPTER`（作者提供替换章节）。如需替换，将完整章节正文保存为决定文件同目录的 UTF-8 TXT，再填写该项的 `chapter_number`、从索引复制的 `expected_body_sha256` 和仅含文件名的 `replacement_file`；例如 `chapter-02.txt`。`author_note` 留作本机说明。第 3 章在此流程中冻结，不能替换；同一章只能指定一次替换。不要将私人决定文件或替换正文提交到 Git，也不要将正文粘贴到命令行。
+
+填写后，使用另一个尚不存在的目录生成结果：
+
+```powershell
+python .\scripts\apply_author_decisions.py apply 'D:\Books\source.zip' 'D:\Books\decisions\author-decisions.json' 'D:\Books\candidate-01'
+```
+
+有有效替换时，结果目录包含 `candidate.zip` 和 `decision-result.json`。候选 ZIP 只含同步更新的 `book.json`、TXT、Markdown 与结构检查；来源中的 EPUB、摘要和设定资料仍保留在原包，须在复核后另行更新，不能视为新候选的配套资料。可在 `/offline-writing` 恢复候选 ZIP 为独立副本，查看、编辑和明确保存，再下载新的 EPUB 阅读版；原书和正式项目章节不会自动更新。结果记录只含决定状态、章节编号、哈希和计数，不复制正文或作者备注。
+
+没有 `REPLACE_CHAPTER` 时，只生成决定结果，状态为 `DECISIONS_RECORDED`，不制造一份看似修订过的稿件。来源哈希、章节哈希、文件格式或目标目录不合规时，程序以固定错误状态退出，不覆盖原稿或已有结果。命令输出不显示路径、书名、正文或异常详情。生成候选只代表执行了显式替换；未决事项仍未决，文学评估和质量批准仍为 `NOT_ASSESSED`／`NOT_GRANTED`。
+
 章节工作台可导出整本或当前卷为 UTF-8 TXT 或 Markdown。可以导出全部已保存正文，也可以筛选为仍通过当前质量审核的稿件。对外发布前，请检查章节顺序、标题、未批准草稿和作品中包含的敏感资料。
 
 除数据库和项目备份外，另行保护 `.env` 中的 `AI_CREDENTIAL_MASTER_KEY`。迁移备份不会替代定期异地备份。

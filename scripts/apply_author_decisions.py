@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Apply explicit author decisions to a separate private offline candidate."""
+
+import copy
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+if __package__:
+    from . import validate_offline_delivery as validator
+else:
+    import validate_offline_delivery as validator
+
+
+DECISIONS_SCHEMA = "author-decisions.v1"
+RESULT_SCHEMA = "author-decision-result.v1"
+ISSUE_IDS = tuple(f"C-{number:02d}" for number in range(1, 6))
+RESOLUTIONS = {"UNDECIDED", "DEFER", "KEEP", "REPLACE_CHAPTER"}
+DECISION_MAX_BYTES = 1024 * 1024
+REPLACEMENT_MAX_BYTES = 16 * 1024 * 1024
+def _summary(status, decisions=(), changed_count=0):
+    return {
+        "status": status,
+        "decision_count": len(decisions),
+        "changed_chapter_count": changed_count,
+        "undecided_count": sum(item["resolution"] == "UNDECIDED" for item in decisions),
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+    }
+
+
+def _sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _body_hash(body):
+    return _sha256(body.encode("utf-8", "strict"))
+
+
+def _json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _regular_bytes(path, limit):
+    metadata = path.lstat()
+    if (not stat.S_ISREG(metadata.st_mode) or path.is_symlink()
+            or getattr(metadata, "st_file_attributes", 0) & 0x400
+            or metadata.st_size > limit):
+        raise ValueError
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if (not stat.S_ISREG(opened.st_mode)
+                or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError
+        raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError
+    return raw
+
+
+def _write_private(path, raw):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(descriptor, "wb") as destination:
+        destination.write(raw)
+
+
+def _load_source(path):
+    raw = _regular_bytes(path, validator.MAX_BYTES)
+    with tempfile.TemporaryDirectory(prefix="author-decision-source-") as temporary:
+        snapshot = Path(temporary) / "source.zip"
+        _write_private(snapshot, raw)
+        result = validator.validate_archive(snapshot)
+        if result["status"] == "INVALID_ARCHIVE":
+            raise ValueError
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            book = validator._json(archive.read("book.json"))
+            check = validator._json(archive.read("delivery-check.json"))
+    chapters = {chapter["number"]: chapter for chapter in book["chapters"]}
+    if sorted(chapters) != list(range(1, 13)):
+        raise ValueError
+    return raw, book, check, chapters
+
+
+def _overlaps(first, second):
+    return first == second or first in second.parents or second in first.parents
+
+
+def _new_output(path, inputs):
+    if os.path.lexists(path):
+        raise ValueError
+    output = path.resolve()
+    if (not output.parent.is_dir() or os.path.lexists(output)
+            or any(_overlaps(output, item.resolve()) for item in inputs)):
+        raise ValueError
+    return output
+
+
+def _publish(output, files):
+    temporary = Path(tempfile.mkdtemp(prefix=".author-decisions-", dir=output.parent))
+    try:
+        for name, raw in files.items():
+            _write_private(temporary / name, raw)
+        if os.path.lexists(output):
+            raise ValueError
+        temporary.rename(output)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
+def _prepare(source_path, output_path):
+    output = _new_output(output_path, [source_path])
+    raw, _book, _check, chapters = _load_source(source_path)
+    decisions = [{
+        "issue_id": issue_id,
+        "resolution": "UNDECIDED",
+        "chapter_number": None,
+        "expected_body_sha256": None,
+        "replacement_file": None,
+        "author_note": "",
+    } for issue_id in ISSUE_IDS]
+    envelope = {
+        "schema_version": DECISIONS_SCHEMA,
+        "source_archive_sha256": _sha256(raw),
+        "decisions": decisions,
+    }
+    index = [{"chapter_number": number, "body_sha256": _body_hash(chapters[number]["body"])}
+             for number in range(1, 13)]
+    _publish(output, {"author-decisions.json": _json_bytes(envelope), "source-index.json": _json_bytes(index)})
+    return _summary("DECISIONS_PREPARED", decisions)
+
+
+def _replacement_path(value, decisions_path):
+    if (not isinstance(value, str) or not value or ".." in value
+            or any(character in value for character in '/\\:<>"|?*')
+            or any(ord(character) < 32 for character in value)
+            or value != value.strip() or value.endswith(".")
+            or Path(value).name != value or Path(value).suffix.lower() != ".txt"):
+        raise ValueError
+    path = decisions_path.parent / value
+    if path.is_symlink() or path.resolve().parent != decisions_path.parent.resolve():
+        raise ValueError
+    return path
+
+
+def _load_decisions(path, source_hash, chapters):
+    envelope = validator._json(_regular_bytes(path, DECISION_MAX_BYTES))
+    if (not isinstance(envelope, dict) or envelope.get("schema_version") != DECISIONS_SCHEMA
+            or envelope.get("source_archive_sha256") != source_hash):
+        raise ValueError
+    rows = envelope.get("decisions")
+    if not isinstance(rows, list) or len(rows) != len(ISSUE_IDS):
+        raise ValueError
+    by_issue, replacements, replacement_paths = {}, {}, []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("issue_id"), str)
+                or row["issue_id"] not in ISSUE_IDS or row["issue_id"] in by_issue
+                or not isinstance(row.get("resolution"), str) or row["resolution"] not in RESOLUTIONS
+                or not isinstance(row.get("author_note"), str)):
+            raise ValueError
+        by_issue[row["issue_id"]] = row
+        if row["resolution"] != "REPLACE_CHAPTER":
+            if any(row.get(field) is not None for field in
+                   ("chapter_number", "expected_body_sha256", "replacement_file")):
+                raise ValueError
+            continue
+        number = row.get("chapter_number")
+        if (type(number) is not int or number not in range(1, 13) or number == 3
+                or number in replacements
+                or row.get("expected_body_sha256") != _body_hash(chapters[number]["body"])):
+            raise ValueError
+        replacement_path = _replacement_path(row.get("replacement_file"), path)
+        body = _regular_bytes(replacement_path, REPLACEMENT_MAX_BYTES).decode("utf-8", "strict")
+        if not body.strip(validator.TRIM_CHARS):
+            raise ValueError
+        replacements[number] = body
+        replacement_paths.append(replacement_path)
+    return [by_issue[issue_id] for issue_id in ISSUE_IDS], replacements, replacement_paths
+
+
+def _candidate_book(book, replacements, saved_at):
+    candidate = copy.deepcopy(book)
+    candidate["exported_at"] = saved_at
+    candidate["chapters"] = sorted(candidate["chapters"], key=lambda chapter: chapter["number"])
+    for chapter in candidate["chapters"]:
+        if chapter["number"] in replacements:
+            chapter["body"] = replacements[chapter["number"]]
+            chapter["saved_at"] = saved_at
+    return candidate
+
+
+def _candidate_check(book):
+    rows = []
+    for chapter in book["chapters"]:
+        body = chapter["body"]
+        han_count = validator._han_count(body)
+        rows.append({
+            "number": chapter["number"],
+            "title": chapter["title"],
+            "has_body": bool(body.strip(validator.TRIM_CHARS)),
+            "saved_character_count": len(body),
+            "han_character_count": han_count,
+            "length_reference_status": ("BELOW_REFERENCE" if han_count < 2500 else
+                                        "ABOVE_REFERENCE" if han_count > 3500 else "WITHIN_REFERENCE"),
+            "saved_at": chapter["saved_at"],
+        })
+    missing = [row["number"] for row in rows if not row["has_body"]]
+    character_count = sum(row["saved_character_count"] for row in rows)
+    return {
+        "schema_version": "offline-book-delivery-check.v1",
+        "check_type": "STRUCTURE_ONLY",
+        "status": "INCOMPLETE" if missing else "READY_FOR_STRUCTURAL_HANDOFF",
+        "title": book["title"],
+        "planned_chapter_count": 12,
+        "chapters": rows,
+        "missing_chapters": missing,
+        "missing_chapter_count": len(missing),
+        "saved_character_count": character_count,
+        "total_saved_character_count": character_count,
+        "count_method": "Unicode code points (offlineNoteCharacterCount)",
+        "total_han_character_count": sum(row["han_character_count"] for row in rows),
+        "han_count_method": "Unicode CJK unified and compatibility ideograph names",
+        "chapter_length_reference": {"min_han_characters": 2500, "max_han_characters": 3500, "advisory_only": True},
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+        "formal_quality_approval": "NOT_GRANTED",
+        "notice": "仅结构检查；作者决定应用不代表文学审校或质量批准。",
+    }
+
+
+class _Utf8ZipInfo(zipfile.ZipInfo):
+    def _encodeFilenameFlags(self):
+        return self.filename.encode("utf-8"), self.flag_bits | 0x0800
+
+
+def _candidate_archive(book):
+    rendered = [(chapter["title"].strip() or f"第{chapter['number']}章", chapter["body"])
+                for chapter in book["chapters"]]
+    text = f"{book['title']}\n\n本机工作稿\n\n" + "\n\n\n".join(f"{title}\n\n{body}" for title, body in rendered)
+    markdown = f"# {book['title']}\n\n本机工作稿\n\n" + "\n\n".join(f"## {title}\n\n{body}" for title, body in rendered)
+    files = {
+        "book.json": _json_bytes(book),
+        "manuscript.txt": text.encode("utf-8", "strict"),
+        "manuscript.md": markdown.encode("utf-8", "strict"),
+        "delivery-check.json": _json_bytes(_candidate_check(book)),
+    }
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, raw in files.items():
+            entry = _Utf8ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.compress_type = zipfile.ZIP_STORED
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFREG | 0o600) << 16
+            archive.writestr(entry, raw)
+    raw = stream.getvalue()
+    with tempfile.TemporaryDirectory(prefix="author-decision-candidate-") as temporary:
+        snapshot = Path(temporary) / "candidate.zip"
+        _write_private(snapshot, raw)
+        if validator.validate_archive(snapshot)["status"] == "INVALID_ARCHIVE":
+            raise ValueError
+    return raw
+
+
+def _apply(source_path, decisions_path, output_path):
+    raw, book, _check, chapters = _load_source(source_path)
+    source_hash = _sha256(raw)
+    decisions, replacements, replacement_paths = _load_decisions(decisions_path, source_hash, chapters)
+    output = _new_output(output_path, [source_path, decisions_path, *replacement_paths])
+    changed = [{
+        "chapter_number": number,
+        "before_body_sha256": _body_hash(chapters[number]["body"]),
+        "after_body_sha256": _body_hash(replacements[number]),
+        "before_character_count": len(chapters[number]["body"]),
+        "after_character_count": len(replacements[number]),
+        "before_han_character_count": validator._han_count(chapters[number]["body"]),
+        "after_han_character_count": validator._han_count(replacements[number]),
+    } for number in sorted(replacements)]
+    status = "CANDIDATE_CREATED" if replacements else "DECISIONS_RECORDED"
+    result = {
+        "schema_version": RESULT_SCHEMA,
+        "status": status,
+        "check_type": "STRUCTURE_ONLY",
+        "source_archive_sha256": source_hash,
+        "candidate_archive_sha256": None,
+        "decisions": [{"issue_id": item["issue_id"], "resolution": item["resolution"],
+                       "chapter_number": item.get("chapter_number")} for item in decisions],
+        "changed_chapters": changed,
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+    }
+    files = {}
+    if replacements:
+        saved_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        candidate = _candidate_archive(_candidate_book(book, replacements, saved_at))
+        files["candidate.zip"] = candidate
+        result["candidate_archive_sha256"] = _sha256(candidate)
+    files["decision-result.json"] = _json_bytes(result)
+    _publish(output, files)
+    return _summary(status, decisions, len(changed))
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    try:
+        if len(args) == 3 and args[0] == "prepare":
+            result = _prepare(Path(args[1]), Path(args[2]))
+        elif len(args) == 4 and args[0] == "apply":
+            result = _apply(Path(args[1]), Path(args[2]), Path(args[3]))
+        else:
+            raise ValueError
+        exit_code = 0
+    except Exception:
+        result = _summary("INVALID_DECISIONS")
+        exit_code = 1
+    try:
+        sys.stdout.write(json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n")
+    except Exception:
+        return 1
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

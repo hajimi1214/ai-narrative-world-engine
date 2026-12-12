@@ -1,0 +1,303 @@
+"""Synthetic, CLI-level acceptance tests for private author-decision handoff."""
+
+import copy
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+if __package__:
+    from . import test_validate_offline_delivery as fixtures
+    from . import validate_offline_delivery as validator
+else:
+    import test_validate_offline_delivery as fixtures
+    import validate_offline_delivery as validator
+
+
+SCRIPT = Path(__file__).with_name("apply_author_decisions.py")
+ISSUE_IDS = [f"C-{number:02d}" for number in range(1, 6)]
+PRIVATE_NOTE = "SYNTHETIC_PRIVATE_AUTHOR_NOTE_DO_NOT_PRINT"
+PRIVATE_BODY = "SYNTHETIC_PRIVATE_REPLACEMENT_DO_NOT_PRINT\n第二段含汉字🌊𠀀。"
+
+
+def _sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+class AuthorDecisionCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="author-decisions-synthetic-")
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.book = fixtures._make_book()
+        self.source = self.directory / "synthetic-source.zip"
+        self._write_source(self.book)
+        self.original_source = self.source.read_bytes()
+
+    def _write_source(self, book):
+        with zipfile.ZipFile(self.source, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("book.json", json.dumps(book, ensure_ascii=False))
+            archive.writestr("delivery-check.json", json.dumps(fixtures._make_check(book), ensure_ascii=False))
+            archive.writestr("manuscript.txt", fixtures._manuscript_text(book))
+            archive.writestr("manuscript.md", fixtures._manuscript_markdown(book))
+        fixtures._patch_utf8_flags(self.source)
+
+    def _run(self, *arguments):
+        process = subprocess.run(
+            [sys.executable, str(SCRIPT), *(str(value) for value in arguments)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(process.stderr, "", "CLI must sanitize errors rather than emit a traceback")
+        self.assertEqual(len(process.stdout.splitlines()), 1, "CLI emits one fixed summary only")
+        summary = json.loads(process.stdout)
+        self.assertIsInstance(summary, dict)
+        self.assertIn("status", summary)
+        self.assertEqual(summary.get("literary_quality_status"), "NOT_ASSESSED")
+        self.assertEqual(summary.get("quality_approval"), "NOT_GRANTED")
+        self.assertFalse(any(value in process.stdout for value in (
+            str(self.directory), self.source.name, self.book["title"], PRIVATE_NOTE, PRIVATE_BODY,
+            self.book["chapters"][0]["body"],
+        )), "stdout must not contain paths, source content or author notes")
+        return process, summary
+
+    def _prepare(self):
+        directory = self.directory / "decisions"
+        process, summary = self._run("prepare", self.source, directory)
+        self.assertEqual(process.returncode, 0)
+        decisions_path = directory / "author-decisions.json"
+        index_path = directory / "source-index.json"
+        decisions = json.loads(decisions_path.read_text("utf-8"))
+        index = json.loads(index_path.read_text("utf-8"))
+        return directory, decisions_path, decisions, index
+
+    def _save_decisions(self, path, decisions):
+        path.write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
+
+    def _replacement(self, decisions, chapter_number=2, filename="replacement.txt", issue_index=0):
+        chapter = self.book["chapters"][chapter_number - 1]
+        decisions["decisions"][issue_index].update({
+            "resolution": "REPLACE_CHAPTER",
+            "chapter_number": chapter_number,
+            "expected_body_sha256": _sha(chapter["body"].encode("utf-8")),
+            "replacement_file": filename,
+            "author_note": PRIVATE_NOTE,
+        })
+
+    def _assert_invalid(self, arguments, output):
+        process, summary = self._run(*arguments)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "INVALID_DECISIONS")
+        if not output.exists():
+            self.assertFalse(output.exists())
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_prepare_outputs_five_undecided_items_and_hash_only_chapter_index(self):
+        directory, _, decisions, index = self._prepare()
+        self.assertEqual(decisions["schema_version"], "author-decisions.v1")
+        self.assertEqual(decisions["source_archive_sha256"], _sha(self.original_source))
+        self.assertEqual([row["issue_id"] for row in decisions["decisions"]], ISSUE_IDS)
+        for row in decisions["decisions"]:
+            self.assertEqual(row["resolution"], "UNDECIDED")
+            self.assertEqual(row["author_note"], "")
+            for field in ("chapter_number", "replacement_file", "expected_body_sha256"):
+                self.assertIsNone(row[field])
+        rows = index if isinstance(index, list) else index["chapters"]
+        self.assertEqual([row["chapter_number"] for row in rows], list(range(1, 13)))
+        for row, chapter in zip(rows, self.book["chapters"]):
+            self.assertEqual(set(row), {"chapter_number", "body_sha256"})
+            self.assertEqual(row["body_sha256"], _sha(chapter["body"].encode("utf-8")))
+        for path in directory.iterdir():
+            if path.is_file():
+                self.assertNotIn(self.book["title"], path.read_text("utf-8"))
+                self.assertNotIn(self.book["chapters"][0]["body"], path.read_text("utf-8"))
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_keep_defer_and_undecided_record_decisions_without_creating_candidate(self):
+        _, path, decisions, _ = self._prepare()
+        decisions["decisions"][0].update(resolution="KEEP", author_note=PRIVATE_NOTE)
+        decisions["decisions"][1].update(resolution="DEFER", author_note=PRIVATE_NOTE)
+        self._save_decisions(path, decisions)
+        output = self.directory / "recorded"
+        process, summary = self._run("apply", self.source, path, output)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "DECISIONS_RECORDED")
+        self.assertFalse((output / "candidate.zip").exists())
+        result = (output / "decision-result.json").read_text("utf-8")
+        self.assertNotIn(PRIVATE_NOTE, result)
+        self.assertNotIn(self.book["title"], result)
+        self.assertIn(_sha(self.original_source), result)
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_replacement_builds_valid_synchronized_candidate_and_preserves_frozen_chapter(self):
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions)
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        self._save_decisions(path, decisions)
+        output = self.directory / "candidate"
+        process, _ = self._run("apply", self.source, path, output)
+        self.assertEqual(process.returncode, 0)
+        candidate = output / "candidate.zip"
+        check_summary = validator.validate_archive(candidate)
+        self.assertEqual(check_summary["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(check_summary["quality_approval"], "NOT_GRANTED")
+        with zipfile.ZipFile(candidate) as archive:
+            self.assertEqual(set(archive.namelist()), validator.NAMES)
+            book = json.loads(archive.read("book.json"))
+            check = json.loads(archive.read("delivery-check.json"))
+        self.assertEqual(book["title"], self.book["title"])
+        self.assertEqual([row["number"] for row in book["chapters"]], list(range(1, 13)))
+        self.assertEqual(book["chapters"][1]["body"], PRIVATE_BODY)
+        self.assertEqual(book["chapters"][1]["saved_at"], book["exported_at"])
+        for before, after in zip(self.book["chapters"], book["chapters"]):
+            if before["number"] != 2:
+                self.assertEqual(after, before)
+        changed_row = next(row for row in check["chapters"] if row["number"] == 2)
+        self.assertEqual(changed_row["saved_character_count"], len(PRIVATE_BODY))
+        self.assertEqual(changed_row["han_character_count"], fixtures._han_count(PRIVATE_BODY))
+        self.assertEqual(check["literary_quality_status"], "NOT_ASSESSED")
+        self.assertEqual(check["formal_quality_approval"], "NOT_GRANTED")
+        result = (output / "decision-result.json").read_text("utf-8")
+        self.assertNotIn(PRIVATE_NOTE, result)
+        self.assertNotIn(PRIVATE_BODY, result)
+        self.assertNotIn(self.book["title"], result)
+        self.assertIn(_sha(candidate.read_bytes()), result)
+        self.assertIn(_sha(PRIVATE_BODY.encode("utf-8")), result)
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_rejects_replacement_of_frozen_chapter_without_creating_output(self):
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions, chapter_number=3)
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        self._save_decisions(path, decisions)
+        output = self.directory / "frozen-output"
+        self._assert_invalid(("apply", self.source, path, output), output)
+        self.assertFalse(output.exists())
+
+    def test_rejects_stale_archive_and_body_hash_without_partial_output(self):
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions)
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        for field in ("source_archive_sha256", "expected_body_sha256"):
+            with self.subTest(field=field):
+                altered = copy.deepcopy(decisions)
+                target = altered if field == "source_archive_sha256" else altered["decisions"][0]
+                target[field] = "0" * 64
+                self._save_decisions(path, altered)
+                output = self.directory / field
+                self._assert_invalid(("apply", self.source, path, output), output)
+                self.assertFalse(output.exists())
+
+    def test_rejects_source_archive_changed_after_prepare(self):
+        _, path, _, _ = self._prepare()
+        altered_book = copy.deepcopy(self.book)
+        altered_book["chapters"][1]["body"] += " SYNTHETIC_SOURCE_CHANGED"
+        self._write_source(altered_book)
+        self.original_source = self.source.read_bytes()
+        self.assertNotEqual(_sha(self.original_source), json.loads(path.read_text("utf-8"))["source_archive_sha256"])
+        output = self.directory / "stale-source"
+        self._assert_invalid(("apply", self.source, path, output), output)
+        self.assertFalse(output.exists())
+
+    def test_rejects_tampered_source_index_without_partial_output(self):
+        directory, path, _, index = self._prepare()
+        rows = index if isinstance(index, list) else index["chapters"]
+        rows[1]["body_sha256"] = "0" * 64
+        index_path = directory / "source-index.json"
+        index_path.write_text(json.dumps(index), encoding="utf-8")
+        output = self.directory / "tampered-source-index"
+        process, summary = self._run("apply", self.source, path, output)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "INVALID_DECISIONS")
+        self.assertFalse(output.exists())
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_rejects_duplicate_issue_or_duplicate_chapter_replacement(self):
+        directory, path, decisions, _ = self._prepare()
+        (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))
+        for duplicate_kind in ("issue", "chapter"):
+            with self.subTest(kind=duplicate_kind):
+                altered = copy.deepcopy(decisions)
+                if duplicate_kind == "issue":
+                    altered["decisions"][1]["issue_id"] = "C-01"
+                else:
+                    self._replacement(altered, issue_index=0)
+                    self._replacement(altered, issue_index=1)
+                self._save_decisions(path, altered)
+                output = self.directory / ("duplicate-" + duplicate_kind)
+                self._assert_invalid(("apply", self.source, path, output), output)
+                self.assertFalse(output.exists())
+
+    def test_rejects_path_traversal_absolute_path_and_empty_replacement(self):
+        directory, path, decisions, _ = self._prepare()
+        outside = self.directory / "outside.txt"
+        outside.write_bytes(PRIVATE_BODY.encode("utf-8"))
+        (directory / "empty.txt").write_text(" \n\t", encoding="utf-8")
+        for index, filename in enumerate(("../outside.txt", str(outside), "empty.txt")):
+            with self.subTest(filename_kind=index):
+                altered = copy.deepcopy(decisions)
+                self._replacement(altered, filename=filename)
+                self._save_decisions(path, altered)
+                output = self.directory / f"bad-path-{index}"
+                self._assert_invalid(("apply", self.source, path, output), output)
+                self.assertFalse(output.exists())
+        self.assertEqual(outside.read_bytes(), PRIVATE_BODY.encode("utf-8"))
+
+    def test_rejects_oversized_replacement_without_partial_output(self):
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions)
+        with (directory / "replacement.txt").open("wb") as replacement:
+            replacement.write(b"A" * (16 * 1024 * 1024 + 1))
+        self._save_decisions(path, decisions)
+        output = self.directory / "oversized"
+        self._assert_invalid(("apply", self.source, path, output), output)
+        self.assertFalse(output.exists())
+
+    def test_rejects_existing_output_and_keeps_existing_files(self):
+        _, path, _, _ = self._prepare()
+        output = self.directory / "existing"
+        output.mkdir()
+        sentinel = output / "keep.txt"
+        sentinel.write_text("KEEP_EXISTING_SYNTHETIC", encoding="utf-8")
+        self._assert_invalid(("apply", self.source, path, output), output)
+        self.assertEqual(sentinel.read_text("utf-8"), "KEEP_EXISTING_SYNTHETIC")
+        self.assertEqual(list(output.iterdir()), [sentinel])
+
+    def test_rejects_output_ancestor_of_inputs_without_modifying_inputs(self):
+        _, path, _, _ = self._prepare()
+        before = path.read_bytes()
+        self._assert_invalid(("apply", self.source, path, self.directory), self.directory)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_rejects_invalid_source_before_preparation_without_creating_output(self):
+        self.source.write_bytes(b"SYNTHETIC_CORRUPT_SECRET_MUST_NOT_LEAK")
+        self.original_source = self.source.read_bytes()
+        output = self.directory / "invalid-source"
+        self._assert_invalid(("prepare", self.source, output), output)
+        self.assertFalse(output.exists())
+
+    def test_rejects_wrong_decision_schema_and_resolution_without_partial_output(self):
+        _, path, decisions, _ = self._prepare()
+        for kind in ("schema", "resolution", "missing-issue"):
+            with self.subTest(kind=kind):
+                altered = copy.deepcopy(decisions)
+                if kind == "schema":
+                    altered["schema_version"] = "SYNTHETIC_INVALID_SCHEMA"
+                elif kind == "resolution":
+                    altered["decisions"][0]["resolution"] = "AUTO_APPROVE"
+                else:
+                    altered["decisions"].pop()
+                self._save_decisions(path, altered)
+                output = self.directory / kind
+                self._assert_invalid(("apply", self.source, path, output), output)
+                self.assertFalse(output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
