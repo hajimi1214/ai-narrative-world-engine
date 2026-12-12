@@ -113,7 +113,9 @@ PostgreSQL 仅用于开发或专项环境。Compose 服务只绑定到本机地�
 & .\scripts\validate-offline-delivery.ps1 -ArchivePath 'D:\Books\backup.zip'
 ```
 
-启动器会调用项目 `.venv` 中的 Python 校验器；若虚拟环境不存在，会输出固定错误并以非零状态退出。校验器只接受本工作台导出的四文件 Store ZIP，不解压到磁盘，也不回显文件路径、书名或正文。标准输出只包含 JSON 状态和汇总计数：`status`、`check_type`（固定为 `STRUCTURE_ONLY`）、`planned_chapter_count`（固定为 12）、`saved_chapter_count`、`missing_chapter_count`、`saved_character_count`、`literary_quality_status`（固定为 `NOT_ASSESSED`）和 `quality_approval`（固定为 `NOT_GRANTED`）。空白正文按缺章处理；字符数按 Unicode 码点计数。无法读取或结构不合规的 ZIP 返回固定错误状态 `INVALID_ARCHIVE`，不会输出异常详情。结构完整只表示通过结构检查，不代表连续性审校、文学质量批准或正式成稿。
+启动器会调用项目 `.venv` 中的 Python 校验器；若虚拟环境不存在，会输出固定错误并以非零状态退出。校验器接受本工作台导出的四文件 Store ZIP，以及本项目含 EPUB 和六份审读/设定资料的固定十一文件交付 ZIP。两种格式都核对整书 JSON、TXT、Markdown 和交付检查的一致性；十一文件包还核对 EPUB 的十二章资源、阅读顺序和正文是否对应 JSON。校验不会把文件解压到磁盘，也不回显文件路径、书名或正文；附带清单的存在不代表其待核问题已经解决。旧版独立工具包需重新构建才会包含这一校验能力。
+
+标准输出只包含 JSON 状态和汇总计数：`status`、`check_type`（固定为 `STRUCTURE_ONLY`）、`planned_chapter_count`（固定为 12）、`saved_chapter_count`、`missing_chapter_count`、`saved_character_count`、`literary_quality_status`（固定为 `NOT_ASSESSED`）和 `quality_approval`（固定为 `NOT_GRANTED`）。空白正文按缺章处理；字符数按 Unicode 码点计数。无法读取或结构不合规的 ZIP 返回固定错误状态 `INVALID_ARCHIVE`，不会输出异常详情。结构完整只表示通过结构检查，不代表连续性审校、文学质量批准或正式成稿。
 
 章节工作台可导出整本或当前卷为 UTF-8 TXT 或 Markdown。可以导出全部已保存正文，也可以筛选为仍通过当前质量审核的稿件。对外发布前，请检查章节顺序、标题、未批准草稿和作品中包含的敏感资料。
 

@@ -2,16 +2,29 @@
 """Validate an offline-book-delivery.v1 ZIP without extracting or exposing content."""
 
 import json
+import io
 import struct
+import stat
 import sys
 import unicodedata
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree as ET
 
 MAX_BYTES = 49 * 1024 * 1024
 BOOK_MAX_BYTES = 16 * 1024 * 1024
 NAMES = {"manuscript.txt", "manuscript.md", "book.json", "delivery-check.json"}
+FULL_BUNDLE_NAMES = NAMES | {
+    "manuscript.epub",
+    "人物设定集.md",
+    "全书连续性审读清单.md",
+    "潮汐回声_十二章离线交付与连续性清单.md",
+    "版本记录.md",
+    "章节摘要.md",
+    "设定·时间线·伏笔索引.md",
+}
+FULL_BUNDLE_TEXT_NAMES = FULL_BUNDLE_NAMES - NAMES - {"manuscript.epub"}
 TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
@@ -54,39 +67,168 @@ def _han_count(value):
     )
 
 
+def _safe_zip_name(name):
+    path = PurePosixPath(name)
+    return (
+        bool(name)
+        and not path.is_absolute()
+        and len(path.parts) == 1
+        and path.name == name
+        and "\\" not in name
+        and ":" not in name
+        and not name.startswith(".")
+    )
+
+
+def _safe_epub_name(name):
+    return (
+        bool(name)
+        and not name.startswith("/")
+        and "\\" not in name
+        and ":" not in name
+        and not name.endswith("/")
+        and all(part not in ("", ".", "..") for part in name.split("/"))
+    )
+
+
+def _epub_xml(raw, *, allow_external_doctype=False):
+    upper = raw.upper()
+    if b"<!ENTITY" in upper or (b"<!DOCTYPE" in upper and b"[" in upper):
+        raise ValueError
+    if b"<!DOCTYPE" in upper and not allow_external_doctype:
+        raise ValueError
+    return ET.fromstring(raw)
+
+
+def _validate_epub(raw_epub, chapters):
+    if len(raw_epub) > MAX_BYTES:
+        raise ValueError
+    with zipfile.ZipFile(io.BytesIO(raw_epub)) as epub:
+        entries = epub.infolist()
+        names = [entry.filename for entry in entries]
+        if (
+            not entries
+            or len(entries) > 256
+            or entries[0].filename != "mimetype"
+            or entries[0].compress_type != zipfile.ZIP_STORED
+            or len(names) != len(set(names))
+            or epub.comment
+            or any(
+                not _safe_epub_name(entry.filename)
+                or entry.is_dir()
+                or stat.S_ISLNK(entry.external_attr >> 16)
+                or entry.flag_bits & 0x1
+                for entry in entries
+            )
+            or sum(entry.file_size for entry in entries) > MAX_BYTES
+            or epub.testzip() is not None
+            or epub.read("mimetype") != b"application/epub+zip"
+        ):
+            raise ValueError
+
+        container = _epub_xml(epub.read("META-INF/container.xml"))
+        rootfiles = [node for node in container.iter() if node.tag.endswith("rootfile")]
+        if len(rootfiles) != 1:
+            raise ValueError
+        opf_path = rootfiles[0].attrib.get("full-path", "")
+        opf_name = PurePosixPath(opf_path)
+        if not opf_path or opf_name.is_absolute() or not _safe_epub_name(opf_path) or opf_path not in names:
+            raise ValueError
+        package = _epub_xml(epub.read(opf_path))
+        manifests = [node for node in package.iter() if node.tag.endswith("manifest")]
+        spines = [node for node in package.iter() if node.tag.endswith("spine")]
+        if len(manifests) != 1 or len(spines) != 1:
+            raise ValueError
+        items = [node.attrib for node in manifests[0] if node.tag.endswith("item")]
+        item_map = {item.get("id"): item for item in items if isinstance(item.get("id"), str)}
+        if len(item_map) != len(items):
+            raise ValueError
+
+        chapter_ids = [f"chapter-{number:02d}" for number in range(1, 13)]
+        manifest_chapters = [
+            chapter_id
+            for chapter_id in chapter_ids
+            if chapter_id in item_map and item_map[chapter_id].get("media-type") == "application/xhtml+xml"
+        ]
+        spine_chapters = [
+            node.attrib.get("idref")
+            for node in spines[0]
+            if node.tag.endswith("itemref") and node.attrib.get("idref") in chapter_ids
+        ]
+        if manifest_chapters != chapter_ids or spine_chapters != chapter_ids:
+            raise ValueError
+
+        opf_parent = PurePosixPath(opf_path).parent
+        for number, chapter_id in enumerate(chapter_ids, start=1):
+            href = item_map[chapter_id].get("href", "")
+            href_path = PurePosixPath(href)
+            chapter_path = str(opf_parent / href_path)
+            if (
+                not href
+                or href_path.is_absolute()
+                or not _safe_epub_name(href)
+                or not _safe_epub_name(chapter_path)
+                or chapter_path not in names
+            ):
+                raise ValueError
+            document = _epub_xml(epub.read(chapter_path), allow_external_doctype=True)
+            prose = [
+                node
+                for node in document.iter()
+                if node.tag.endswith("div") and node.attrib.get("class") == "prose"
+            ]
+            if len(prose) != 1 or "".join(prose[0].itertext()) != chapters[number]["body"]:
+                raise ValueError
+
+
 def _validate(path):
     size = path.stat().st_size
     if size > MAX_BYTES or not path.is_file():
         raise ValueError
     with zipfile.ZipFile(path) as archive, path.open("rb") as raw_file:
         entries = archive.infolist()
-        if (archive.comment or len(entries) != 4 or {item.filename for item in entries} != NAMES
-                or len({item.filename for item in entries}) != 4):
+        names = {item.filename for item in entries}
+        is_workbench_zip = len(entries) == 4 and names == NAMES
+        is_full_bundle_zip = len(entries) == 11 and names == FULL_BUNDLE_NAMES
+        if archive.comment or len(names) != len(entries) or not (is_workbench_zip or is_full_bundle_zip):
             raise ValueError
         total = 0
         for item in entries:
-            if (item.filename not in NAMES or "/" in item.filename or "\\" in item.filename
-                    or item.is_dir() or item.flag_bits != 0x0800 or item.compress_type != zipfile.ZIP_STORED
-                    or item.file_size != item.compress_size or item.extra or item.comment):
+            if not _safe_zip_name(item.filename) or item.is_dir() or stat.S_ISLNK(item.external_attr >> 16) or item.comment:
+                raise ValueError
+            if is_workbench_zip and (
+                item.filename not in NAMES or item.flag_bits != 0x0800
+                or item.compress_type != zipfile.ZIP_STORED or item.file_size != item.compress_size
+                or item.extra
+            ):
+                raise ValueError
+            if is_full_bundle_zip and (
+                item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or item.flag_bits & 0x1
+            ):
                 raise ValueError
             total += item.file_size
             if total > MAX_BYTES or (item.filename == "book.json" and item.file_size > BOOK_MAX_BYTES):
                 raise ValueError
 
-        for item in entries:
-            raw_file.seek(item.header_offset)
-            header = raw_file.read(30)
-            if len(header) != 30:
-                raise ValueError
-            sig, version, flags, method, _, _, crc, csize, usize, name_len, extra_len = struct.unpack("<IHHHHHIIIHH", header)
-            name = item.filename.encode("utf-8", "strict")
-            if (sig != 0x04034B50 or version != 20 or flags != 0x0800 or method != 0
-                    or crc != item.CRC or csize != item.file_size or usize != item.file_size
-                    or name_len != len(name) or extra_len != 0 or raw_file.read(name_len) != name):
-                raise ValueError
+        if is_workbench_zip:
+            for item in entries:
+                raw_file.seek(item.header_offset)
+                header = raw_file.read(30)
+                if len(header) != 30:
+                    raise ValueError
+                sig, version, flags, method, _, _, crc, csize, usize, name_len, extra_len = struct.unpack("<IHHHHHIIIHH", header)
+                name = item.filename.encode("utf-8", "strict")
+                if (sig != 0x04034B50 or version != 20 or flags != 0x0800 or method != 0
+                        or crc != item.CRC or csize != item.file_size or usize != item.file_size
+                        or name_len != len(name) or extra_len != 0 or raw_file.read(name_len) != name):
+                    raise ValueError
+        elif archive.testzip() is not None:
+            raise ValueError
         contents = {item.filename: archive.read(item) for item in entries}
-    for content in contents.values():
-        content.decode("utf-8", "strict")
+    text_names = NAMES if is_workbench_zip else NAMES | FULL_BUNDLE_TEXT_NAMES
+    for name in text_names:
+        contents[name].decode("utf-8", "strict")
     book = _json(contents["book.json"])
     check = _json(contents["delivery-check.json"])
     if (not isinstance(book, dict) or book.get("schema_version") != "offline-book.v1"
@@ -165,6 +307,8 @@ def _validate(path):
             or not _count(check.get("total_saved_character_count")) or check["total_saved_character_count"] != saved_chars
             or not _count(check.get("total_han_character_count")) or check["total_han_character_count"] != han_total):
         raise ValueError
+    if is_full_bundle_zip:
+        _validate_epub(contents["manuscript.epub"], by_number)
     return {"status": status, "check_type": "STRUCTURE_ONLY", "planned_chapter_count": 12,
             "saved_chapter_count": 12 - len(missing), "missing_chapter_count": len(missing),
             "saved_character_count": saved_chars, "literary_quality_status": "NOT_ASSESSED",
