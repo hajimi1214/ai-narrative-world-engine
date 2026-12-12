@@ -110,7 +110,7 @@ try {
   if (-not $SkipBuild) {
     $buildScript = Join-Path $repoRoot "scripts\build-offline-writing-static.cjs"
     Assert-RegularItem $buildScript $false
-    $node = Get-Command node -CommandType Application -ErrorAction Stop
+    $node = Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1
     & $node.Source $buildScript
     if ($LASTEXITCODE -ne 0) { throw "Isolated static build failed." }
   }
