@@ -115,11 +115,15 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     };
   }, [titleDirty, bookId, importing, bookTitle, savedBookTitle]);
 
+  function updateSummary(book: ReturnType<typeof readOfflineBook>) {
+    setSummary({ written: book.chapters.filter((chapter) => chapter.body.trim()).length, characters: book.chapters.reduce((total, chapter) => total + offlineNoteCharacterCount(chapter.body), 0) });
+    setError("");
+  }
+
   function refreshSummary() {
     try {
       const book = readOfflineBook(window.localStorage, bookId);
-      setSummary({ written: book.chapters.filter((chapter) => chapter.body.trim()).length, characters: book.chapters.reduce((total, chapter) => total + offlineNoteCharacterCount(chapter.body), 0) });
-      setError("");
+      updateSummary(book);
     } catch {
       setSummary(null);
       setError("无法完整读取本机稿。请先在对应章节恢复存储或下载原始备份；整书导出未执行。");
@@ -148,7 +152,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      refreshSummary();
+      updateSummary(book);
       setMessage("已导出十二章本机保存稿；未保存的编辑内容未包含在文件中。");
     } catch {
       setError("整书导出失败，已有内容未更改。请检查本机存储，并先保存当前章节再重试。");
@@ -170,8 +174,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      refreshSummary();
-      setError("");
+      updateSummary(book);
       setMessage(delivery.deliveryCheck.status === "INCOMPLETE"
         ? `已下载本机保存稿 ZIP；结构检查发现缺少第 ${delivery.deliveryCheck.missing_chapters.join("、")} 章，未保存的编辑内容未包含。`
         : "已下载本机保存稿 ZIP；结构检查已覆盖十二章，未保存的编辑内容未包含。此包不代表文学审校或正式质量批准。");

@@ -337,6 +337,74 @@ test("whole-book export uses the saved local snapshot and labels it as working p
   assert.match(harness.downloads[0].filename, /^local-book-local-\d{17}\.json$/);
 });
 
+for (const [format, label, mimeType] of [
+  ["json", "整书 JSON 备份", "application/json;charset=utf-8"],
+  ["txt", "整书 TXT", "text/plain;charset=utf-8"],
+  ["md", "整书 Markdown", "text/markdown;charset=utf-8"],
+  ["zip", "下载本机保存稿 ZIP", "application/zip"],
+]) {
+  test(`${format} export keeps successful feedback and summary from its single saved-book read`, async () => {
+    const harness = createWorkspaceHarness();
+    harness.render();
+    let tree = harness.render();
+    const getItem = harness.localStorage.getItem;
+    harness.localStorage.getItem = () => { throw new Error("SYNTHETIC_PRIOR_STORAGE_FAILURE"); };
+    harness.find(tree, (node) => node.type === "button" && harness.text(node) === "刷新保存进度").props.onClick();
+    tree = harness.render();
+    assert.match(harness.text(harness.find(tree, (node) => node.props?.role === "alert")), /整书导出未执行/);
+
+    const chapterKeys = new Set(Array.from({ length: 12 }, (_, index) => notes.offlineNoteKey(book.offlineBookChapterId("local", index + 1))));
+    const chapterReads = new Map();
+    let readsAfterSnapshot = 0;
+    harness.localStorage.setItem(notes.offlineNoteKey(localChapterId), notes.serializeOfflineNote({ title: "合成第一章", body: "合成🌊正文" }, workingCopy.exported_at));
+    harness.localStorage.setItem(notes.offlineNoteKey(book.offlineBookChapterId("local", 12)), notes.serializeOfflineNote({ title: "合成末章", body: "新稿" }, workingCopy.exported_at));
+    harness.localStorage.getItem = (key) => {
+      if (chapterReads.size === chapterKeys.size) {
+        readsAfterSnapshot += 1;
+        throw new Error("SYNTHETIC_SECOND_BOOK_READ_FAILURE");
+      }
+      if (chapterKeys.has(key)) chapterReads.set(key, (chapterReads.get(key) ?? 0) + 1);
+      return getItem(key);
+    };
+    harness.find(tree, (node) => node.type === "button" && harness.text(node) === label).props.onClick();
+    tree = harness.render();
+
+    assert.equal(harness.downloads.length, 1, "a successful saved-book read must produce the requested download");
+    assert.equal(harness.downloads[0].blob.type, mimeType);
+    const content = format === "zip"
+      ? readStoredZipFiles(await harness.downloads[0].blob.arrayBuffer())["book.json"]
+      : await harness.downloads[0].blob.text();
+    assert.match(content, /合成🌊正文/);
+    assert.match(content, /新稿/);
+    assert.equal(chapterReads.size, 12, "the download must read all twelve saved chapters");
+    assert.ok(Array.from(chapterReads.values()).every((count) => count === 1), "each saved chapter must be read exactly once");
+    assert.equal(readsAfterSnapshot, 0, "successful export must not reread storage to update its summary");
+    assert.match(harness.text(tree), /已保存正文 2 \/ 12 章 · 共 7 字符/);
+    assert.match(harness.text(tree), format === "zip" ? /已下载本机保存稿 ZIP/ : /已导出十二章本机保存稿/);
+    assert.equal(harness.collect(tree, (node) => node.props?.role === "alert").length, 0, "successful export must clear the prior read error");
+    assert.doesNotMatch(harness.text(tree), /整书导出未执行|导出失败|SYNTHETIC_SECOND_BOOK_READ_FAILURE/);
+    harness.cleanup();
+  });
+}
+
+test("explicit progress refresh rereads saved chapters and still reports a storage failure", () => {
+  const harness = createWorkspaceHarness();
+  harness.render();
+  let tree = harness.render();
+  assert.match(harness.text(tree), /已保存正文 0 \/ 12 章 · 共 0 字符/);
+  harness.localStorage.setItem(notes.offlineNoteKey(localChapterId), notes.serializeOfflineNote({ title: "合成刷新章", body: "合成🌊正文" }, workingCopy.exported_at));
+  harness.find(tree, (node) => node.type === "button" && harness.text(node) === "刷新保存进度").props.onClick();
+  tree = harness.render();
+  assert.match(harness.text(tree), /已保存正文 1 \/ 12 章 · 共 5 字符/);
+  harness.localStorage.getItem = () => { throw new Error("SYNTHETIC_REFRESH_STORAGE_FAILURE"); };
+  harness.find(tree, (node) => node.type === "button" && harness.text(node) === "刷新保存进度").props.onClick();
+  tree = harness.render();
+  assert.match(harness.text(harness.find(tree, (node) => node.props?.role === "alert")), /无法完整读取本机稿/);
+  assert.doesNotMatch(harness.text(tree), /已保存正文 1 \/ 12 章|SYNTHETIC_REFRESH_STORAGE_FAILURE/);
+  assert.equal(harness.downloads.length, 0);
+  harness.cleanup();
+});
+
 test("ZIP download packages only freshly read saved chapters and title, then releases its object URL", async () => {
   const firstKey = notes.offlineNoteKey(localChapterId);
   const secondKey = notes.offlineNoteKey(book.offlineBookChapterId("local", 2));
