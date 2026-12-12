@@ -95,6 +95,18 @@ PostgreSQL 仅用于开发或专项环境。Compose 服务只绑定到本机地�
 
 若要在浏览器本机单独写作或从本机备份继续，从首页点击“本机十二章写作”进入工作台，也可直接打开 `/offline-writing`。选章节编辑后，用 `Ctrl+S`／`⌘S` 或页面保存按钮保存；刷新后可恢复本机已保存内容。点击“下载 EPUB 阅读版”可生成 EPUB 阅读候选，供兼容的电子书阅读器打开；它只包含已保存正文，空章会标出，书籍信息页保留 `NOT_ASSESSED` 与 `NOT_GRANTED`，不代表文学审校、正式批准或正式成稿。迁移或恢复时请使用“整书 JSON 备份”或“下载本机保存稿 ZIP”：文件只包含当前已保存的十二章数据，未保存编辑不包含其中。在“从 JSON / ZIP 恢复独立副本”中选择 JSON，或选择本工作台导出的 ZIP；其他 ZIP 请先解压，再选择其中的整书 JSON。恢复会新建本机副本，不覆盖原稿，也不会同步到项目正式正文。JSON 上限 16 MiB，ZIP 上限 49 MiB。工作台的状态检查只核对本机稿的章节结构，不代表连续性审校、文学质量批准或正式成稿。
 
+### 独立离线写作包（Windows）
+
+如需不启动完整平台即可使用本机写作工作台，可在仓库根目录用 Node.js 20 和已安装的项目 pnpm 依赖构建独立工具包：
+
+```powershell
+.\scripts\build-offline-writing-package.ps1 -OutputDirectory .\dist\offline-writing-toolkit
+```
+
+命令会新建 `dist\offline-writing-toolkit` 目录及相邻的 `dist\offline-writing-toolkit.zip`；目标路径须尚不存在。将 ZIP 解压到本机稳定目录，安装 Python 3.10 或更新版本后双击 `start-offline-writing.cmd`，再在浏览器打开 `http://127.0.0.1:8765/offline-writing`。此工具包不捆绑 Python；运行时不需要 Node.js、pnpm、项目 `.venv`、API、数据库或模型。请始终使用该固定地址和同一浏览器配置；本机稿保存在该地址的浏览器存储中。若从完整平台迁移或换浏览器，请先从来源工作台下载整书 JSON 或 ZIP，再在目标工作台恢复独立副本。要校验包内或下载的 ZIP，可在命令提示符运行 `validate-delivery.cmd "D:\Books\my-book.zip"`；它使用已安装的 Python 3.10 或更新版本，不需要仓库或 `.venv`。打包、启动和恢复步骤见[离线写作包说明](../distribution/offline-writing/README.zh-CN.md)。包内结构校验只报告结构状态和固定的 `NOT_ASSESSED`／`NOT_GRANTED`，不代表文学质量评估、正式批准或小说已完成。
+
+上面的 `validate-delivery.cmd` 用于已解压的独立工具包；下方 `validate-offline-delivery.ps1` 命令是仓库开发者使用本地 `.venv` 的替代方式。
+
 如需在本机检查已下载的整书 ZIP，请先按本指南“安装与启动”完成依赖安装，确认仓库根目录下已有 `.venv`，然后从仓库根目录运行以下 PowerShell 命令（将路径替换为 ZIP 所在路径）：
 
 ```powershell
