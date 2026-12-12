@@ -53,10 +53,12 @@ def _make_epub(
     *,
     wrong_spine: bool = False,
     extra_spine: bool = False,
+    missing_title: bool = False,
     wrong_body: bool = False,
     internal_entity: bool = False,
     utf16_internal_entity: bool = False,
     compression: int = zipfile.ZIP_STORED,
+    extra_entry_count: int = 0,
 ) -> bytes:
     chapter_ids = [f"chapter-{number:02d}" for number in range(1, 13)]
     spine_ids = list(chapter_ids)
@@ -75,6 +77,8 @@ def _make_epub(
             for chapter_id in chapter_ids
         )
     )
+    if missing_title:
+        manifest = manifest.replace('<item id="title" href="title.xhtml" media-type="application/xhtml+xml"/>', '')
     spine = '<itemref idref="title"/>' + "".join(
         f'<itemref idref="{chapter_id}"/>' for chapter_id in spine_ids
     )
@@ -111,6 +115,10 @@ def _make_epub(
             + '</body></html>'
         )
         entries.append((f"EPUB/{chapter_id}.xhtml", xhtml.encode("utf-16" if is_utf16 else "utf-8")))
+    entries.extend(
+        (f"EPUB/unreferenced-{number:03d}.bin", b"")
+        for number in range(extra_entry_count)
+    )
     from io import BytesIO
 
     output = BytesIO()
@@ -129,11 +137,13 @@ def _write_full_bundle(
     corrupt_epub_body: bool = False,
     wrong_spine: bool = False,
     extra_spine: bool = False,
+    missing_title: bool = False,
     tamper_markdown: bool = False,
     duplicate_entry: bool = False,
     internal_entity: bool = False,
     utf16_internal_entity: bool = False,
     epub_compression: int = zipfile.ZIP_STORED,
+    epub_extra_entries: int = 0,
 ) -> dict:
     book = book or fixtures._make_book()
     check = check or fixtures._make_check(book)
@@ -156,10 +166,12 @@ def _write_full_bundle(
             book,
             wrong_spine=wrong_spine,
             extra_spine=extra_spine,
+            missing_title=missing_title,
             wrong_body=corrupt_epub_body,
             internal_entity=internal_entity,
             utf16_internal_entity=utf16_internal_entity,
             compression=epub_compression,
+            extra_entry_count=epub_extra_entries,
         ),
         **{name: b"synthetic supplemental metadata\n" for name in EXTRA_NAMES},
     }
@@ -279,6 +291,64 @@ class FullDeliveryBundleValidationTests(unittest.TestCase):
         _write_full_bundle(self.archive, extra_spine=True)
 
         self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+        _write_full_bundle(self.archive, missing_title=True)
+        self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_member_read_enforces_actual_byte_budget(self) -> None:
+        from io import BytesIO
+
+        read_sizes = []
+
+        class Member(BytesIO):
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return super().read(size)
+
+        class Archive:
+            def open(self, _entry, _mode):
+                return Member(b"synthetic123")
+
+        entry = zipfile.ZipInfo("synthetic.txt")
+        entry.file_size = 4
+        with patch.object(validator, "MAX_BYTES", 8), patch.object(validator, "READ_CHUNK_BYTES", 3):
+            with self.assertRaises(ValueError):
+                validator._read_zip_contents(Archive(), [entry])
+        self.assertEqual(read_sizes, [3, 3, 3])
+
+    def test_outer_entry_limit_is_checked_before_zipfile_construction(self) -> None:
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            for number in range(12):
+                archive.writestr(f"entry-{number:02d}.bin", b"")
+
+        original_zip_file = zipfile.ZipFile
+        opened_archives = []
+
+        def tracked_zip_file(file, *args, **kwargs):
+            opened_archives.append(file)
+            return original_zip_file(file, *args, **kwargs)
+
+        with patch.object(zipfile, "ZipFile", side_effect=tracked_zip_file):
+            result = validator.validate_archive(self.archive)
+
+        self.assertEqual(result, INVALID_RESULT)
+        self.assertEqual(opened_archives, [])
+
+    def test_epub_entry_limit_is_checked_before_inner_zipfile_construction(self) -> None:
+        _write_full_bundle(self.archive, epub_extra_entries=240)
+
+        original_zip_file = zipfile.ZipFile
+        opened_archives = []
+
+        def tracked_zip_file(file, *args, **kwargs):
+            opened_archives.append(file)
+            return original_zip_file(file, *args, **kwargs)
+
+        with patch.object(zipfile, "ZipFile", side_effect=tracked_zip_file):
+            result = validator.validate_archive(self.archive)
+
+        self.assertEqual(result, INVALID_RESULT)
+        self.assertEqual(opened_archives, [self.archive])
 
     def test_epub_rejects_utf16_internal_entity_declaration(self) -> None:
         _write_full_bundle(self.archive, utf16_internal_entity=True)

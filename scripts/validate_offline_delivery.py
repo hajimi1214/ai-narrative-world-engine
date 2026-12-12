@@ -15,6 +15,12 @@ from xml.etree import ElementTree as ET
 MAX_BYTES = 49 * 1024 * 1024
 BOOK_MAX_BYTES = 16 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
+ZIP_EOCD = struct.Struct("<IHHHHIIH")
+ZIP_CENTRAL_HEADER = struct.Struct("<IHHHHHHIIIHHHHHII")
+ZIP_EOCD_SIGNATURE = 0x06054B50
+ZIP_CENTRAL_SIGNATURE = 0x02014B50
+ZIP_MAX_COMMENT_BYTES = 0xFFFF
+ZIP_EOCD_BYTES = 22
 NAMES = {"manuscript.txt", "manuscript.md", "book.json", "delivery-check.json"}
 FULL_BUNDLE_NAMES = NAMES | {
     "manuscript.epub",
@@ -90,6 +96,79 @@ def _safe_epub_name(name):
         and not name.endswith("/")
         and all(part not in ("", ".", "..") for part in name.split("/"))
     )
+
+
+def _preflight_zip_directory(source, *, max_entries):
+    """Bound and count central records before zipfile allocates entry objects."""
+    source.seek(0, io.SEEK_END)
+    archive_size = source.tell()
+    tail_size = min(archive_size, ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES)
+    source.seek(archive_size - tail_size)
+    tail = source.read(tail_size)
+    if len(tail) != tail_size or tail_size < ZIP_EOCD_BYTES:
+        raise ValueError
+
+    search_end = len(tail)
+    end_record = None
+    while True:
+        marker = tail.rfind(b"PK\x05\x06", 0, search_end)
+        if marker < 0:
+            break
+        if marker + ZIP_EOCD_BYTES <= len(tail):
+            fields = ZIP_EOCD.unpack_from(tail, marker)
+            (signature, disk_number, directory_disk, disk_entries, total_entries,
+             directory_size, directory_offset, comment_size) = fields
+            if (signature == ZIP_EOCD_SIGNATURE
+                    and marker + ZIP_EOCD_BYTES + comment_size == len(tail)):
+                end_record = (
+                    archive_size - tail_size + marker,
+                    disk_number,
+                    directory_disk,
+                    disk_entries,
+                    total_entries,
+                    directory_size,
+                    directory_offset,
+                    comment_size,
+                )
+                break
+        search_end = marker
+
+    if end_record is None:
+        raise ValueError
+    (end_offset, disk_number, directory_disk, disk_entries, total_entries,
+     directory_size, directory_offset, comment_size) = end_record
+    if (disk_number != 0 or directory_disk != 0 or disk_entries != total_entries
+            or total_entries == 0 or total_entries > max_entries
+            or comment_size != 0 or directory_offset + directory_size != end_offset
+            or directory_size > end_offset or directory_offset > end_offset):
+        raise ValueError
+
+    # zipfile's central-directory walk follows the declared directory size,
+    # so verify every fixed record before letting it build ZipInfo instances.
+    source.seek(directory_offset)
+    remaining = directory_size
+    for _ in range(total_entries):
+        if remaining < ZIP_CENTRAL_HEADER.size:
+            raise ValueError
+        raw_header = source.read(ZIP_CENTRAL_HEADER.size)
+        if len(raw_header) != ZIP_CENTRAL_HEADER.size:
+            raise ValueError
+        values = ZIP_CENTRAL_HEADER.unpack(raw_header)
+        (signature, _made_by, version_needed, _flags, _method, _mod_time, _mod_date,
+         _crc, compressed_size, uncompressed_size, name_size, extra_size,
+         item_comment_size, disk_start, _internal_attr, _external_attr,
+         local_header_offset) = values
+        record_size = ZIP_CENTRAL_HEADER.size + name_size + extra_size + item_comment_size
+        if (signature != ZIP_CENTRAL_SIGNATURE or version_needed >= 45 or disk_start != 0
+                or compressed_size == 0xFFFFFFFF or uncompressed_size == 0xFFFFFFFF
+                or local_header_offset == 0xFFFFFFFF or record_size > remaining):
+            raise ValueError
+        source.seek(name_size + extra_size + item_comment_size, io.SEEK_CUR)
+        remaining -= record_size
+    if remaining != 0:
+        raise ValueError
+    source.seek(0)
+    return total_entries
 
 
 def _read_zip_contents(archive, entries, *, entry_limits=None):
@@ -179,7 +258,9 @@ def _epub_xml(raw, *, allow_external_doctype=False):
 def _validate_epub(raw_epub, chapters):
     if len(raw_epub) > MAX_BYTES:
         raise ValueError
-    with zipfile.ZipFile(io.BytesIO(raw_epub)) as epub:
+    epub_source = io.BytesIO(raw_epub)
+    _preflight_zip_directory(epub_source, max_entries=256)
+    with zipfile.ZipFile(epub_source) as epub:
         entries = epub.infolist()
         names = [entry.filename for entry in entries]
         if (
@@ -233,7 +314,9 @@ def _validate_epub(raw_epub, chapters):
             for node in spines[0]
             if node.tag.endswith("itemref")
         ]
-        if manifest_chapters != chapter_ids or spine_ids not in (chapter_ids, ["title", *chapter_ids]):
+        if (manifest_chapters != chapter_ids
+                or spine_ids not in (chapter_ids, ["title", *chapter_ids])
+                or any(spine_id not in item_map for spine_id in spine_ids)):
             raise ValueError
 
         opf_parent = PurePosixPath(opf_path).parent
@@ -263,6 +346,8 @@ def _validate(path):
     size = path.stat().st_size
     if size > MAX_BYTES or not path.is_file():
         raise ValueError
+    with path.open("rb") as preflight_source:
+        _preflight_zip_directory(preflight_source, max_entries=11)
     with zipfile.ZipFile(path) as archive, path.open("rb") as raw_file:
         entries = archive.infolist()
         names = {item.filename for item in entries}
