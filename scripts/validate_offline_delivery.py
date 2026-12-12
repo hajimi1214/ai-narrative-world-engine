@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 
 MAX_BYTES = 49 * 1024 * 1024
 BOOK_MAX_BYTES = 16 * 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
 NAMES = {"manuscript.txt", "manuscript.md", "book.json", "delivery-check.json"}
 FULL_BUNDLE_NAMES = NAMES | {
     "manuscript.epub",
@@ -91,13 +92,88 @@ def _safe_epub_name(name):
     )
 
 
+def _read_zip_contents(archive, entries, *, entry_limits=None):
+    """Read supported ZIP members with bounded decompression and byte budgets."""
+    entry_limits = {} if entry_limits is None else entry_limits
+    contents = {}
+    total = 0
+    for entry in entries:
+        if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError
+        limit = entry_limits.get(entry.filename, MAX_BYTES)
+        if entry.file_size > limit:
+            raise ValueError
+        data = bytearray()
+        # ZipExtFile checks CRC as EOF is consumed. Bounded reads also keep a
+        # forged uncompressed-size field from requesting one enormous buffer.
+        with archive.open(entry, "r") as source:
+            while True:
+                chunk = source.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BYTES or len(data) + len(chunk) > limit:
+                    raise ValueError
+                data.extend(chunk)
+        if len(data) != entry.file_size:
+            raise ValueError
+        contents[entry.filename] = bytes(data)
+    return contents
+
+
 def _epub_xml(raw, *, allow_external_doctype=False):
-    upper = raw.upper()
-    if b"<!ENTITY" in upper or (b"<!DOCTYPE" in upper and b"[" in upper):
+    # The exporters use UTF-8. Reject NUL too: BOM-less UTF-16/32 containing
+    # ASCII markup can otherwise decode as UTF-8 and evade declaration checks.
+    text = raw.decode("utf-8", "strict")
+    if "\x00" in text:
         raise ValueError
-    if b"<!DOCTYPE" in upper and not allow_external_doctype:
-        raise ValueError
-    return ET.fromstring(raw)
+    doctype_start = None
+    cursor = text.find("<")
+    while cursor >= 0:
+        if text.startswith("<!--", cursor):
+            end = text.find("-->", cursor + 4)
+            if end < 0:
+                break
+            cursor = end + 3
+        elif text.startswith("<![CDATA[", cursor):
+            end = text.find("]]>", cursor + 9)
+            if end < 0:
+                break
+            cursor = end + 3
+        elif text.startswith("<?", cursor):
+            end = text.find("?>", cursor + 2)
+            if end < 0:
+                break
+            cursor = end + 2
+        elif text.startswith("<!DOCTYPE", cursor):
+            doctype_start = cursor
+            break
+        else:
+            cursor = text.find("<", cursor + 1)
+
+    if doctype_start is not None:
+        # A bracket outside a quoted PUBLIC/SYSTEM identifier starts an
+        # internal subset. Reject it before ElementTree can see declarations.
+        quote = None
+        has_internal_subset = False
+        declaration_end = None
+        for index in range(doctype_start + len("<!DOCTYPE"), len(text)):
+            character = text[index]
+            if quote is not None:
+                if character == quote:
+                    quote = None
+                continue
+            if character in ("'", '"'):
+                quote = character
+            elif character == "[":
+                has_internal_subset = True
+                break
+            elif character == ">":
+                declaration_end = index
+                break
+        if (not allow_external_doctype or has_internal_subset or declaration_end is None):
+            raise ValueError
+    return ET.fromstring(text)
 
 
 def _validate_epub(raw_epub, chapters):
@@ -118,15 +194,17 @@ def _validate_epub(raw_epub, chapters):
                 or entry.is_dir()
                 or stat.S_ISLNK(entry.external_attr >> 16)
                 or entry.flag_bits & 0x1
+                or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                 for entry in entries
             )
             or sum(entry.file_size for entry in entries) > MAX_BYTES
-            or epub.testzip() is not None
-            or epub.read("mimetype") != b"application/epub+zip"
         ):
             raise ValueError
+        contents = _read_zip_contents(epub, entries)
+        if contents.get("mimetype") != b"application/epub+zip":
+            raise ValueError
 
-        container = _epub_xml(epub.read("META-INF/container.xml"))
+        container = _epub_xml(contents["META-INF/container.xml"])
         rootfiles = [node for node in container.iter() if node.tag.endswith("rootfile")]
         if len(rootfiles) != 1:
             raise ValueError
@@ -134,7 +212,7 @@ def _validate_epub(raw_epub, chapters):
         opf_name = PurePosixPath(opf_path)
         if not opf_path or opf_name.is_absolute() or not _safe_epub_name(opf_path) or opf_path not in names:
             raise ValueError
-        package = _epub_xml(epub.read(opf_path))
+        package = _epub_xml(contents[opf_path])
         manifests = [node for node in package.iter() if node.tag.endswith("manifest")]
         spines = [node for node in package.iter() if node.tag.endswith("spine")]
         if len(manifests) != 1 or len(spines) != 1:
@@ -150,12 +228,12 @@ def _validate_epub(raw_epub, chapters):
             for chapter_id in chapter_ids
             if chapter_id in item_map and item_map[chapter_id].get("media-type") == "application/xhtml+xml"
         ]
-        spine_chapters = [
+        spine_ids = [
             node.attrib.get("idref")
             for node in spines[0]
-            if node.tag.endswith("itemref") and node.attrib.get("idref") in chapter_ids
+            if node.tag.endswith("itemref")
         ]
-        if manifest_chapters != chapter_ids or spine_chapters != chapter_ids:
+        if manifest_chapters != chapter_ids or spine_ids not in (chapter_ids, ["title", *chapter_ids]):
             raise ValueError
 
         opf_parent = PurePosixPath(opf_path).parent
@@ -171,7 +249,7 @@ def _validate_epub(raw_epub, chapters):
                 or chapter_path not in names
             ):
                 raise ValueError
-            document = _epub_xml(epub.read(chapter_path), allow_external_doctype=True)
+            document = _epub_xml(contents[chapter_path], allow_external_doctype=True)
             prose = [
                 node
                 for node in document.iter()
@@ -223,9 +301,7 @@ def _validate(path):
                         or crc != item.CRC or csize != item.file_size or usize != item.file_size
                         or name_len != len(name) or extra_len != 0 or raw_file.read(name_len) != name):
                     raise ValueError
-        elif archive.testzip() is not None:
-            raise ValueError
-        contents = {item.filename: archive.read(item) for item in entries}
+        contents = _read_zip_contents(archive, entries, entry_limits={"book.json": BOOK_MAX_BYTES})
     text_names = NAMES if is_workbench_zip else NAMES | FULL_BUNDLE_TEXT_NAMES
     for name in text_names:
         contents[name].decode("utf-8", "strict")

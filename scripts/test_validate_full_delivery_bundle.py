@@ -10,6 +10,7 @@ import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 from xml.sax.saxutils import escape
 
 from . import test_validate_offline_delivery as fixtures
@@ -51,13 +52,18 @@ def _make_epub(
     book: dict,
     *,
     wrong_spine: bool = False,
+    extra_spine: bool = False,
     wrong_body: bool = False,
     internal_entity: bool = False,
+    utf16_internal_entity: bool = False,
+    compression: int = zipfile.ZIP_STORED,
 ) -> bytes:
     chapter_ids = [f"chapter-{number:02d}" for number in range(1, 13)]
     spine_ids = list(chapter_ids)
     if wrong_spine:
         spine_ids[0], spine_ids[1] = spine_ids[1], spine_ids[0]
+    if extra_spine:
+        spine_ids.append("unknown-extra-item")
     chapter_rows = sorted(book["chapters"], key=lambda row: row["number"])
     if wrong_body:
         chapter_rows[0] = {**chapter_rows[0], "body": "SYNTHETIC_EPUB_MISMATCH_SENTINEL"}
@@ -91,25 +97,26 @@ def _make_epub(
         ("EPUB/nav.xhtml", b'<html xmlns="http://www.w3.org/1999/xhtml"><body><nav/></body></html>'),
     ]
     for chapter_id, chapter in zip(chapter_ids, chapter_rows, strict=True):
+        is_utf16 = utf16_internal_entity and chapter_id == "chapter-01"
         doctype = (
             '<!DOCTYPE html [<!ENTITY synthetic "blocked">]>'
-            if internal_entity and chapter_id == "chapter-01"
+            if (internal_entity or utf16_internal_entity) and chapter_id == "chapter-01"
             else '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">'
         )
         xhtml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
+            ('<?xml version="1.0" encoding="UTF-16"?>' if is_utf16 else '<?xml version="1.0" encoding="UTF-8"?>')
             + doctype
             + '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
             f'<div class="prose">{escape(chapter["body"])}</div>'
             + '</body></html>'
         )
-        entries.append((f"EPUB/{chapter_id}.xhtml", xhtml.encode("utf-8")))
+        entries.append((f"EPUB/{chapter_id}.xhtml", xhtml.encode("utf-16" if is_utf16 else "utf-8")))
     from io import BytesIO
 
     output = BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         for name, content in entries:
-            archive.writestr(name, content, compress_type=zipfile.ZIP_STORED)
+            archive.writestr(name, content, compress_type=zipfile.ZIP_STORED if name == "mimetype" else compression)
     return output.getvalue()
 
 
@@ -121,9 +128,12 @@ def _write_full_bundle(
     missing_extra: str | None = None,
     corrupt_epub_body: bool = False,
     wrong_spine: bool = False,
+    extra_spine: bool = False,
     tamper_markdown: bool = False,
     duplicate_entry: bool = False,
     internal_entity: bool = False,
+    utf16_internal_entity: bool = False,
+    epub_compression: int = zipfile.ZIP_STORED,
 ) -> dict:
     book = book or fixtures._make_book()
     check = check or fixtures._make_check(book)
@@ -145,8 +155,11 @@ def _write_full_bundle(
         "manuscript.epub": _make_epub(
             book,
             wrong_spine=wrong_spine,
+            extra_spine=extra_spine,
             wrong_body=corrupt_epub_body,
             internal_entity=internal_entity,
+            utf16_internal_entity=utf16_internal_entity,
+            compression=epub_compression,
         ),
         **{name: b"synthetic supplemental metadata\n" for name in EXTRA_NAMES},
     }
@@ -254,6 +267,68 @@ class FullDeliveryBundleValidationTests(unittest.TestCase):
 
         _write_full_bundle(self.archive, internal_entity=True)
         self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_epub_external_doctype_accepts_brackets_in_normal_body(self) -> None:
+        book = fixtures._make_book()
+        book["chapters"][0]["body"] += "[合成注]"
+        _write_full_bundle(self.archive, book=book)
+
+        self.assertEqual(validator.validate_archive(self.archive)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+
+    def test_epub_rejects_unknown_extra_spine_item(self) -> None:
+        _write_full_bundle(self.archive, extra_spine=True)
+
+        self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_epub_rejects_utf16_internal_entity_declaration(self) -> None:
+        _write_full_bundle(self.archive, utf16_internal_entity=True)
+
+        self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_epub_rejects_bzip2_compression(self) -> None:
+        _write_full_bundle(self.archive, epub_compression=zipfile.ZIP_BZIP2)
+
+        self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_outer_and_inner_archives_use_bounded_member_reads(self) -> None:
+        _write_full_bundle(self.archive)
+        original_open = zipfile.ZipFile.open
+        read_sizes: list[int] = []
+        opened_names: list[str] = []
+        case = self
+
+        class BoundedMember:
+            def __init__(self, member) -> None:
+                self.member = member
+
+            def __enter__(self):
+                self.member.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.member.__exit__(*args)
+
+            def read(self, size=-1):
+                case.assertGreater(size, 0)
+                case.assertLessEqual(size, 64 * 1024)
+                read_sizes.append(size)
+                return self.member.read(size)
+
+        def bounded_open(archive, name, *args, **kwargs):
+            opened_names.append(name.filename if isinstance(name, zipfile.ZipInfo) else name)
+            return BoundedMember(original_open(archive, name, *args, **kwargs))
+
+        with (
+            patch.object(zipfile.ZipFile, "open", bounded_open),
+            patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("unbounded archive.read")),
+            patch.object(zipfile.ZipFile, "testzip", side_effect=AssertionError("unbounded archive.testzip")),
+        ):
+            result = validator.validate_archive(self.archive)
+
+        self.assertEqual(result["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertTrue(read_sizes)
+        self.assertIn("book.json", opened_names)
+        self.assertIn("EPUB/chapter-01.xhtml", opened_names)
 
     def test_full_bundle_rejects_inconsistent_markdown(self) -> None:
         _write_full_bundle(self.archive, tamper_markdown=True)
