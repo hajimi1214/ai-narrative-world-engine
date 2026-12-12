@@ -90,6 +90,8 @@ def test_safe_snapshot_selects_only_whitelisted_fields_and_omits_sensitive_value
         assert sentinel not in serialized
     assert result["chapter_count"] == 2
     assert result["current_draft_count"] == 1
+    assert result["planned_chapter_count"] == 12
+    assert result["missing_active_chapter_numbers"] == list(range(3, 13))
     assert result["chapters"][0]["current_draft_word_count"] == 1234
     assert result["chapters"][0]["assessment_matches_current_draft"] is True
     assert result["chapters"][1]["current_draft_present"] is False

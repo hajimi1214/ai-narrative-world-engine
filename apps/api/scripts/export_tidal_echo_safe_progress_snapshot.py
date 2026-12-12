@@ -130,12 +130,23 @@ def build_safe_progress_snapshot(workspace: Path) -> dict[str, Any]:
         for row in chapters
     ]
     draft_count = sum(item["current_draft_present"] for item in chapters)
+    planned_chapter_count = 12
+    active_chapter_numbers = {
+        item["chapter_number"]
+        for item in chapters
+        if type(item["chapter_number"]) is int and 1 <= item["chapter_number"] <= planned_chapter_count
+    }
     return {
         "artifact": "tidal-echo-safe-progress-snapshot",
         "snapshot_at": datetime.now(timezone.utc).isoformat(),
         "approved_plan": dict(plan_row) if plan_row else None,
         "chapters": chapters,
         "chapter_count": len(chapters),
+        "planned_chapter_count": planned_chapter_count,
+        "missing_active_chapter_numbers": [
+            number for number in range(1, planned_chapter_count + 1)
+            if number not in active_chapter_numbers
+        ],
         "current_draft_count": draft_count,
         "continuity_metadata": {
             "active_scene_count": scene_counts["active_scene_count"],
