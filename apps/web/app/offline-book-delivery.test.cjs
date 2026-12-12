@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -258,6 +260,75 @@ test("download bytes form a valid UTF-8 Store ZIP with matching CRCs, directory 
     const source = files.find((file) => file.name === entry.name);
     assert.ok(source, `${entry.name} must map to a promised delivery file`);
     assert.deepEqual(entry.data, Buffer.from(source.content, "utf8"), `${entry.name} must round-trip as UTF-8 bytes`);
+  }
+});
+
+test("workbench ZIP export passes the CLI and the CLI rejects edited manuscript files", () => {
+  const repositoryRoot = path.resolve(__dirname, "../../..");
+  const validatorPath = path.join(repositoryRoot, "scripts", "validate_offline_delivery.py");
+  const venvPython = path.join(repositoryRoot, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+  const python = fs.existsSync(venvPython) ? venvPython : (process.env.PYTHON || "python");
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "offline-delivery-cli-"));
+  const source = backupFixture(false);
+  source.chapters = source.chapters.map((chapter) => ({
+    ...chapter,
+    body: `合成正文 ${chapter.number} 🌊`,
+    saved_at: savedAt,
+  }));
+  const exportFiles = delivery.buildOfflineBookDelivery(source).files;
+  const archivePath = path.join(temporaryDirectory, "workbench-export.zip");
+  const expectedFields = [
+    "status",
+    "check_type",
+    "planned_chapter_count",
+    "saved_chapter_count",
+    "missing_chapter_count",
+    "saved_character_count",
+    "literary_quality_status",
+    "quality_approval",
+  ].sort();
+  const invalidResult = {
+    status: "INVALID_ARCHIVE",
+    check_type: "STRUCTURE_ONLY",
+    planned_chapter_count: 12,
+    saved_chapter_count: 0,
+    missing_chapter_count: 0,
+    saved_character_count: 0,
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+  };
+
+  try {
+    fs.writeFileSync(archivePath, Buffer.from(delivery.createOfflineBookDeliveryZip(exportFiles)));
+    const validRun = childProcess.spawnSync(python, [validatorPath, archivePath], { encoding: "utf8" });
+    assert.equal(validRun.status, 0, validRun.stderr);
+    assert.equal(validRun.stderr, "");
+    const summary = JSON.parse(validRun.stdout);
+    assert.deepEqual(Object.keys(summary).sort(), expectedFields);
+    assert.equal(summary.status, "READY_FOR_STRUCTURAL_HANDOFF");
+    assert.equal(summary.check_type, "STRUCTURE_ONLY");
+    assert.equal(summary.planned_chapter_count, 12);
+    assert.equal(summary.saved_chapter_count, 12);
+    assert.equal(summary.missing_chapter_count, 0);
+    assert.equal(summary.saved_character_count, source.chapters.reduce((total, chapter) => total + Array.from(chapter.body).length, 0));
+    assert.equal(summary.literary_quality_status, "NOT_ASSESSED");
+    assert.equal(summary.quality_approval, "NOT_GRANTED");
+    assert.doesNotMatch(validRun.stdout, /PRIVATE|合成正文|workbench-export/);
+
+    for (const editedName of ["manuscript.txt", "manuscript.md"]) {
+      const editedFiles = exportFiles.map((file) => file.name === editedName
+        ? { ...file, content: `${file.content}\nSYNTHETIC_EDITED_CONTENT_MUST_NOT_LEAK` }
+        : file);
+      fs.writeFileSync(archivePath, Buffer.from(delivery.createOfflineBookDeliveryZip(editedFiles)));
+      const invalidRun = childProcess.spawnSync(python, [validatorPath, archivePath], { encoding: "utf8" });
+      assert.equal(invalidRun.status, 1, invalidRun.stderr);
+      assert.equal(invalidRun.stderr, "");
+      assert.deepEqual(JSON.parse(invalidRun.stdout), invalidResult);
+      assert.deepEqual(Object.keys(JSON.parse(invalidRun.stdout)).sort(), expectedFields);
+      assert.doesNotMatch(invalidRun.stdout, /SYNTHETIC_EDITED_CONTENT|合成正文|workbench-export|Traceback|ValueError/);
+    }
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
 });
 
