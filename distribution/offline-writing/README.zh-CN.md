@@ -63,6 +63,24 @@ validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审�
 
 工具包根目录包含 `apply_author_decisions.py` 和它使用的 `validate_offline_delivery.py`。在已解压的工具包目录打开命令提示符，准备作者决定工作区：
 
+### 在网页中填写并保存决定
+
+若要使用网页表单，在同一离线工作台地址打开 `/offline-writing`，并在“离线作者决定工作区”中选择同一组文件：原始来源 ZIP、由下方 `prepare` 命令生成的 `author-decisions.json` 和 `source-index.json`，然后点击“载入并恢复此来源工作区”。这三个文件必须对应同一次准备操作；表单会将决定记录中的来源 ZIP SHA-256 与所选 ZIP 比对，并检查索引包含 1–12 章。验证失败时不会载入或替换已有本机工作区。浏览器校验用于防止误把其他版本的决定套到当前来源；应用候选时，CLI 仍会逐章重新核对来源正文哈希。
+
+表单按 C-01 至 C-05 显示决定、作者备注和替换章节字段。选项含 `UNDECIDED`、`DEFER`、`KEEP`、`REPLACE_CHAPTER`。点击“保存作者决定到本机”可保存未完成的填写，稍后在同一浏览器配置和工作台地址只需选择相同来源 ZIP，再点击“载入并恢复此来源工作区”，即可恢复按来源哈希隔离的本机草稿。浏览器本机存储不可用或保存失败时，页面会显示失败状态；不要把未确认保存成功的输入视为已备份。
+
+需要替换章节时，选择对应章节并输入完整 UTF-8 文本。第 3 章不可替换，同一章节不可由两个决定项重复替换；正文须非空、与来源正文不同，且不超过 16 MiB。未完成的替换草稿可以保存在本机，但导出决定工作区前必须满足这些条件。保存后点击“导出 CLI 决定工作区 ZIP”下载备份。在另一浏览器中先选择原始来源 ZIP，再点击“导入已导出的决定工作区”选择该工作区 ZIP，即可恢复；这条路径无需重新准备决定 JSON，导入后仍须点击本机保存。若手工解压，保持 ZIP 内文件位于同一目录。
+
+应用网页中填写的决定仍由作者明确运行下方的 CLI；网页不会写回来源 ZIP、覆盖章节或自动生成正式稿。下载工作区 ZIP 后，先在资源管理器中“全部解压”到一个新目录，再在工具包根目录的命令提示符中运行（将路径替换为实际目录）：
+
+```bat
+python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\decision-workspace\author-decisions.json" "D:\Books\candidate-output"
+```
+
+上例的工作区目录指刚解压的目录；最后一个参数必须指向尚不存在的新输出目录。若有有效 `REPLACE_CHAPTER`，CLI 会生成候选及 `candidate-handoff.zip`；没有替换时只记录决定，不产生章节候选。后续可在网页入口将 `candidate-handoff.zip` 恢复为新的独立本机稿，具体流程见下文。整个过程的文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`。
+
+### 命令行准备与应用
+
 ```bat
 python apply_author_decisions.py prepare "D:\Books\source.zip" "D:\Books\decision-workspace"
 ```

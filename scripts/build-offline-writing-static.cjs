@@ -10,11 +10,13 @@ const marker = path.join(buildRoot, ".offline-package-build");
 const sourceFiles = [
   "offline-package/entry.tsx",
   "components/chapters/offline-book-workspace.tsx",
+  "components/chapters/offline-author-decisions.tsx",
   "components/chapters/offline-note-editor.tsx",
   "components/experience/visual-experience.tsx",
   "components/ui/primitives.tsx",
   "app/offline-notes.ts",
   "app/offline-book.ts",
+  "app/offline-author-decisions.ts",
   "app/offline-book-delivery.ts",
   "app/offline-book-epub.ts",
   "app/draft-diff.ts",

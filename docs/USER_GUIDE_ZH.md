@@ -141,6 +141,17 @@ python .\scripts\apply_author_decisions.py prepare 'D:\Books\source.zip' 'D:\Boo
 
 程序生成 `author-decisions.json` 和 `source-index.json`。前者的 C-01 至 C-05 默认均为 `UNDECIDED`；后者只列章节编号和正文哈希，供填写时核对。不要改动索引；应用决定时程序会核对索引与绑定的来源 ZIP。来源 ZIP 的 SHA-256 将决定文件绑定到这一版稿件。若使用十一文件整书 ZIP，请在本机阅读其中的连续性清单及相关正文；若使用四文件写作 ZIP，请先从其他材料核对对应问题及证据。程序不会替作者推断设定，也不会验证作者填写的依据是否成立。
 
+也可以在新版离线工作台的“作者决定工作区”表单中填写，而不直接编辑 JSON。打开 `/offline-writing` 后，选择原始 `source.zip`、同一次 `prepare` 生成的 `author-decisions.json` 与 `source-index.json`。页面会确认决定 JSON 所绑定的来源 ZIP SHA-256 与所选来源一致，并检查索引章节结构；更换来源版本时需重新载入相匹配的决定文件，避免把旧决定误用到新稿。逐项选择状态、填写 `author_note`，需要时录入替换章文本。决定草稿保存在当前浏览器配置的 IndexedDB 中，保存成功后刷新或重新打开相同来源即可恢复；导出工作区 ZIP 可备份或带到另一浏览器恢复。该导入、保存和导出只处理决定工作区副本，不写来源 ZIP 或正式章节。
+
+决定表可保存不完整草稿；但导出给 CLI 的工作区前，任何 `REPLACE_CHAPTER` 都必须填写有效替换稿：第 3 章不可替换、同一章不能重复指定、文本须非空、与来源正文不同且 UTF-8 编码不超过 16 MiB。浏览器负责来源 SHA 与索引结构的匹配检查；运行 `apply_author_decisions.py apply` 时，CLI 仍会重新验证来源正文哈希和替换稿，才会在指定的新输出目录中创建候选。导出的 ZIP 解压到新目录后，可沿用以下命令，确保 JSON、索引和替换 TXT 都在同一目录：
+
+```powershell
+Expand-Archive -LiteralPath 'D:\Books\decision-workspace.zip' -DestinationPath 'D:\Books\decision-workspace'
+python .\scripts\apply_author_decisions.py apply 'D:\Books\source.zip' 'D:\Books\decision-workspace\author-decisions.json' 'D:\Books\candidate-01'
+```
+
+恢复已保存草稿时，只选同一来源 ZIP 再点击“载入并恢复此来源工作区”即可；从备份恢复时，选择原始来源 ZIP 后点击“导入已导出的决定工作区”并选择工作区 ZIP，随后保存到本机。此表单不会判断决定依据是否正确，也不会自动应用未决事项。文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`。独立工具包中的同一流程、ZIP 保存与恢复说明见[离线写作包说明](../distribution/offline-writing/README.zh-CN.md)。
+
 每项 `resolution` 可填 `UNDECIDED`（尚未决定或尚未审完）、`DEFER`（已审阅，但明确留待以后决定）、`KEEP`（作者决定维持现状，不按此条改稿）或 `REPLACE_CHAPTER`（作者提供替换章节）。例如，不含正文的决定条目如下：
 
 ```json

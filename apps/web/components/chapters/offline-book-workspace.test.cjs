@@ -264,6 +264,7 @@ function createWorkspaceHarness(
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "lucide-react": icons,
     "./offline-note-editor": { default: OfflineNotesPage },
+    "./offline-author-decisions": { OfflineAuthorDecisions: () => ({ type: "OfflineAuthorDecisions", props: {} }) },
     "../../app/offline-notes": { offlineNoteCharacterCount: notes.offlineNoteCharacterCount },
     "../../app/offline-book": book,
     "../../app/offline-book-delivery": {
@@ -464,6 +465,7 @@ test("the workbench presents twelve stable chapter links and gives the reused ed
   assert.equal(editor.props.params.chapterNumber, 5);
   assert.equal(editor.props.defaultTitle, "第5章");
   assert.equal(typeof editor.props.onSaved, "function", "the reused editor must notify the book summary after a save");
+  assert.ok(harness.find(tree, (node) => node.type === "OfflineAuthorDecisions"), "the offline writing workbench exposes the local author decision workflow");
   harness.localStorage.setItem(notes.offlineNoteKey(localChapterId), notes.serializeOfflineNote({ title: "第5章", body: "刚才保存的合成章节正文。" }));
   editor.props.onSaved();
   const refreshed = harness.render({ bookId: "local", chapterNumber: 5 });
@@ -880,6 +882,8 @@ async function assertInvalidCandidateHandoffCreatesNoCopy(options) {
   };
   const input = backupInput(harness, tree);
   await input.props.onChange({ currentTarget: { files: [handoffFile], value: handoffFile.name } });
+  await settleImport();
+  await assert.rejects(harness.finishHandoffParsing());
   await settleImport();
   const updated = harness.render();
 

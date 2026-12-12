@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import OfflineNotesPage from "./offline-note-editor";
+import { OfflineAuthorDecisions } from "./offline-author-decisions";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
 import { offlineBookChapterId, offlineBookMarkdown, offlineBookMaxBytes, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
 import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookCandidateHandoffMaxBytes, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip, parseOfflineCandidateHandoffZip } from "../../app/offline-book-delivery";
@@ -293,5 +294,6 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON、本工作台保存稿 ZIP 或作者候选交接 ZIP 均可恢复为新副本，不覆盖原稿或项目正式正文。JSON 上限 16 MiB，交接 ZIP 上限 51 MiB。</p>
       <p className="muted">ZIP 仅支持本工作台保存稿 ZIP 或作者候选交接 ZIP。其他压缩包请先解压，再选择其中的整书 JSON 备份。</p>
     </SectionCard>
+    <OfflineAuthorDecisions />
   </div>;
 }
