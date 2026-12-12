@@ -95,13 +95,13 @@ PostgreSQL 仅用于开发或专项环境。Compose 服务只绑定到本机地�
 
 若要在浏览器本机单独写作或从本机备份继续，从首页点击“本机十二章写作”进入工作台，也可直接打开 `/offline-writing`。选章节编辑后，用 `Ctrl+S`／`⌘S` 或页面保存按钮保存；刷新后可恢复本机已保存内容。点击“下载 EPUB 阅读版”可生成 EPUB 阅读候选，供兼容的电子书阅读器打开；它只包含已保存正文，空章会标出，书籍信息页保留 `NOT_ASSESSED` 与 `NOT_GRANTED`，不代表文学审校、正式批准或正式成稿。迁移或恢复时请使用“整书 JSON 备份”或“下载本机保存稿 ZIP”：文件只包含当前已保存的十二章数据，未保存编辑不包含其中。在“从 JSON / ZIP 恢复独立副本”中选择 JSON，或选择本工作台导出的 ZIP；其他 ZIP 请先解压，再选择其中的整书 JSON。恢复会新建本机副本，不覆盖原稿，也不会同步到项目正式正文。JSON 上限 16 MiB，ZIP 上限 49 MiB。工作台的状态检查只核对本机稿的章节结构，不代表连续性审校、文学质量批准或正式成稿。
 
-如需在本机检查已下载的整书 ZIP，可从仓库根目录运行以下 PowerShell 命令（将路径替换为 ZIP 所在路径）：
+如需在本机检查已下载的整书 ZIP，请先按本指南“安装与启动”完成依赖安装，确认仓库根目录下已有 `.venv`，然后从仓库根目录运行以下 PowerShell 命令（将路径替换为 ZIP 所在路径）：
 
 ```powershell
-& .\.venv\Scripts\python.exe scripts\validate_offline_delivery.py 'D:\Books\backup.zip'
+& .\scripts\validate-offline-delivery.ps1 -ArchivePath 'D:\Books\backup.zip'
 ```
 
-校验器只接受本工作台导出的四文件 Store ZIP，不解压到磁盘，也不回显文件路径、书名或正文。标准输出只包含 JSON 状态和汇总计数：`status`、`check_type`（固定为 `STRUCTURE_ONLY`）、`planned_chapter_count`（固定为 12）、`saved_chapter_count`、`missing_chapter_count`、`saved_character_count`、`literary_quality_status`（固定为 `NOT_ASSESSED`）和 `quality_approval`（固定为 `NOT_GRANTED`）。空白正文按缺章处理；字符数按 Unicode 码点计数。无法读取或结构不合规的 ZIP 返回固定错误状态 `INVALID_ARCHIVE`，不会输出异常详情。结构完整只表示通过结构检查，不代表连续性审校、文学质量批准或正式成稿。
+启动器会调用项目 `.venv` 中的 Python 校验器；若虚拟环境不存在，会输出固定错误并以非零状态退出。校验器只接受本工作台导出的四文件 Store ZIP，不解压到磁盘，也不回显文件路径、书名或正文。标准输出只包含 JSON 状态和汇总计数：`status`、`check_type`（固定为 `STRUCTURE_ONLY`）、`planned_chapter_count`（固定为 12）、`saved_chapter_count`、`missing_chapter_count`、`saved_character_count`、`literary_quality_status`（固定为 `NOT_ASSESSED`）和 `quality_approval`（固定为 `NOT_GRANTED`）。空白正文按缺章处理；字符数按 Unicode 码点计数。无法读取或结构不合规的 ZIP 返回固定错误状态 `INVALID_ARCHIVE`，不会输出异常详情。结构完整只表示通过结构检查，不代表连续性审校、文学质量批准或正式成稿。
 
 章节工作台可导出整本或当前卷为 UTF-8 TXT 或 Markdown。可以导出全部已保存正文，也可以筛选为仍通过当前质量审核的稿件。对外发布前，请检查章节顺序、标题、未批准草稿和作品中包含的敏感资料。
 

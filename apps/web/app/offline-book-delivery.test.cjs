@@ -332,6 +332,134 @@ test("workbench ZIP export passes the CLI and the CLI rejects edited manuscript 
   }
 });
 
+test("Windows PowerShell launcher validates an exported ZIP with the fixed eight-field summary", {
+  skip: process.platform !== "win32",
+}, () => {
+  const repositoryRoot = path.resolve(__dirname, "../../..");
+  const launcherPath = path.join(repositoryRoot, "scripts", "validate-offline-delivery.ps1");
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "offline-delivery-powershell-"));
+  const archivePath = path.join(temporaryDirectory, "synthetic-delivery.zip");
+  const source = backupFixture(false);
+  source.chapters = source.chapters.map((chapter) => ({
+    ...chapter,
+    body: `合成正文 ${chapter.number} 🌊`,
+    saved_at: savedAt,
+  }));
+  const { files } = delivery.buildOfflineBookDelivery(source);
+  const expectedFields = [
+    "status",
+    "check_type",
+    "planned_chapter_count",
+    "saved_chapter_count",
+    "missing_chapter_count",
+    "saved_character_count",
+    "literary_quality_status",
+    "quality_approval",
+  ].sort();
+
+  try {
+    fs.writeFileSync(archivePath, Buffer.from(delivery.createOfflineBookDeliveryZip(files)));
+    const run = childProcess.spawnSync("powershell.exe", [
+      "-NoProfile",
+      "-File",
+      launcherPath,
+      "-ArchivePath",
+      archivePath,
+    ], { encoding: "utf8" });
+
+    assert.ifError(run.error);
+    assert.equal(run.signal, null);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stderr, "");
+    const summary = JSON.parse(run.stdout);
+    assert.deepEqual(Object.keys(summary).sort(), expectedFields);
+    assert.equal(summary.status, "READY_FOR_STRUCTURAL_HANDOFF");
+    assert.equal(summary.check_type, "STRUCTURE_ONLY");
+    assert.equal(summary.planned_chapter_count, 12);
+    assert.equal(summary.saved_chapter_count, 12);
+    assert.equal(summary.missing_chapter_count, 0);
+    assert.equal(summary.saved_character_count, source.chapters.reduce(
+      (total, chapter) => total + Array.from(chapter.body).length,
+      0,
+    ));
+    assert.equal(summary.literary_quality_status, "NOT_ASSESSED");
+    assert.equal(summary.quality_approval, "NOT_GRANTED");
+    for (const hiddenValue of [archivePath, source.title, ...source.chapters.map((chapter) => chapter.body)]) {
+      assert.equal(run.stdout.includes(hiddenValue), false, "the launcher output must not expose paths or manuscript content");
+    }
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Windows PowerShell launcher rejects edited TXT and Markdown with fixed sanitized output", {
+  skip: process.platform !== "win32",
+}, () => {
+  const repositoryRoot = path.resolve(__dirname, "../../..");
+  const launcherPath = path.join(repositoryRoot, "scripts", "validate-offline-delivery.ps1");
+  const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "offline-delivery-powershell-invalid-"));
+  const archivePath = path.join(temporaryDirectory, "synthetic-delivery.zip");
+  const source = backupFixture(false);
+  source.chapters = source.chapters.map((chapter) => ({
+    ...chapter,
+    body: `合成正文 ${chapter.number} 🌊`,
+    saved_at: savedAt,
+  }));
+  const files = delivery.buildOfflineBookDelivery(source).files;
+  const expectedFields = [
+    "status",
+    "check_type",
+    "planned_chapter_count",
+    "saved_chapter_count",
+    "missing_chapter_count",
+    "saved_character_count",
+    "literary_quality_status",
+    "quality_approval",
+  ].sort();
+  const expectedInvalidSummary = {
+    status: "INVALID_ARCHIVE",
+    check_type: "STRUCTURE_ONLY",
+    planned_chapter_count: 12,
+    saved_chapter_count: 0,
+    missing_chapter_count: 0,
+    saved_character_count: 0,
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+  };
+
+  try {
+    for (const editedName of ["manuscript.txt", "manuscript.md"]) {
+      const sentinel = `DO_NOT_LEAK_${editedName.toUpperCase()}`;
+      const editedFiles = files.map((file) => file.name === editedName
+        ? { ...file, content: `${file.content}\n${sentinel}` }
+        : file);
+      fs.writeFileSync(archivePath, Buffer.from(delivery.createOfflineBookDeliveryZip(editedFiles)));
+      const run = childProcess.spawnSync("powershell.exe", [
+        "-NoProfile",
+        "-File",
+        launcherPath,
+        "-ArchivePath",
+        archivePath,
+      ], { encoding: "utf8" });
+
+      assert.ifError(run.error);
+      assert.equal(run.signal, null);
+      assert.ok(Number.isInteger(run.status), run.stderr);
+      assert.notEqual(run.status, 0, `${editedName} changes must fail validation`);
+      assert.equal(run.stderr, "");
+      const summary = JSON.parse(run.stdout);
+      assert.deepEqual(Object.keys(summary).sort(), expectedFields);
+      assert.deepEqual(summary, expectedInvalidSummary);
+      for (const hiddenValue of [sentinel, archivePath, source.title, ...source.chapters.map((chapter) => chapter.body)]) {
+        assert.equal(run.stdout.includes(hiddenValue), false, "the rejection output must not expose paths or manuscript content");
+      }
+      assert.doesNotMatch(run.stdout, /Traceback|ValueError|Exception/);
+    }
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
 test("an empty twelve-chapter template remains incomplete with a zero saved character count", () => {
   const { deliveryCheck } = delivery.buildOfflineBookDelivery(backupFixture(false));
   assert.equal(deliveryCheck.status, "INCOMPLETE");
