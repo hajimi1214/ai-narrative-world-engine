@@ -218,6 +218,16 @@ class AuthorDecisionCliTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual(self.source.read_bytes(), self.original_source)
 
+    def test_rejects_identical_replacement_without_creating_candidate(self):
+        directory, path, decisions, _ = self._prepare()
+        self._replacement(decisions)
+        existing_body = self.book["chapters"][1]["body"]
+        (directory / "replacement.txt").write_text(existing_body, encoding="utf-8")
+        self._save_decisions(path, decisions)
+        output = self.directory / "unchanged-replacement"
+        self._assert_invalid(("apply", self.source, path, output), output)
+        self.assertFalse(output.exists())
+
     def test_rejects_duplicate_issue_or_duplicate_chapter_replacement(self):
         directory, path, decisions, _ = self._prepare()
         (directory / "replacement.txt").write_bytes(PRIVATE_BODY.encode("utf-8"))

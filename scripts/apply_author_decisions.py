@@ -138,6 +138,17 @@ def _prepare(source_path, output_path):
     return _summary("DECISIONS_PREPARED", decisions)
 
 
+def _validate_source_index(path, chapters):
+    index = validator._json(_regular_bytes(path, DECISION_MAX_BYTES))
+    if not isinstance(index, list) or len(index) != 12:
+        raise ValueError
+    for number, row in enumerate(index, start=1):
+        if (not isinstance(row, dict) or set(row) != {"chapter_number", "body_sha256"}
+                or type(row.get("chapter_number")) is not int or row["chapter_number"] != number
+                or row.get("body_sha256") != _body_hash(chapters[number]["body"])):
+            raise ValueError
+
+
 def _replacement_path(value, decisions_path):
     if (not isinstance(value, str) or not value or ".." in value
             or any(character in value for character in '/\\:<>"|?*')
@@ -179,7 +190,8 @@ def _load_decisions(path, source_hash, chapters):
             raise ValueError
         replacement_path = _replacement_path(row.get("replacement_file"), path)
         body = _regular_bytes(replacement_path, REPLACEMENT_MAX_BYTES).decode("utf-8", "strict")
-        if not body.strip(validator.TRIM_CHARS):
+        if (not body.strip(validator.TRIM_CHARS)
+                or _body_hash(body) == row["expected_body_sha256"]):
             raise ValueError
         replacements[number] = body
         replacement_paths.append(replacement_path)
@@ -272,8 +284,10 @@ def _candidate_archive(book):
 def _apply(source_path, decisions_path, output_path):
     raw, book, _check, chapters = _load_source(source_path)
     source_hash = _sha256(raw)
+    source_index_path = decisions_path.parent / "source-index.json"
+    _validate_source_index(source_index_path, chapters)
     decisions, replacements, replacement_paths = _load_decisions(decisions_path, source_hash, chapters)
-    output = _new_output(output_path, [source_path, decisions_path, *replacement_paths])
+    output = _new_output(output_path, [source_path, decisions_path, source_index_path, *replacement_paths])
     changed = [{
         "chapter_number": number,
         "before_body_sha256": _body_hash(chapters[number]["body"]),

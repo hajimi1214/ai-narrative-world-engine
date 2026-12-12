@@ -133,15 +133,28 @@ validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审�
 
 ### 将作者决定另存为章节候选
 
-仓库内的 `scripts/apply_author_decisions.py` 可把作者在本机填写的决定与替换章节连接起来。它需要 Python 3.10 或更新版本，接受上述四文件或十一文件整书 ZIP，不使用 API、模型、数据库或费用账本。先从仓库根目录准备一个新的决定目录：
+仓库内的 `scripts/apply_author_decisions.py` 可把作者在本机填写的决定与替换章节连接起来。它需要 Python 3.10 或更新版本，接受精确的四文件写作 ZIP 或十一文件整书 ZIP，不使用 API、模型、数据库或费用账本。C-01 至 C-05 对应连续性审读清单中的问题。十一文件整书 ZIP 含该清单，可从同一来源包阅读清单和相关正文。四文件写作 ZIP 不含清单，只有在作者另有对应问题及证据材料时才适合用于填写决定。工具会校验 ZIP 结构、来源包哈希和章节正文哈希，不会核验问题编号与清单的对应关系，也不会判断作者提供的依据是否充分或正确。先从仓库根目录准备一个新的决定目录：
 
 ```powershell
 python .\scripts\apply_author_decisions.py prepare 'D:\Books\source.zip' 'D:\Books\decisions'
 ```
 
-程序生成 `author-decisions.json` 和 `source-index.json`。前者的 C-01 至 C-05 默认均为 `UNDECIDED`；后者只列章节编号和正文哈希，供填写时核对。来源 ZIP 的 SHA-256 将决定文件绑定到这一版稿件。请在本机阅读来源包内的连续性清单及正文，再填写决定；程序不会替作者推断设定，也不会验证作者填写的依据是否成立。
+程序生成 `author-decisions.json` 和 `source-index.json`。前者的 C-01 至 C-05 默认均为 `UNDECIDED`；后者只列章节编号和正文哈希，供填写时核对。不要改动索引；应用决定时程序会核对索引与绑定的来源 ZIP。来源 ZIP 的 SHA-256 将决定文件绑定到这一版稿件。若使用十一文件整书 ZIP，请在本机阅读其中的连续性清单及相关正文；若使用四文件写作 ZIP，请先从其他材料核对对应问题及证据。程序不会替作者推断设定，也不会验证作者填写的依据是否成立。
 
-每项 `resolution` 可填 `UNDECIDED`（尚未决定）、`DEFER`（保留待决）、`KEEP`（作者决定保留现状）或 `REPLACE_CHAPTER`（作者提供替换章节）。如需替换，将完整章节正文保存为决定文件同目录的 UTF-8 TXT，再填写该项的 `chapter_number`、从索引复制的 `expected_body_sha256` 和仅含文件名的 `replacement_file`；例如 `chapter-02.txt`。`author_note` 留作本机说明。第 3 章在此流程中冻结，不能替换；同一章只能指定一次替换。不要将私人决定文件或替换正文提交到 Git，也不要将正文粘贴到命令行。
+每项 `resolution` 可填 `UNDECIDED`（尚未决定或尚未审完）、`DEFER`（已审阅，但明确留待以后决定）、`KEEP`（作者决定维持现状，不按此条改稿）或 `REPLACE_CHAPTER`（作者提供替换章节）。例如，不含正文的决定条目如下：
+
+```json
+{
+  "issue_id": "C-01",
+  "resolution": "DEFER",
+  "chapter_number": null,
+  "expected_body_sha256": null,
+  "replacement_file": null,
+  "author_note": "等核实来源后再决定"
+}
+```
+
+如需替换，将完整章节正文保存为决定文件同目录的 UTF-8 TXT，再填写该项的 `chapter_number`、从索引复制的 `expected_body_sha256` 和仅含文件名的 `replacement_file`；例如 `chapter-02.txt`。`author_note` 留作本机说明。第 3 章在此流程中冻结，不能替换；同一章只能指定一次替换。不要将私人决定文件或替换正文提交到 Git，也不要将正文粘贴到命令行。
 
 填写后，使用另一个尚不存在的目录生成结果：
 
