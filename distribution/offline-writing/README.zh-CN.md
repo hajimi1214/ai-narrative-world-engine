@@ -58,6 +58,39 @@ validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审�
 
 该命令先校验候选包，再核对清单哈希、五条行号、台账状态，以及关闭项是否填写决定和来源。它只在本机读取文件，不联网，不会将候选包解压到磁盘，也不显示路径、书名、正文或台账填写内容。结果只含固定状态与计数：有待审项时返回 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时返回 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；格式或绑定错误时返回 `INVALID_REVIEW_INPUT` 和非零退出码。文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`，不会因台账全部关闭而授予批准。
 
+## 应用作者决定并生成章节候选
+
+工具包根目录包含 `apply_author_decisions.py` 和它使用的 `validate_offline_delivery.py`。在已解压的工具包目录打开命令提示符，准备作者决定工作区：
+
+```bat
+python apply_author_decisions.py prepare "D:\Books\source.zip" "D:\Books\decision-workspace"
+```
+
+来源必须是本工作台导出的四文件 ZIP，或含正文、EPUB 和审读附件的十一文件完整交付 ZIP。准备命令会在新目录中生成 `author-decisions.json` 和 `source-index.json`。前者预置 C-01 至 C-05 五项 `UNDECIDED`；后者只包含章节编号和对应正文 SHA-256。来源 ZIP 的 SHA-256 会绑定决定文件。目标工作区必须尚不存在，且其父目录必须已存在。
+
+C-01 至 C-05 对应连续性审读问题。十一文件 ZIP 内含连续性审读清单，可从同一来源包查看问题及正文。四文件 ZIP 不含清单，只有在作者已从其他材料取得相应问题和证据时才适合处理这些编号。程序只校验 ZIP 格式和哈希，不会验证问题编号与清单的对应关系，也不会判定作者提供的证据是否充分或正确。
+
+在本机编辑 `author-decisions.json` 中的五项。每项 `resolution` 可用以下值：
+
+- `UNDECIDED`：尚未审阅或决定。
+- `DEFER`：已审阅，但明确留待以后决定。
+- `KEEP`：作者决定维持当前章节，不按此项改稿。
+- `REPLACE_CHAPTER`：作者提供完整章节替换稿。
+
+需要替换时，将完整替换章节另存为决定 JSON 同目录下的 UTF-8 `.txt` 文件，并在对应条目填写 `chapter_number`、从 `source-index.json` 复制的该章 `expected_body_sha256`，以及仅含文件名的 `replacement_file`，例如 `chapter-02.txt`。替换正文必须非空且不超过 16 MiB。第 3 章在此流程中冻结；同一章只能替换一次。`author_note` 仅作本机记录，不会进入候选结果。
+
+应用决定并写入另一个尚不存在的结果目录：
+
+```bat
+python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\decision-workspace\author-decisions.json" "D:\Books\candidate-output"
+```
+
+至少有一项有效替换时，结果目录包含四文件候选 `candidate.zip`、`decision-result.json`、`candidate-status.json`、`README.txt` 和外层交接包 `candidate-handoff.zip`。如果没有 `REPLACE_CHAPTER`，只记录决定，不生成候选。命令只输出固定状态与计数，不输出路径、书名、正文或异常详情。
+
+要在网页工作台继续处理候选，先解压 `candidate-handoff.zip`，再在 `/offline-writing` 的“从 JSON / ZIP 恢复独立副本”处选择其中的 `candidate.zip`。恢复会新建副本，不覆盖来源稿。打开副本后检查并保存需要保留的内容，再下载新的 EPUB 阅读版。`candidate-status.json` 会列出没有随章节候选更新的来源附件。连续性清单、章节摘要、设定资料和旧 EPUB 的时效状态为 `NOT_REASSESSED`，须人工复核并按需重建。
+
+决定工作区、替换正文、候选输出和交接 ZIP 均可能包含私人创作资料，只应保存在作者本机，切勿提交到 Git。工具不调用 API、模型或数据库，也不读取费用账本。它生成的候选仅通过结构检查，文学评估为 `NOT_ASSESSED`，质量批准为 `NOT_GRANTED`，不等于正式成稿或验收。
+
 ## 能力边界
 
 此包是浏览器本地的离线工作台，不会同步到完整平台或其正式章节，也不提供 AI 写作、连续性审校、文学质量评估或正式章节批准。导出文件只是本机已保存稿；通过结构校验不代表小说已完成或适合发布。
