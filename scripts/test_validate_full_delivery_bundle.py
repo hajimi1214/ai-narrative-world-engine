@@ -348,7 +348,8 @@ class FullDeliveryBundleValidationTests(unittest.TestCase):
             result = validator.validate_archive(self.archive)
 
         self.assertEqual(result, INVALID_RESULT)
-        self.assertEqual(opened_archives, [self.archive])
+        self.assertEqual(len(opened_archives), 1)
+        self.assertTrue(hasattr(opened_archives[0], "read"))
 
     def test_epub_rejects_utf16_internal_entity_declaration(self) -> None:
         _write_full_bundle(self.archive, utf16_internal_entity=True)
@@ -359,6 +360,25 @@ class FullDeliveryBundleValidationTests(unittest.TestCase):
         _write_full_bundle(self.archive, epub_compression=zipfile.ZIP_BZIP2)
 
         self.assertEqual(validator.validate_archive(self.archive), INVALID_RESULT)
+
+    def test_epub_xml_rejects_element_count_above_bound(self) -> None:
+        xml = b"<root>" + b"<item/>" * 100_000 + b"</root>"
+
+        with self.assertRaises(ValueError):
+            validator._epub_xml(xml)
+
+    def test_epub_xml_rejects_nesting_depth_above_bound(self) -> None:
+        depth = 130
+        xml = b"<node>" * depth + b"content" + b"</node>" * depth
+
+        with self.assertRaises(ValueError):
+            validator._epub_xml(xml)
+
+    def test_epub_xml_allows_bare_doctype_without_external_subset(self) -> None:
+        validator._epub_xml(
+            b"<!DOCTYPE html><html xmlns='http://www.w3.org/1999/xhtml'><body/></html>",
+            allow_external_doctype=True,
+        )
 
     def test_outer_and_inner_archives_use_bounded_member_reads(self) -> None:
         _write_full_bundle(self.archive)

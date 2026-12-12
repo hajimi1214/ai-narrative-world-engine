@@ -8,13 +8,18 @@ import stat
 import sys
 import unicodedata
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from xml.parsers import expat
 from xml.etree import ElementTree as ET
 
 MAX_BYTES = 49 * 1024 * 1024
 BOOK_MAX_BYTES = 16 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
+MAX_XML_BYTES = 16 * 1024 * 1024
+MAX_XML_ELEMENTS = 100_000
+MAX_XML_DEPTH = 128
 ZIP_EOCD = struct.Struct("<IHHHHIIH")
 ZIP_CENTRAL_HEADER = struct.Struct("<IHHHHHHIIIHHHHHII")
 ZIP_EOCD_SIGNATURE = 0x06054B50
@@ -201,58 +206,50 @@ def _read_zip_contents(archive, entries, *, entry_limits=None):
 
 
 def _epub_xml(raw, *, allow_external_doctype=False):
-    # The exporters use UTF-8. Reject NUL too: BOM-less UTF-16/32 containing
-    # ASCII markup can otherwise decode as UTF-8 and evade declaration checks.
-    text = raw.decode("utf-8", "strict")
-    if "\x00" in text:
+    if len(raw) > MAX_XML_BYTES:
         raise ValueError
-    doctype_start = None
-    cursor = text.find("<")
-    while cursor >= 0:
-        if text.startswith("<!--", cursor):
-            end = text.find("-->", cursor + 4)
-            if end < 0:
-                break
-            cursor = end + 3
-        elif text.startswith("<![CDATA[", cursor):
-            end = text.find("]]>", cursor + 9)
-            if end < 0:
-                break
-            cursor = end + 3
-        elif text.startswith("<?", cursor):
-            end = text.find("?>", cursor + 2)
-            if end < 0:
-                break
-            cursor = end + 2
-        elif text.startswith("<!DOCTYPE", cursor):
-            doctype_start = cursor
-            break
-        else:
-            cursor = text.find("<", cursor + 1)
 
-    if doctype_start is not None:
-        # A bracket outside a quoted PUBLIC/SYSTEM identifier starts an
-        # internal subset. Reject it before ElementTree can see declarations.
-        quote = None
-        has_internal_subset = False
-        declaration_end = None
-        for index in range(doctype_start + len("<!DOCTYPE"), len(text)):
-            character = text[index]
-            if quote is not None:
-                if character == quote:
-                    quote = None
-                continue
-            if character in ("'", '"'):
-                quote = character
-            elif character == "[":
-                has_internal_subset = True
-                break
-            elif character == ">":
-                declaration_end = index
-                break
-        if (not allow_external_doctype or has_internal_subset or declaration_end is None):
+    depth = 0
+    elements = 0
+
+    def start_element(_name, _attributes):
+        nonlocal depth, elements
+        depth += 1
+        elements += 1
+        if depth > MAX_XML_DEPTH or elements > MAX_XML_ELEMENTS:
             raise ValueError
-    return ET.fromstring(text)
+
+    def end_element(_name):
+        nonlocal depth
+        depth -= 1
+
+    def start_doctype(_name, system_id, public_id, has_internal_subset):
+        if not allow_external_doctype or has_internal_subset:
+            raise ValueError
+
+    def reject_entity(*_arguments):
+        raise ValueError
+
+    parser = expat.ParserCreate(encoding="UTF-8")
+    parser.StartElementHandler = start_element
+    parser.EndElementHandler = end_element
+    parser.StartDoctypeDeclHandler = start_doctype
+    parser.EntityDeclHandler = reject_entity
+    parser.UnparsedEntityDeclHandler = reject_entity
+    parser.ExternalEntityRefHandler = lambda *_arguments: 0
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.Parse(raw, True)
+    return ET.fromstring(raw)
+
+
+@contextmanager
+def _open_preflighted_zip(path, *, max_entries):
+    """Preflight and parse a path through one stable file handle."""
+    with Path(path).open("rb") as source:
+        _preflight_zip_directory(source, max_entries=max_entries)
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            yield archive, source
 
 
 def _validate_epub(raw_epub, chapters):
@@ -346,9 +343,7 @@ def _validate(path):
     size = path.stat().st_size
     if size > MAX_BYTES or not path.is_file():
         raise ValueError
-    with path.open("rb") as preflight_source:
-        _preflight_zip_directory(preflight_source, max_entries=11)
-    with zipfile.ZipFile(path) as archive, path.open("rb") as raw_file:
+    with _open_preflighted_zip(path, max_entries=11) as (archive, raw_file):
         entries = archive.infolist()
         names = {item.filename for item in entries}
         is_workbench_zip = len(entries) == 4 and names == NAMES
