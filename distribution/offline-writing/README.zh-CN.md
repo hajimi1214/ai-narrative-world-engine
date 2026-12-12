@@ -56,7 +56,7 @@ validate-delivery.cmd "D:\Books\my-book.zip"
 validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审读决定台账.csv"
 ```
 
-该命令先校验候选包，再核对清单哈希、五条行号、台账状态，以及关闭项是否填写决定和来源。它只在本机读取文件，不联网，不解压候选包，也不显示路径、书名、正文或台账填写内容。结果只含固定状态与计数：有待审项时返回 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时返回 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；格式或绑定错误时返回 `INVALID_REVIEW_INPUT` 和非零退出码。文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`，不会因台账全部关闭而授予批准。
+该命令先校验候选包，再核对清单哈希、五条行号、台账状态，以及关闭项是否填写决定和来源。它只在本机读取文件，不联网，不会将候选包解压到磁盘，也不显示路径、书名、正文或台账填写内容。结果只含固定状态与计数：有待审项时返回 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时返回 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；格式或绑定错误时返回 `INVALID_REVIEW_INPUT` 和非零退出码。文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`，不会因台账全部关闭而授予批准。
 
 ## 能力边界
 

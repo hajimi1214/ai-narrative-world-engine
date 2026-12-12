@@ -127,7 +127,7 @@ PostgreSQL 仅用于开发或专项环境。Compose 服务只绑定到本机地�
 validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审读决定台账.csv"
 ```
 
-第一个参数须为含连续性清单的十一文件候选 ZIP，第二个参数为填写后的台账 CSV。`review_status` 只接受 `待作者审阅` 或 `作者确认关闭`；关闭项必须同时填写 `author_decision` 和 `evidence_source`。命令在本机校验候选包、清单哈希、五条行号、状态和关闭项必填字段，不联网，不输出文件路径、书名、正文、作者决定或证据内容。程序只检查记录是否完整，不判断决定或证据是否正确。
+第一个参数须为含连续性清单的十一文件候选 ZIP，第二个参数为填写后的台账 CSV。`review_status` 只接受 `待作者审阅` 或 `作者确认关闭`；关闭项必须同时填写 `author_decision` 和 `evidence_source`。命令在本机校验候选包、清单哈希、五条行号、状态和关闭项必填字段；不会将候选包解压到磁盘，不联网，也不输出文件路径、书名、正文、作者决定或证据内容。程序只检查记录是否完整，不判断决定或证据是否正确。
 
 有待审项时，结果为 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时为 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；无法读取、格式或绑定不合规时为 `INVALID_REVIEW_INPUT` 并以非零状态退出。输出始终保留 `NOT_ASSESSED`／`NOT_GRANTED`，因此台账全部关闭也不等于文学评估、质量批准或最终验收。旧版工具包须重新构建，才包含此命令。
 
