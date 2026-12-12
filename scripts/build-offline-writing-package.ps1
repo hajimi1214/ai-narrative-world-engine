@@ -145,14 +145,16 @@ try {
       $payload += [PSCustomObject]@{ Source = $dataPath; Relative = "web/$relative" }
     }
   }
-  foreach ($name in @("serve_offline.py", "start-offline-writing.cmd", "validate-delivery.cmd", "README.zh-CN.md")) {
+  foreach ($name in @("serve_offline.py", "start-offline-writing.cmd", "validate-delivery.cmd", "validate-continuity-ledger.cmd", "README.zh-CN.md")) {
     $source = Join-Path $runtimeRoot $name
     Assert-RegularItem $source $false
     $payload += [PSCustomObject]@{ Source = $source; Relative = $name }
   }
-  $validator = Join-Path $repoRoot "scripts\validate_offline_delivery.py"
-  Assert-RegularItem $validator $false
-  $payload += [PSCustomObject]@{ Source = $validator; Relative = "validate_offline_delivery.py" }
+  foreach ($name in @("validate_offline_delivery.py", "validate_continuity_ledger.py")) {
+    $validator = Join-Path $repoRoot "scripts\$name"
+    Assert-RegularItem $validator $false
+    $payload += [PSCustomObject]@{ Source = $validator; Relative = $name }
+  }
   $payload = @($payload | Sort-Object -Property Relative)
   if (@($payload | Group-Object Relative | Where-Object { $_.Count -ne 1 }).Count -ne 0) {
     throw "Package paths are not unique."

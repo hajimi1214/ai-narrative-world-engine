@@ -117,6 +117,20 @@ PostgreSQL 仅用于开发或专项环境。Compose 服务只绑定到本机地�
 
 标准输出只包含 JSON 状态和汇总计数：`status`、`check_type`（固定为 `STRUCTURE_ONLY`）、`planned_chapter_count`（固定为 12）、`saved_chapter_count`、`missing_chapter_count`、`saved_character_count`、`literary_quality_status`（固定为 `NOT_ASSESSED`）和 `quality_approval`（固定为 `NOT_GRANTED`）。空白正文按缺章处理；字符数按 Unicode 码点计数。无法读取或结构不合规的 ZIP 返回固定错误状态 `INVALID_ARCHIVE`，不会输出异常详情。结构完整只表示通过结构检查，不代表连续性审校、文学质量批准或正式成稿。
 
+### 连续性审读决定台账
+
+《潮汐回声》作者套件中的 `连续性审读决定台账.csv` 绑定候选包内连续性清单的 SHA-256 和五个编号待核条目的行号。请先阅读清单和相关来源，再填写作者决定、证据来源、涉及章节和后续动作；台账不复制正文，也不会自动完成事实核实或章节修订。保留原有表头、条目 ID、清单哈希和行号；清单更新后须重新核对绑定。
+
+在已解压的新版独立工具包目录打开命令提示符，运行：
+
+```bat
+validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审读决定台账.csv"
+```
+
+第一个参数须为含连续性清单的十一文件候选 ZIP，第二个参数为填写后的台账 CSV。`review_status` 只接受 `待作者审阅` 或 `作者确认关闭`；关闭项必须同时填写 `author_decision` 和 `evidence_source`。命令在本机校验候选包、清单哈希、五条行号、状态和关闭项必填字段，不联网，不输出文件路径、书名、正文、作者决定或证据内容。程序只检查记录是否完整，不判断决定或证据是否正确。
+
+有待审项时，结果为 `PENDING_AUTHOR_REVIEW`；五项均记录关闭决定时为 `AUTHOR_REVIEW_RECORDED_NOT_APPROVED`；无法读取、格式或绑定不合规时为 `INVALID_REVIEW_INPUT` 并以非零状态退出。输出始终保留 `NOT_ASSESSED`／`NOT_GRANTED`，因此台账全部关闭也不等于文学评估、质量批准或最终验收。旧版工具包须重新构建，才包含此命令。
+
 章节工作台可导出整本或当前卷为 UTF-8 TXT 或 Markdown。可以导出全部已保存正文，也可以筛选为仍通过当前质量审核的稿件。对外发布前，请检查章节顺序、标题、未批准草稿和作品中包含的敏感资料。
 
 除数据库和项目备份外，另行保护 `.env` 中的 `AI_CREDENTIAL_MASTER_KEY`。迁移备份不会替代定期异地备份。
