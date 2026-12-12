@@ -189,7 +189,7 @@ def main() -> int:
     temporary_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary_path.replace(output_path)
     print(json.dumps({
-        "path": str(output_path),
+        "artifact": "safe-progress-snapshot.json",
         "chapter_count": snapshot["chapter_count"],
         "current_draft_count": snapshot["current_draft_count"],
         "cost_gate": snapshot["cost_gate"]["status"],

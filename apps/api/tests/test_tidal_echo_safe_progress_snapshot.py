@@ -220,6 +220,32 @@ def test_safe_snapshot_ignores_malformed_run_context(tmp_path):
     assert "PRIVATE_RUN_CONTEXT_SENTINEL" not in json.dumps(result)
 
 
+def test_safe_snapshot_cli_writes_output_without_printing_local_path(tmp_path, monkeypatch, capsys):
+    local_app_data = tmp_path / "LOCALAPPDATA_PRIVATE_PATH_SENTINEL"
+    workspace_parent = local_app_data / "AI Narrative World Engine" / "phase07-runs"
+    workspace_parent.mkdir(parents=True)
+    workspace, _ = _synthetic_workspace(workspace_parent)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+
+    result = snapshot_module.main()
+
+    captured = capsys.readouterr()
+    expected_output = workspace / "output" / "safe-progress-snapshot.json"
+    assert result == 0
+    assert expected_output.is_file()
+    assert captured.err == ""
+    summary = json.loads(captured.out)
+    assert summary == {
+        "artifact": "safe-progress-snapshot.json",
+        "chapter_count": 2,
+        "current_draft_count": 1,
+        "cost_gate": "UNKNOWN_NOT_READ",
+        "content_included": False,
+    }
+    assert str(local_app_data) not in captured.out
+    assert "LOCALAPPDATA_PRIVATE_PATH_SENTINEL" not in captured.out
+
+
 def test_snapshot_engine_is_read_only(tmp_path):
     _, database_path = _synthetic_workspace(tmp_path)
     engine = snapshot_module._read_only_engine(database_path)
