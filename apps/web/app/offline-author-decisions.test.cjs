@@ -5,6 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
 const { createHash, webcrypto } = require("node:crypto");
+const { deflateRawSync } = require("node:zlib");
 
 const helperPath = path.join(__dirname, "offline-author-decisions.ts");
 const deliveryPath = path.join(__dirname, "offline-book-delivery.ts");
@@ -38,6 +39,8 @@ function compileTypeScript(source, filename, imports = {}) {
     Uint8Array,
     ArrayBuffer,
     DataView,
+    Blob,
+    DecompressionStream,
     Date,
     Error,
     Promise,
@@ -120,6 +123,93 @@ function syntheticReviewSourceFixture() {
     })),
   });
   return { bytes, archiveHash, draft, index };
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createSourceZipWithDeflatedBook(files) {
+  const localParts = [];
+  const centralParts = [];
+  let localOffset = 0;
+  for (const file of files) {
+    const name = Buffer.from(file.name, "utf8");
+    const raw = Buffer.from(file.content, "utf8");
+    const method = file.name === "book.json" ? 8 : 0;
+    const compressed = method === 8 ? deflateRawSync(raw) : raw;
+    const checksum = crc32(raw);
+    const flags = 0x0800;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(compressed.byteLength, 18);
+    local.writeUInt32LE(raw.byteLength, 22);
+    local.writeUInt16LE(name.byteLength, 26);
+    local.writeUInt16LE(0, 28);
+    localParts.push(local, name, compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(compressed.byteLength, 20);
+    central.writeUInt32LE(raw.byteLength, 24);
+    central.writeUInt16LE(name.byteLength, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(localOffset, 42);
+    centralParts.push(central, name);
+    localOffset += local.byteLength + name.byteLength + compressed.byteLength;
+  }
+  const directory = Buffer.concat(centralParts);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(directory.byteLength, 12);
+  end.writeUInt32LE(localOffset, 16);
+  end.writeUInt16LE(0, 20);
+  return new Uint8Array(Buffer.concat([...localParts, directory, end]));
+}
+
+function syntheticDeflatedReviewSourceFixture() {
+  const savedAt = "2026-12-13T00:00:00.000Z";
+  const chapters = Array.from({ length: 12 }, (_, index) => ({
+    number: index + 1,
+    title: `Synthetic chapter ${index + 1}`,
+    body: index === 1 ? "SYNTHETIC_DEFLATE_PARAGRAPH_1\n\nSYNTHETIC_DEFLATE_PARAGRAPH_2" : `SYNTHETIC_DEFLATE_CHAPTER_${index + 1}`,
+    saved_at: savedAt,
+  }));
+  const book = { schema_version: "offline-book.v1", title: "Synthetic deflate source", exported_at: savedAt, chapters };
+  const entries = delivery.buildOfflineBookDelivery(book).files;
+  const bytes = createSourceZipWithDeflatedBook(entries);
+  const archiveHash = sha(Buffer.from(bytes));
+  const sourceRows = chapters.map((chapter) => ({ chapter_number: chapter.number, body_sha256: sha(Buffer.from(chapter.body, "utf8")) }));
+  const draft = helper.createOfflineAuthorDecisionDraft(archiveHash, JSON.stringify(decisions(archiveHash)), JSON.stringify(sourceRows));
+  const index = reviewIndex({
+    source_archive_sha256: archiveHash,
+    items: issueIds.map((item_id, index) => ({
+      ...reviewIndex().items[index],
+      item_id,
+      candidate_locator_count: index === 0 ? 1 : 0,
+      candidate_paragraphs_by_chapter: index === 0 ? { "2": [2] } : {},
+    })),
+  });
+  return { bytes, draft, index };
 }
 
 function reviewIndex(overrides = {}) {
@@ -268,6 +358,13 @@ test("source-aware review loading matches the exact archive hash, extracts only 
       : item),
   };
   await rejectAsyncWithoutLeaking(helper.loadOfflineAuthorReview(JSON.stringify(nonexistentParagraph), fixture.bytes, fixture.draft));
+});
+
+test("source-aware review loading inflates a DEFLATE-compressed book.json member", async () => {
+  const fixture = syntheticDeflatedReviewSourceFixture();
+  const result = await helper.loadOfflineAuthorReview(JSON.stringify(fixture.index), fixture.bytes, fixture.draft);
+  assert.deepEqual(Array.from(result.issues["C-01"], (location) => ({ ...location })), [{ chapter: 2, paragraph: 2 }]);
+  assert.equal(result.paragraphs[2][1], "SYNTHETIC_DEFLATE_PARAGRAPH_2");
 });
 
 test("review index parser rejects malformed chapter keys, out-of-range chapters and nonpositive or fractional paragraphs", () => {
