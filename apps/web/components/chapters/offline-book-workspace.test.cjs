@@ -1063,6 +1063,77 @@ test("author handoff with changed approval status creates no local copy", async 
   await assertInvalidCandidateHandoffCreatesNoCopy({ invalidQualityStatus: true });
 });
 
+test("late handoff rejection preserves the newly opened book's candidate provenance and pending restore", async () => {
+  let rejectHandoff;
+  let fallbackCalls = 0;
+  const harness = createWorkspaceHarness({}, undefined, {
+    ...delivery,
+    parseOfflineCandidateHandoffZip() {
+      return new Promise((resolve, reject) => { rejectHandoff = reject; });
+    },
+    parseOfflineBookDeliveryZip(bytes) {
+      fallbackCalls += 1;
+      return delivery.parseOfflineBookDeliveryZip(bytes);
+    },
+  });
+  const nextBook = { bookId: "another-candidate", chapterNumber: 1 };
+  book.restoreOfflineBook(harness.localStorage, workingCopy, nextBook.bookId, {
+    source_archive_sha256: "c".repeat(64),
+    candidate_archive_sha256: "d".repeat(64),
+    companion_freshness_status: "NOT_REASSESSED",
+    candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+  });
+  const before = Array.from(harness.storage.entries());
+  const bytes = delivery.createOfflineBookDeliveryZip(delivery.buildOfflineBookDelivery(workingCopy).files);
+  const input = { value: "" };
+  async function beginRestore(tree, name) {
+    rejectHandoff = undefined;
+    input.files = [{ name, size: bytes.byteLength, async arrayBuffer() { return bytes.buffer; } }];
+    input.value = name;
+    backupInput(harness, tree).props.onChange({ currentTarget: input });
+    await settleImport();
+    assert.equal(typeof rejectHandoff, "function", `${name} must be awaiting handoff validation`);
+    return rejectHandoff;
+  }
+  const rejectFirst = await beginRestore(harness.render(), "old.zip");
+  harness.render(nextBook);
+  const provenance = (tree) => harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
+  const expected = harness.text(provenance(harness.render(nextBook)));
+  assert.match(expected, /来源指纹 cccccccc…cccccccc/);
+
+  rejectFirst(new Error("synthetic late validation error"));
+  await settleImport();
+  const updated = harness.render(nextBook);
+  assert.equal(harness.text(provenance(updated)), expected);
+  assert.doesNotMatch(harness.text(updated), /恢复失败/);
+  assert.deepEqual(Array.from(harness.storage.entries()), before);
+  assert.equal(fallbackCalls, 0, "the previous book must stop before ordinary ZIP fallback");
+
+  harness.render();
+  const rejectOld = await beginRestore(harness.render(), "old-again.zip");
+  harness.render(nextBook);
+  const rejectCurrent = await beginRestore(harness.render(nextBook), "current.zip");
+  rejectOld(new Error("previous book is no longer active"));
+  await settleImport();
+  const pending = harness.render(nextBook);
+  const busy = harness.find(pending, (node) => node.type === "button" && node.props["aria-busy"] === true);
+  assert.ok(busy, "the stale rejection must not clear the current restore's busy state");
+  assert.equal(busy.props.disabled, true);
+  assert.equal(backupInput(harness, pending).props.disabled, true);
+  assert.equal(input.value, "current.zip");
+  assert.equal(fallbackCalls, 0);
+  assert.deepEqual(Array.from(harness.storage.entries()), before);
+
+  rejectCurrent(new Error("ordinary delivery ZIP"));
+  await settleImport();
+  const completed = harness.render(nextBook);
+  assert.equal(fallbackCalls, 1, "only the current book may parse the ordinary ZIP");
+  assert.match(harness.text(completed), /已恢复为独立本机副本/);
+  assert.equal(backupInput(harness, completed).props.disabled, false);
+  assert.equal(input.value, "");
+  harness.cleanup();
+});
+
 test("unmount during handoff SHA verification prevents restoring the candidate", async () => {
   let markDigestStarted;
   let finishDigest;

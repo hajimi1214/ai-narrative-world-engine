@@ -299,6 +299,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
             ? `来源包中的配套资料未随候选更新，需人工复核：${handoff.sourceCompanionFilesNotInCandidate.join("、")}。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。`
             : "此交接包没有附带来源配套资料。候选尚未经过文学审校或质量批准。";
         } catch {
+          if (!isCurrentRequest()) return;
           setHandoffMetadata(null);
           book = parseOfflineBookDeliveryZip(bytes);
         }
