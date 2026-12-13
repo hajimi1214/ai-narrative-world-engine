@@ -219,6 +219,8 @@ function createWorkspaceHarness(
   let component;
   let tree;
   let handoffParsing;
+  let receiptCreation;
+  let receiptParsing;
 
   const localStorage = {
     getItem(key) { return storage.get(key) ?? null; },
@@ -272,6 +274,14 @@ function createWorkspaceHarness(
       parseOfflineCandidateHandoffZip(bytes) {
         handoffParsing = deliveryModule.parseOfflineCandidateHandoffZip(bytes);
         return handoffParsing;
+      },
+      createOfflineCandidateProvenanceReceipt(...args) {
+        receiptCreation = deliveryModule.createOfflineCandidateProvenanceReceipt(...args);
+        return receiptCreation;
+      },
+      parseOfflineCandidateProvenanceReceipt(...args) {
+        receiptParsing = deliveryModule.parseOfflineCandidateProvenanceReceipt(...args);
+        return receiptParsing;
       },
     },
     "../../app/offline-book-epub": epub,
@@ -350,6 +360,11 @@ function createWorkspaceHarness(
     tree = component(props);
     const root = find(tree, (node) => node.props?.ref && node.props.className === "home-shell stack");
     if (root) root.props.ref.current = { contains: () => true };
+    walk(tree, (node) => {
+      if (node.type === "input" && node.props.type === "file" && node.props.ref && !node.props.ref.current) {
+        node.props.ref.current = { files: [], value: "", click() {} };
+      }
+    });
     for (const effect of pendingEffects) {
       effect.previous?.cleanup?.();
       effects[effect.index] = { dependencies: effect.dependencies, cleanup: effect.create() };
@@ -397,6 +412,21 @@ function createWorkspaceHarness(
       await handoffParsing;
       await Promise.resolve();
     },
+    async finishReceiptCreation() {
+      assert.ok(receiptCreation, "receipt creation must have started");
+      for (let index = 0; index < 4; index += 1) {
+        const current = receiptCreation;
+        await current;
+        await settleImport();
+        if (current === receiptCreation) return;
+      }
+      assert.fail("receipt creation did not settle within its bounded snapshot checks");
+    },
+    async finishReceiptParsing() {
+      assert.ok(receiptParsing, "receipt validation must have started");
+      await receiptParsing;
+      await settleImport();
+    },
     cleanup() { for (const effect of effects) effect?.cleanup?.(); },
   };
 }
@@ -421,11 +451,358 @@ function readStoredZipFiles(arrayBuffer) {
   return files;
 }
 
-const backupInput = (harness, tree) => harness.find(tree, (node) => node.type === "input" && node.props.type === "file");
+const backupInput = (harness, tree) => harness.find(tree, (node) => node.type === "input" && node.props.type === "file"
+  && node.props["aria-label"] === "恢复整书 JSON 或本机保存稿 ZIP");
+const receiptInput = (harness, tree) => harness.find(tree, (node) => node.type === "input" && node.props.type === "file"
+  && /来源追踪收据/.test(node.props["aria-label"] || ""));
+const receiptDownloadButton = (harness, tree) => harness.find(tree, (node) => node.type === "button"
+  && harness.text(node).includes("下载来源追踪收据"));
+const receiptProvenance = {
+  source_archive_sha256: "a".repeat(64),
+  candidate_archive_sha256: "b".repeat(64),
+  companion_freshness_status: "NOT_REASSESSED",
+  candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+};
+function syntheticFile(name, content) {
+  const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
+  return {
+    name,
+    size: bytes.length,
+    async text() { return bytes.toString("utf8"); },
+    async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+  };
+}
+function selectReceipt(harness, tree, file) {
+  const input = receiptInput(harness, tree);
+  assert.ok(input, "receipt selection must be separate from the required manuscript backup");
+  const target = input.props.ref?.current || { files: [], value: "" };
+  target.files = file ? [file] : [];
+  target.value = file?.name || "";
+  input.props.onChange?.({ currentTarget: target, target });
+  return target;
+}
+function restoreFile(harness, tree, file) {
+  const target = { files: [file], value: file.name };
+  backupInput(harness, tree).props.onChange({ currentTarget: target });
+  return target;
+}
+function receiptBookFixture() {
+  return {
+    ...workingCopy,
+    chapters: workingCopy.chapters.map((chapter) => ({
+      ...chapter,
+      body: `已保存合成第${chapter.number}章🌊。`,
+      saved_at: workingCopy.exported_at,
+    })),
+  };
+}
+const jsonPlain = (value) => JSON.parse(JSON.stringify(value));
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
 async function settleImport() {
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
   await new Promise((resolve) => setImmediate(resolve));
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
+}
+
+test("candidate receipt download uses only the saved snapshot and releases its download URL", async () => {
+  const harness = createWorkspaceHarness();
+  book.restoreOfflineBook(harness.localStorage, receiptBookFixture(), "local", receiptProvenance);
+  harness.render();
+  let tree = harness.render();
+  const titleInput = harness.find(tree, (node) => node.type === "input" && node.props["aria-label"] === "整书书名");
+  titleInput.props.onChange({ target: { value: "尚未保存的合成书名" } });
+  tree = harness.render();
+  const savedBook = book.readOfflineBook(harness.localStorage, "local");
+  const before = Array.from(harness.storage.entries());
+  const button = receiptDownloadButton(harness, tree);
+  assert.ok(button);
+  button.props.onClick();
+  await harness.finishReceiptCreation();
+  assert.equal(harness.downloads.length, 1);
+  const download = harness.downloads[0];
+  assert.equal(download.filename, "candidate-provenance-receipt.json");
+  assert.equal(download.blob.type, "application/json;charset=utf-8");
+  const receiptJson = await download.blob.text();
+  assert.deepEqual(jsonPlain(await delivery.parseOfflineCandidateProvenanceReceipt(receiptJson, savedBook)), receiptProvenance);
+  assert.doesNotMatch(receiptJson, /已保存合成|尚未保存|编辑器尚未保存|body|title|author_note/);
+  assert.deepEqual(Array.from(harness.storage.entries()), before, "receipt export must never write a saved draft or source record");
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.equal(harness.objectUrls.get(download.url), download.blob);
+  assert.equal(harness.timers.length, 1);
+  harness.timers[0].callback();
+  assert.equal(harness.objectUrls.size, 0);
+  tree = harness.render();
+  assert.match(harness.text(tree), /来源追踪收据已下载/);
+  assert.match(harness.text(tree), /不是数字签名、来源认证或质量批准/);
+  assert.equal(receiptDownloadButton(harness, tree).props.disabled, false);
+  harness.cleanup();
+});
+
+test("ordinary saved books cannot manufacture a candidate receipt", () => {
+  const harness = createWorkspaceHarness();
+  book.restoreOfflineBook(harness.localStorage, receiptBookFixture(), "local");
+  harness.render();
+  const tree = harness.render();
+  assert.equal(receiptDownloadButton(harness, tree), null);
+  assert.ok(receiptInput(harness, tree), "ordinary backup restoration may still explicitly pair a valid receipt");
+  assert.equal(harness.downloads.length, 0);
+  harness.cleanup();
+});
+
+for (const format of ["json", "zip"]) {
+  test(`${format} restore with its matching receipt preserves source provenance after reopening`, async () => {
+    const source = receiptBookFixture();
+    const receiptJson = JSON.stringify(await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance));
+    const content = format === "json" ? book.serializeOfflineBook(source)
+      : delivery.createOfflineBookDeliveryZip(delivery.buildOfflineBookDelivery(source).files);
+    const harness = createWorkspaceHarness();
+    book.restoreOfflineBook(harness.localStorage, source, "local");
+    const beforeSource = book.serializeOfflineBook(book.readOfflineBook(harness.localStorage, "local"));
+    let tree = harness.render();
+    const receiptTarget = selectReceipt(harness, tree, syntheticFile("paired-receipt.json", receiptJson));
+    tree = harness.render();
+    const target = restoreFile(harness, tree, syntheticFile(`saved-book.${format}`, content));
+    await settleImport();
+    if (format === "zip") await assert.rejects(harness.finishHandoffParsing());
+    await harness.finishReceiptParsing();
+    tree = harness.render();
+    const id = "restored-synthetic-copy-id";
+    assert.deepEqual(jsonPlain(book.readOfflineBookCandidateProvenance(harness.localStorage, id)), receiptProvenance);
+    assert.equal(target.value, "");
+    assert.equal(receiptTarget.value, "", "a successful restore must clear the paired receipt selection");
+    assert.ok(harness.find(tree, (node) => node.type === "a" && node.props.href === `/offline-writing?book=${id}&chapter=1`));
+    assert.match(harness.text(tree), /不是签名或来源认证/);
+    const afterSource = book.readOfflineBook(harness.localStorage, "local");
+    assert.equal(book.serializeOfflineBook({ ...afterSource, exported_at: JSON.parse(beforeSource).exported_at }), beforeSource);
+    const reopened = createWorkspaceHarness(Object.fromEntries(harness.storage.entries()));
+    reopened.render({ bookId: id, chapterNumber: 1 });
+    const reopenedTree = reopened.render({ bookId: id, chapterNumber: 1 });
+    const provenanceBlock = reopened.find(reopenedTree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
+    assert.ok(provenanceBlock);
+    assert.match(reopened.text(provenanceBlock), /aaaaaaaa…aaaaaaaa/);
+    assert.ok(receiptDownloadButton(reopened, reopenedTree), "the restored copy must support the next paired export");
+    assert.deepEqual(jsonPlain(await delivery.parseOfflineCandidateProvenanceReceipt(receiptJson, book.readOfflineBook(reopened.localStorage, id))), receiptProvenance);
+    reopened.cleanup();
+    harness.cleanup();
+  });
+}
+
+for (const [description, change, fileOptions] of [
+  ["a different saved body", (value) => { value.chapters[0].body += "different body"; }],
+  ["a different saved title", (value) => { value.title = "different title"; }],
+  ["malformed receipt JSON", null, { content: "{ SYNTHETIC_PRIVATE_PATH" }],
+  ["a receipt larger than 16 KiB", null, { size: 16 * 1024 + 1 }],
+  ["a receipt with a non-JSON extension", null, { name: "receipt.txt" }],
+]) {
+  test(`receipt pairing rejects ${description} before writing a copy`, async () => {
+    const source = receiptBookFixture();
+    const receiptJson = JSON.stringify(await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance));
+    const importedBook = jsonPlain(source);
+    change?.(importedBook);
+    const harness = createWorkspaceHarness();
+    book.restoreOfflineBook(harness.localStorage, source, "local", receiptProvenance);
+    harness.render();
+    let tree = harness.render();
+    const before = Array.from(harness.storage.entries());
+    const receiptFile = syntheticFile(fileOptions?.name || "receipt.json", fileOptions?.content || receiptJson);
+    if (fileOptions?.size) receiptFile.size = fileOptions.size;
+    selectReceipt(harness, tree, receiptFile);
+    tree = harness.render();
+    restoreFile(harness, tree, syntheticFile("saved-book.json", book.serializeOfflineBook(importedBook)));
+    await settleImport();
+    if (!fileOptions?.size && !fileOptions?.name) await assert.rejects(harness.finishReceiptParsing());
+    tree = harness.render();
+    assert.deepEqual(Array.from(harness.storage.entries()), before);
+    const alert = harness.find(tree, (node) => node.props?.role === "alert");
+    assert.ok(alert);
+    assert.match(harness.text(alert), /来源追踪收据/);
+    assert.doesNotMatch(harness.text(alert), /SYNTHETIC_PRIVATE_PATH|different body|different title/);
+    assert.ok(harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息"), "an invalid pair must retain the current source metadata");
+    assert.equal(harness.find(tree, (node) => node.type === "a" && harness.text(node) === "打开恢复副本"), null);
+    assert.equal(backupInput(harness, tree).props.disabled, false);
+    harness.cleanup();
+  });
+}
+
+for (const conflicting of [false, true]) {
+  test(`candidate handoff with ${conflicting ? "conflicting" : "matching"} paired provenance ${conflicting ? "is rejected without writes" : "restores its original source chain"}`, async () => {
+    const source = receiptBookFixture();
+    const bytes = makeCandidateHandoffZip(source);
+    const handoff = await delivery.parseOfflineCandidateHandoffZip(new Uint8Array(bytes));
+    const provenance = {
+      ...receiptProvenance,
+      candidate_archive_sha256: handoff.candidateArchiveSha256,
+      source_archive_sha256: conflicting ? "c".repeat(64) : handoff.sourceArchiveSha256,
+    };
+    const receiptJson = JSON.stringify(await delivery.createOfflineCandidateProvenanceReceipt(source, provenance));
+    const harness = createWorkspaceHarness();
+    let tree = harness.render();
+    const before = Array.from(harness.storage.entries());
+    selectReceipt(harness, tree, syntheticFile("paired.json", receiptJson));
+    tree = harness.render();
+    restoreFile(harness, tree, syntheticFile("candidate-handoff.zip", bytes));
+    await settleImport();
+    await harness.finishHandoffParsing();
+    await settleImport();
+    await harness.finishReceiptParsing();
+    tree = harness.render();
+    if (conflicting) {
+      assert.deepEqual(Array.from(harness.storage.entries()), before, "a matching manuscript hash cannot override conflicting handoff provenance");
+      assert.match(harness.text(harness.find(tree, (node) => node.props?.role === "alert")), /来源追踪收据/);
+    } else {
+      assert.deepEqual(jsonPlain(book.readOfflineBookCandidateProvenance(harness.localStorage, "restored-synthetic-copy-id")), provenance);
+      assert.equal(harness.find(tree, (node) => node.props?.role === "alert"), null);
+    }
+    harness.cleanup();
+  });
+}
+
+test("a late receipt download cannot download for the old book or release the new book's lock", async () => {
+  const pending = [];
+  const harness = createWorkspaceHarness({}, undefined, {
+    ...delivery,
+    createOfflineCandidateProvenanceReceipt(source, provenance) {
+      const task = deferred();
+      pending.push({ task, source, provenance });
+      return task.promise;
+    },
+  });
+  const source = receiptBookFixture();
+  book.restoreOfflineBook(harness.localStorage, source, "local", receiptProvenance);
+  book.restoreOfflineBook(harness.localStorage, source, "new-book", receiptProvenance);
+  harness.render();
+  let tree = harness.render();
+  const oldButton = receiptDownloadButton(harness, tree);
+  oldButton.props.onClick();
+  oldButton.props.onClick();
+  assert.equal(pending.length, 1, "two callbacks before rerender must create only one digest request");
+  harness.render({ bookId: "new-book", chapterNumber: 1 });
+  tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+  receiptDownloadButton(harness, tree).props.onClick();
+  assert.equal(pending.length, 2);
+  pending[0].task.resolve(await delivery.createOfflineCandidateProvenanceReceipt(pending[0].source, pending[0].provenance));
+  await settleImport();
+  tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+  assert.equal(harness.downloads.length, 0);
+  const active = harness.find(tree, (node) => node.type === "button" && /正在生成来源收据/.test(harness.text(node)));
+  assert.ok(active);
+  assert.equal(active.props.disabled, true, "old finally cannot release the current download request");
+  assert.equal(active.props["aria-busy"], true);
+  assert.equal(backupInput(harness, tree).props.disabled, true);
+  pending[1].task.resolve(await delivery.createOfflineCandidateProvenanceReceipt(pending[1].source, pending[1].provenance));
+  await settleImport();
+  assert.equal(pending.length, 3, "current download must recheck the saved snapshot");
+  pending[2].task.resolve(await delivery.createOfflineCandidateProvenanceReceipt(pending[2].source, pending[2].provenance));
+  await harness.finishReceiptCreation();
+  assert.equal(harness.downloads.length, 1);
+  harness.cleanup();
+});
+
+for (const phase of ["first", "second"]) {
+  test(`a saved change during the ${phase} receipt digest is rejected rather than downloading a stale pair`, async () => {
+    const pending = [];
+    const harness = createWorkspaceHarness({}, undefined, {
+      ...delivery,
+      createOfflineCandidateProvenanceReceipt(source, provenance) {
+        const task = deferred();
+        pending.push({ task, source, provenance });
+        return task.promise;
+      },
+    });
+    book.restoreOfflineBook(harness.localStorage, receiptBookFixture(), "local", receiptProvenance);
+    harness.render();
+    receiptDownloadButton(harness, harness.render()).props.onClick();
+    const firstReceipt = await delivery.createOfflineCandidateProvenanceReceipt(pending[0].source, pending[0].provenance);
+    const alterSavedBook = () => harness.localStorage.setItem(notes.offlineNoteKey(localChapterId), notes.serializeOfflineNote({ title: "合成保存章", body: "摘要期间真正保存了新正文。" }, workingCopy.exported_at));
+    if (phase === "first") alterSavedBook();
+    pending[0].task.resolve(firstReceipt);
+    await settleImport();
+    assert.equal(pending.length, 2);
+    const secondReceipt = await delivery.createOfflineCandidateProvenanceReceipt(pending[1].source, pending[1].provenance);
+    if (phase === "second") alterSavedBook();
+    const afterSave = Array.from(harness.storage.entries());
+    pending[1].task.resolve(secondReceipt);
+    await harness.finishReceiptCreation();
+    const tree = harness.render();
+    assert.equal(harness.downloads.length, 0);
+    assert.deepEqual(Array.from(harness.storage.entries()), afterSave, "rejecting a stale receipt must retain the author's latest save");
+    assert.match(harness.text(harness.find(tree, (node) => node.props?.role === "alert")), /来源追踪收据下载失败或保存稿已变化/);
+    assert.equal(receiptDownloadButton(harness, tree).props.disabled, false);
+    harness.cleanup();
+  });
+}
+
+test("unmount during receipt creation suppresses a late download", async () => {
+  const task = deferred();
+  const harness = createWorkspaceHarness({}, undefined, {
+    ...delivery,
+    createOfflineCandidateProvenanceReceipt() { return task.promise; },
+  });
+  const source = receiptBookFixture();
+  book.restoreOfflineBook(harness.localStorage, source, "local", receiptProvenance);
+  harness.render();
+  receiptDownloadButton(harness, harness.render()).props.onClick();
+  harness.cleanup();
+  task.resolve(await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance));
+  await harness.finishReceiptCreation();
+  assert.equal(harness.downloads.length, 0);
+  assert.equal(harness.objectUrls.size, 0);
+});
+
+for (const outcome of ["success", "failure"]) {
+  test(`late receipt parse ${outcome} cannot write the old book or clear a new book's restore selection`, async () => {
+    const pending = [];
+    const harness = createWorkspaceHarness({}, undefined, {
+      ...delivery,
+      parseOfflineCandidateProvenanceReceipt() {
+        const task = deferred();
+        pending.push(task);
+        return task.promise;
+      },
+    });
+    const source = receiptBookFixture();
+    book.restoreOfflineBook(harness.localStorage, source, "local", receiptProvenance);
+    book.restoreOfflineBook(harness.localStorage, source, "new-book", receiptProvenance);
+    const receiptJson = JSON.stringify(await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance));
+    const before = Array.from(harness.storage.entries());
+    const manuscript = syntheticFile("saved.json", book.serializeOfflineBook(source));
+    harness.render();
+    let tree = harness.render();
+    selectReceipt(harness, tree, syntheticFile("old-receipt.json", receiptJson));
+    tree = harness.render();
+    restoreFile(harness, tree, manuscript);
+    await settleImport();
+    assert.equal(pending.length, 1);
+    harness.render({ bookId: "new-book", chapterNumber: 1 });
+    tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+    const currentReceiptInput = selectReceipt(harness, tree, syntheticFile("current-receipt.json", receiptJson));
+    tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+    const currentManuscriptInput = restoreFile(harness, tree, manuscript);
+    await settleImport();
+    assert.equal(pending.length, 2);
+    if (outcome === "success") pending[0].resolve(receiptProvenance);
+    else pending[0].reject(new Error("SYNTHETIC_OLD_PRIVATE_PATH"));
+    await settleImport();
+    tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+    assert.deepEqual(Array.from(harness.storage.entries()), before);
+    assert.equal(backupInput(harness, tree).props.disabled, true);
+    assert.equal(currentReceiptInput.value, "current-receipt.json");
+    assert.equal(currentManuscriptInput.value, "saved.json");
+    assert.doesNotMatch(harness.text(tree), /恢复失败|SYNTHETIC_OLD_PRIVATE_PATH/);
+    assert.ok(harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息"));
+    pending[1].resolve(receiptProvenance);
+    await harness.finishReceiptParsing();
+    tree = harness.render({ bookId: "new-book", chapterNumber: 1 });
+    assert.deepEqual(jsonPlain(book.readOfflineBookCandidateProvenance(harness.localStorage, "restored-synthetic-copy-id")), receiptProvenance);
+    assert.equal(backupInput(harness, tree).props.disabled, false);
+    assert.equal(currentReceiptInput.value, "");
+    harness.cleanup();
+  });
 }
 
 test("local route validates book/chapter and is independent of project-shell and API modules", () => {

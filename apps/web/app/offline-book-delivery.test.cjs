@@ -53,6 +53,119 @@ function backupFixture(withSavedChapters = true) {
   };
 }
 
+const receiptProvenance = {
+  source_archive_sha256: "a".repeat(64),
+  candidate_archive_sha256: "b".repeat(64),
+  companion_freshness_status: "NOT_REASSESSED",
+  candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+};
+
+test("candidate provenance receipt binds the saved content snapshot and contains only hash/status fields", async () => {
+  const source = backupFixture();
+  const receipt = await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance);
+  assert.deepEqual(Object.keys(receipt).sort(), [
+    "candidate_archive_sha256", "candidate_status", "companion_freshness_status", "current_book_sha256",
+    "literary_quality_status", "quality_approval", "schema_version", "source_archive_sha256",
+  ]);
+  assert.equal(receipt.schema_version, "offline-candidate-provenance-receipt.v1");
+  assert.match(receipt.current_book_sha256, /^[a-f0-9]{64}$/);
+  assert.equal(receipt.current_book_sha256, sha256(Buffer.from(JSON.stringify({
+    schema_version: source.schema_version,
+    title: source.title,
+    chapters: source.chapters,
+  }), "utf8")), "receipt fingerprint must bind the canonical saved snapshot independently of the parser");
+  assert.equal(receipt.literary_quality_status, "NOT_ASSESSED");
+  assert.equal(receipt.quality_approval, "NOT_GRANTED");
+  assert.deepEqual(plain(await delivery.parseOfflineCandidateProvenanceReceipt(JSON.stringify(receipt), source)), receiptProvenance);
+  assert.doesNotMatch(JSON.stringify(receipt), /合成潮汐|A🌊|body|title|author_note|exported_at|saved_at/);
+});
+
+test("candidate receipt accepts a fresh export timestamp but rejects saved title, chapter or timestamp changes", async () => {
+  const source = backupFixture();
+  const receipt = await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance);
+  const laterExport = { ...source, exported_at: "2026-12-13T15:00:00.000Z" };
+  const freshReceipt = await delivery.createOfflineCandidateProvenanceReceipt(laterExport, receiptProvenance);
+  assert.equal(freshReceipt.current_book_sha256, receipt.current_book_sha256, "export time is not saved book identity");
+  assert.deepEqual(plain(await delivery.parseOfflineCandidateProvenanceReceipt(JSON.stringify(receipt), laterExport)), receiptProvenance);
+  for (const mutate of [
+    (value) => { value.title = "different saved title"; },
+    (value) => { value.chapters[0].title = "different saved chapter title"; },
+    (value) => { value.chapters[0].body += "saved change"; },
+    (value) => { value.chapters[0].saved_at = "2026-12-13T15:00:00.000Z"; },
+  ]) {
+    const changed = plain(source);
+    mutate(changed);
+    await assert.rejects(delivery.parseOfflineCandidateProvenanceReceipt(JSON.stringify(receipt), changed));
+  }
+});
+
+test("candidate receipt rejects unknown fields, malformed hashes and approval/status tampering with safe errors", async () => {
+  const source = backupFixture();
+  const receipt = await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance);
+  const sentinel = "SYNTHETIC_RECEIPT_PRIVATE_CONTENT";
+  for (const invalid of [
+    { ...receipt, schema_version: "unknown" },
+    { ...receipt, extra: sentinel },
+    { ...receipt, current_book_sha256: receipt.current_book_sha256.toUpperCase() },
+    { ...receipt, source_archive_sha256: "not-a-hash" },
+    { ...receipt, candidate_archive_sha256: null },
+    { ...receipt, companion_freshness_status: "REASSESSED" },
+    { ...receipt, candidate_status: "APPROVED" },
+    { ...receipt, literary_quality_status: "APPROVED" },
+    { ...receipt, quality_approval: "GRANTED" },
+  ]) {
+    await assert.rejects(delivery.parseOfflineCandidateProvenanceReceipt(JSON.stringify(invalid), source), (error) => {
+      assert.doesNotMatch(error.message, new RegExp(sentinel));
+      assert.doesNotMatch(error.message, /合成潮汐|A🌊|not-a-hash|unknown/);
+      return true;
+    });
+  }
+  for (const raw of ["", "{", "null", "[]", JSON.stringify(receipt) + " ".repeat(16 * 1024)]) {
+    await assert.rejects(delivery.parseOfflineCandidateProvenanceReceipt(raw, source));
+  }
+});
+
+test("candidate receipt creation refuses invalid book and provenance rather than manufacturing a source chain", async () => {
+  const source = backupFixture();
+  await assert.rejects(delivery.createOfflineCandidateProvenanceReceipt(source, null));
+  await assert.rejects(delivery.createOfflineCandidateProvenanceReceipt(source, { ...receiptProvenance, candidate_status: "APPROVED" }));
+  await assert.rejects(delivery.createOfflineCandidateProvenanceReceipt({ ...source, chapters: source.chapters.slice(1) }, receiptProvenance));
+});
+
+test("candidate receipt accepts the 16 KiB boundary and rejects duplicate JSON keys and byte overflow", async () => {
+  const source = backupFixture();
+  const receipt = await delivery.createOfflineCandidateProvenanceReceipt(source, receiptProvenance);
+  const json = JSON.stringify(receipt);
+  assert.equal(delivery.offlineCandidateProvenanceReceiptMaxBytes, 16 * 1024);
+  const atLimit = json + " ".repeat(16 * 1024 - Buffer.byteLength(json));
+  assert.equal(Buffer.byteLength(atLimit), 16 * 1024);
+  assert.deepEqual(plain(await delivery.parseOfflineCandidateProvenanceReceipt(atLimit, source)), receiptProvenance);
+  const errors = [];
+  for (const invalid of [
+    atLimit + " ",
+    json + "\u3000".repeat(Math.floor((16 * 1024 - Buffer.byteLength(json)) / 3) + 1),
+    json.replace("{", '{"source_archive_sha256":"' + "c".repeat(64) + '",'),
+    json.replace("{", '{"source_archive_sha256":"' + "a".repeat(64) + '",'),
+    json.replace("{", '{"source_archive_\\u0073ha256":"' + "a".repeat(64) + '",'),
+  ]) {
+    await assert.rejects(delivery.parseOfflineCandidateProvenanceReceipt(invalid, source), (error) => {
+      errors.push(error.message);
+      return true;
+    });
+  }
+  assert.equal(new Set(errors).size, 1, "every invalid receipt must use the same safe error");
+});
+
+test("candidate receipt canonicalization accepts reordered chapter input and a source without companion files", async () => {
+  const source = backupFixture();
+  const provenance = { ...receiptProvenance, companion_freshness_status: "NOT_INCLUDED" };
+  const receipt = await delivery.createOfflineCandidateProvenanceReceipt(source, provenance);
+  const reordered = { ...source, chapters: [...source.chapters].reverse() };
+  assert.deepEqual(plain(await delivery.parseOfflineCandidateProvenanceReceipt(JSON.stringify(receipt, null, 2), reordered)), provenance);
+  const reorderedReceipt = await delivery.createOfflineCandidateProvenanceReceipt(reordered, provenance);
+  assert.equal(reorderedReceipt.current_book_sha256, receipt.current_book_sha256);
+});
+
 function crc32(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {

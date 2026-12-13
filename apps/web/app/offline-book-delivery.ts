@@ -7,6 +7,7 @@ import {
   parseOfflineBook,
   serializeOfflineBook,
   type OfflineBookBackup,
+  type OfflineBookCandidateProvenance,
 } from "./offline-book";
 
 export type OfflineBookDeliveryFileName =
@@ -76,6 +77,15 @@ export type OfflineCandidateHandoff = {
   candidateArchiveSha256: string;
   companionFreshnessStatus: OfflineCandidateCompanionFreshnessStatus;
   candidateStatus: "CANDIDATE_FOR_AUTHOR_REVIEW";
+};
+
+export const offlineCandidateProvenanceReceiptMaxBytes = 16 * 1024;
+
+export type OfflineCandidateProvenanceReceipt = OfflineBookCandidateProvenance & {
+  schema_version: "offline-candidate-provenance-receipt.v1";
+  current_book_sha256: string;
+  literary_quality_status: "NOT_ASSESSED";
+  quality_approval: "NOT_GRANTED";
 };
 
 const candidateHandoffNames = ["candidate.zip", "decision-result.json", "candidate-status.json", "README.txt"] as const;
@@ -447,6 +457,98 @@ async function sha256Hex(bytes: Uint8Array) {
 
 async function sha256Text(value: string) {
   return sha256Hex(new TextEncoder().encode(value));
+}
+
+function invalidProvenanceReceipt() {
+  return new Error("来源追踪收据无效或与当前已保存稿不匹配；原稿和来源记录未更改，请重新选择配对文件。");
+}
+
+function receiptProvenance(value: unknown): OfflineBookCandidateProvenance {
+  if (!isRecord(value)
+    || !isSha256(value.source_archive_sha256) || !isSha256(value.candidate_archive_sha256)
+    || (value.companion_freshness_status !== "NOT_REASSESSED" && value.companion_freshness_status !== "NOT_INCLUDED")
+    || value.candidate_status !== "CANDIDATE_FOR_AUTHOR_REVIEW") throw invalidProvenanceReceipt();
+  return {
+    source_archive_sha256: value.source_archive_sha256,
+    candidate_archive_sha256: value.candidate_archive_sha256,
+    companion_freshness_status: value.companion_freshness_status,
+    candidate_status: value.candidate_status,
+  };
+}
+
+function savedBookReceiptSnapshot(book: OfflineBookBackup) {
+  const normalized = parseOfflineBook(serializeOfflineBook(book));
+  // A read creates a new exported_at. Bind the saved content and save times,
+  // so downloading the same snapshot twice does not invalidate its receipt.
+  return JSON.stringify({
+    schema_version: normalized.schema_version,
+    title: normalized.title,
+    chapters: normalized.chapters.map((chapter) => ({
+      number: chapter.number,
+      title: chapter.title,
+      body: chapter.body,
+      saved_at: chapter.saved_at,
+    })),
+  });
+}
+
+export async function createOfflineCandidateProvenanceReceipt(
+  book: OfflineBookBackup,
+  provenance: OfflineBookCandidateProvenance,
+): Promise<OfflineCandidateProvenanceReceipt> {
+  try {
+    if (!isRecord(provenance)
+      || Object.keys(provenance).sort().join(",") !== "candidate_archive_sha256,candidate_status,companion_freshness_status,source_archive_sha256") throw invalidProvenanceReceipt();
+    const source = receiptProvenance(provenance);
+    return {
+      schema_version: "offline-candidate-provenance-receipt.v1",
+      current_book_sha256: await sha256Text(savedBookReceiptSnapshot(book)),
+      ...source,
+      literary_quality_status: "NOT_ASSESSED",
+      quality_approval: "NOT_GRANTED",
+    };
+  } catch { throw invalidProvenanceReceipt(); }
+}
+
+function parseReceiptObject(json: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(json);
+  if (!isRecord(value)) throw invalidProvenanceReceipt();
+  // This format has only string fields. Count its raw keys before accepting
+  // JSON.parse's last-key-wins semantics, including escaped duplicate keys.
+  const seen = new Set<string>();
+  const field = /^\s*"((?:[^"\\]|\\.)*)"\s*:\s*"(?:[^"\\]|\\.)*"\s*/;
+  let offset = json.indexOf("{") + 1;
+  while (true) {
+    const match = field.exec(json.slice(offset));
+    if (!match) throw invalidProvenanceReceipt();
+    const key = JSON.parse(`"${match[1]}"`) as string;
+    if (seen.has(key)) throw invalidProvenanceReceipt();
+    seen.add(key);
+    offset += match[0].length;
+    if (json[offset] === "}") break;
+    if (json[offset] !== ",") throw invalidProvenanceReceipt();
+    offset += 1;
+  }
+  if (seen.size !== Object.keys(value).length) throw invalidProvenanceReceipt();
+  return value;
+}
+
+export async function parseOfflineCandidateProvenanceReceipt(
+  json: string,
+  book: OfflineBookBackup,
+): Promise<OfflineBookCandidateProvenance> {
+  try {
+    if (typeof json !== "string" || new TextEncoder().encode(json).byteLength > offlineCandidateProvenanceReceiptMaxBytes) throw invalidProvenanceReceipt();
+    const value = parseReceiptObject(json);
+    const expectedKeys = "candidate_archive_sha256,candidate_status,companion_freshness_status,current_book_sha256,literary_quality_status,quality_approval,schema_version,source_archive_sha256";
+    if (Object.keys(value).sort().join(",") !== expectedKeys
+      || value.schema_version !== "offline-candidate-provenance-receipt.v1"
+      || !isSha256(value.current_book_sha256)
+      || value.literary_quality_status !== "NOT_ASSESSED" || value.quality_approval !== "NOT_GRANTED") throw invalidProvenanceReceipt();
+    const provenance = receiptProvenance(value);
+    if (await sha256Text(savedBookReceiptSnapshot(book)) !== value.current_book_sha256) throw invalidProvenanceReceipt();
+    return provenance;
+  } catch { throw invalidProvenanceReceipt(); }
 }
 
 export async function parseOfflineCandidateHandoffZip(bytes: Uint8Array): Promise<OfflineCandidateHandoff> {
