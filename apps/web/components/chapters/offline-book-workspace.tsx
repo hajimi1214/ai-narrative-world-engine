@@ -319,8 +319,9 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       if (isCurrentRequest()) { setError("恢复失败：请选择有效的整书 JSON 备份或本工作台导出的本机保存稿 ZIP，并确认本机存储可用。原稿未被替换。"); setMessage(""); }
     } finally {
       if (importRequest.current === requestToken) {
+        const stillCurrent = isCurrentRequest();
         importRequest.current = null;
-        if (isCurrentRequest()) { input.value = ""; setImporting(false); }
+        if (stillCurrent) { input.value = ""; setImporting(false); }
       }
     }
   }

@@ -752,6 +752,98 @@ test("backup import writes a new copy and offers an explicit link without replac
   harness.cleanup();
 });
 
+test("successful backup import clears pending state and allows a second import", async () => {
+  let copyNumber = 0;
+  const harness = createWorkspaceHarness({}, { randomUUID: () => `retry-copy-${++copyNumber}` });
+  let tree = harness.render();
+  const firstInput = backupInput(harness, tree);
+  const firstTarget = { files: [{ name: "first.json", size: 1, async arrayBuffer() { return new TextEncoder().encode(JSON.stringify(workingCopy)).buffer; } }], value: "first.json" };
+  await firstInput.props.onChange({ currentTarget: firstTarget });
+  await settleImport();
+  tree = harness.render();
+  let importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, false);
+  assert.equal(importButton.props["aria-busy"], false);
+  assert.equal(firstTarget.value, "");
+
+  const secondInput = backupInput(harness, tree);
+  const secondTarget = { files: [{ name: "second.json", size: 1, async arrayBuffer() { return new TextEncoder().encode(JSON.stringify(workingCopy)).buffer; } }], value: "second.json" };
+  await secondInput.props.onChange({ currentTarget: secondTarget });
+  await settleImport();
+  tree = harness.render();
+  importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, false, "a later import must remain available after success");
+  assert.equal(importButton.props["aria-busy"], false);
+  assert.equal(secondTarget.value, "");
+  assert.equal(copyNumber, 2);
+  harness.cleanup();
+});
+
+test("failed backup import clears pending state and can be retried", async () => {
+  const harness = createWorkspaceHarness();
+  let tree = harness.render();
+  const firstInput = backupInput(harness, tree);
+  const badTarget = { files: [{ name: "broken.json", size: 1, async arrayBuffer() { return new TextEncoder().encode("not json").buffer; } }], value: "broken.json" };
+  await firstInput.props.onChange({ currentTarget: badTarget });
+  await settleImport();
+  tree = harness.render();
+  let importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, false);
+  assert.equal(importButton.props["aria-busy"], false);
+  assert.equal(badTarget.value, "");
+  assert.ok(harness.collect(tree, (node) => node.props?.role === "alert").some((node) => /恢复失败/.test(harness.text(node))));
+
+  const retryInput = backupInput(harness, tree);
+  const retryTarget = { files: [{ name: "retry.json", size: 1, async arrayBuffer() { return new TextEncoder().encode(JSON.stringify(workingCopy)).buffer; } }], value: "retry.json" };
+  await retryInput.props.onChange({ currentTarget: retryTarget });
+  await settleImport();
+  tree = harness.render();
+  importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, false);
+  assert.equal(importButton.props["aria-busy"], false);
+  assert.equal(retryTarget.value, "");
+  assert.ok(harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")));
+  harness.cleanup();
+});
+
+test("an old project import cannot clear a newer project's pending request", async () => {
+  let finishFirstRead;
+  let finishSecondRead;
+  const harness = createWorkspaceHarness();
+  let tree = harness.render({ bookId: "project-a", chapterNumber: 1 });
+  const firstInput = backupInput(harness, tree);
+  const firstTarget = { files: [{ name: "a.json", size: 1, arrayBuffer() { return new Promise((resolve) => { finishFirstRead = () => resolve(new TextEncoder().encode(JSON.stringify(workingCopy)).buffer); }); } }], value: "a.json" };
+  const firstPromise = firstInput.props.onChange({ currentTarget: firstTarget });
+  tree = harness.render({ bookId: "project-b", chapterNumber: 1 });
+  const secondInput = backupInput(harness, tree);
+  const secondTarget = { files: [{ name: "b.json", size: 1, arrayBuffer() { return new Promise((resolve) => { finishSecondRead = () => resolve(new TextEncoder().encode(JSON.stringify(workingCopy)).buffer); }); } }], value: "b.json" };
+  const secondPromise = secondInput.props.onChange({ currentTarget: secondTarget });
+  tree = harness.render({ bookId: "project-b", chapterNumber: 1 });
+  let importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, true);
+  assert.equal(importButton.props["aria-busy"], true);
+
+  finishFirstRead();
+  await firstPromise;
+  await settleImport();
+  tree = harness.render({ bookId: "project-b", chapterNumber: 1 });
+  importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, true, "stale A finally must not clear B pending state");
+  assert.equal(importButton.props["aria-busy"], true);
+  assert.equal(secondTarget.value, "b.json", "stale A finally must not clear B file input");
+
+  finishSecondRead();
+  await secondPromise;
+  await settleImport();
+  tree = harness.render({ bookId: "project-b", chapterNumber: 1 });
+  importButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(importButton.props.disabled, false);
+  assert.equal(importButton.props["aria-busy"], false);
+  assert.equal(secondTarget.value, "");
+  assert.equal(Array.from(harness.storage.keys()).some((key) => key.includes("project-a")), false);
+  harness.cleanup();
+});
+
 test("backup import can open a restored copy when randomUUID is unavailable", async () => {
   const harness = createWorkspaceHarness({}, {
     getRandomValues(bytes) { bytes.set([1, 2, 3, 4]); return bytes; },
@@ -843,10 +935,16 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
     async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
   };
   const input = backupInput(harness, tree);
-  await input.props.onChange({ currentTarget: { files: [handoffFile], value: handoffFile.name } });
+  const handoffInputEvent = { currentTarget: { files: [handoffFile], value: handoffFile.name } };
+  await input.props.onChange(handoffInputEvent);
   await settleImport();
   await harness.finishHandoffParsing();
+  await settleImport();
+  assert.equal(handoffInputEvent.currentTarget.value, "", "successful import must clear the selected file input");
   tree = harness.render();
+  const restoreButton = harness.find(tree, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(restoreButton.props.disabled, false, "successful import must re-enable another restore");
+  assert.equal(restoreButton.props["aria-busy"], false);
 
   const restoredId = "restored-synthetic-copy-1";
   const restoredFirstKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 1));
@@ -938,16 +1036,21 @@ async function assertInvalidCandidateHandoffCreatesNoCopy(options) {
     async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
   };
   const input = backupInput(harness, tree);
-  await input.props.onChange({ currentTarget: { files: [handoffFile], value: handoffFile.name } });
+  const invalidInputEvent = { currentTarget: { files: [handoffFile], value: handoffFile.name } };
+  await input.props.onChange(invalidInputEvent);
   await settleImport();
   await assert.rejects(harness.finishHandoffParsing());
   await settleImport();
+  assert.equal(invalidInputEvent.currentTarget.value, "", "failed import must clear the selected file input so it can be retried");
   const updated = harness.render();
 
   assert.deepEqual(Array.from(harness.storage.entries()), before, "an invalid handoff must not write any restoration keys");
   assert.equal(Array.from(harness.storage.keys()).some((key) => key.includes("restored-")), false);
   assert.ok(harness.collect(updated, (node) => node.props?.role === "alert")
     .some((node) => /恢复失败/.test(harness.text(node))));
+  const restoreButton = harness.find(updated, (node) => node.type === "button" && Object.hasOwn(node.props || {}, "aria-busy"));
+  assert.equal(restoreButton.props.disabled, false, "failed import must re-enable another restore");
+  assert.equal(restoreButton.props["aria-busy"], false);
   assert.equal(harness.find(updated, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")), null);
   harness.cleanup();
 }
