@@ -119,6 +119,34 @@ test("all supported review statuses and notes persist for their project", () => 
   assert.deepEqual(plain(helper.readContinuityReviewDocument(storage, "project-b").items), {});
 });
 
+test("review documents can be exported without exposing unrelated fields", () => {
+  const document = {
+    schema_version: 1,
+    project_id: "project-a",
+    items: {
+      "review:project-a:snapshot-1:scene:scene-1": { status: "STILL_UNKNOWN", note: "待核" },
+    },
+    private_payload: "should not export",
+  };
+  const exported = helper.serializeContinuityReviewDocument(document);
+  assert.deepEqual(JSON.parse(exported), {
+    schema_version: 1,
+    project_id: "project-a",
+    items: {
+      "review:project-a:snapshot-1:scene:scene-1": { status: "STILL_UNKNOWN", note: "待核" },
+    },
+  });
+  assert.doesNotMatch(exported, /should not export/);
+});
+
+test("review export rejects ids belonging to another project", () => {
+  assert.throws(() => helper.serializeContinuityReviewDocument({
+    schema_version: 1,
+    project_id: "project-a",
+    items: { "review:project-b:snapshot-1:scene:scene-1": { status: "VERIFIED", note: "" } },
+  }), /归属无效/);
+});
+
 test("invalid review statuses are rejected without persisting", () => {
   const storage = createStorage();
   const row = helper.buildContinuityReviewWorklist("project-a", "snapshot-1", [], incompleteSummary([

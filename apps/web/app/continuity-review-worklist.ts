@@ -110,6 +110,22 @@ export function readContinuityReviewDocument(storage: ReadStorage, projectId: st
   return parseContinuityReviewDocument(raw, projectId);
 }
 
+export function serializeContinuityReviewDocument(document: ContinuityReviewDocument): string {
+  if (!record(document) || document.schema_version !== 1 || typeof document.project_id !== "string"
+    || !record(document.items)) {
+    throw new Error("本机审读记录格式无效，无法导出。");
+  }
+  const entries = Object.entries(document.items).map(([id, value]) => {
+    if (!validReviewId(id, document.project_id)) throw new Error("本机审读记录归属无效，无法导出。");
+    return [id, reviewEntry(value)] as const;
+  });
+  return JSON.stringify({
+    schema_version: 1,
+    project_id: document.project_id,
+    items: Object.fromEntries(entries),
+  }, null, 2);
+}
+
 export function saveContinuityReviewItem(
   storage: WriteStorage,
   projectId: string,
