@@ -1,0 +1,90 @@
+"""Synthetic acceptance tests for the local author package launcher."""
+
+import importlib.util
+import json
+import shutil
+import sys
+import unittest
+import zipfile
+from pathlib import Path
+
+if __package__:
+    from . import test_apply_author_decisions as cli
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts import test_apply_author_decisions as cli
+
+
+LAUNCHER = cli.REPOSITORY_ROOT / "distribution" / "offline-writing" / "author_package_launcher.py"
+
+
+class AuthorPackageLauncherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("tested_author_launcher", LAUNCHER)
+        cls.launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.launcher)
+
+    def setUp(self):
+        self.fixture = cli.AuthorDecisionCliTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.root = self.fixture.directory / "作者 工作包"
+        toolkit = self.root / "toolkit"
+        toolkit.mkdir(parents=True)
+        for name in ("apply_author_decisions.py", "validate_offline_delivery.py"):
+            shutil.copy2(Path(__file__).with_name(name), toolkit / name)
+        self.source = self.root / "source" / "source.zip"
+        self.source.parent.mkdir()
+        shutil.copy2(self.fixture.source, self.source)
+        self.workspace = self.fixture.directory / "网页 工作区.zip"
+
+    def _export(self, replace=False):
+        _, _, decisions, index = self.fixture._prepare()
+        replacements = {}
+        if replace:
+            self.fixture._replacement(decisions, filename="replacement-C-01.txt")
+            replacements["C-01"] = cli.PRIVATE_BODY
+        self.fixture._write_exported_workspace_zip(self.workspace, decisions, index, replacements)
+
+    def test_chinese_space_paths_record_undecided_items_without_candidate(self):
+        self._export()
+        status, output = self.launcher.apply_workspace(self.root, self.workspace)
+        self.assertEqual(status, "DECISIONS_RECORDED")
+        self.assertEqual(output.parent, self.root.resolve())
+        self.assertEqual([item.name for item in output.iterdir()], ["decision-result.json"])
+
+    def test_replacement_creates_a_separate_unapproved_handoff(self):
+        self._export(replace=True)
+        status, output = self.launcher.apply_workspace(self.root, self.workspace)
+        self.assertEqual(status, "CANDIDATE_CREATED")
+        candidate = output / "candidate.zip"
+        with zipfile.ZipFile(output / "candidate-handoff.zip") as handoff:
+            self.assertEqual(handoff.read("candidate.zip"), candidate.read_bytes())
+            metadata = json.loads(handoff.read("candidate-status.json"))
+            self.assertEqual(metadata["literary_quality_status"], "NOT_ASSESSED")
+            self.assertEqual(metadata["quality_approval"], "NOT_GRANTED")
+        with zipfile.ZipFile(candidate) as archive:
+            book = json.loads(archive.read("book.json"))
+            self.assertEqual(book["chapters"][1]["body"], cli.PRIVATE_BODY)
+        self.assertEqual(self.source.read_bytes(), self.fixture.original_source)
+
+    def test_repeated_application_preserves_the_first_result(self):
+        self._export()
+        _, first = self.launcher.apply_workspace(self.root, self.workspace)
+        original = (first / "decision-result.json").read_bytes()
+        _, second = self.launcher.apply_workspace(self.root, self.workspace)
+        self.assertNotEqual(first, second)
+        self.assertTrue((second / "decision-result.json").is_file())
+        self.assertEqual((first / "decision-result.json").read_bytes(), original)
+
+    def test_corrupt_zip_does_not_leave_an_output_directory(self):
+        self.workspace.write_bytes(b"invalid zip")
+        before = set(self.root.iterdir())
+        with self.assertRaises(ValueError):
+            self.launcher.apply_workspace(self.root, self.workspace)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
