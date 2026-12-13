@@ -69,17 +69,17 @@ validate-continuity-ledger.cmd "D:\Books\candidate.zip" "D:\Books\连续性审�
 
 表单按 C-01 至 C-05 显示决定、作者备注和替换章节字段。选项含 `UNDECIDED`、`DEFER`、`KEEP`、`REPLACE_CHAPTER`。点击“保存作者决定到本机”可保存未完成的填写，稍后在同一浏览器配置和工作台地址只需选择相同来源 ZIP，再点击“载入并恢复此来源工作区”，即可恢复按来源哈希隔离的本机草稿。浏览器本机存储不可用或保存失败时，页面会显示失败状态；不要把未确认保存成功的输入视为已备份。
 
-填写尚未完成或本机保存失败时，可点击“下载填写草稿 JSON”将当前输入另存为文件，包括未选定章节、尚未写完的替换稿和作者备注。下载成功不会把页面标记为“本机草稿已保存”；离开前请确认文件已由浏览器保存。以后在工作台选择同一来源 ZIP，再从决定工作区的导入入口选择该草稿 JSON，即可恢复继续填写；导入后仍需显式保存到本机。来源不匹配或文件损坏时，当前输入会保留。草稿 JSON 只用于网页恢复，不能直接传给 CLI apply；完成填写并保存后，再导出下述 CLI 工作区 ZIP。草稿文件含私人输入，应保存在本机，不纳入 Git。
+填写尚未完成或本机保存失败时，可点击“下载填写草稿 JSON”将当前输入另存为文件，包括未选定章节、尚未写完的替换稿和作者备注。下载成功不会把页面标记为“本机草稿已保存”。离开前请确认文件已由浏览器保存。以后在工作台选择同一来源 ZIP，再从决定工作区的导入入口选择该草稿 JSON，即可恢复继续填写。导入后仍需显式保存到本机。来源不匹配或文件损坏时，当前输入会保留。便携草稿 JSON（`author-decision-draft.json`）总量最多 82 MiB，作者备注没有单独的 1 MiB 字段上限。它只用于网页恢复，不能直接传给 CLI apply。完成填写并保存后，再导出下述 CLI 工作区 ZIP。草稿文件含私人输入，应保存在本机，不纳入 Git。
 
-需要替换章节时，选择对应章节并输入完整 UTF-8 文本。第 3 章不可替换，同一章节不可由两个决定项重复替换；正文须非空、与来源正文不同，且不超过 16 MiB。未完成的替换草稿可以保存在本机，但导出决定工作区前必须满足这些条件。保存后点击“导出 CLI 决定工作区 ZIP”下载备份。在另一浏览器中先选择原始来源 ZIP，再点击“导入已导出的决定工作区”选择该工作区 ZIP，即可恢复；这条路径无需重新准备决定 JSON，导入后仍须点击本机保存。便携填写草稿 JSON（`author-decision-draft.json`）用于网页恢复，最多 82 MiB，不是 CLI 输入。
+需要替换章节时，选择对应章节并输入完整 UTF-8 文本。第 3 章不可替换，同一章节不可由两个决定项重复替换。正文须非空、与来源正文不同，且不超过 16 MiB。未完成的替换草稿可以保存在本机，但导出决定工作区前必须满足这些条件。保存后点击“导出 CLI 决定工作区 ZIP”下载备份。在另一浏览器中先选择原始来源 ZIP，再点击“导入已导出的决定工作区”选择该工作区 ZIP，即可恢复。这条路径无需重新准备决定 JSON，导入后仍须点击本机保存。网页导出的工作区 ZIP 可直接传给 CLI，无需解压。请保留 ZIP 内的固定文件名。
 
-应用网页中填写的决定仍由作者明确运行下方的 CLI；网页不会写回来源 ZIP、覆盖章节或自动生成正式稿。下载 CLI 决定工作区 ZIP 后，无需解压，可直接将 ZIP 路径作为 `apply` 的第二个参数。该 ZIP 总大小最多 82 MiB，其中 `author-decisions.json` 成员最多 82 MiB，`source-index.json` 成员最多 1 MiB；ZIP 内仅允许固定工作区文件名，替换正文每份最多 16 MiB。旧式散文件方式仍可用，但散文件 `author-decisions.json` 和 `source-index.json` 各自最多 1 MiB。
+应用网页中填写的决定仍由作者明确运行下方的 CLI。网页不会写回来源 ZIP、覆盖章节或自动生成正式稿。CLI 工作区 ZIP 总量最多 82 MiB，其中 `author-decisions.json` 成员最多 82 MiB，`source-index.json` 成员最多 1 MiB。旧式散文件方式仍受支持，单独传入的 `author-decisions.json` 与 `source-index.json` 仍各自最多 1 MiB。在工具包根目录打开命令提示符，将路径替换为实际位置后运行以下命令。
 
 ```bat
-python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\decision-workspace.zip" "D:\Books\candidate-output"
+python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\author-decision-workspace.zip" "D:\Books\candidate-output"
 ```
 
-最后一个参数必须指向尚不存在的新输出目录。若有有效 `REPLACE_CHAPTER`，CLI 会生成候选及 `candidate-handoff.zip`；没有替换时只记录决定，不产生章节候选。后续可在网页入口将 `candidate-handoff.zip` 恢复为新的独立本机稿，具体流程见下文。整个过程的文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`。
+上例第二个参数是网页下载的工作区 ZIP 原文件。最后一个参数必须指向尚不存在的新输出目录。若有有效 `REPLACE_CHAPTER`，CLI 会生成候选及 `candidate-handoff.zip`。没有替换时只记录决定，不产生章节候选。后续可在网页入口将 `candidate-handoff.zip` 恢复为新的独立本机稿，具体流程见下文。整个过程的文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`。
 
 ### 命令行准备与应用
 
