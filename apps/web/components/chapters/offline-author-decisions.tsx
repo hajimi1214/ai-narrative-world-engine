@@ -427,6 +427,7 @@ export function OfflineAuthorDecisions() {
   }
 
   const usedChapters = new Set((draft?.decisions ?? []).filter((item) => item.resolution === "REPLACE_CHAPTER" && item.chapter_number !== null).map((item) => item.chapter_number!));
+  const undecidedCount = draft?.decisions.filter((item) => item.resolution === "UNDECIDED").length ?? 0;
 
   return <SectionCard title="离线作者决定工作区" description="只在当前浏览器记录 C-01 至 C-05 作者决定。先用 CLI prepare 准备决定 JSON 与章节索引；网页以来源 ZIP 的 SHA-256 绑定，不修改来源稿或正式正文。">
     <div className="stack" style={{ minWidth: 0, gap: 14 }}>
@@ -456,6 +457,10 @@ export function OfflineAuthorDecisions() {
           <span className="muted" role="status">{dirty ? "有未保存修改" : "本机草稿已保存"}</span>
         </div>
         <p className="muted">作者说明只保存在本机决定工作区，不会写入候选正文。程序不会判断证据是否真实或充分。UNDECIDED 明确表示待作者处理。</p>
+        <div className="stack" role="status" aria-label="成书待办" style={{ gap: 6 }}>
+          <p className="muted">{undecidedCount > 0 ? `待作者填写：还有 ${undecidedCount} 项未决定，程序不会代为决定。可先保存未完成的填写，稍后继续。` : "未决定项：0。已填写的决定仍需作者核对，不代表文学评估或质量批准。"}</p>
+          <p className="muted">费用对账待办：在真实模型续写或正式审核前，须按既有流程完成费用对账并确认费用闸门允许，再通过平台正常流程执行。本离线页不读取费用账本、不核实实时余额，也不调用模型。</p>
+        </div>
         <div className="stack" style={{ gap: 12 }}>
           {draft.decisions.map((item) => {
             const unavailable = new Set(Array.from(usedChapters).filter((number) => number !== item.chapter_number));

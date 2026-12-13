@@ -822,6 +822,95 @@ test("saved review cues reload for the same source without changing the independ
   reopened.unmount();
 });
 
+test("the author completes locator review, a saved KEEP decision, same-source recovery and both exports in one workflow", async () => {
+  const savedDrafts = new Map();
+  const savedReviewCues = new Map();
+  const note = "synthetic author keeps the source after checking the indicated position";
+  const first = createComponentHarness({ savedDrafts, savedReviewCues });
+  first.render();
+  await loadFirstWorkspace(first);
+  first.render();
+  const initialTodos = first.find(first.tree, (node) => node.props?.["aria-label"] === "成书待办");
+  assert.ok(initialTodos);
+  assert.match(first.text(initialTodos), /还有 5 项未决定/);
+  assert.match(first.text(initialTodos), /程序不会代为决定/);
+  assert.match(first.text(initialTodos), /费用对账待办/);
+  assert.match(first.text(initialTodos), /完成费用对账并确认费用闸门允许/);
+  assert.match(first.text(initialTodos), /本离线页不读取费用账本、不核实实时余额，也不调用模型/);
+  await importReviewIndex(first);
+  const initialPosition = reviewLocationButton(first);
+  assert.ok(initialPosition, "the loaded review index exposes a position before the author decides");
+  initialPosition.props.onClick();
+  first.render();
+  assert.match(first.text(first.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_2/);
+  assert.doesNotMatch(first.text(first.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_[13]|SYNTHETIC_CHAPTER_6_PARAGRAPH_1/);
+
+  first.select("C-01 作者决定", "KEEP");
+  first.setTextInput("C-01 作者说明", note);
+  assert.match(first.text(first.find(first.tree, (node) => node.props?.["aria-label"] === "成书待办")), /还有 4 项未决定/);
+  assert.equal(first.saveCalls, 0, "viewing the source and filling the form never implicitly save the decision");
+  assert.equal(savedDrafts.has(sourceHash), false);
+  assert.equal(first.button("导出 CLI 决定工作区 ZIP").props.disabled, true, "the CLI export waits for an explicit save");
+  first.button("保存作者决定到本机").props.onClick();
+  await flush();
+  first.render();
+  assert.equal(first.saveCalls, 1);
+  assert.equal(first.reviewCueSaveCalls, 1, "the index is independently persisted once");
+  assert.match(first.text(first.tree), /已保存到本机浏览器/);
+  const savedDraftJson = JSON.stringify(savedDrafts.get(sourceHash));
+  const savedCueJson = JSON.stringify(savedReviewCues.get(sourceHash));
+  first.unmount();
+
+  const reopened = createComponentHarness({ savedDrafts, savedReviewCues });
+  reopened.render();
+  reopened.setFile("选择来源 ZIP", file("same-synthetic-source.zip", "synthetic zip bytes"));
+  reopened.button("载入并恢复此来源工作区").props.onClick();
+  await flush();
+  reopened.render();
+  assert.equal(reopened.find(reopened.tree, (node) => node.type === "select" && node.props["aria-label"] === "C-01 作者决定").props.value, "KEEP");
+  assert.equal(reopened.find(reopened.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, note);
+  assert.match(reopened.text(reopened.find(reopened.tree, (node) => node.props?.["aria-label"] === "成书待办")), /还有 4 项未决定/);
+  const recoveredPosition = reviewLocationButton(reopened);
+  assert.ok(recoveredPosition, "the same source recovers both the saved form and its independently stored locator");
+  assert.doesNotMatch(reopened.text(reopened.tree), /SYNTHETIC_CHAPTER_/, "reopening does not automatically display source prose");
+  recoveredPosition.props.onClick();
+  reopened.render();
+  assert.match(reopened.text(reopened.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_2/);
+  assert.equal(reopened.button("导出 CLI 决定工作区 ZIP").props.disabled, false);
+
+  reopened.button("下载填写草稿 JSON").props.onClick();
+  await flush();
+  reopened.render();
+  assert.equal(reopened.downloads.length, 1);
+  assert.equal(reopened.downloads[0].filename, "author-decision-draft.json");
+  const backup = JSON.parse(reopened.downloads[0].blob.bytes.toString("utf8"));
+  assert.equal(backup.source_archive_sha256, sourceHash);
+  assert.equal(JSON.stringify(backup.draft), savedDraftJson);
+  assert.equal(backup.draft.decisions[0].resolution, "KEEP");
+  assert.equal(backup.draft.decisions[0].author_note, note);
+  assert.equal(backup.literary_quality_status, "NOT_ASSESSED");
+  assert.equal(backup.quality_approval, "NOT_GRANTED");
+
+  reopened.button("导出 CLI 决定工作区 ZIP").props.onClick();
+  await flush();
+  reopened.render();
+  assert.equal(reopened.downloads.length, 2);
+  assert.equal(reopened.downloads[1].filename, "author-decision-workspace.zip");
+  assert.equal(reopened.downloads[1].blob.type, "application/zip");
+  assert.equal(reopened.exportCalls, 1);
+  assert.equal(JSON.stringify(reopened.exportedDraft), savedDraftJson, "the CLI exporter receives the exact saved author decision, without review state");
+  for (const serializedExport of [JSON.stringify(backup), JSON.stringify(reopened.exportedDraft)]) {
+    assert.doesNotMatch(serializedExport, /SYNTHETIC_CHAPTER_|合成待核问题|candidate_paragraphs_by_chapter|paragraph_number|review-cues/);
+  }
+  assert.equal(reopened.saveCalls, 0, "reopening, navigation and export never rewrite the saved decision");
+  assert.equal(reopened.reviewCueSaveCalls, 0);
+  assert.equal(JSON.stringify(savedDrafts.get(sourceHash)), savedDraftJson);
+  assert.equal(JSON.stringify(savedReviewCues.get(sourceHash)), savedCueJson);
+  assert.match(reopened.text(reopened.tree), /NOT_ASSESSED/);
+  assert.match(reopened.text(reopened.tree), /NOT_GRANTED/);
+  reopened.unmount();
+});
+
 test("successfully switching the loaded source clears old review positions, questions and visible source paragraphs", async () => {
   const harness = createComponentHarness();
   harness.render();
