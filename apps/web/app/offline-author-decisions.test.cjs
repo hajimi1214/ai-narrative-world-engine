@@ -315,6 +315,55 @@ test("portable ZIP round trip emits CLI-compatible files and keeps quality state
   rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionWorkspaceZip(corrupt, sourceHash));
 });
 
+test("replacement prose keeps its leading U+FEFF and byte hash through ZIP restore and re-export", async () => {
+  const input = decisions(sourceHash);
+  input.decisions[0].resolution = "REPLACE_CHAPTER";
+  input.decisions[0].chapter_number = 2;
+  const replacementBody = "\uFEFFSynthetic replacement 🌊\r\n第二段。";
+  const expectedBytes = Buffer.from(replacementBody, "utf8");
+  const draft = helper.createOfflineAuthorDecisionDraft(sourceHash, JSON.stringify(input), sourceIndexJson, { "C-01": replacementBody });
+
+  function replacementBytes(zip) {
+    const bytes = Buffer.from(zip);
+    let offset = 0;
+    while (bytes.readUInt32LE(offset) === 0x04034b50) {
+      const size = bytes.readUInt32LE(offset + 18);
+      const nameLength = bytes.readUInt16LE(offset + 26);
+      const extraLength = bytes.readUInt16LE(offset + 28);
+      const nameEnd = offset + 30 + nameLength;
+      const contentOffset = nameEnd + extraLength;
+      if (bytes.toString("utf8", offset + 30, nameEnd) === "replacement-C-01.txt") {
+        return bytes.subarray(contentOffset, contentOffset + size);
+      }
+      offset = contentOffset + size;
+    }
+    assert.fail("replacement member missing");
+  }
+
+  const firstZip = await helper.createOfflineAuthorDecisionWorkspaceZip(draft);
+  const restored = helper.parseOfflineAuthorDecisionWorkspaceZip(firstZip, sourceHash);
+  assert.equal(restored.replacements["C-01"], replacementBody);
+  const secondZip = await helper.createOfflineAuthorDecisionWorkspaceZip(restored);
+  const reopened = helper.parseOfflineAuthorDecisionWorkspaceZip(secondZip, sourceHash);
+  assert.equal(reopened.replacements["C-01"], replacementBody);
+  for (const zip of [firstZip, secondZip]) {
+    const bytes = replacementBytes(zip);
+    assert.deepEqual(bytes, expectedBytes);
+    assert.equal(sha(bytes), sha(expectedBytes));
+  }
+});
+
+test("workspace ZIP import still accepts UTF-8 BOMs on JSON members", async () => {
+  const files = await helper.buildOfflineAuthorDecisionWorkspaceFiles(validDraft());
+  const zip = delivery.createStoredZip(Array.from(files, (file) => ({
+    ...file,
+    content: file.name.endsWith(".json") ? `\uFEFF${file.content}` : file.content,
+  })));
+  const restored = helper.parseOfflineAuthorDecisionWorkspaceZip(zip, sourceHash);
+  assert.equal(restored.source_archive_sha256, sourceHash);
+  assert.deepEqual(Array.from(restored.source_index, (row) => row.body_sha256), sourceIndex().map((row) => row.body_sha256));
+});
+
 function createIndexedDbFactory({ failOpen = false, failWrite = false } = {}) {
   const records = new Map();
   const factory = {

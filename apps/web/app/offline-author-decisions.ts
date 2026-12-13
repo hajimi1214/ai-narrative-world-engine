@@ -413,6 +413,7 @@ function parseStoredWorkspaceZip(bytes: Uint8Array) {
   const directoryOffset = view.getUint32(end + 16, true);
   if (count < 3 || count > 8 || directoryOffset + view.getUint32(end + 12, true) !== end) throw safeError();
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  const replacementDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const output = new Map<string, string>();
   let central = directoryOffset;
   let local = 0;
@@ -440,7 +441,7 @@ function parseStoredWorkspaceZip(bytes: Uint8Array) {
     const contentOffset = local + 30 + nameLength;
     const content = bytes.subarray(contentOffset, contentOffset + size);
     if (decoder.decode(bytes.subarray(local + 30, contentOffset)) !== name || crc32(content) !== checksum) throw safeError();
-    output.set(name, decoder.decode(content));
+    output.set(name, name.startsWith("replacement-") ? replacementDecoder.decode(content) : decoder.decode(content));
     local = contentOffset + size;
     central = next;
   }
