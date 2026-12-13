@@ -19,6 +19,7 @@ SOURCE_BUILDER = REPOSITORY_ROOT / "scripts" / "build-offline-writing-package.ps
 SOURCE_DECISION_TOOL = REPOSITORY_ROOT / "scripts" / "apply_author_decisions.py"
 SOURCE_DELIVERY_VALIDATOR = REPOSITORY_ROOT / "scripts" / "validate_offline_delivery.py"
 SOURCE_CONTINUITY_VALIDATOR = REPOSITORY_ROOT / "scripts" / "validate_continuity_ledger.py"
+SOURCE_AUTHOR_LAUNCHER = REPOSITORY_ROOT / "distribution" / "offline-writing" / "author_package_launcher.py"
 FAKE_REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -66,8 +67,13 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
                 "validate-delivery.cmd",
                 "validate-continuity-ledger.cmd",
                 "README.zh-CN.md",
+                "author_package_launcher.py",
             ):
-                (runtime_root / name).write_text("synthetic runtime fixture\n", encoding="utf-8")
+                source = SOURCE_AUTHOR_LAUNCHER if name == "author_package_launcher.py" else None
+                if source is None:
+                    (runtime_root / name).write_text("synthetic runtime fixture\n", encoding="utf-8")
+                else:
+                    shutil.copyfile(source, runtime_root / name)
 
             author_workspace.mkdir()
             for name, content in private_files.items():
@@ -117,12 +123,18 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
             manifest_path = package_directory / "package-manifest.json"
             manifest = json.loads(manifest_path.read_text("utf-8"))
             files_by_path = {entry["path"]: entry for entry in manifest["files"]}
-            required_paths = {"apply_author_decisions.py", "validate_offline_delivery.py"}
+            required_paths = {
+                "apply_author_decisions.py",
+                "validate_offline_delivery.py",
+                "author_package_launcher.py",
+                "2-apply-author-decisions.cmd",
+            }
             self.assertTrue(required_paths.issubset(files_by_path))
 
             expected_sources = {
                 "apply_author_decisions.py": SOURCE_DECISION_TOOL,
                 "validate_offline_delivery.py": SOURCE_DELIVERY_VALIDATOR,
+                "author_package_launcher.py": SOURCE_AUTHOR_LAUNCHER,
             }
             for name, source in expected_sources.items():
                 with self.subTest(file=name):
@@ -132,6 +144,15 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
                     record = files_by_path[name]
                     self.assertEqual(record["bytes"], len(expected_bytes))
                     self.assertEqual(record["sha256"], hashlib.sha256(expected_bytes).hexdigest())
+
+            command_path = package_directory / "2-apply-author-decisions.cmd"
+            command_bytes = command_path.read_bytes()
+            command_text = command_bytes.decode("utf-8")
+            self.assertIn('python "author_package_launcher.py"', command_text)
+            self.assertIn('py -3 "author_package_launcher.py"', command_text)
+            command_record = files_by_path["2-apply-author-decisions.cmd"]
+            self.assertEqual(command_record["bytes"], len(command_bytes))
+            self.assertEqual(command_record["sha256"], hashlib.sha256(command_bytes).hexdigest())
 
             packaged_tool = subprocess.run(
                 [sys.executable, str(package_directory / "apply_author_decisions.py")],
@@ -160,6 +181,9 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
                     expected_bytes = source.read_bytes()
                     self.assertEqual(payload, expected_bytes)
                     self.assertEqual(hashlib.sha256(payload).hexdigest(), files_by_path[name]["sha256"])
+                command_payload = archive.read("2-apply-author-decisions.cmd")
+                self.assertEqual(command_payload, command_bytes)
+                self.assertEqual(hashlib.sha256(command_payload).hexdigest(), files_by_path["2-apply-author-decisions.cmd"]["sha256"])
 
                 all_names = "\n".join(archive_names)
                 all_payloads = b"\n".join(archive.read(name) for name in archive_names)

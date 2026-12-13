@@ -150,6 +150,24 @@ try {
     Assert-RegularItem $source $false
     $payload += [PSCustomObject]@{ Source = $source; Relative = $name }
   }
+  $authorLauncher = Join-Path $runtimeRoot "author_package_launcher.py"
+  Assert-RegularItem $authorLauncher $false
+  $payload += [PSCustomObject]@{ Source = $authorLauncher; Relative = "author_package_launcher.py" }
+  $applyLauncherCommand = @'
+@echo off
+setlocal DisableDelayedExpansion
+pushd "%~dp0"
+python -c "import sys;raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
+if errorlevel 1 goto use_py
+python "author_package_launcher.py"
+goto finish
+:use_py
+py -3 "author_package_launcher.py"
+:finish
+pause
+popd
+'@
+  $payload += [PSCustomObject]@{ Content = $applyLauncherCommand; Relative = "2-apply-author-decisions.cmd" }
   foreach ($name in @("validate_offline_delivery.py", "validate_continuity_ledger.py", "apply_author_decisions.py")) {
     $scriptPath = Join-Path $repoRoot "scripts\$name"
     Assert-RegularItem $scriptPath $false
@@ -171,7 +189,11 @@ try {
   foreach ($file in $payload) {
     $destination = Join-Path $packageRoot $file.Relative
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-    [IO.File]::Copy($file.Source, $destination, $false)
+    if ($null -ne $file.PSObject.Properties["Content"]) {
+      [IO.File]::WriteAllText($destination, [string]$file.Content, [Text.UTF8Encoding]::new($false))
+    } else {
+      [IO.File]::Copy($file.Source, $destination, $false)
+    }
     $manifestFiles += [ordered]@{
       path = $file.Relative
       bytes = (Get-Item -LiteralPath $destination).Length
