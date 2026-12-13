@@ -1,6 +1,7 @@
 """Synthetic tests for the offline delivery ZIP validator."""
 
 import json
+import hashlib
 import os
 import struct
 import subprocess
@@ -249,6 +250,41 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
         self.assertNotIn("Error", result.stdout)
         self.assertEqual(result.stderr, "")
 
+    @staticmethod
+    def _receipt_for_book(book):
+        snapshot = {
+            "schema_version": book["schema_version"],
+            "title": book["title"],
+            "chapters": [
+                {
+                    "number": chapter["number"],
+                    "title": chapter["title"],
+                    "body": chapter["body"],
+                    "saved_at": chapter["saved_at"],
+                }
+                for chapter in sorted(book["chapters"], key=lambda row: row["number"])
+            ],
+        }
+        snapshot_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+        return {
+            "schema_version": "offline-candidate-provenance-receipt.v1",
+            "current_book_sha256": hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest(),
+            "source_archive_sha256": "a" * 64,
+            "candidate_archive_sha256": "b" * 64,
+            "companion_freshness_status": "NOT_REASSESSED",
+            "candidate_status": "CANDIDATE_FOR_AUTHOR_REVIEW",
+            "literary_quality_status": "NOT_ASSESSED",
+            "quality_approval": "NOT_GRANTED",
+        }
+
+    def _write_receipt(self, book=None, *, raw=None, name="candidate-provenance-receipt.json"):
+        book = book or _make_book()
+        path = self.directory / name
+        if raw is None:
+            raw = json.dumps(self._receipt_for_book(book), ensure_ascii=False, separators=(",", ":"))
+        path.write_text(raw, encoding="utf-8")
+        return path
+
     def test_complete_archive_returns_structural_ready_summary(self):
         path = self._write_archive()
 
@@ -467,6 +503,87 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
         self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
         self.assertEqual(result.stderr, "")
+
+    def test_paired_provenance_receipt_changes_only_the_check_type(self):
+        book = _make_book()
+        archive = self._write_archive(book, _make_check(book))
+        receipt = self._write_receipt(book)
+        expected = validator.validate_archive(archive)
+
+        result = validator.validate_archive(archive, receipt)
+        self.assertEqual(result, {**expected, "check_type": "STRUCTURE_AND_PROVENANCE"})
+        self.assertEqual(set(result), set(INVALID_RESULT))
+        self.assertEqual(validator.validate_archive(archive), expected,
+                         "legacy archive-only validation must keep STRUCTURE_ONLY semantics")
+
+    def test_paired_receipt_cli_returns_fixed_summary_without_content_or_path(self):
+        book = _make_book()
+        archive = self._write_archive(book, _make_check(book))
+        receipt = self._write_receipt(book)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--receipt", str(receipt)],
+            capture_output=True,
+            text=True,
+            env=self._subprocess_environment(),
+            check=False,
+        )
+
+        summary = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(summary, {**validator.validate_archive(archive), "check_type": "STRUCTURE_AND_PROVENANCE"})
+        self.assertEqual(set(summary), set(INVALID_RESULT))
+        self.assertNotIn(str(archive), result.stdout)
+        self.assertNotIn(str(receipt), result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_changed_saved_book_does_not_match_existing_receipt(self):
+        original = _make_book()
+        receipt = self._write_receipt(original)
+        changed = _make_book()
+        changed["chapters"][0]["body"] += "已保存编辑"
+        archive = self._write_archive(changed, _make_check(changed))
+
+        self.assertEqual(validator.validate_archive(archive, receipt), INVALID_RESULT)
+
+    def test_invalid_receipt_forms_return_fixed_cli_failure_without_leaks(self):
+        book = _make_book()
+        archive = self._write_archive(book, _make_check(book))
+        valid = self._receipt_for_book(book)
+        duplicate_key = json.dumps(valid, ensure_ascii=False, separators=(",", ":"))[:-1]
+        duplicate_key += ',"quality_approval":"NOT_GRANTED"}'
+        wrong_hash = {**valid, "current_book_sha256": "c" * 64}
+        extra_field = {**valid, "private_path": "SYNTHETIC_PRIVATE_PATH"}
+        oversized = " " + json.dumps(valid, ensure_ascii=False, separators=(",", ":"))
+        oversized += " " * (16 * 1024)
+        cases = (
+            ("duplicate key", duplicate_key),
+            ("wrong content hash", json.dumps(wrong_hash, separators=(",", ":"))),
+            ("extra key", json.dumps(extra_field, separators=(",", ":"))),
+            ("oversize", oversized),
+        )
+        for label, raw in cases:
+            with self.subTest(receipt=label):
+                receipt = self._write_receipt(book, raw=raw, name=f"private-{label.replace(' ', '-')}.json")
+                self.assertEqual(validator.validate_archive(archive, receipt), INVALID_RESULT)
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), str(archive), "--receipt", str(receipt)],
+                    capture_output=True,
+                    text=True,
+                    env=self._subprocess_environment(),
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout), INVALID_RESULT)
+                self.assertNotIn(str(archive), result.stdout)
+                self.assertNotIn(str(receipt), result.stdout)
+                self.assertNotIn(receipt.name, result.stdout)
+                self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+                self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
+                self.assertNotIn("SYNTHETIC_PRIVATE_PATH", result.stdout)
+                self.assertNotIn("Traceback", result.stdout)
+                self.assertEqual(result.stderr, "")
 
     def test_invalid_cli_input_has_fixed_nonzero_result_without_details(self):
         path = self.directory / "secret-path.zip"

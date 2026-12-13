@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
-  [string]$ArchivePath
+  [string]$ArchivePath,
+  [Parameter(Mandatory = $false)]
+  [string]$ReceiptPath
 )
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
@@ -13,7 +15,9 @@ if (-not (Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
   exit 2
 }
 
-$output = & $pythonPath $validatorPath $ArchivePath 2>$null
+$arguments = @($validatorPath, $ArchivePath)
+if (-not [string]::IsNullOrWhiteSpace($ReceiptPath)) { $arguments += @("--receipt", $ReceiptPath) }
+$output = & $pythonPath @arguments 2>$null
 $validatorExitCode = $LASTEXITCODE
 
 foreach ($line in $output) {

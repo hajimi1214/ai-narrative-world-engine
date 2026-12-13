@@ -50,9 +50,13 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         self.archive_directory.mkdir()
         self.relative_archive = Path("nested folder (with spaces)") / "synthetic delivery (valid).zip"
         self.archive_path = self.caller_cwd / self.relative_archive
+        self.relative_receipt = Path("nested folder (with spaces)") / "synthetic candidate receipt.json"
+        self.receipt_path = self.caller_cwd / self.relative_receipt
 
-    def _invoke(self) -> subprocess.CompletedProcess[str]:
+    def _invoke(self, receipt_relative_path: Path | None = None) -> subprocess.CompletedProcess[str]:
         command = f'"{self.toolkit / SOURCE_LAUNCHER.name}" "{self.relative_archive}"'
+        if receipt_relative_path is not None:
+            command += f' "{receipt_relative_path}"'
         return subprocess.run(
             f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"',
             cwd=self.caller_cwd,
@@ -64,8 +68,8 @@ class PortableValidatorLauncherTests(unittest.TestCase):
             check=False,
         )
 
-    def _write_fixture_archive(self, tamper_markdown: bool) -> tuple[dict, list[str]]:
-        book = fixture_module._make_book()
+    def _write_fixture_archive(self, tamper_markdown: bool, book: dict | None = None) -> tuple[dict, list[str]]:
+        book = book or fixture_module._make_book()
         check = fixture_module._make_check(book)
         fixture = fixture_module.OfflineDeliveryValidatorTests()
         fixture.setUp()
@@ -88,6 +92,10 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         finally:
             fixture.tearDown()
         return book, sentinels
+
+    def _write_fixture_receipt(self, book: dict) -> None:
+        receipt = fixture_module.OfflineDeliveryValidatorTests._receipt_for_book(book)
+        self.receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     def test_valid_archive_accepts_caller_relative_path_with_spaces_and_parentheses(self) -> None:
         book, _ = self._write_fixture_archive(tamper_markdown=False)
@@ -123,6 +131,45 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         for private_value in [str(self.archive_path), book["title"], *sentinels]:
             self.assertNotIn(private_value, result.stdout)
         self.assertNotIn("合成正文", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        self.assertNotIn("Error", result.stdout)
+
+    def test_cmd_launcher_accepts_paired_receipt_and_returns_provenance_status(self) -> None:
+        book, _ = self._write_fixture_archive(tamper_markdown=False)
+        self._write_fixture_receipt(book)
+
+        result = self._invoke(self.relative_receipt)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        summary = json.loads(result.stdout)
+        self.assertEqual(set(summary), SUMMARY_FIELDS)
+        self.assertEqual(summary["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(summary["check_type"], "STRUCTURE_AND_PROVENANCE")
+        self.assertEqual(summary["literary_quality_status"], "NOT_ASSESSED")
+        self.assertEqual(summary["quality_approval"], "NOT_GRANTED")
+        self.assertNotIn(str(self.archive_path), result.stdout)
+        self.assertNotIn(str(self.receipt_path), result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+        self.assertNotIn("合成正文", result.stdout)
+
+    def test_cmd_launcher_rejects_receipt_after_candidate_body_changes(self) -> None:
+        original = fixture_module._make_book()
+        self._write_fixture_receipt(original)
+        changed = json.loads(json.dumps(original, ensure_ascii=False))
+        changed["chapters"][1]["body"] += "已保存候选编辑"
+        self._write_fixture_archive(tamper_markdown=False, book=changed)
+
+        result = self._invoke(self.relative_receipt)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), INVALID_RESULT)
+        self.assertNotIn(str(self.archive_path), result.stdout)
+        self.assertNotIn(str(self.receipt_path), result.stdout)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", result.stdout)
+        self.assertNotIn("合成正文", result.stdout)
+        self.assertNotIn("已保存候选编辑", result.stdout)
         self.assertNotIn("Traceback", result.stdout)
         self.assertNotIn("Error", result.stdout)
 

@@ -41,6 +41,14 @@
 validate-delivery.cmd "D:\Books\my-book.zip"
 ```
 
+如果同时保存了“下载来源追踪收据”旁文件，可传入第二个参数，让校验器在结构检查外核对收据是否绑定到该 ZIP 中当前书名、章节标题、正文和保存时间：
+
+```bat
+validate-delivery.cmd "D:\Books\candidate.zip" "D:\Books\candidate-provenance-receipt.json"
+```
+
+也可直接运行 `python validate_offline_delivery.py "D:\Books\candidate.zip" --receipt "D:\Books\candidate-provenance-receipt.json"`。配对通过时 `check_type` 为 `STRUCTURE_AND_PROVENANCE`；任一内容已变、收据损坏或错配都会得到固定的 `INVALID_ARCHIVE` 结果。收据是可编辑的本机记录，不是数字签名、来源认证或质量批准；它只证明哈希与当前保存 ZIP 内容一致。
+
 校验器只读取包内容，不解压文件、不启动 API 或模型。有效且完整的结构返回 `READY_FOR_STRUCTURAL_HANDOFF`；格式正确但有空白章节的包返回 `INCOMPLETE`；损坏或与导出内容不一致的包返回 `INVALID_ARCHIVE` 和非零退出码。结果只包含固定状态、章节数、Unicode 码点字符数及质量边界字段，不包含路径、书名或正文。`NOT_ASSESSED` 和 `NOT_GRANTED` 表示没有进行文学评估或正式批准。
 
 也可以将 ZIP 文件直接拖放到 `validate-delivery.cmd` 图标上执行。此方式会打开一个命令窗口，显示结果后窗口随即关闭；需要查看或保存 JSON 时，请使用上面的命令提示符方式。该脚本不会暂停等待按键，并会保留校验器的退出码。

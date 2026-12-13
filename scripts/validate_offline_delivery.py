@@ -3,6 +3,7 @@
 
 import json
 import io
+import hashlib
 import struct
 import stat
 import sys
@@ -15,6 +16,7 @@ from xml.etree import ElementTree as ET
 
 MAX_BYTES = 49 * 1024 * 1024
 BOOK_MAX_BYTES = 16 * 1024 * 1024
+RECEIPT_MAX_BYTES = 16 * 1024
 READ_CHUNK_BYTES = 64 * 1024
 MAX_XML_BYTES = 16 * 1024 * 1024
 MAX_XML_ELEMENTS = 100_000
@@ -58,6 +60,58 @@ def _invalid():
     return {"status": "INVALID_ARCHIVE", "check_type": "STRUCTURE_ONLY", "planned_chapter_count": 12,
             "saved_chapter_count": 0, "missing_chapter_count": 0, "saved_character_count": 0,
             "literary_quality_status": "NOT_ASSESSED", "quality_approval": "NOT_GRANTED"}
+
+def _sha256(value):
+    return hashlib.sha256(value).hexdigest()
+
+def _receipt_snapshot(book):
+    # Match savedBookReceiptSnapshot() and JSON.stringify property order in the
+    # browser implementation. exported_at is intentionally excluded.
+    title = book["title"].strip(TRIM_CHARS)
+    chapters = sorted(book["chapters"], key=lambda row: row["number"])
+    if any("saved_at" not in row for row in chapters):
+        raise ValueError
+    normalized = {
+        "schema_version": "offline-book.v1",
+        "title": title,
+        "chapters": [
+            {
+                "number": row["number"],
+                "title": row["title"],
+                "body": row["body"],
+                "saved_at": row.get("saved_at"),
+            }
+            for row in chapters
+        ],
+    }
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "strict")
+
+def _validate_receipt(receipt_path, book):
+    path = Path(receipt_path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > RECEIPT_MAX_BYTES:
+        raise ValueError
+    raw = path.read_bytes()
+    if len(raw) > RECEIPT_MAX_BYTES:
+        raise ValueError
+    receipt = _json(raw)
+    expected_keys = {
+        "schema_version", "current_book_sha256", "source_archive_sha256",
+        "candidate_archive_sha256", "companion_freshness_status", "candidate_status",
+        "literary_quality_status", "quality_approval",
+    }
+    if (not isinstance(receipt, dict) or set(receipt) != expected_keys
+            or receipt.get("schema_version") != "offline-candidate-provenance-receipt.v1"
+            or receipt.get("companion_freshness_status") not in {"NOT_REASSESSED", "NOT_INCLUDED"}
+            or receipt.get("candidate_status") != "CANDIDATE_FOR_AUTHOR_REVIEW"
+            or receipt.get("literary_quality_status") != "NOT_ASSESSED"
+            or receipt.get("quality_approval") != "NOT_GRANTED"):
+        raise ValueError
+    for key in ("current_book_sha256", "source_archive_sha256", "candidate_archive_sha256"):
+        value = receipt.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+            raise ValueError
+    if _sha256(_receipt_snapshot(book)) != receipt["current_book_sha256"]:
+        raise ValueError
 
 def _pairs(pairs):
     result = {}
@@ -355,7 +409,7 @@ def _validate_epub(raw_epub, chapters):
                 raise ValueError
 
 
-def _validate(path):
+def _validate(path, receipt_path=None):
     size = path.stat().st_size
     if size > MAX_BYTES or not path.is_file():
         raise ValueError
@@ -481,20 +535,29 @@ def _validate(path):
         raise ValueError
     if is_full_bundle_zip:
         _validate_epub(contents["manuscript.epub"], by_number)
-    return {"status": status, "check_type": "STRUCTURE_ONLY", "planned_chapter_count": 12,
+    if receipt_path is not None:
+        _validate_receipt(receipt_path, book)
+    return {"status": status, "check_type": "STRUCTURE_AND_PROVENANCE" if receipt_path is not None else "STRUCTURE_ONLY", "planned_chapter_count": 12,
             "saved_chapter_count": 12 - len(missing), "missing_chapter_count": len(missing),
             "saved_character_count": saved_chars, "literary_quality_status": "NOT_ASSESSED",
             "quality_approval": "NOT_GRANTED"}
 
-def validate_archive(path: Path) -> dict:
+def validate_archive(path: Path, receipt_path: Path | None = None) -> dict:
     try:
-        return _validate(Path(path))
+        return _validate(Path(path), receipt_path)
     except Exception:
         return _invalid()
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    result = validate_archive(Path(args[0])) if len(args) == 1 else _invalid()
+    receipt_path = None
+    if len(args) == 1:
+        archive_path = Path(args[0])
+    elif len(args) == 3 and args[1] == "--receipt":
+        archive_path, receipt_path = Path(args[0]), Path(args[2])
+    else:
+        archive_path = None
+    result = validate_archive(archive_path, receipt_path) if archive_path is not None else _invalid()
     try:
         sys.stdout.write(json.dumps(result, separators=(",", ":"), ensure_ascii=True) + "\n")
     except Exception:
