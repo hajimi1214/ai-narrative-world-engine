@@ -489,7 +489,7 @@ export function OfflineAuthorDecisions() {
               }} /></label>
               {review?.issues[item.issue_id]?.length ? <div className="stack" style={{ gap: 6 }}>
                 <small className="muted">原稿回看位置（仅供人工回看，不代表证据或已核实）</small>
-                <div className="row" style={{ flexWrap: "wrap" }}>{review.issues[item.issue_id].map((location) => <button key={`${location.chapter}:${location.paragraph}`} type="button" className="secondary" aria-label={`${item.issue_id} 第${location.chapter}章第${location.paragraph}段`} onClick={() => setSelectedReviewLocation(location)}>第{location.chapter}章第{location.paragraph}段</button>)}</div>
+                <details><summary>查看 {review.issues[item.issue_id].length} 个回看位置</summary><div className="row" style={{ flexWrap: "wrap", marginTop: 8 }}>{review.issues[item.issue_id].map((location) => <button key={`${location.chapter}:${location.paragraph}`} type="button" className="secondary" aria-label={`${item.issue_id} 第${location.chapter}章第${location.paragraph}段`} onClick={() => setSelectedReviewLocation(location)}>第{location.chapter}章第{location.paragraph}段</button>)}</div></details>
                 {review.questions[item.issue_id] && <small className="muted">{review.questions[item.issue_id]}</small>}
               </div> : null}
             </fieldset>;
