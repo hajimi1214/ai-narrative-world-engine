@@ -6,12 +6,25 @@ import uuid
 from pathlib import Path
 
 
-def apply_workspace(root: Path, workspace: Path) -> tuple[str, Path]:
+def apply_workspace(root: Path, workspace: Path, source_archive: Path | None = None) -> tuple[str, Path]:
     root = root.resolve(strict=True)
-    toolkit = root / "toolkit"
-    source = root / "source" / "source.zip"
+    bundled_toolkit = root / "toolkit"
+    toolkit = bundled_toolkit if (bundled_toolkit / "apply_author_decisions.py").is_file() else root
     script = toolkit / "apply_author_decisions.py"
-    if workspace.suffix.lower() != ".zip" or not source.is_file() or not script.is_file():
+    source = source_archive if source_archive is not None else root / "source" / "source.zip"
+    try:
+        source = Path(source).expanduser().resolve(strict=True)
+        workspace = Path(workspace).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, TypeError):
+        raise ValueError("Invalid author workspace package") from None
+    if (
+        workspace.suffix.lower() != ".zip"
+        or source.suffix.lower() != ".zip"
+        or not source.is_file()
+        or not workspace.is_file()
+        or not script.is_file()
+        or not (toolkit / "validate_offline_delivery.py").is_file()
+    ):
         raise ValueError("Invalid author workspace package")
     output = root / f"candidate-output-{uuid.uuid4().hex}"
     previous_path = list(sys.path)
@@ -39,6 +52,38 @@ def prompt_for_workspace(read=input) -> str:
     return read().strip().strip('"')
 
 
+def prompt_for_source(read=input) -> str:
+    print("请键入来源书稿 ZIP 路径并按 Enter。")
+    return read().strip().strip('"')
+
+
+def choose_source_archive(filedialog, read=input) -> str:
+    try:
+        selected = filedialog.askopenfilename(
+            title="选择与决定工作区匹配的来源书稿 ZIP",
+            filetypes=[("来源书稿 ZIP", "*.zip")],
+        )
+    except Exception:
+        return prompt_for_source(read)
+    return selected.strip()
+
+
+def bundled_source_archive(root: Path) -> Path | None:
+    """Use only the explicitly bundled source; never search nearby files."""
+    source = root / "source" / "source.zip"
+    return source if source.is_file() else None
+
+
+def collect_source_archive(root: Path, filedialog=None, read=input) -> Path | None:
+    source = bundled_source_archive(root)
+    if source is not None:
+        return source
+    selected = prompt_for_source(read) if filedialog is None else choose_source_archive(filedialog, read)
+    if not selected:
+        return None
+    return Path(selected)
+
+
 def choose_workspace(filedialog, read=input) -> str:
     try:
         selected = filedialog.askopenfilename(
@@ -62,41 +107,49 @@ def show_feedback(messagebox, kind: str, title: str, detail: str) -> None:
         print(f"{title}\n{detail}")
 
 
+def run_console(root: Path, read=input) -> int:
+    try:
+        source = collect_source_archive(root, read=read)
+        if source is None:
+            return 0
+        selected_workspace = prompt_for_workspace(read)
+        if not selected_workspace:
+            return 0
+        if bundled_source_archive(root) is None:
+            status, output = apply_workspace(root, Path(selected_workspace), source)
+        else:
+            status, output = apply_workspace(root, Path(selected_workspace))
+        print(f"{status}\n结果目录 {output.name}\nNOT_ASSESSED / NOT_GRANTED")
+        return 0
+    except Exception:
+        print("处理失败。请检查来源版本与 ZIP 后重试。")
+        return 1
+
+
 def main() -> int:
+    root = Path(__file__).resolve().parent
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox
     except ImportError:
-        try:
-            selected = prompt_for_workspace()
-            if not selected:
-                return 0
-            status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))
-            print(f"{status}\n结果目录 {output.name}\nNOT_ASSESSED / NOT_GRANTED")
-            return 0
-        except Exception:
-            print("处理失败。请检查来源版本与工作区 ZIP 后重试。")
-            return 1
+        return run_console(root)
 
     try:
         window = tk.Tk()
         window.withdraw()
     except Exception:
-        try:
-            selected = prompt_for_workspace()
-            if not selected:
-                return 0
-            status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))
-            print(f"{status}\n结果目录 {output.name}\nNOT_ASSESSED / NOT_GRANTED")
-            return 0
-        except Exception:
-            print("处理失败。请检查来源版本与工作区 ZIP 后重试。")
-            return 1
+        return run_console(root)
     try:
+        source = collect_source_archive(root, filedialog=filedialog)
+        if source is None:
+            return 0
         selected = choose_workspace(filedialog)
         if not selected:
             return 0
-        status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))
+        if bundled_source_archive(root) is None:
+            status, output = apply_workspace(root, Path(selected), source)
+        else:
+            status, output = apply_workspace(root, Path(selected))
         detail = (
             "已生成独立候选。请在工作台恢复下列目录中的 candidate-handoff.zip，再打开恢复副本。"
             if status == "CANDIDATE_CREATED"
@@ -112,7 +165,5 @@ def main() -> int:
             window.destroy()
         except Exception:
             pass
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

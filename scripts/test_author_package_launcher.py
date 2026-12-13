@@ -3,6 +3,8 @@
 import importlib.util
 import io
 import json
+import copy
+import builtins
 import shutil
 import sys
 import unittest
@@ -73,6 +75,126 @@ class AuthorPackageLauncherTests(unittest.TestCase):
             self.assertEqual(book["chapters"][1]["body"], cli.PRIVATE_BODY)
         self.assertEqual(self.source.read_bytes(), self.fixture.original_source)
 
+    def _make_flat_toolkit(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        for name in ("apply_author_decisions.py", "validate_offline_delivery.py"):
+            shutil.copy2(Path(__file__).with_name(name), root / name)
+        launcher = root / "author_package_launcher.py"
+        shutil.copy2(LAUNCHER, launcher)
+        return launcher
+
+    def _make_mismatched_source(self, path):
+        book = copy.deepcopy(self.fixture.book)
+        book["title"] = "SYNTHETIC DIFFERENT BOOK DO NOT PRINT"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("book.json", json.dumps(book, ensure_ascii=False))
+            archive.writestr("delivery-check.json", json.dumps(cli.fixtures._make_check(book), ensure_ascii=False))
+            archive.writestr("manuscript.txt", cli.fixtures._manuscript_text(book))
+            archive.writestr("manuscript.md", cli.fixtures._manuscript_markdown(book))
+        cli.fixtures._patch_utf8_flags(path)
+        return path
+
+    def test_flat_toolkit_accepts_explicit_source_and_creates_separate_candidate(self):
+        flat_root = self.fixture.directory / "平铺离线工具包"
+        self._make_flat_toolkit(flat_root)
+        self._export(replace=True)
+        before = self.fixture.source.read_bytes()
+
+        status, output = self.launcher.apply_workspace(flat_root, self.workspace, self.fixture.source)
+
+        self.assertEqual(status, "CANDIDATE_CREATED")
+        self.assertEqual(output.parent, flat_root.resolve())
+        self.assertTrue((output / "candidate-handoff.zip").is_file())
+        self.assertEqual(self.fixture.source.read_bytes(), before)
+
+    def _run_console_main(self, flat_root, source_value, workspace_value):
+        import_fn = builtins.__import__
+
+        def without_tkinter(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "tkinter":
+                raise ImportError("synthetic GUI unavailable")
+            return import_fn(name, globals, locals, fromlist, level)
+
+        events = []
+        source_prompt = mock.Mock(side_effect=lambda *_args: events.append("source") or source_value)
+        workspace_prompt = mock.Mock(side_effect=lambda *_args: events.append("workspace") or workspace_value)
+        real_apply = self.launcher.apply_workspace
+        with mock.patch.object(self.launcher, "__file__", str(flat_root / "author_package_launcher.py")), \
+             mock.patch.object(self.launcher, "prompt_for_source", source_prompt), \
+             mock.patch.object(self.launcher, "prompt_for_workspace", workspace_prompt), \
+             mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
+             mock.patch("builtins.__import__", side_effect=without_tkinter), \
+             redirect_stdout(io.StringIO()) as output:
+            result = self.launcher.main()
+        return result, events, source_prompt, workspace_prompt, apply, output.getvalue()
+
+    def test_flat_console_main_selects_source_then_workspace_and_applies_once(self):
+        flat_root = self.fixture.directory / "平铺命令行工具包"
+        self._make_flat_toolkit(flat_root)
+        self._export(replace=True)
+        source_before = self.fixture.source.read_bytes()
+
+        result, events, source_prompt, workspace_prompt, apply, _output = self._run_console_main(
+            flat_root, self.fixture.source, self.workspace
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["source", "workspace"])
+        source_prompt.assert_called_once_with(input)
+        workspace_prompt.assert_called_once_with(input)
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.args[0], flat_root)
+        self.assertEqual(Path(apply.call_args.args[2]), self.fixture.source)
+        outputs = list(flat_root.glob("candidate-output-*"))
+        self.assertEqual(len(outputs), 1)
+        output_path = outputs[0]
+        self.assertTrue((output_path / "candidate-handoff.zip").is_file())
+        self.assertEqual(self.fixture.source.read_bytes(), source_before)
+
+    def test_flat_console_source_cancel_stops_before_workspace_or_apply(self):
+        flat_root = self.fixture.directory / "平铺取消来源工具包"
+        self._make_flat_toolkit(flat_root)
+
+        result, events, source_prompt, workspace_prompt, apply, _output = self._run_console_main(
+            flat_root, "", self.workspace
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["source"])
+        source_prompt.assert_called_once_with(input)
+        workspace_prompt.assert_not_called()
+        apply.assert_not_called()
+
+    def test_flat_console_workspace_cancel_does_not_apply(self):
+        flat_root = self.fixture.directory / "平铺取消工作区工具包"
+        self._make_flat_toolkit(flat_root)
+
+        result, events, source_prompt, workspace_prompt, apply, _output = self._run_console_main(
+            flat_root, self.fixture.source, ""
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["source", "workspace"])
+        source_prompt.assert_called_once_with(input)
+        workspace_prompt.assert_called_once_with(input)
+        apply.assert_not_called()
+
+    def test_explicit_mismatched_source_fails_safely_without_output_or_source_change(self):
+        flat_root = self.fixture.directory / "平铺离线工具包"
+        self._make_flat_toolkit(flat_root)
+        self._export(replace=True)
+        wrong_source = self._make_mismatched_source(self.fixture.directory / "other-source.zip")
+        wrong_source_before = wrong_source.read_bytes()
+        before_outputs = set(flat_root.glob("candidate-output-*"))
+
+        with self.assertRaises(ValueError) as context:
+            self.launcher.apply_workspace(flat_root, self.workspace, wrong_source)
+
+        self.assertNotIn(str(wrong_source), str(context.exception))
+        self.assertNotIn(str(self.workspace), str(context.exception))
+        self.assertEqual(wrong_source.read_bytes(), wrong_source_before)
+        self.assertEqual(set(flat_root.glob("candidate-output-*")), before_outputs)
+
     def test_repeated_application_preserves_the_first_result(self):
         self._export()
         _, first = self.launcher.apply_workspace(self.root, self.workspace)
@@ -120,6 +242,8 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertNotIn(secret_path, str(context.exception))
 
     def _run_main_with_dialog(self, selected, apply_result=None, apply_error=None, cleanup_error=None):
+        launcher_copy = self.root / "author_package_launcher.py"
+        shutil.copy2(LAUNCHER, launcher_copy)
         window = mock.Mock()
         window.destroy.side_effect = cleanup_error
         messages = SimpleNamespace(
@@ -132,11 +256,78 @@ class AuthorPackageLauncherTests(unittest.TestCase):
             messagebox=messages,
         )
         output = io.StringIO()
-        with mock.patch.dict(sys.modules, {"tkinter": tkinter}), mock.patch.object(
+        with mock.patch.object(self.launcher, "__file__", str(launcher_copy)), mock.patch.dict(sys.modules, {"tkinter": tkinter}), mock.patch.object(
             self.launcher, "apply_workspace", return_value=apply_result, side_effect=apply_error
         ) as apply, redirect_stdout(output):
             exit_code = self.launcher.main()
         return exit_code, output.getvalue(), apply, messages, window
+
+    def _run_flat_gui_main(self, flat_root, selected_paths):
+        launcher_copy = flat_root / "author_package_launcher.py"
+        filedialog = SimpleNamespace(askopenfilename=mock.Mock(side_effect=selected_paths))
+        window = mock.Mock()
+        messagebox = SimpleNamespace(showinfo=mock.Mock(), showerror=mock.Mock())
+        tkinter = SimpleNamespace(
+            Tk=mock.Mock(return_value=window),
+            filedialog=filedialog,
+            messagebox=messagebox,
+        )
+        real_apply = self.launcher.apply_workspace
+        output = io.StringIO()
+        with mock.patch.object(self.launcher, "__file__", str(launcher_copy)), \
+             mock.patch.dict(sys.modules, {"tkinter": tkinter}), \
+             mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
+             redirect_stdout(output):
+            result = self.launcher.main()
+        return result, filedialog.askopenfilename, apply, messagebox, output.getvalue()
+
+    def test_complete_package_main_uses_bundled_source_implicitly(self):
+        launcher_copy = self.root / "author_package_launcher.py"
+        shutil.copy2(LAUNCHER, launcher_copy)
+        self._export(replace=True)
+        window = mock.Mock()
+        dialog = SimpleNamespace(askopenfilename=mock.Mock(return_value=str(self.workspace)))
+        messages = SimpleNamespace(showinfo=mock.Mock(), showerror=mock.Mock())
+        tkinter = SimpleNamespace(Tk=mock.Mock(return_value=window), filedialog=dialog, messagebox=messages)
+        real_apply = self.launcher.apply_workspace
+        with mock.patch.object(self.launcher, "__file__", str(launcher_copy)), \
+             mock.patch.dict(sys.modules, {"tkinter": tkinter}), \
+             mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
+             redirect_stdout(io.StringIO()):
+            result = self.launcher.main()
+
+        self.assertEqual(result, 0)
+        dialog.askopenfilename.assert_called_once()
+        apply.assert_called_once()
+        self.assertEqual(len(apply.call_args.args), 2)
+        outputs = list(self.root.glob("candidate-output-*"))
+        self.assertEqual(len(outputs), 1)
+        self.assertTrue((outputs[0] / "candidate-handoff.zip").is_file())
+
+    def test_flat_gui_source_dialog_cancel_stops_before_workspace_or_apply(self):
+        flat_root = self.fixture.directory / "平铺GUI取消来源"
+        self._make_flat_toolkit(flat_root)
+
+        result, dialog, apply, _messages, _output = self._run_flat_gui_main(flat_root, [""])
+
+        self.assertEqual(result, 0)
+        dialog.assert_called_once()
+        self.assertIn("来源书稿", dialog.call_args.kwargs["title"])
+        apply.assert_not_called()
+
+    def test_flat_gui_workspace_dialog_cancel_does_not_apply(self):
+        flat_root = self.fixture.directory / "平铺GUI取消工作区"
+        self._make_flat_toolkit(flat_root)
+
+        result, dialog, apply, _messages, _output = self._run_flat_gui_main(
+            flat_root, [str(self.fixture.source), ""]
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(dialog.call_count, 2)
+        self.assertIn("来源书稿", dialog.call_args_list[0].kwargs["title"])
+        self.assertIn("作者决定工作区", dialog.call_args_list[1].kwargs["title"])
+        apply.assert_not_called()
 
     def test_candidate_success_survives_unavailable_result_dialog_without_reapplying(self):
         result_directory = self.root / "candidate-output-synthetic"
