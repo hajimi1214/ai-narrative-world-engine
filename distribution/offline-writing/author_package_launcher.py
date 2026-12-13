@@ -34,14 +34,29 @@ def apply_workspace(root: Path, workspace: Path) -> tuple[str, Path]:
             sys.modules["validate_offline_delivery"] = previous_validator
 
 
+def prompt_for_workspace(read=input) -> str:
+    print("请将网页导出的作者决定 ZIP 拖入此窗口，或键入 ZIP 路径后按 Enter。")
+    return read().strip().strip('"')
+
+
+def choose_workspace(filedialog, read=input) -> str:
+    try:
+        selected = filedialog.askopenfilename(
+            title="选择网页导出的作者决定工作区 ZIP",
+            filetypes=[("作者决定工作区 ZIP", "*.zip")],
+        )
+    except Exception:
+        return prompt_for_workspace(read)
+    return selected.strip()
+
+
 def main() -> int:
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox
     except ImportError:
-        print("请将网页导出的作者决定 ZIP 拖入此窗口，按 Enter 确认。")
         try:
-            selected = input().strip().strip('"')
+            selected = prompt_for_workspace()
             if not selected:
                 return 0
             status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))
@@ -51,13 +66,22 @@ def main() -> int:
             print("处理失败。请检查来源版本与工作区 ZIP 后重试。")
             return 1
 
-    window = tk.Tk()
-    window.withdraw()
     try:
-        selected = filedialog.askopenfilename(
-            title="选择网页导出的作者决定工作区 ZIP",
-            filetypes=[("作者决定工作区 ZIP", "*.zip")],
-        )
+        window = tk.Tk()
+        window.withdraw()
+    except Exception:
+        try:
+            selected = prompt_for_workspace()
+            if not selected:
+                return 0
+            status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))
+            print(f"{status}\n结果目录 {output.name}\nNOT_ASSESSED / NOT_GRANTED")
+            return 0
+        except Exception:
+            print("处理失败。请检查来源版本与工作区 ZIP 后重试。")
+            return 1
+    try:
+        selected = choose_workspace(filedialog)
         if not selected:
             return 0
         status, output = apply_workspace(Path(__file__).resolve().parent, Path(selected))

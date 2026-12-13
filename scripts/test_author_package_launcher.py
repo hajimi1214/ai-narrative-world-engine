@@ -85,6 +85,36 @@ class AuthorPackageLauncherTests(unittest.TestCase):
             self.launcher.apply_workspace(self.root, self.workspace)
         self.assertEqual(set(self.root.iterdir()), before)
 
+    def test_gui_failure_falls_back_to_typed_path(self):
+        calls = []
+
+        class FailingDialog:
+            def askopenfilename(self, **_kwargs):
+                calls.append("dialog")
+                raise RuntimeError("GUI unavailable")
+
+        selected = self.launcher.choose_workspace(FailingDialog(), lambda: f'"{self.workspace}"')
+        self.assertEqual(selected, str(self.workspace))
+        self.assertEqual(calls, ["dialog"])
+
+    def test_cancelled_gui_and_prompt_do_not_create_output(self):
+        reads = []
+
+        class CancelledDialog:
+            def askopenfilename(self, **_kwargs):
+                return ""
+
+        before = set(self.root.iterdir())
+        self.assertEqual(self.launcher.choose_workspace(CancelledDialog(), lambda: reads.append(True) or ""), "")
+        self.assertEqual(reads, [])
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_fallback_error_does_not_echo_original_path(self):
+        secret_path = str(self.workspace)
+        with self.assertRaises(ValueError) as context:
+            self.launcher.apply_workspace(self.root, Path(secret_path + ".missing"))
+        self.assertNotIn(secret_path, str(context.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
