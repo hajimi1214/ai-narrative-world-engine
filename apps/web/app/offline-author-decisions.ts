@@ -31,6 +31,15 @@ export type OfflineAuthorDecisionDraft = {
   updated_at: string;
 };
 
+export type OfflineAuthorReviewLocation = { chapter_number: number; paragraph_number: number };
+export type OfflineAuthorReviewCueItem = { issue_id: AuthorDecisionIssueId; locations: OfflineAuthorReviewLocation[] };
+export type OfflineAuthorReviewCueIndex = { source_archive_sha256: string; items: OfflineAuthorReviewCueItem[] };
+export type OfflineAuthorReviewResult = {
+  issues: Record<AuthorDecisionIssueId, { chapter: number; paragraph: number }[]>;
+  paragraphs: Record<number, string[]>;
+  questions: Partial<Record<AuthorDecisionIssueId, string>>;
+};
+
 const issueSet = new Set<string>(authorDecisionIssueIds);
 const resolutionSet = new Set<string>(authorDecisionResolutions);
 const sourceNames = [
@@ -44,6 +53,7 @@ const trimChars = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\
 const shaPattern = /^[a-f0-9]{64}$/;
 const databaseName = "nwe-offline-author-decisions-v1";
 const objectStoreName = "drafts";
+const reviewCueStoreName = "review-cues";
 
 function safeError() {
   // Never include parser, storage, or private file details in user-visible text.
@@ -67,6 +77,150 @@ export async function sha256Hex(bytes: Uint8Array) {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", copy.buffer)));
+}
+
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]) {
+  return Object.keys(value).length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+export function parseOfflineAuthorDecisionReviewIndex(json: string, expectedSourceArchiveSha256: string): OfflineAuthorReviewCueIndex {
+  try {
+    if (typeof json !== "string" || new TextEncoder().encode(json).byteLength > authorDecisionJsonMaxBytes || !shaPattern.test(expectedSourceArchiveSha256)) throw safeError();
+    const value: unknown = JSON.parse(json);
+    if (!isRecord(value) || !exactKeys(value, ["schema", "source_archive_sha256", "record_source", "privacy", "items", "interpretation", "literary_quality_status", "quality_approval"])
+      || value.schema !== "tidal-echo-c01-c05-chapter-review-index.v1" || value.source_archive_sha256 !== expectedSourceArchiveSha256
+      || value.privacy !== "POSITIONS_ONLY_NO_EXCERPTS" || value.literary_quality_status !== "NOT_ASSESSED" || value.quality_approval !== "NOT_GRANTED"
+      || typeof value.record_source !== "string" || !value.record_source.trim()
+      || typeof value.interpretation !== "string" || !value.interpretation.trim()
+      || !Array.isArray(value.items) || value.items.length !== authorDecisionIssueIds.length) throw safeError();
+    const items: OfflineAuthorReviewCueItem[] = [];
+    const seenIssues = new Set<string>();
+    for (const raw of value.items) {
+      if (!isRecord(raw) || !exactKeys(raw, ["item_id", "assessment", "reason_code", "author_decision_present", "revision_applied_present", "candidate_locator_count", "candidate_paragraphs_by_chapter"])
+        || typeof raw.item_id !== "string" || !issueSet.has(raw.item_id) || seenIssues.has(raw.item_id)
+        || raw.assessment !== "INSUFFICIENT_EVIDENCE" || raw.reason_code !== "NO_INDEPENDENT_SOURCE_OR_AUTHOR_DECISION"
+        || raw.author_decision_present !== false || raw.revision_applied_present !== false
+        || !Number.isSafeInteger(raw.candidate_locator_count) || (raw.candidate_locator_count as number) < 0 || !isRecord(raw.candidate_paragraphs_by_chapter)) throw safeError();
+      if (raw.item_id !== authorDecisionIssueIds[items.length]) throw safeError();
+      seenIssues.add(raw.item_id);
+      const locations: OfflineAuthorReviewLocation[] = [];
+      const seenLocations = new Set<string>();
+      for (const [chapterText, rawParagraphs] of Object.entries(raw.candidate_paragraphs_by_chapter)) {
+        if (!/^(?:[1-9]|1[0-2])$/.test(chapterText) || !Array.isArray(rawParagraphs)) throw safeError();
+        const chapter_number = Number(chapterText);
+        const seenParagraphs = new Set<number>();
+        for (const paragraph of rawParagraphs) {
+          if (!Number.isSafeInteger(paragraph) || (paragraph as number) < 1 || seenParagraphs.has(paragraph as number)) throw safeError();
+          seenParagraphs.add(paragraph as number);
+          const identity = `${chapter_number}:${paragraph}`;
+          if (seenLocations.has(identity)) throw safeError();
+          seenLocations.add(identity);
+          locations.push({ chapter_number, paragraph_number: paragraph as number });
+        }
+      }
+      if (locations.length !== raw.candidate_locator_count) throw safeError();
+      items.push({ issue_id: raw.item_id as AuthorDecisionIssueId, locations });
+    }
+    if (authorDecisionIssueIds.some((issueId) => !seenIssues.has(issueId))) throw safeError();
+    return { source_archive_sha256: expectedSourceArchiveSha256, items };
+  } catch { throw safeError(); }
+}
+
+export async function loadOfflineAuthorReviewFromCueIndex(cueValue: unknown, sourceBytes: Uint8Array, draft: OfflineAuthorDecisionDraft): Promise<OfflineAuthorReviewResult> {
+  try {
+    const sourceHash = await sha256Hex(sourceBytes);
+    if (!draft || draft.source_archive_sha256 !== sourceHash) throw safeError();
+    const index = validateOfflineAuthorReviewCueIndex(cueValue);
+    if (index.source_archive_sha256 !== sourceHash) throw safeError();
+    const bookJson = await extractSourceBookJson(sourceBytes);
+    const book: unknown = JSON.parse(bookJson);
+    if (!isRecord(book) || !Array.isArray(book.chapters) || book.chapters.length !== 12) throw safeError();
+    const paragraphs: Record<number, string[]> = {};
+    for (let offset = 0; offset < book.chapters.length; offset += 1) {
+      const rawChapter = book.chapters[offset];
+      if (!isRecord(rawChapter) || rawChapter.number !== offset + 1 || typeof rawChapter.body !== "string") throw safeError();
+      paragraphs[offset + 1] = rawChapter.body.split(/\r?\n\s*\r?\n/).map((paragraph) => paragraph.trim()).filter(Boolean);
+    }
+    const issues = Object.fromEntries(index.items.map((item) => [item.issue_id, item.locations.map((location) => ({ chapter: location.chapter_number, paragraph: location.paragraph_number }))])) as OfflineAuthorReviewResult["issues"];
+    for (const item of index.items) for (const location of item.locations) {
+      if (location.paragraph_number > paragraphs[location.chapter_number].length) throw safeError();
+    }
+    const questions = Object.fromEntries(index.items.map((item) => [item.issue_id, "仅供人工回看，不代表证据或已核实。请作者自行判断。"])) as OfflineAuthorReviewResult["questions"];
+    return { issues, paragraphs, questions };
+  } catch { throw safeError(); }
+}
+
+async function extractSourceBookJson(bytes: Uint8Array): Promise<string> {
+  const names = sourceArchiveNames(bytes);
+  if (!names.includes("book.json")) throw safeError();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes.byteLength - 22;
+  const count = view.getUint16(end + 10, true);
+  const directoryStart = view.getUint32(end + 16, true);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let cursor = directoryStart;
+  for (let index = 0; index < count; index += 1) {
+    if (cursor + 46 > end || view.getUint32(cursor, true) !== 0x02014b50) throw safeError();
+    const flags = view.getUint16(cursor + 8, true);
+    const method = view.getUint16(cursor + 10, true);
+    const checksum = view.getUint32(cursor + 16, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLength = view.getUint16(cursor + 28, true);
+    const extraLength = view.getUint16(cursor + 30, true);
+    const commentLength = view.getUint16(cursor + 32, true);
+    const localOffset = view.getUint32(cursor + 42, true);
+    const name = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength));
+    const next = cursor + 46 + nameLength + extraLength + commentLength;
+    if (next > end || (flags & 1) !== 0 || (method !== 0 && method !== 8)) throw safeError();
+    if (name === "book.json") {
+      if (uncompressedSize > 16 * 1024 * 1024 || localOffset + 30 > directoryStart
+        || view.getUint32(localOffset, true) !== 0x04034b50 || view.getUint16(localOffset + 6, true) !== flags
+        || view.getUint16(localOffset + 8, true) !== method) throw safeError();
+      const localNameLength = view.getUint16(localOffset + 26, true);
+      const localExtraLength = view.getUint16(localOffset + 28, true);
+      const contentStart = localOffset + 30 + localNameLength + localExtraLength;
+      const contentEnd = contentStart + compressedSize;
+      if (contentEnd > directoryStart || decoder.decode(bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength)) !== name) throw safeError();
+      const compressed = bytes.subarray(contentStart, contentEnd);
+      let content: Uint8Array;
+      if (method === 0) content = compressed.slice();
+      else {
+        try {
+          const Decompressor = globalThis.DecompressionStream as unknown as new (format: string) => TransformStream<Uint8Array, Uint8Array>;
+          const owned = new Uint8Array(compressed.byteLength);
+          owned.set(compressed);
+          const stream = new Blob([owned.buffer]).stream().pipeThrough(new Decompressor("deflate-raw"));
+          const reader = stream.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          while (true) {
+            const nextChunk = await reader.read();
+            if (nextChunk.done) break;
+            total += nextChunk.value.byteLength;
+            if (total > 16 * 1024 * 1024) {
+              await reader.cancel();
+              throw safeError();
+            }
+            chunks.push(nextChunk.value);
+          }
+          content = new Uint8Array(total);
+          let offset = 0;
+          for (const chunk of chunks) { content.set(chunk, offset); offset += chunk.byteLength; }
+        } catch { throw safeError(); }
+      }
+      if (content.byteLength !== uncompressedSize || crc32(content) !== checksum) throw safeError();
+      return decoder.decode(content);
+    }
+    cursor = next;
+  }
+  throw safeError();
+}
+
+export async function loadOfflineAuthorReview(indexJson: string, sourceBytes: Uint8Array, draft: OfflineAuthorDecisionDraft): Promise<OfflineAuthorReviewResult> {
+  const sourceHash = await sha256Hex(sourceBytes);
+  const cueIndex = parseOfflineAuthorDecisionReviewIndex(indexJson, sourceHash);
+  return loadOfflineAuthorReviewFromCueIndex(cueIndex, sourceBytes, draft);
 }
 
 function crc32(bytes: Uint8Array) {
@@ -472,9 +626,10 @@ export function parseOfflineAuthorDecisionWorkspaceZip(bytes: Uint8Array, source
 
 function openDatabase(factory: IDBFactory) {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = factory.open(databaseName, 1);
+    const request = factory.open(databaseName, 2);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(objectStoreName)) request.result.createObjectStore(objectStoreName, { keyPath: "source_archive_sha256" });
+      if (!request.result.objectStoreNames.contains(reviewCueStoreName)) request.result.createObjectStore(reviewCueStoreName, { keyPath: "source_archive_sha256" });
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(safeError());
@@ -520,4 +675,65 @@ export async function saveOfflineAuthorDecisionDraft(value: unknown, factory?: I
     });
   } finally { database.close(); }
   return draft;
+}
+
+function validateOfflineAuthorReviewCueIndex(value: unknown): OfflineAuthorReviewCueIndex {
+  if (!isRecord(value) || !exactKeys(value, ["source_archive_sha256", "items"])
+    || typeof value.source_archive_sha256 !== "string" || !shaPattern.test(value.source_archive_sha256)
+    || !Array.isArray(value.items) || value.items.length !== authorDecisionIssueIds.length) throw safeError();
+  const seen = new Set<string>();
+  const items: OfflineAuthorReviewCueItem[] = [];
+  for (const item of value.items) {
+    if (!isRecord(item) || !exactKeys(item, ["issue_id", "locations"]) || typeof item.issue_id !== "string"
+      || !issueSet.has(item.issue_id) || seen.has(item.issue_id) || !Array.isArray(item.locations)) throw safeError();
+    seen.add(item.issue_id);
+    const identities = new Set<string>();
+    const locations: OfflineAuthorReviewLocation[] = [];
+    for (const location of item.locations) {
+      if (!isRecord(location) || !exactKeys(location, ["chapter_number", "paragraph_number"])
+        || !Number.isInteger(location.chapter_number) || (location.chapter_number as number) < 1 || (location.chapter_number as number) > 12
+        || !Number.isSafeInteger(location.paragraph_number) || (location.paragraph_number as number) < 1) throw safeError();
+      const identity = `${location.chapter_number}:${location.paragraph_number}`;
+      if (identities.has(identity)) throw safeError();
+      identities.add(identity);
+      locations.push({ chapter_number: location.chapter_number as number, paragraph_number: location.paragraph_number as number });
+    }
+    items.push({ issue_id: item.issue_id as AuthorDecisionIssueId, locations });
+  }
+  if (authorDecisionIssueIds.some((issueId) => !seen.has(issueId))) throw safeError();
+  return { source_archive_sha256: value.source_archive_sha256, items };
+}
+
+export async function loadOfflineAuthorDecisionReviewCueIndex(sourceArchiveSha256: string, factory?: IDBFactory): Promise<OfflineAuthorReviewCueIndex | null> {
+  if (!shaPattern.test(sourceArchiveSha256)) throw safeError();
+  const database = await openDatabase(factory ?? defaultFactory());
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction(reviewCueStoreName, "readonly");
+      const request = transaction.objectStore(reviewCueStoreName).get(sourceArchiveSha256);
+      request.onsuccess = () => {
+        try {
+          const result = request.result ? validateOfflineAuthorReviewCueIndex(request.result) : null;
+          if (result && result.source_archive_sha256 !== sourceArchiveSha256) throw safeError();
+          resolve(result);
+        } catch { reject(safeError()); }
+      };
+      request.onerror = () => reject(safeError());
+      transaction.onabort = () => reject(safeError());
+    });
+  } finally { database.close(); }
+}
+
+export async function saveOfflineAuthorDecisionReviewCueIndex(value: unknown, factory?: IDBFactory): Promise<void> {
+  const cues = validateOfflineAuthorReviewCueIndex(value);
+  const database = await openDatabase(factory ?? defaultFactory());
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(reviewCueStoreName, "readwrite");
+      transaction.objectStore(reviewCueStoreName).put(cues);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(safeError());
+      transaction.onabort = () => reject(safeError());
+    });
+  } finally { database.close(); }
 }

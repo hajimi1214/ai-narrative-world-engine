@@ -12,6 +12,8 @@ const notesPath = path.join(__dirname, "offline-notes.ts");
 const bookPath = path.join(__dirname, "offline-book.ts");
 const syntheticBodies = Array.from({ length: 12 }, (_, index) => `synthetic-source-chapter-${index + 1}`);
 const issueIds = ["C-01", "C-02", "C-03", "C-04", "C-05"];
+const reviewIndexSchema = "tidal-echo-c01-c05-chapter-review-index.v1";
+const reviewIndexReason = "NO_INDEPENDENT_SOURCE_OR_AUTHOR_DECISION";
 const sanitizeErrorSentinel = "SYNTHETIC_PRIVATE_CONTENT_MUST_NOT_APPEAR_IN_ERRORS";
 
 function compileTypeScript(source, filename, imports = {}) {
@@ -92,6 +94,56 @@ const sourceIndexJson = JSON.stringify(sourceIndex());
 const validDraft = () => helper.createOfflineAuthorDecisionDraft(sourceHash, decisionJson, sourceIndexJson);
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
+function syntheticReviewSourceFixture() {
+  const savedAt = "2026-12-13T00:00:00.000Z";
+  const chapters = Array.from({ length: 12 }, (_, index) => ({
+    number: index + 1,
+    title: `Synthetic chapter ${index + 1}`,
+    body: index === 1
+      ? "SYNTHETIC_CHAPTER_2_PARAGRAPH_1\n\nSYNTHETIC_CHAPTER_2_PARAGRAPH_2\n\nSYNTHETIC_CHAPTER_2_PARAGRAPH_3"
+      : `SYNTHETIC_CHAPTER_${index + 1}_PARAGRAPH_1`,
+    saved_at: savedAt,
+  }));
+  const book = { schema_version: "offline-book.v1", title: "Synthetic review source", exported_at: savedAt, chapters };
+  const zip = delivery.createStoredZip(delivery.buildOfflineBookDelivery(book).files);
+  const bytes = new Uint8Array(zip);
+  const archiveHash = sha(Buffer.from(bytes));
+  const sourceRows = chapters.map((chapter) => ({ chapter_number: chapter.number, body_sha256: sha(Buffer.from(chapter.body, "utf8")) }));
+  const draft = helper.createOfflineAuthorDecisionDraft(archiveHash, JSON.stringify(decisions(archiveHash)), JSON.stringify(sourceRows));
+  const index = reviewIndex({
+    source_archive_sha256: archiveHash,
+    items: issueIds.map((item_id, index) => ({
+      ...reviewIndex().items[index],
+      item_id,
+      candidate_locator_count: index === 0 ? 1 : 0,
+      candidate_paragraphs_by_chapter: index === 0 ? { "2": [2] } : {},
+    })),
+  });
+  return { bytes, archiveHash, draft, index };
+}
+
+function reviewIndex(overrides = {}) {
+  return {
+    schema: reviewIndexSchema,
+    source_archive_sha256: sourceHash,
+    record_source: "synthetic-source-index.json",
+    privacy: "POSITIONS_ONLY_NO_EXCERPTS",
+    items: issueIds.map((item_id, index) => ({
+      item_id,
+      assessment: "INSUFFICIENT_EVIDENCE",
+      reason_code: reviewIndexReason,
+      author_decision_present: false,
+      revision_applied_present: false,
+      candidate_locator_count: index === 0 ? 2 : 0,
+      candidate_paragraphs_by_chapter: index === 0 ? { "2": [2, 4] } : {},
+    })),
+    interpretation: "Synthetic locator-only metadata.",
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+    ...overrides,
+  };
+}
+
 function rejectWithoutLeaking(action) {
   assert.throws(action, (error) => {
     assert.ok(error instanceof Error);
@@ -121,6 +173,118 @@ test("source bytes bind the imported author decisions to their exact archive has
 
   const mismatched = decisions("0".repeat(64));
   await rejectAsyncWithoutLeaking(helper.loadOfflineAuthorDecisionSource(sourceBytes, JSON.stringify(mismatched), sourceIndexJson));
+});
+
+test("review index parser normalizes chapter positions and discards source narrative text", () => {
+  const result = helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(reviewIndex()), sourceHash);
+  assert.equal(result.source_archive_sha256, sourceHash);
+  assert.deepEqual(Array.from(result.items, (item) => item.issue_id), issueIds);
+  assert.deepEqual(Array.from(result.items[0].locations, (location) => ({ ...location })), [
+    { chapter_number: 2, paragraph_number: 2 },
+    { chapter_number: 2, paragraph_number: 4 },
+  ]);
+  assert.deepEqual(Array.from(result.items.slice(1), (item) => Array.from(item.locations)), [[], [], [], []]);
+  assert.deepEqual(Object.keys(result).sort(), ["items", "source_archive_sha256"]);
+  assert.doesNotMatch(JSON.stringify(result), /Synthetic locator-only metadata|synthetic-source-index\.json|POSITIONS_ONLY|reason_code|NOT_ASSESSED|NOT_GRANTED/);
+});
+
+test("review index parser rejects a source hash that does not exactly match", () => {
+  const mismatched = reviewIndex({ source_archive_sha256: "0".repeat(64) });
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(mismatched), sourceHash));
+});
+
+test("review index parser rejects missing, duplicated, reordered and unknown issue entries", () => {
+  const base = reviewIndex();
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: base.items.slice(0, 4) }), sourceHash));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [...base.items.slice(0, 4), base.items[0]] }), sourceHash));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [base.items[1], base.items[0], ...base.items.slice(2)] }), sourceHash));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: base.items.map((item, index) => index ? item : { ...item, item_id: "C-99" }) }), sourceHash));
+});
+
+test("review index parser rejects wrong workflow and quality states and noncanonical reason codes", () => {
+  const base = reviewIndex();
+  const invalidItems = [
+    { ...base.items[0], assessment: "SUPPORTED" },
+    { ...base.items[0], reason_code: "INSUFFICIENT_SOURCE_EVIDENCE" },
+    { ...base.items[0], author_decision_present: true },
+    { ...base.items[0], revision_applied_present: true },
+  ];
+  for (const item of invalidItems) {
+    rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [item, ...base.items.slice(1)] }), sourceHash));
+  }
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, literary_quality_status: "APPROVED" }), sourceHash));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, quality_approval: "GRANTED" }), sourceHash));
+});
+
+test("review index parser rejects excerpts, unexpected fields and empty metadata strings", () => {
+  const base = reviewIndex();
+  const excerpt = { ...base.items[0], excerpt: "SYNTHETIC_PRIVATE_CONTENT_MUST_NOT_APPEAR_IN_ERRORS" };
+  const unknownRootField = { ...base, private_body: sanitizeErrorSentinel };
+  const emptyRecordSource = { ...base, record_source: "" };
+  const emptyInterpretation = { ...base, interpretation: "  " };
+  for (const invalid of [
+    { ...base, items: [excerpt, ...base.items.slice(1)] },
+    unknownRootField,
+    emptyRecordSource,
+    emptyInterpretation,
+  ]) {
+    rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(invalid), sourceHash));
+  }
+});
+
+test("review index parser rejects locator counts that disagree with the chapter position map", () => {
+  const base = reviewIndex();
+  const inconsistent = { ...base.items[0], candidate_locator_count: 1 };
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [inconsistent, ...base.items.slice(1)] }), sourceHash));
+  const missingChapterMap = { ...base.items[0], candidate_paragraphs_by_chapter: { "2": [2] } };
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [missingChapterMap, ...base.items.slice(1)] }), sourceHash));
+});
+
+test("review index parser accepts chapters 1 and 12 and positive integer paragraph boundaries", () => {
+  const base = reviewIndex();
+  const edge = { ...base.items[0], candidate_locator_count: 3, candidate_paragraphs_by_chapter: { "1": [1], "12": [1, Number.MAX_SAFE_INTEGER] } };
+  const parsed = helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [edge, ...base.items.slice(1)] }), sourceHash);
+  assert.deepEqual(Array.from(parsed.items[0].locations, (location) => ({ ...location })), [
+    { chapter_number: 1, paragraph_number: 1 },
+    { chapter_number: 12, paragraph_number: 1 },
+    { chapter_number: 12, paragraph_number: Number.MAX_SAFE_INTEGER },
+  ]);
+});
+
+test("source-aware review loading matches the exact archive hash, extracts only requested positions and rejects absent paragraphs", async () => {
+  const fixture = syntheticReviewSourceFixture();
+  const result = await helper.loadOfflineAuthorReview(JSON.stringify(fixture.index), fixture.bytes, fixture.draft);
+  assert.deepEqual(Array.from(result.issues["C-01"], (location) => ({ ...location })), [{ chapter: 2, paragraph: 2 }]);
+  assert.equal(result.paragraphs[2][1], "SYNTHETIC_CHAPTER_2_PARAGRAPH_2");
+
+  const wrongDraft = clone(fixture.draft);
+  wrongDraft.source_archive_sha256 = "f".repeat(64);
+  await rejectAsyncWithoutLeaking(helper.loadOfflineAuthorReview(JSON.stringify(fixture.index), fixture.bytes, wrongDraft));
+
+  const nonexistentParagraph = {
+    ...fixture.index,
+    items: fixture.index.items.map((item, index) => index === 0
+      ? { ...item, candidate_locator_count: 1, candidate_paragraphs_by_chapter: { "2": [4] } }
+      : item),
+  };
+  await rejectAsyncWithoutLeaking(helper.loadOfflineAuthorReview(JSON.stringify(nonexistentParagraph), fixture.bytes, fixture.draft));
+});
+
+test("review index parser rejects malformed chapter keys, out-of-range chapters and nonpositive or fractional paragraphs", () => {
+  const base = reviewIndex();
+  const invalidMaps = [
+    { "0": [1] }, { "13": [1] }, { "01": [1] }, { "1.0": [1] }, { "2": [0] }, { "2": [-1] }, { "2": [1.5] }, { "2": [0, 1] },
+  ];
+  for (const locatorMap of invalidMaps) {
+    const invalidItem = { ...base.items[0], candidate_locator_count: Object.values(locatorMap).flat().length, candidate_paragraphs_by_chapter: locatorMap };
+    rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [invalidItem, ...base.items.slice(1)] }), sourceHash));
+  }
+});
+
+test("review index parser rejects duplicate positions even when locator counts match", () => {
+  const base = reviewIndex();
+  const duplicate = { ...base.items[0], candidate_locator_count: 2, candidate_paragraphs_by_chapter: { "2": [2, 2] } };
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify({ ...base, items: [duplicate, ...base.items.slice(1)] }), sourceHash));
 });
 
 test("source archive accepts only the complete four-file or eleven-file name manifest", async () => {
@@ -364,10 +528,33 @@ test("workspace ZIP import still accepts UTF-8 BOMs on JSON members", async () =
   assert.deepEqual(Array.from(restored.source_index, (row) => row.body_sha256), sourceIndex().map((row) => row.body_sha256));
 });
 
-function createIndexedDbFactory({ failOpen = false, failWrite = false } = {}) {
-  const records = new Map();
+function createIndexedDbFactory({ failOpen = false, failWrite = false, initialVersion = 0, initialStores = [], seedRecords = {} } = {}) {
+  const databaseState = {
+    version: initialVersion,
+    stores: new Map(),
+    openedNames: [],
+    requestedVersions: [],
+    upgrades: [],
+    createdStores: [],
+  };
+  for (const store of initialStores) {
+    const definition = typeof store === "string" ? { name: store, keyPath: store === "drafts" ? "source_archive_sha256" : "id" } : store;
+    databaseState.stores.set(definition.name, { keyPath: definition.keyPath, records: new Map() });
+  }
+  for (const [storeName, values] of Object.entries(seedRecords)) {
+    const store = databaseState.stores.get(storeName);
+    assert.ok(store, `seed store exists: ${storeName}`);
+    for (const value of values) {
+      const key = value[store.keyPath];
+      assert.notEqual(key, undefined, `seed value includes ${store.keyPath}`);
+      store.records.set(key, structuredClone(value));
+    }
+  }
   const factory = {
-    open(_name, _version) {
+    __state: databaseState,
+    open(name, requestedVersion) {
+      databaseState.openedNames.push(name);
+      databaseState.requestedVersions.push(requestedVersion);
       const request = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
       queueMicrotask(() => {
         if (failOpen) {
@@ -376,39 +563,77 @@ function createIndexedDbFactory({ failOpen = false, failWrite = false } = {}) {
           return;
         }
         const database = {
-          objectStoreNames: { contains: (name) => name === "drafts" },
+          get version() { return databaseState.version; },
+          objectStoreNames: { contains: (storeName) => databaseState.stores.has(storeName) },
+          createObjectStore(storeName, options = {}) {
+            if (databaseState.stores.has(storeName)) throw new Error("ConstraintError");
+            databaseState.stores.set(storeName, { keyPath: options.keyPath ?? null, records: new Map() });
+            databaseState.createdStores.push({ name: storeName, keyPath: options.keyPath ?? null });
+            return {};
+          },
           close() {},
-          transaction() {
+          transaction(storeName) {
+            assert.ok(databaseState.stores.has(storeName), `transaction store exists: ${storeName}`);
+            const storeData = databaseState.stores.get(storeName);
             const transaction = { error: null, oncomplete: null, onerror: null, onabort: null };
-            transaction.objectStore = () => ({
-              get(key) {
-                const readRequest = { result: undefined, error: null, onsuccess: null, onerror: null };
-                queueMicrotask(() => {
-                  readRequest.result = records.get(key);
-                  readRequest.onsuccess?.();
-                  transaction.oncomplete?.();
-                });
-                return readRequest;
-              },
-              put(value) {
-                queueMicrotask(() => {
-                  if (failWrite) {
-                    transaction.error = new Error(sanitizeErrorSentinel);
-                    transaction.onabort?.();
-                    transaction.onerror?.();
-                  } else {
-                    records.set(value.source_archive_sha256, structuredClone(value));
+            transaction.objectStore = (requestedStoreName = storeName) => {
+              assert.equal(requestedStoreName, storeName);
+              return {
+                get(key) {
+                  const readRequest = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    readRequest.result = storeData.records.get(key);
+                    readRequest.onsuccess?.();
                     transaction.oncomplete?.();
-                  }
-                });
-                return { result: value.source_archive_sha256 };
-              },
-            });
+                  });
+                  return readRequest;
+                },
+                put(value) {
+                  const writeRequest = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    if (failWrite) {
+                      transaction.error = new Error(sanitizeErrorSentinel);
+                      transaction.onabort?.();
+                      transaction.onerror?.();
+                    } else {
+                      const key = value[storeData.keyPath];
+                      if (key === undefined) {
+                        writeRequest.error = new Error("DataError");
+                        writeRequest.onerror?.();
+                        transaction.error = writeRequest.error;
+                        transaction.onabort?.();
+                        transaction.onerror?.();
+                        return;
+                      }
+                      storeData.records.set(key, structuredClone(value));
+                      writeRequest.result = key;
+                      writeRequest.onsuccess?.();
+                      transaction.oncomplete?.();
+                    }
+                  });
+                  return writeRequest;
+                },
+                delete(key) {
+                  const deleteRequest = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => {
+                    storeData.records.delete(key);
+                    deleteRequest.onsuccess?.();
+                    transaction.oncomplete?.();
+                  });
+                  return deleteRequest;
+                },
+              };
+            };
             return transaction;
           },
         };
         request.result = database;
-        request.onupgradeneeded?.();
+        if (requestedVersion > databaseState.version) {
+          const oldVersion = databaseState.version;
+          databaseState.version = requestedVersion;
+          databaseState.upgrades.push({ oldVersion, newVersion: requestedVersion });
+          request.onupgradeneeded?.({ oldVersion, newVersion: requestedVersion, target: request });
+        }
         request.onsuccess?.();
       });
       return request;
@@ -429,6 +654,34 @@ test("IndexedDB draft save and load restore the source-scoped decisions and part
   assert.equal(loaded.decisions[0].resolution, "REPLACE_CHAPTER");
   assert.equal(loaded.replacements["C-01"], "unfinished synthetic draft");
   assert.equal(await helper.loadOfflineAuthorDecisionDraft("a".repeat(64), factory), null);
+});
+
+test("IndexedDB v1-to-v2 upgrade adds review cues without migrating or changing saved author drafts", async () => {
+  const existingDraft = clone(validDraft());
+  existingDraft.decisions[0].resolution = "KEEP";
+  existingDraft.decisions[0].author_note = "synthetic saved note must survive the schema upgrade";
+  existingDraft.replacements["C-02"] = "synthetic partial draft to preserve";
+  const existingDraftJson = JSON.stringify(existingDraft);
+  const factory = createIndexedDbFactory({
+    initialVersion: 1,
+    initialStores: [{ name: "drafts", keyPath: "source_archive_sha256" }],
+    seedRecords: { drafts: [existingDraft] },
+  });
+
+  assert.equal(JSON.stringify(await helper.loadOfflineAuthorDecisionDraft(sourceHash, factory)), existingDraftJson);
+  const cues = JSON.parse(JSON.stringify(helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(reviewIndex()), sourceHash)));
+  assert.equal(await helper.loadOfflineAuthorDecisionReviewCueIndex(sourceHash, factory), null);
+  assert.equal(factory.__state.version, 2);
+  assert.deepEqual(factory.__state.upgrades, [{ oldVersion: 1, newVersion: 2 }]);
+  assert.deepEqual(factory.__state.createdStores, [{ name: "review-cues", keyPath: "source_archive_sha256" }]);
+  assert.equal(factory.__state.stores.get("drafts").records.size, 1);
+  assert.equal(JSON.stringify(factory.__state.stores.get("drafts").records.get(sourceHash)), existingDraftJson);
+
+  await helper.saveOfflineAuthorDecisionReviewCueIndex(cues, factory);
+  const storedCues = await helper.loadOfflineAuthorDecisionReviewCueIndex(sourceHash, factory);
+  assert.equal(JSON.stringify(storedCues), JSON.stringify(cues));
+  assert.equal(JSON.stringify(await helper.loadOfflineAuthorDecisionDraft(sourceHash, factory)), existingDraftJson);
+  assert.equal(factory.__state.stores.get("drafts").records.size, 1, "the cue index never creates or replaces author draft records");
 });
 
 test("IndexedDB failure returns a safe error and does not claim the draft was saved", async () => {

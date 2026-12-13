@@ -11,16 +11,22 @@ import {
   authorDecisionResolutions,
   createOfflineAuthorDecisionDraft,
   createOfflineAuthorDecisionWorkspaceZip,
+  loadOfflineAuthorReview,
+  loadOfflineAuthorReviewFromCueIndex,
   loadOfflineAuthorDecisionDraft,
+  loadOfflineAuthorDecisionReviewCueIndex,
   loadOfflineAuthorDecisionSourceHash,
+  parseOfflineAuthorDecisionReviewIndex,
   parseOfflineAuthorDecisionBackup,
   parseOfflineAuthorDecisionWorkspaceZip,
   saveOfflineAuthorDecisionDraft,
+  saveOfflineAuthorDecisionReviewCueIndex,
   serializeOfflineAuthorDecisionBackup,
   validateOfflineAuthorDecisionDraft,
   type AuthorDecisionIssueId,
   type AuthorDecisionResolution,
   type OfflineAuthorDecisionDraft,
+  type OfflineAuthorReviewResult,
 } from "../../app/offline-author-decisions";
 
 const issueLabels: Record<AuthorDecisionIssueId, string> = {
@@ -79,10 +85,15 @@ export function OfflineAuthorDecisions() {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [sourceName, setSourceName] = useState("");
+  const [review, setReview] = useState<OfflineAuthorReviewResult | null>(null);
+  const [reviewError, setReviewError] = useState("");
+  const [selectedReviewLocation, setSelectedReviewLocation] = useState<{ chapter: number; paragraph: number } | null>(null);
   const sourceInput = useRef<HTMLInputElement>(null);
   const decisionsInput = useRef<HTMLInputElement>(null);
   const indexInput = useRef<HTMLInputElement>(null);
   const workspaceInput = useRef<HTMLInputElement>(null);
+  const reviewInput = useRef<HTMLInputElement>(null);
+  const sourceBytesRef = useRef<Uint8Array | null>(null);
   const mounted = useRef(true);
   const operationSequence = useRef(0);
   const editSequence = useRef(0);
@@ -213,8 +224,21 @@ export function OfflineAuthorDecisions() {
         throw new Error("no saved workspace");
       }
       const selected = stored ?? freshDraft!;
+      sourceBytesRef.current = new Uint8Array(sourceBytes);
+      setReview(null);
+      setReviewError("");
+      setSelectedReviewLocation(null);
       applyDraft(selected, Boolean(stored));
       setSourceName(source.name);
+      try {
+        const cueIndex = await loadOfflineAuthorDecisionReviewCueIndex(sourceArchiveSha256);
+        if (ownsOperation(activity) && operation === operationSequence.current && cueIndex) {
+          const restoredReview = await loadOfflineAuthorReviewFromCueIndex(cueIndex, sourceBytes, selected);
+          if (ownsOperation(activity) && operation === operationSequence.current) setReview(restoredReview);
+        }
+      } catch {
+        if (ownsOperation(activity) && operation === operationSequence.current) setReviewError("本机回看索引读取失败；作者决定草稿未受影响，可重新导入索引。");
+      }
       setMessage(stored
         ? "已按来源 ZIP 哈希恢复此前保存的本机决定草稿。浏览器只核对文件哈希、决定结构与索引格式；CLI apply 会重新核对索引与来源正文。"
         : storageReadFailed
@@ -253,9 +277,11 @@ export function OfflineAuthorDecisions() {
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (editSequence.current !== startingEditSequence) throw new Error("changed while reading");
       let sourceHash = current?.source_archive_sha256;
+      let importedSourceBytes = sourceBytesRef.current;
       if (source) {
         if (source.size > 49 * 1024 * 1024) throw new Error("invalid source");
-        sourceHash = await loadOfflineAuthorDecisionSourceHash(new Uint8Array(await source.arrayBuffer()));
+        importedSourceBytes = new Uint8Array(await source.arrayBuffer());
+        sourceHash = await loadOfflineAuthorDecisionSourceHash(importedSourceBytes);
       }
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (!sourceHash) throw new Error("missing source");
@@ -267,7 +293,22 @@ export function OfflineAuthorDecisions() {
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (editSequence.current !== startingEditSequence) throw new Error("changed while reading");
       applyDraft(imported, false);
-      if (source) setSourceName(source.name);
+      if (source) {
+        setSourceName(source.name);
+        sourceBytesRef.current = importedSourceBytes;
+        setReview(null);
+        setReviewError("");
+        setSelectedReviewLocation(null);
+        try {
+          const cueIndex = await loadOfflineAuthorDecisionReviewCueIndex(sourceHash!);
+          if (ownsOperation(activity) && operation === operationSequence.current && cueIndex && importedSourceBytes) {
+            const restoredReview = await loadOfflineAuthorReviewFromCueIndex(cueIndex, importedSourceBytes, imported);
+            if (ownsOperation(activity) && operation === operationSequence.current) setReview(restoredReview);
+          }
+        } catch {
+          if (ownsOperation(activity) && operation === operationSequence.current) setReviewError("本机回看索引读取失败；作者决定草稿未受影响，可重新导入索引。");
+        }
+      }
       setMessage(/\.json$/i.test(file.name)
         ? "填写草稿 JSON 已恢复到当前页面，请显式保存到本机后继续。该文件不是 CLI apply 输入；来源 ZIP 本身未被更改。"
         : "CLI 决定工作区 ZIP 已读入当前页面，请保存到本机后继续。来源 ZIP 本身未被导入或更改。");
@@ -277,6 +318,37 @@ export function OfflineAuthorDecisions() {
       releaseOperation(activity);
       if (workspaceInput.current) workspaceInput.current.value = "";
       if (sourceInput.current) sourceInput.current.value = "";
+    }
+  }
+
+  async function importReviewIndex(file?: File) {
+    const current = draftRef.current;
+    const sourceBytes = sourceBytesRef.current;
+    if (!file || !current || !sourceBytes || busy || saving || operationLock.current) return;
+    const activity = acquireOperation("import");
+    if (!activity) return;
+    const operation = ++operationSequence.current;
+    const startingEditSequence = editSequence.current;
+    setReviewError("");
+    setMessage("");
+    try {
+      if (file.size > authorDecisionJsonMaxBytes) throw new Error("invalid input");
+      const json = decodeUtf8(new Uint8Array(await file.arrayBuffer()));
+      if (!ownsOperation(activity) || operation !== operationSequence.current || editSequence.current !== startingEditSequence) return;
+      const cues = parseOfflineAuthorDecisionReviewIndex(json, current.source_archive_sha256);
+      const loaded = await loadOfflineAuthorReview(json, sourceBytes, current);
+      if (!ownsOperation(activity) || operation !== operationSequence.current || editSequence.current !== startingEditSequence) return;
+      await saveOfflineAuthorDecisionReviewCueIndex(cues);
+      if (!ownsOperation(activity) || operation !== operationSequence.current || editSequence.current !== startingEditSequence) return;
+      setReview(loaded);
+      setSelectedReviewLocation(null);
+      setReviewError("");
+      setMessage("审读定位索引已载入并按来源哈希保存在本机；位置仅供人工回看，不代表证据或已核实。决定草稿没有更改。");
+    } catch {
+      if (ownsOperation(activity) && operation === operationSequence.current) setReviewError("审读定位索引无效或本机保存失败；请确认它绑定当前来源 ZIP 后重试。作者决定与备注已保留。");
+    } finally {
+      releaseOperation(activity);
+      if (reviewInput.current) reviewInput.current.value = "";
     }
   }
 
@@ -368,6 +440,10 @@ export function OfflineAuthorDecisions() {
         <button type="button" className="secondary" onClick={() => void loadPreparedFiles()} disabled={busy || saving} aria-busy={busy}><FileUp size={15} />{busy ? "正在验证本机文件…" : "载入并恢复此来源工作区"}</button>
         {sourceName && <span className="muted" role="status" style={{ minWidth: 0, overflowWrap: "anywhere" }}>当前来源文件：{sourceName}</span>}
       </div>
+      {draft && <div className="stack" style={{ gap: 6 }}>
+        <label className="field"><span>C-01–C-05 原稿回看索引（可选）</span><input ref={reviewInput} type="file" accept=".json,application/json" aria-label="导入审读定位索引" disabled={busy || saving} onChange={(event) => void importReviewIndex(event.currentTarget.files?.[0])} /></label>
+        <small className="muted">索引只按来源 ZIP SHA-256 匹配，并独立保存在本机；定位仅供人工回看，不代表证据或已核实。它不进入决定草稿 JSON 或 CLI ZIP。</small>
+      </div>}
       <div className="row" style={{ flexWrap: "wrap" }}>
         <input ref={workspaceInput} type="file" accept=".zip,application/zip,.json,application/json" aria-label="导入决定工作区或填写草稿备份" hidden disabled={busy || saving} onChange={() => void importWorkspace()} />
         <button type="button" className="secondary" disabled={busy || saving} onClick={() => workspaceInput.current?.click()}><FileUp size={15} />导入已导出的决定工作区</button>
@@ -411,9 +487,19 @@ export function OfflineAuthorDecisions() {
                 const authorNote = event.target.value;
                 updateDraft((current) => ({ ...current, decisions: current.decisions.map((row) => row.issue_id === item.issue_id ? { ...row, author_note: authorNote } : row) }));
               }} /></label>
+              {review?.issues[item.issue_id]?.length ? <div className="stack" style={{ gap: 6 }}>
+                <small className="muted">原稿回看位置（仅供人工回看，不代表证据或已核实）</small>
+                <div className="row" style={{ flexWrap: "wrap" }}>{review.issues[item.issue_id].map((location) => <button key={`${location.chapter}:${location.paragraph}`} type="button" className="secondary" aria-label={`${item.issue_id} 第${location.chapter}章第${location.paragraph}段`} onClick={() => setSelectedReviewLocation(location)}>第{location.chapter}章第{location.paragraph}段</button>)}</div>
+                {review.questions[item.issue_id] && <small className="muted">{review.questions[item.issue_id]}</small>}
+              </div> : null}
             </fieldset>;
           })}
         </div>
+        {review && selectedReviewLocation && <section className="stack" aria-label="原稿回看段落" style={{ minWidth: 0, border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+          <strong>第{selectedReviewLocation.chapter}章第{selectedReviewLocation.paragraph}段</strong>
+          <p className="muted">仅在当前页面内存显示；关闭或切换来源后清除。此位置不构成证据或核实结果。</p>
+          <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{review.paragraphs[selectedReviewLocation.chapter]?.[selectedReviewLocation.paragraph - 1] ?? "该位置在当前来源中不存在。"}</p>
+        </section>}
         <div className="row" style={{ flexWrap: "wrap" }}>
           <button type="button" className="secondary" onClick={() => void saveDraft()} disabled={saving || busy} aria-busy={saving}><Save size={15} />{saving ? "正在保存本机草稿…" : "保存作者决定到本机"}</button>
           <button type="button" className="secondary" onClick={exportDraftBackup} disabled={busy || saving} aria-busy={false}><Download size={15} />下载填写草稿 JSON</button>
@@ -422,6 +508,7 @@ export function OfflineAuthorDecisions() {
         <p className="muted" role="status">文学评估：NOT_ASSESSED · 质量批准：NOT_GRANTED。决定表保存或 ZIP 导出不会应用决定；候选只由作者在本机显式运行 apply_author_decisions.py 生成。</p>
       </>}
       {error && <p className="field-error" role="alert">{error}</p>}
+      {reviewError && <p className="field-error" role="alert">{reviewError}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
     </div>
   </SectionCard>;

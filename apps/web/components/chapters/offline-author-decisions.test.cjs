@@ -14,6 +14,34 @@ const sourceHash = "a".repeat(64);
 const sentinel = "SYNTHETIC_PRIVATE_AUTHOR_NOTE_NOT_A_REAL_SOURCE";
 const indexRows = Array.from({ length: 12 }, (_, index) => ({ chapter_number: index + 1, body_sha256: `${index.toString(16).padStart(2, "0")}`.repeat(32) }));
 const decisionRows = issueIds.map((issue_id) => ({ issue_id, resolution: "UNDECIDED", chapter_number: null, expected_body_sha256: null, replacement_file: null, author_note: "" }));
+const reviewParagraphs = {
+  2: ["SYNTHETIC_CHAPTER_2_PARAGRAPH_1", "SYNTHETIC_CHAPTER_2_PARAGRAPH_2", "SYNTHETIC_CHAPTER_2_PARAGRAPH_3"],
+  6: ["SYNTHETIC_CHAPTER_6_PARAGRAPH_1"],
+};
+const reviewQuestion = "合成待核问题：请作者判断此处，不由程序代为决定。";
+const reviewResult = {
+  issues: Object.fromEntries(issueIds.map((issueId) => [issueId, issueId === "C-01" ? [{ chapter: 2, paragraph: 2 }] : []])),
+  paragraphs: reviewParagraphs,
+  questions: { "C-01": reviewQuestion },
+};
+const reviewIndexFile = JSON.stringify({
+  schema: "tidal-echo-c01-c05-chapter-review-index.v1",
+  source_archive_sha256: sourceHash,
+  record_source: "synthetic-source-index.json",
+  privacy: "POSITIONS_ONLY_NO_EXCERPTS",
+  items: issueIds.map((item_id) => ({
+    item_id,
+    assessment: "INSUFFICIENT_EVIDENCE",
+    reason_code: "NO_INDEPENDENT_SOURCE_OR_AUTHOR_DECISION",
+    author_decision_present: false,
+    revision_applied_present: false,
+    candidate_locator_count: item_id === "C-01" ? 1 : 0,
+    candidate_paragraphs_by_chapter: item_id === "C-01" ? { "2": [2] } : {},
+  })),
+  interpretation: "Synthetic locator-only metadata.",
+  literary_quality_status: "NOT_ASSESSED",
+  quality_approval: "NOT_GRANTED",
+});
 
 function file(name, value) {
   const bytes = Buffer.from(value, "utf8");
@@ -32,7 +60,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function createComponentHarness({ savedDrafts = new Map(), saveMode = "success", saveGate = null, exportGate = null } = {}) {
+function createComponentHarness({ savedDrafts = new Map(), savedReviewCues = new Map(), saveMode = "success", saveGate = null, exportGate = null } = {}) {
   const hookSlots = [];
   let hookIndex = 0;
   let component;
@@ -40,12 +68,14 @@ function createComponentHarness({ savedDrafts = new Map(), saveMode = "success",
   let effectCleanup = null;
   let saveCalls = 0;
   let exportCalls = 0;
+  let reviewCueSaveCalls = 0;
   const downloads = [];
   const objectUrls = new Map();
   const windowListeners = new Map();
   const documentListeners = new Map();
   const fileInputs = new Map();
   const messages = [];
+  const reviewLoadCalls = [];
   const exportedBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]);
   let exportedDraft = null;
   let fileInputClicks = 0;
@@ -57,6 +87,31 @@ function createComponentHarness({ savedDrafts = new Map(), saveMode = "success",
     authorDecisionJsonMaxBytes: 1024 * 1024,
     authorDecisionReplacementMaxBytes: 16 * 1024 * 1024,
     loadOfflineAuthorDecisionSourceHash: async () => sourceHash,
+    parseOfflineAuthorDecisionReviewIndex(indexJson, expectedHash) {
+      const parsed = JSON.parse(indexJson);
+      if (parsed.source_archive_sha256 !== expectedHash || parsed.privacy !== "POSITIONS_ONLY_NO_EXCERPTS"
+        || parsed.literary_quality_status !== "NOT_ASSESSED" || parsed.quality_approval !== "NOT_GRANTED") throw new Error("invalid review index");
+      return {
+        source_archive_sha256: expectedHash,
+        items: parsed.items.map((item) => ({
+          issue_id: item.item_id,
+          locations: Object.entries(item.candidate_paragraphs_by_chapter).flatMap(([chapter, paragraphs]) => paragraphs.map((paragraph) => ({ chapter_number: Number(chapter), paragraph_number: paragraph }))),
+        })),
+      };
+    },
+    async loadOfflineAuthorDecisionReviewCueIndex(hash) { return savedReviewCues.has(hash) ? structuredClone(savedReviewCues.get(hash)) : null; },
+    async saveOfflineAuthorDecisionReviewCueIndex(value) {
+      reviewCueSaveCalls += 1;
+      savedReviewCues.set(value.source_archive_sha256, structuredClone(value));
+    },
+    async loadOfflineAuthorReviewFromCueIndex(cues, bytes, draft) {
+      reviewLoadCalls.push({ cues: structuredClone(cues), bytes: Array.from(bytes), draft: structuredClone(draft) });
+      return structuredClone(reviewResult);
+    },
+    async loadOfflineAuthorReview(indexJson, bytes, draft) {
+      reviewLoadCalls.push({ indexJson, bytes: Array.from(bytes), draft: structuredClone(draft) });
+      return structuredClone(reviewResult);
+    },
     async loadOfflineAuthorDecisionDraft(hash) { return savedDrafts.has(hash) ? structuredClone(savedDrafts.get(hash)) : null; },
     createOfflineAuthorDecisionDraft(hash, decisionsJson, sourceIndexJson) {
       const decisions = JSON.parse(decisionsJson);
@@ -259,10 +314,13 @@ function createComponentHarness({ savedDrafts = new Map(), saveMode = "success",
     objectUrls,
     mocks,
     messages,
+    reviewLoadCalls,
+    savedReviewCues,
     savedDrafts,
     get tree() { return tree; },
     get saveCalls() { return saveCalls; },
     get exportCalls() { return exportCalls; },
+    get reviewCueSaveCalls() { return reviewCueSaveCalls; },
     get exportedDraft() { return exportedDraft; },
     get fileInputClicks() { return fileInputClicks; },
     unmount() { effectCleanup?.(); },
@@ -292,6 +350,23 @@ function loadFirstWorkspace(harness) {
   assert.ok(load);
   load.props.onClick();
   return flush();
+}
+
+async function importReviewIndex(harness, selectedFile = file("synthetic-review-locations.json", reviewIndexFile)) {
+  const label = "导入审读定位索引";
+  harness.setFile(label, selectedFile);
+  const input = harness.find(harness.tree, (node) => node.type === "input" && node.props["aria-label"] === label);
+  assert.ok(input, "the review locator has an accessible file input");
+  assert.match(input.props.accept, /\.json/);
+  assert.equal(typeof input.props.onChange, "function", "selecting an index imports it without a second action");
+  const target = harness.fileInputs.get(label);
+  input.props.onChange({ target, currentTarget: target });
+  await flush();
+  harness.render();
+}
+
+function reviewLocationButton(harness) {
+  return harness.find(harness.tree, (node) => node.type === "button" && node.props["aria-label"] === "C-01 第2章第2段");
 }
 
 test("the integrated workbench exposes all five undecided items and keeps quality unapproved", async () => {
@@ -611,6 +686,238 @@ test("a portable workspace ZIP can be imported with only its matching source ZIP
   harness.render();
   assert.match(harness.text(harness.tree), /CLI 决定工作区 ZIP 已读入当前页面/);
   assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "portable synthetic note");
+  assert.match(harness.text(harness.tree), /有未保存修改/);
+  harness.unmount();
+});
+
+test("review locator import uses the loaded source and clicking its accessible position shows only that paragraph", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  assert.doesNotMatch(harness.text(harness.tree), /SYNTHETIC_CHAPTER_/);
+
+  await importReviewIndex(harness);
+
+  assert.equal(harness.reviewLoadCalls.length, 1);
+  assert.equal(harness.reviewLoadCalls[0].indexJson, reviewIndexFile);
+  assert.deepEqual(harness.reviewLoadCalls[0].bytes, Array.from(Buffer.from("synthetic zip bytes", "utf8")), "the helper receives the ZIP loaded earlier, after the file input was cleared");
+  assert.equal(harness.reviewLoadCalls[0].draft.source_archive_sha256, sourceHash);
+  assert.deepEqual(harness.reviewLoadCalls[0].draft.source_index, indexRows);
+  assert.equal(harness.reviewCueSaveCalls, 1, "a valid position-only index is saved independently from the author draft");
+  assert.deepEqual(harness.savedReviewCues.get(sourceHash), {
+    source_archive_sha256: sourceHash,
+    items: issueIds.map((issueId) => ({ issue_id: issueId, locations: issueId === "C-01" ? [{ chapter_number: 2, paragraph_number: 2 }] : [] })),
+  });
+  assert.match(harness.text(harness.tree), new RegExp(reviewQuestion));
+  const position = reviewLocationButton(harness);
+  assert.ok(position, "C-01 exposes its chapter and paragraph as a keyboard-accessible button");
+  assert.equal(position.props.type, "button");
+  assert.doesNotMatch(harness.text(harness.tree), /SYNTHETIC_CHAPTER_/, "import does not open the whole manuscript");
+
+  position.props.onClick();
+  harness.render();
+
+  assert.match(harness.text(harness.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_2/);
+  assert.doesNotMatch(harness.text(harness.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_[13]|SYNTHETIC_CHAPTER_6_PARAGRAPH_1/);
+  harness.unmount();
+});
+
+test("review navigation leaves author notes, decisions and the saved-draft state unchanged", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.select("C-01 作者决定", "KEEP");
+  harness.setTextInput("C-01 作者说明", "synthetic author decision that the locator must not replace");
+  harness.button("保存作者决定到本机").props.onClick();
+  await flush();
+  harness.render();
+  const savedBefore = JSON.stringify(harness.savedDrafts.get(sourceHash));
+
+  await importReviewIndex(harness);
+  const position = reviewLocationButton(harness);
+  assert.ok(position);
+  position.props.onClick();
+  harness.render();
+
+  for (const issueId of issueIds) {
+    const resolution = harness.find(harness.tree, (node) => node.type === "select" && node.props["aria-label"] === `${issueId} 作者决定`);
+    assert.equal(resolution.props.value, issueId === "C-01" ? "KEEP" : "UNDECIDED");
+  }
+  assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "synthetic author decision that the locator must not replace");
+  assert.equal(JSON.stringify(harness.savedDrafts.get(sourceHash)), savedBefore);
+  assert.equal(harness.saveCalls, 1, "reading evidence does not perform another local save");
+  assert.equal(harness.button("导出 CLI 决定工作区 ZIP").props.disabled, false, "viewing a locator does not make a saved decision draft dirty");
+  assert.match(harness.text(harness.tree), /NOT_ASSESSED/);
+  assert.match(harness.text(harness.tree), /NOT_GRANTED/);
+  harness.unmount();
+});
+
+test("review locations and displayed source paragraphs stay out of both decision exports", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.setTextInput("C-01 作者说明", "synthetic saved note for export");
+  harness.button("保存作者决定到本机").props.onClick();
+  await flush();
+  harness.render();
+  const savedBefore = JSON.stringify(harness.savedDrafts.get(sourceHash));
+  await importReviewIndex(harness);
+  const position = reviewLocationButton(harness);
+  assert.ok(position);
+  position.props.onClick();
+  harness.render();
+
+  harness.button("导出 CLI 决定工作区 ZIP").props.onClick();
+  await flush();
+  harness.render();
+  assert.equal(harness.exportCalls, 1);
+  assert.equal(JSON.stringify(harness.exportedDraft), savedBefore, "CLI export receives only the saved decision draft");
+  assert.equal(harness.downloads[0].filename, "author-decision-workspace.zip");
+
+  harness.button("下载填写草稿 JSON").props.onClick();
+  await flush();
+  harness.render();
+  assert.equal(harness.downloads[1].filename, "author-decision-draft.json");
+  const backup = JSON.parse(harness.downloads[1].blob.bytes.toString("utf8"));
+  assert.equal(JSON.stringify(backup.draft), savedBefore, "JSON backup also excludes the separate review locator state");
+  assert.doesNotMatch(JSON.stringify(backup), /SYNTHETIC_CHAPTER_|合成待核问题/);
+  harness.unmount();
+});
+
+test("saved review cues reload for the same source without changing the independently saved author draft", async () => {
+  const savedDrafts = new Map();
+  const savedReviewCues = new Map();
+  const first = createComponentHarness({ savedDrafts, savedReviewCues });
+  first.render();
+  await loadFirstWorkspace(first);
+  first.render();
+  first.setTextInput("C-01 作者说明", "synthetic persisted author note");
+  first.button("保存作者决定到本机").props.onClick();
+  await flush();
+  first.render();
+  const savedDraftJson = JSON.stringify(savedDrafts.get(sourceHash));
+  await importReviewIndex(first);
+  assert.equal(first.reviewCueSaveCalls, 1);
+  first.unmount();
+
+  const reopened = createComponentHarness({ savedDrafts, savedReviewCues });
+  reopened.render();
+  reopened.setFile("选择来源 ZIP", file("same-synthetic-source.zip", "synthetic zip bytes"));
+  reopened.button("载入并恢复此来源工作区").props.onClick();
+  await flush();
+  reopened.render();
+
+  const position = reviewLocationButton(reopened);
+  assert.ok(position, "the stored locator is rehydrated with its matching saved source");
+  assert.equal(reopened.reviewCueSaveCalls, 0, "reading a cue does not rewrite it");
+  assert.deepEqual(reopened.reviewLoadCalls[0].cues, savedReviewCues.get(sourceHash));
+  assert.equal(JSON.stringify(savedDrafts.get(sourceHash)), savedDraftJson, "restoring a cue leaves the author draft byte-for-byte unchanged");
+  assert.equal(reopened.find(reopened.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "synthetic persisted author note");
+  position.props.onClick();
+  reopened.render();
+  assert.match(reopened.text(reopened.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_2/);
+  reopened.unmount();
+});
+
+test("successfully switching the loaded source clears old review positions, questions and visible source paragraphs", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  await importReviewIndex(harness);
+  const position = reviewLocationButton(harness);
+  assert.ok(position);
+  position.props.onClick();
+  harness.render();
+  assert.match(harness.text(harness.tree), /SYNTHETIC_CHAPTER_2_PARAGRAPH_2/);
+
+  const otherHash = "b".repeat(64);
+  harness.mocks.loadOfflineAuthorDecisionSourceHash = async () => otherHash;
+  harness.setFile("选择来源 ZIP", file("different-synthetic-source.zip", "different synthetic zip bytes"));
+  harness.setFile("选择作者决定 JSON", file("author-decisions.json", JSON.stringify({ ...JSON.parse(decisionsFile), source_archive_sha256: otherHash })));
+  harness.setFile("选择来源章节哈希索引", file("source-index.json", indexFile));
+  harness.button("载入并恢复此来源工作区").props.onClick();
+  await flush();
+  harness.render();
+
+  assert.match(harness.text(harness.tree), new RegExp(otherHash));
+  assert.equal(reviewLocationButton(harness), null);
+  assert.doesNotMatch(harness.text(harness.tree), /SYNTHETIC_CHAPTER_|合成待核问题/);
+  assert.equal(harness.reviewLoadCalls.length, 1, "changing sources does not reuse the old locator against the new ZIP");
+  harness.unmount();
+});
+
+test("an invalid review index reports a safe error and keeps unsaved author decisions, notes and replacement text", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.select("C-01 作者决定", "REPLACE_CHAPTER");
+  harness.select("C-01 替换章节", "4");
+  harness.setTextInput("C-01 替换章节正文", "synthetic unfinished replacement to retain");
+  harness.setTextInput("C-01 作者说明", "synthetic unsaved note to retain");
+  harness.mocks.loadOfflineAuthorReview = async () => { throw new Error(sentinel); };
+
+  await importReviewIndex(harness, file("broken-review.json", "{"));
+
+  const alert = harness.find(harness.tree, (node) => node.props?.role === "alert");
+  assert.ok(alert, "an index failure has an accessible error");
+  assert.ok(harness.text(alert).trim());
+  assert.doesNotMatch(harness.text(harness.tree), new RegExp(sentinel));
+  assert.equal(harness.find(harness.tree, (node) => node.type === "select" && node.props["aria-label"] === "C-01 作者决定").props.value, "REPLACE_CHAPTER");
+  assert.equal(harness.find(harness.tree, (node) => node.type === "select" && node.props["aria-label"] === "C-01 替换章节").props.value, 4);
+  assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 替换章节正文").props.value, "synthetic unfinished replacement to retain");
+  assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "synthetic unsaved note to retain");
+  assert.match(harness.text(harness.tree), /有未保存修改/);
+  assert.equal(harness.saveCalls, 0);
+  assert.equal(harness.savedDrafts.has(sourceHash), false);
+  assert.equal(reviewLocationButton(harness), null);
+  harness.unmount();
+});
+
+test("a valid review index can be imported after a failure without losing the current author note", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.setTextInput("C-01 作者说明", "synthetic note across locator retry");
+  const loadReview = harness.mocks.loadOfflineAuthorReview;
+  harness.mocks.loadOfflineAuthorReview = async () => { throw new Error(sentinel); };
+  await importReviewIndex(harness, file("invalid-review.json", "{}"));
+  assert.ok(harness.find(harness.tree, (node) => node.props?.role === "alert"));
+
+  harness.mocks.loadOfflineAuthorReview = loadReview;
+  await importReviewIndex(harness);
+
+  assert.ok(reviewLocationButton(harness), "a failed import releases its operation guard for retry");
+  assert.equal(harness.find(harness.tree, (node) => node.props?.role === "alert"), null);
+  assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "synthetic note across locator retry");
+  assert.match(harness.text(harness.tree), /有未保存修改/);
+  harness.unmount();
+});
+
+test("cancelling the review index chooser does not call the helper or discard the current author input", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.setTextInput("C-01 作者说明", "synthetic note after a cancelled chooser");
+  const label = "导入审读定位索引";
+  const input = harness.find(harness.tree, (node) => node.type === "input" && node.props["aria-label"] === label);
+  assert.ok(input);
+  const target = harness.fileInputs.get(label);
+  assert.equal(target.files.length, 0);
+
+  input.props.onChange({ target, currentTarget: target });
+  await flush();
+  harness.render();
+
+  assert.equal(harness.reviewLoadCalls.length, 0);
+  assert.equal(harness.find(harness.tree, (node) => node.props?.role === "alert"), null);
+  assert.equal(harness.find(harness.tree, (node) => node.type === "textarea" && node.props["aria-label"] === "C-01 作者说明").props.value, "synthetic note after a cancelled chooser");
   assert.match(harness.text(harness.tree), /有未保存修改/);
   harness.unmount();
 });
