@@ -162,6 +162,90 @@ test("partial replacement text remains in the draft and a third-chapter replacem
   rejectWithoutLeaking(() => helper.createOfflineAuthorDecisionDraft(sourceHash, JSON.stringify(frozen), sourceIndexJson));
 });
 
+test("portable JSON backup round trips a partial replacement and source-bound author notes", () => {
+  const input = decisions(sourceHash);
+  input.decisions[0].resolution = "REPLACE_CHAPTER";
+  input.decisions[0].author_note = "synthetic author decision note";
+  const draft = helper.createOfflineAuthorDecisionDraft(sourceHash, JSON.stringify(input), sourceIndexJson, {
+    "C-01": "unfinished synthetic replacement 🌊",
+  });
+
+  const backupJson = helper.serializeOfflineAuthorDecisionBackup(draft);
+  const backup = JSON.parse(backupJson);
+  assert.deepEqual(Object.keys(backup).sort(), [
+    "draft", "literary_quality_status", "quality_approval", "schema_version", "source_archive_sha256",
+  ].sort());
+  assert.equal(backup.schema_version, "offline-author-decision-backup.v1");
+  assert.equal(backup.source_archive_sha256, sourceHash);
+  assert.equal(backup.literary_quality_status, "NOT_ASSESSED");
+  assert.equal(backup.quality_approval, "NOT_GRANTED");
+
+  const restored = helper.parseOfflineAuthorDecisionBackup(backupJson, sourceHash);
+  assert.equal(restored.source_archive_sha256, sourceHash);
+  assert.equal(restored.decisions[0].chapter_number, null, "an unfinished decision need not select a chapter yet");
+  assert.equal(restored.decisions[0].author_note, "synthetic author decision note");
+  assert.equal(restored.replacements["C-01"], "unfinished synthetic replacement 🌊");
+  assert.equal(restored.updated_at, draft.updated_at);
+  assert.equal(restored.source_index[1].body_sha256, draft.source_index[1].body_sha256);
+});
+
+test("portable JSON backup accepts author notes larger than the CLI decisions-file limit", () => {
+  const input = decisions(sourceHash);
+  input.decisions[0].author_note = "synthetic-author-note-".repeat(60_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(input), "utf8") > helper.authorDecisionJsonMaxBytes);
+  const draft = helper.createOfflineAuthorDecisionDraft(sourceHash, JSON.stringify(input), sourceIndexJson);
+  const backup = helper.serializeOfflineAuthorDecisionBackup(draft);
+  assert.ok(Buffer.byteLength(backup, "utf8") <= helper.authorDecisionBackupMaxBytes);
+  const restored = helper.parseOfflineAuthorDecisionBackup(backup, sourceHash);
+  assert.equal(restored.decisions[0].author_note.length, input.decisions[0].author_note.length);
+  assert.equal(restored.decisions[0].author_note.startsWith("synthetic-author-note-"), true);
+});
+
+test("large author notes survive portable backup and CLI workspace ZIP without widening member or archive limits", async () => {
+  const input = decisions(sourceHash);
+  input.decisions[0].author_note = "synthetic-large-author-note-".repeat(60_000);
+  const draft = helper.createOfflineAuthorDecisionDraft(sourceHash, JSON.stringify(input), sourceIndexJson);
+
+  const backup = helper.serializeOfflineAuthorDecisionBackup(draft);
+  assert.ok(Buffer.byteLength(backup, "utf8") > helper.authorDecisionJsonMaxBytes);
+  const restoredBackup = helper.parseOfflineAuthorDecisionBackup(backup, sourceHash);
+  assert.equal(restoredBackup.decisions[0].author_note, input.decisions[0].author_note);
+
+  const zip = await helper.createOfflineAuthorDecisionWorkspaceZip(restoredBackup);
+  assert.ok(zip.byteLength > helper.authorDecisionJsonMaxBytes);
+  assert.ok(zip.byteLength <= helper.authorDecisionBackupMaxBytes);
+  const restoredZip = helper.parseOfflineAuthorDecisionWorkspaceZip(zip, sourceHash);
+  assert.equal(restoredZip.decisions[0].author_note, input.decisions[0].author_note);
+
+  const files = await helper.buildOfflineAuthorDecisionWorkspaceFiles(restoredBackup);
+  const oversizedIndex = files.map((file) => file.name === "source-index.json"
+    ? { ...file, content: " ".repeat(helper.authorDecisionJsonMaxBytes + 1) }
+    : file);
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionWorkspaceZip(
+    delivery.createStoredZip(oversizedIndex), sourceHash,
+  ));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionWorkspaceZip(
+    new Uint8Array(helper.authorDecisionBackupMaxBytes + 1), sourceHash,
+  ));
+});
+
+test("portable JSON backup rejects a wrong source, malformed schema and oversized input without leaking it", () => {
+  const draft = validDraft();
+  const backupJson = helper.serializeOfflineAuthorDecisionBackup(draft);
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionBackup(backupJson, "f".repeat(64)));
+
+  const extraKey = JSON.parse(backupJson);
+  extraKey.private_text = sanitizeErrorSentinel;
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionBackup(JSON.stringify(extraKey), sourceHash));
+  const wrongQuality = JSON.parse(backupJson);
+  wrongQuality.quality_approval = "APPROVED";
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionBackup(JSON.stringify(wrongQuality), sourceHash));
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionBackup("{invalid synthetic JSON", sourceHash));
+
+  const oversized = " ".repeat(helper.authorDecisionBackupMaxBytes + 1);
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionBackup(oversized, sourceHash));
+});
+
 test("a source chapter can be selected for replacement only once", () => {
   const duplicate = decisions(sourceHash);
   duplicate.decisions[0].resolution = "REPLACE_CHAPTER";

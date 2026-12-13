@@ -5,6 +5,7 @@ export const authorDecisionResolutions = ["UNDECIDED", "DEFER", "KEEP", "REPLACE
 export const authorDecisionSourceMaxBytes = 49 * 1024 * 1024;
 export const authorDecisionReplacementMaxBytes = 16 * 1024 * 1024;
 export const authorDecisionJsonMaxBytes = 1024 * 1024;
+export const authorDecisionBackupMaxBytes = 82 * 1024 * 1024;
 export const authorDecisionDraftSchema = "offline-author-decision-draft.v1" as const;
 
 export type AuthorDecisionIssueId = typeof authorDecisionIssueIds[number];
@@ -239,6 +240,110 @@ export function validateOfflineAuthorDecisionDraft(value: unknown): OfflineAutho
   };
 }
 
+const authorDecisionBackupSchema = "offline-author-decision-backup.v1" as const;
+
+function validateAuthorDecisionBackupPayload(draft: OfflineAuthorDecisionDraft) {
+  const encoder = new TextEncoder();
+  for (const replacement of Object.values(draft.replacements)) {
+    if (encoder.encode(replacement).byteLength > authorDecisionReplacementMaxBytes) throw safeError();
+  }
+}
+
+function rejectDuplicateJsonKeys(json: string) {
+  let cursor = 0;
+  const skipWhitespace = () => {
+    while (cursor < json.length && /[\u0009\u000a\u000d\u0020]/.test(json[cursor])) cursor += 1;
+  };
+  const readString = () => {
+    const start = cursor++;
+    while (cursor < json.length) {
+      if (json[cursor] === "\\") { cursor += 2; continue; }
+      if (json[cursor] === '"') { cursor += 1; return JSON.parse(json.slice(start, cursor)) as string; }
+      cursor += 1;
+    }
+    throw safeError();
+  };
+  const readValue = (): void => {
+    skipWhitespace();
+    if (json[cursor] === '"') { readString(); return; }
+    if (json[cursor] === "{") {
+      cursor += 1;
+      skipWhitespace();
+      if (json[cursor] === "}") { cursor += 1; return; }
+      const keys = new Set<string>();
+      while (cursor < json.length) {
+        skipWhitespace();
+        if (json[cursor] !== '"') throw safeError();
+        const key = readString();
+        if (keys.has(key)) throw safeError();
+        keys.add(key);
+        skipWhitespace();
+        if (json[cursor++] !== ":") throw safeError();
+        readValue();
+        skipWhitespace();
+        if (json[cursor] === "}") { cursor += 1; return; }
+        if (json[cursor++] !== ",") throw safeError();
+      }
+      throw safeError();
+    }
+    if (json[cursor] === "[") {
+      cursor += 1;
+      skipWhitespace();
+      if (json[cursor] === "]") { cursor += 1; return; }
+      while (cursor < json.length) {
+        readValue();
+        skipWhitespace();
+        if (json[cursor] === "]") { cursor += 1; return; }
+        if (json[cursor++] !== ",") throw safeError();
+      }
+      throw safeError();
+    }
+    while (cursor < json.length && !/[\u0009\u000a\u000d\u0020,\]}]/.test(json[cursor])) cursor += 1;
+    if (cursor === 0) throw safeError();
+  };
+
+  try {
+    readValue();
+    skipWhitespace();
+    if (cursor !== json.length) throw safeError();
+  } catch {
+    throw safeError();
+  }
+}
+
+export function serializeOfflineAuthorDecisionBackup(draftValue: unknown): string {
+  const draft = validateOfflineAuthorDecisionDraft(draftValue);
+  validateAuthorDecisionBackupPayload(draft);
+  const backup = {
+    schema_version: authorDecisionBackupSchema,
+    source_archive_sha256: draft.source_archive_sha256,
+    draft,
+    literary_quality_status: "NOT_ASSESSED",
+    quality_approval: "NOT_GRANTED",
+  };
+  const serialized = `${JSON.stringify(backup, null, 2)}\n`;
+  if (new TextEncoder().encode(serialized).byteLength > authorDecisionBackupMaxBytes) throw safeError();
+  return serialized;
+}
+
+export function parseOfflineAuthorDecisionBackup(json: string, sourceArchiveSha256: string): OfflineAuthorDecisionDraft {
+  if (typeof json !== "string" || !shaPattern.test(sourceArchiveSha256)
+    || new TextEncoder().encode(json).byteLength > authorDecisionBackupMaxBytes) throw safeError();
+  let value: unknown;
+  try { value = JSON.parse(json) as unknown; } catch { throw safeError(); }
+  rejectDuplicateJsonKeys(json);
+  if (!isRecord(value)
+    || !hasExactKeys(value, ["schema_version", "source_archive_sha256", "draft", "literary_quality_status", "quality_approval"])
+    || value.schema_version !== authorDecisionBackupSchema
+    || value.source_archive_sha256 !== sourceArchiveSha256
+    || value.literary_quality_status !== "NOT_ASSESSED"
+    || value.quality_approval !== "NOT_GRANTED") throw safeError();
+  const draft = validateOfflineAuthorDecisionDraft(value.draft);
+  if (draft.source_archive_sha256 !== sourceArchiveSha256) throw safeError();
+  validateAuthorDecisionBackupPayload(draft);
+  return draft;
+}
+
 function validateForExport(draftValue: unknown) {
   const draft = validateOfflineAuthorDecisionDraft(draftValue);
   const assigned = new Set<number>();
@@ -279,7 +384,7 @@ export async function buildOfflineAuthorDecisionWorkspaceFiles(draftValue: unkno
   };
   const decisionsContent = `${JSON.stringify(decisionFile, null, 2)}\n`;
   const indexContent = `${JSON.stringify(draft.source_index, null, 2)}\n`;
-  if (new TextEncoder().encode(decisionsContent).byteLength > authorDecisionJsonMaxBytes
+  if (new TextEncoder().encode(decisionsContent).byteLength > authorDecisionBackupMaxBytes
     || new TextEncoder().encode(indexContent).byteLength > authorDecisionJsonMaxBytes) throw safeError();
   const output = [
     { name: "author-decisions.json", content: decisionsContent },
@@ -322,8 +427,9 @@ function parseStoredWorkspaceZip(bytes: Uint8Array) {
     const name = decoder.decode(bytes.subarray(central + 46, central + 46 + nameLength));
     const size = view.getUint32(central + 24, true);
     const checksum = view.getUint32(central + 16, true);
-    const limit = name === "author-decisions.json" || name === "source-index.json" ? authorDecisionJsonMaxBytes
-      : name.startsWith("replacement-") ? authorDecisionReplacementMaxBytes : 16 * 1024;
+    const limit = name === "author-decisions.json" ? authorDecisionBackupMaxBytes
+      : name === "source-index.json" ? authorDecisionJsonMaxBytes
+        : name.startsWith("replacement-") ? authorDecisionReplacementMaxBytes : 16 * 1024;
     if (next > end || view.getUint32(central + 20, true) !== size || size > limit || output.has(name)
       || !/^(author-decisions\.json|source-index\.json|README\.txt|replacement-C-0[1-5]\.txt)$/.test(name)
       || local + 30 + nameLength + size > directoryOffset) throw safeError();

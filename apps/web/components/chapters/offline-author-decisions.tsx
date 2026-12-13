@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, FileUp, Save } from "lucide-react";
 import { SectionCard } from "../ui/primitives";
 import {
+  authorDecisionBackupMaxBytes,
   authorDecisionIssueIds,
   authorDecisionJsonMaxBytes,
   authorDecisionReplacementMaxBytes,
@@ -12,8 +13,10 @@ import {
   createOfflineAuthorDecisionWorkspaceZip,
   loadOfflineAuthorDecisionDraft,
   loadOfflineAuthorDecisionSourceHash,
+  parseOfflineAuthorDecisionBackup,
   parseOfflineAuthorDecisionWorkspaceZip,
   saveOfflineAuthorDecisionDraft,
+  serializeOfflineAuthorDecisionBackup,
   validateOfflineAuthorDecisionDraft,
   type AuthorDecisionIssueId,
   type AuthorDecisionResolution,
@@ -53,6 +56,21 @@ function downloadWorkspace(bytes: Uint8Array) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function downloadDraftBackup(json: string) {
+  const bytes = new TextEncoder().encode(json);
+  const owned = new Uint8Array(bytes.byteLength);
+  owned.set(bytes);
+  const blob = new Blob([owned.buffer], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "author-decision-draft.json";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function OfflineAuthorDecisions() {
   const [draft, setDraft] = useState<OfflineAuthorDecisionDraft | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -71,13 +89,13 @@ export function OfflineAuthorDecisions() {
   const draftRef = useRef<OfflineAuthorDecisionDraft | null>(null);
   const savedSequence = useRef(0);
   const dirtyRef = useRef(false);
-  const operationLock = useRef<{ kind: "load" | "import" | "save" | "export"; token: symbol } | null>(null);
+  const operationLock = useRef<{ kind: "load" | "import" | "save" | "export" | "backup"; token: symbol } | null>(null);
 
-  function acquireOperation(kind: "load" | "import" | "save" | "export") {
+  function acquireOperation(kind: "load" | "import" | "save" | "export" | "backup") {
     if (operationLock.current) return null;
     const operation = { kind, token: Symbol(kind) };
     operationLock.current = operation;
-    setBusy(kind !== "save");
+    setBusy(kind !== "save" && kind !== "backup");
     setSaving(kind === "save");
     return operation;
   }
@@ -218,10 +236,10 @@ export function OfflineAuthorDecisions() {
     const source = sourceInput.current?.files?.[0];
     if (busy || saving || operationLock.current) return;
     if (!file || (!current && !source)) {
-      setError("请先选择原始来源 ZIP，再选择已导出的决定工作区 ZIP。");
+      setError("请先载入原始来源 ZIP，再选择决定工作区 ZIP 或填写草稿 JSON。");
       return;
     }
-    if (dirtyRef.current && !window.confirm("导入 ZIP 将替换当前未保存的输入。继续吗？")) return;
+    if (dirtyRef.current && !window.confirm("导入备份将替换当前未保存的输入。继续吗？")) return;
     const activity = acquireOperation("import");
     if (!activity) return;
     const operation = ++operationSequence.current;
@@ -230,7 +248,7 @@ export function OfflineAuthorDecisions() {
     setError("");
     setMessage("");
     try {
-      if (file.size > 82 * 1024 * 1024) throw new Error("invalid input");
+      if (file.size > authorDecisionBackupMaxBytes) throw new Error("invalid input");
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (editSequence.current !== startingEditSequence) throw new Error("changed while reading");
@@ -241,14 +259,20 @@ export function OfflineAuthorDecisions() {
       }
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (!sourceHash) throw new Error("missing source");
-      const imported = parseOfflineAuthorDecisionWorkspaceZip(bytes, sourceHash);
+      const imported = /\.json$/i.test(file.name)
+        ? parseOfflineAuthorDecisionBackup(decodeUtf8(bytes), sourceHash)
+        : /\.zip$/i.test(file.name)
+          ? parseOfflineAuthorDecisionWorkspaceZip(bytes, sourceHash)
+          : (() => { throw new Error("unsupported file"); })();
       if (!ownsOperation(activity) || operation !== operationSequence.current) return;
       if (editSequence.current !== startingEditSequence) throw new Error("changed while reading");
       applyDraft(imported, false);
       if (source) setSourceName(source.name);
-      setMessage("决定工作区已读入当前页面，请保存到本机后继续。来源 ZIP 本身未被导入或更改。");
+      setMessage(/\.json$/i.test(file.name)
+        ? "填写草稿 JSON 已恢复到当前页面，请显式保存到本机后继续。该文件不是 CLI apply 输入；来源 ZIP 本身未被更改。"
+        : "CLI 决定工作区 ZIP 已读入当前页面，请保存到本机后继续。来源 ZIP 本身未被导入或更改。");
     } catch {
-      if (ownsOperation(activity) && operation === operationSequence.current) setError("导入失败：工作区 ZIP 损坏、结构无效或与当前来源哈希不匹配。当前工作区未被替换。");
+      if (ownsOperation(activity) && operation === operationSequence.current) setError("导入失败：备份格式无效、文件损坏或与当前来源哈希不匹配。当前工作区未被替换。");
     } finally {
       releaseOperation(activity);
       if (workspaceInput.current) workspaceInput.current.value = "";
@@ -312,6 +336,24 @@ export function OfflineAuthorDecisions() {
     }
   }
 
+  function exportDraftBackup() {
+    const current = draftRef.current;
+    if (!current || busy || saving || operationLock.current) return;
+    const activity = acquireOperation("backup");
+    if (!activity) return;
+    try {
+      const json = serializeOfflineAuthorDecisionBackup(current);
+      if (!ownsOperation(activity)) return;
+      downloadDraftBackup(json);
+      setError("");
+      setMessage("已下载当前填写草稿 JSON（含未保存输入）；可在载入相同来源 ZIP 后导入并继续。该备份不会应用决定或生成候选。");
+    } catch {
+      if (ownsOperation(activity)) setError("填写草稿 JSON 下载失败；当前页面输入未更改，请重试或使用其他本机位置保存。");
+    } finally {
+      releaseOperation(activity);
+    }
+  }
+
   const usedChapters = new Set((draft?.decisions ?? []).filter((item) => item.resolution === "REPLACE_CHAPTER" && item.chapter_number !== null).map((item) => item.chapter_number!));
 
   return <SectionCard title="离线作者决定工作区" description="只在当前浏览器记录 C-01 至 C-05 作者决定。先用 CLI prepare 准备决定 JSON 与章节索引；网页以来源 ZIP 的 SHA-256 绑定，不修改来源稿或正式正文。">
@@ -327,9 +369,9 @@ export function OfflineAuthorDecisions() {
         {sourceName && <span className="muted" role="status" style={{ minWidth: 0, overflowWrap: "anywhere" }}>当前来源文件：{sourceName}</span>}
       </div>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <input ref={workspaceInput} type="file" accept=".zip,application/zip" aria-label="导入决定工作区 ZIP" hidden disabled={busy || saving} onChange={() => void importWorkspace()} />
+        <input ref={workspaceInput} type="file" accept=".zip,application/zip,.json,application/json" aria-label="导入决定工作区或填写草稿备份" hidden disabled={busy || saving} onChange={() => void importWorkspace()} />
         <button type="button" className="secondary" disabled={busy || saving} onClick={() => workspaceInput.current?.click()}><FileUp size={15} />导入已导出的决定工作区</button>
-        <small className="muted">备份恢复只需选择原始来源 ZIP 和工作区 ZIP，无需重新准备决定 JSON。</small>
+        <small className="muted">可导入 CLI 决定工作区 ZIP，或“下载填写草稿 JSON”的备份；恢复均须绑定相同来源 ZIP，导入后请显式保存。</small>
       </div>
 
       {draft && <>
@@ -374,6 +416,7 @@ export function OfflineAuthorDecisions() {
         </div>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <button type="button" className="secondary" onClick={() => void saveDraft()} disabled={saving || busy} aria-busy={saving}><Save size={15} />{saving ? "正在保存本机草稿…" : "保存作者决定到本机"}</button>
+          <button type="button" className="secondary" onClick={exportDraftBackup} disabled={busy || saving} aria-busy={false}><Download size={15} />下载填写草稿 JSON</button>
           <button type="button" className="secondary" onClick={() => void exportWorkspace()} disabled={busy || saving || dirty} aria-busy={busy}><Download size={15} />导出 CLI 决定工作区 ZIP</button>
         </div>
         <p className="muted" role="status">文学评估：NOT_ASSESSED · 质量批准：NOT_GRANTED。决定表保存或 ZIP 导出不会应用决定；候选只由作者在本机显式运行 apply_author_decisions.py 生成。</p>
