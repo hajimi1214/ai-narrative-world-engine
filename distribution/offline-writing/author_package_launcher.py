@@ -50,6 +50,18 @@ def choose_workspace(filedialog, read=input) -> str:
     return selected.strip()
 
 
+def show_feedback(messagebox, kind: str, title: str, detail: str) -> None:
+    """Keep a display failure separate from the completed file operation."""
+    try:
+        if kind == "error":
+            messagebox.showerror(title, detail)
+        else:
+            messagebox.showinfo(title, detail)
+    except Exception:
+        # Callers supply fixed text and only the generated output directory name.
+        print(f"{title}\n{detail}")
+
+
 def main() -> int:
     try:
         import tkinter as tk
@@ -90,13 +102,16 @@ def main() -> int:
             if status == "CANDIDATE_CREATED"
             else "已记录决定。此次没有章节替换，请在下列目录查看 decision-result.json。"
         )
-        messagebox.showinfo("作者决定处理完成", f"{detail}\n\n{output.name}\n\n文学评估 NOT_ASSESSED，质量批准 NOT_GRANTED。")
+        show_feedback(messagebox, "info", "作者决定处理完成", f"{detail}\n\n{output.name}\n\n文学评估 NOT_ASSESSED，质量批准 NOT_GRANTED。")
         return 0
     except Exception:
-        messagebox.showerror("作者决定处理失败", "工作区无效或本机存储不可用。请保留来源和决定文件，检查来源版本与 ZIP 后重试。")
+        show_feedback(messagebox, "error", "作者决定处理失败", "工作区无效或本机存储不可用。请保留来源和决定文件，检查来源版本与 ZIP 后重试。")
         return 1
     finally:
-        window.destroy()
+        try:
+            window.destroy()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

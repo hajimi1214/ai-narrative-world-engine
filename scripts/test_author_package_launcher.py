@@ -1,12 +1,16 @@
 """Synthetic acceptance tests for the local author package launcher."""
 
 import importlib.util
+import io
 import json
 import shutil
 import sys
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 if __package__:
     from . import test_apply_author_decisions as cli
@@ -114,6 +118,89 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             self.launcher.apply_workspace(self.root, Path(secret_path + ".missing"))
         self.assertNotIn(secret_path, str(context.exception))
+
+    def _run_main_with_dialog(self, selected, apply_result=None, apply_error=None, cleanup_error=None):
+        window = mock.Mock()
+        window.destroy.side_effect = cleanup_error
+        messages = SimpleNamespace(
+            showinfo=mock.Mock(side_effect=RuntimeError("PRIVATE_DIALOG_EXCEPTION")),
+            showerror=mock.Mock(side_effect=RuntimeError("PRIVATE_DIALOG_EXCEPTION")),
+        )
+        tkinter = SimpleNamespace(
+            Tk=mock.Mock(return_value=window),
+            filedialog=SimpleNamespace(askopenfilename=mock.Mock(return_value=selected)),
+            messagebox=messages,
+        )
+        output = io.StringIO()
+        with mock.patch.dict(sys.modules, {"tkinter": tkinter}), mock.patch.object(
+            self.launcher, "apply_workspace", return_value=apply_result, side_effect=apply_error
+        ) as apply, redirect_stdout(output):
+            exit_code = self.launcher.main()
+        return exit_code, output.getvalue(), apply, messages, window
+
+    def test_candidate_success_survives_unavailable_result_dialog_without_reapplying(self):
+        result_directory = self.root / "candidate-output-synthetic"
+        code, text, apply, messages, window = self._run_main_with_dialog(
+            str(self.workspace), ("CANDIDATE_CREATED", result_directory)
+        )
+        self.assertEqual(code, 0)
+        apply.assert_called_once()
+        self.assertIn("candidate-handoff.zip", text)
+        self.assertIn(result_directory.name, text)
+        self.assertIn("NOT_ASSESSED", text)
+        self.assertIn("NOT_GRANTED", text)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn("PRIVATE_DIALOG_EXCEPTION", text)
+        messages.showerror.assert_not_called()
+        window.destroy.assert_called_once()
+
+    def test_recorded_decisions_survive_unavailable_result_dialog(self):
+        result_directory = self.root / "candidate-output-synthetic"
+        code, text, apply, messages, _window = self._run_main_with_dialog(
+            str(self.workspace), ("DECISIONS_RECORDED", result_directory)
+        )
+        self.assertEqual(code, 0)
+        apply.assert_called_once()
+        self.assertIn("decision-result.json", text)
+        self.assertNotIn("candidate-handoff.zip", text)
+        self.assertNotIn(str(self.root), text)
+        messages.showerror.assert_not_called()
+
+    def test_processing_failure_survives_unavailable_error_dialog_without_leaking_details(self):
+        code, text, apply, messages, window = self._run_main_with_dialog(
+            str(self.workspace), apply_error=ValueError("PRIVATE_PROCESSING_EXCEPTION " + str(self.workspace))
+        )
+        self.assertEqual(code, 1)
+        apply.assert_called_once()
+        self.assertIn("处理失败", text)
+        self.assertNotIn("PRIVATE_", text)
+        self.assertNotIn(str(self.workspace), text)
+        messages.showinfo.assert_not_called()
+        window.destroy.assert_called_once()
+
+    def test_main_cancel_does_not_apply_or_show_result_dialog(self):
+        code, text, apply, messages, window = self._run_main_with_dialog("")
+        self.assertEqual(code, 0)
+        self.assertEqual(text, "")
+        apply.assert_not_called()
+        messages.showinfo.assert_not_called()
+        messages.showerror.assert_not_called()
+        window.destroy.assert_called_once()
+
+    def test_cleanup_failure_preserves_success_failure_and_cancel_exit_codes(self):
+        for selected, result, error, expected in (
+            (str(self.workspace), ("CANDIDATE_CREATED", self.root / "candidate-output-synthetic"), None, 0),
+            (str(self.workspace), None, ValueError("PRIVATE_PROCESSING_EXCEPTION"), 1),
+            ("", None, None, 0),
+        ):
+            with self.subTest(expected=expected, cancelled=not selected):
+                code, text, apply, _messages, window = self._run_main_with_dialog(
+                    selected, result, error, RuntimeError("PRIVATE_CLEANUP_EXCEPTION")
+                )
+                self.assertEqual(code, expected)
+                self.assertEqual(apply.call_count, int(bool(selected)))
+                self.assertNotIn("PRIVATE_", text)
+                window.destroy.assert_called_once()
 
 
 if __name__ == "__main__":
