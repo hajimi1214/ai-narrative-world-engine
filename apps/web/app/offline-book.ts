@@ -17,6 +17,13 @@ export type OfflineBookBackup = {
   chapters: OfflineBookChapter[];
 };
 
+export type OfflineBookCandidateProvenance = {
+  source_archive_sha256: string;
+  candidate_archive_sha256: string;
+  companion_freshness_status: "NOT_REASSESSED" | "NOT_INCLUDED";
+  candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW";
+};
+
 type ReadStorage = Pick<Storage, "getItem">;
 type WriteStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -39,6 +46,47 @@ export function offlineBookChapterId(bookId: string, chapterNumber: number) {
 export function offlineBookMetadataKey(bookId: string) {
   offlineBookChapterId(bookId, 1);
   return `nwe-offline-book:v1:${bookId}:metadata`;
+}
+
+export function offlineBookCandidateProvenanceKey(bookId: string) {
+  offlineBookChapterId(bookId, 1);
+  return `nwe-offline-book:v1:${bookId}:candidate-provenance`;
+}
+
+function validateCandidateProvenance(value: unknown): OfflineBookCandidateProvenance {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid candidate provenance");
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  if (keys.join(",") !== "candidate_archive_sha256,candidate_status,companion_freshness_status,source_archive_sha256"
+    || typeof record.source_archive_sha256 !== "string"
+    || !/^[a-f0-9]{64}$/.test(record.source_archive_sha256)
+    || typeof record.candidate_archive_sha256 !== "string"
+    || !/^[a-f0-9]{64}$/.test(record.candidate_archive_sha256)
+    || (record.companion_freshness_status !== "NOT_REASSESSED" && record.companion_freshness_status !== "NOT_INCLUDED")
+    || record.candidate_status !== "CANDIDATE_FOR_AUTHOR_REVIEW") {
+    throw new Error("invalid candidate provenance");
+  }
+  return {
+    source_archive_sha256: record.source_archive_sha256 as string,
+    candidate_archive_sha256: record.candidate_archive_sha256 as string,
+    companion_freshness_status: record.companion_freshness_status,
+    candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+  };
+}
+
+export function readOfflineBookCandidateProvenance(storage: ReadStorage, bookId: string): OfflineBookCandidateProvenance | null {
+  let raw: string | null;
+  try {
+    raw = storage.getItem(offlineBookCandidateProvenanceKey(bookId));
+  } catch {
+    throw new Error("candidate provenance unavailable");
+  }
+  if (raw === null) return null;
+  try {
+    return validateCandidateProvenance(JSON.parse(raw));
+  } catch {
+    throw new Error("candidate provenance invalid");
+  }
 }
 
 function validDate(value: unknown): value is string {
@@ -152,13 +200,15 @@ export function offlineBookMarkdown(book: OfflineBookBackup) {
   return `# ${valid.title}\n\n本机工作稿\n\n${valid.chapters.map((chapter) => `## ${chapter.title.trim() || `第${chapter.number}章`}\n\n${chapter.body}`).join("\n\n")}`;
 }
 
-export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBackup, newBookId: string) {
+export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBackup, newBookId: string, candidateProvenance?: OfflineBookCandidateProvenance) {
   const valid = validateOfflineBook(backup);
+  const provenance = candidateProvenance === undefined ? null : validateCandidateProvenance(candidateProvenance);
   const targets = valid.chapters.map((chapter) => ({ chapter, key: offlineNoteKey(offlineBookChapterId(newBookId, chapter.number)) }));
   const metadataKey = offlineBookMetadataKey(newBookId);
+  const provenanceKey = offlineBookCandidateProvenanceKey(newBookId);
   const written: { key: string; raw: string }[] = [];
   try {
-    if (storage.getItem(metadataKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new Error("恢复副本标识已存在，请重新导入生成新副本。");
+    if (storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new Error("恢复副本标识已存在，请重新导入生成新副本。");
     for (const { chapter, key } of targets) {
       if (!chapter.body && chapter.saved_at === null && chapter.title === `第${chapter.number}章`) continue;
       if (storage.getItem(key) !== null) throw new Error("恢复副本标识已存在，请重新导入生成新副本。");
@@ -169,6 +219,11 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
     const metadataRaw = JSON.stringify({ schema_version: metadataSchemaVersion, title: valid.title });
     written.push({ key: metadataKey, raw: metadataRaw });
     storage.setItem(metadataKey, metadataRaw);
+    if (provenance) {
+      const provenanceRaw = JSON.stringify(provenance);
+      written.push({ key: provenanceKey, raw: provenanceRaw });
+      storage.setItem(provenanceKey, provenanceRaw);
+    }
   } catch {
     // Only remove values written by this attempt; existing drafts belong to the author.
     for (const { key, raw } of written) {

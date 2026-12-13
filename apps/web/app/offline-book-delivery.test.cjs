@@ -727,6 +727,14 @@ test("candidate handoff ZIP validates candidate hash and reports unrefreshed sou
     "a successful handoff receipt must hash the exact candidate chapter body bytes",
   );
   assert.equal(parsed.sourceArchiveType, "ELEVEN_FILE_FULL_BUNDLE");
+  assert.equal(parsed.sourceArchiveSha256, "a".repeat(64));
+  assert.equal(parsed.candidateStatus, "CANDIDATE_FOR_AUTHOR_REVIEW");
+  assert.equal(parsed.companionFreshnessStatus, "NOT_REASSESSED");
+  assert.equal(
+    parsed.candidateArchiveSha256,
+    sha256(readZip(handoff).find((entry) => entry.name === "candidate.zip").data),
+    "the parsed provenance must bind to the exact nested candidate ZIP",
+  );
   assert.deepEqual(plain(parsed.sourceCompanionFilesNotInCandidate), [
     "manuscript.epub",
     "人物设定集.md",
@@ -744,6 +752,10 @@ test("four-file candidate handoff ZIP reports that no companion materials were i
   }));
 
   assert.equal(parsed.sourceArchiveType, "FOUR_FILE_WORKBENCH");
+  assert.equal(parsed.sourceArchiveSha256, "a".repeat(64));
+  assert.equal(parsed.candidateStatus, "CANDIDATE_FOR_AUTHOR_REVIEW");
+  assert.equal(parsed.companionFreshnessStatus, "NOT_INCLUDED");
+  assert.match(parsed.candidateArchiveSha256, /^[a-f0-9]{64}$/);
   assert.deepEqual(plain(parsed.sourceCompanionFilesNotInCandidate), []);
 });
 

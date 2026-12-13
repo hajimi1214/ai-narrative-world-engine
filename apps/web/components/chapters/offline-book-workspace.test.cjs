@@ -828,13 +828,15 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   const sourceKey = notes.offlineNoteKey(localChapterId);
   const sourceBody = "保留在来源书稿中的合成章节🌊";
   const sourceRaw = notes.serializeOfflineNote({ title: "原书第一章", body: sourceBody }, workingCopy.exported_at);
-  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw });
+  let generatedBookId = 0;
+  const harness = createWorkspaceHarness({ [sourceKey]: sourceRaw }, { randomUUID: () => `synthetic-copy-${++generatedBookId}` });
   let tree = harness.render();
   const unsavedBody = harness.find(tree, (node) => node.type === "OfflineNotesPage").props.simulatedUnsavedText;
   const candidateBook = JSON.parse(JSON.stringify(workingCopy));
   candidateBook.chapters[1].body = "作者候选替换的第二章合成正文。";
   candidateBook.chapters[1].saved_at = candidateBook.exported_at;
   const bytes = makeCandidateHandoffZip(candidateBook);
+  const expectedCandidateHash = (await delivery.parseOfflineCandidateHandoffZip(new Uint8Array(bytes))).candidateArchiveSha256;
   const handoffFile = {
     name: "author-candidate-handoff.zip",
     size: bytes.length,
@@ -846,7 +848,7 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   await harness.finishHandoffParsing();
   tree = harness.render();
 
-  const restoredId = "restored-synthetic-copy-id";
+  const restoredId = "restored-synthetic-copy-1";
   const restoredFirstKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 1));
   const restoredSecondKey = notes.offlineNoteKey(book.offlineBookChapterId(restoredId, 2));
   assert.equal(notes.parseOfflineNote(harness.storage.get(restoredSecondKey)).body, candidateBook.chapters[1].body);
@@ -863,8 +865,63 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   assert.match(harness.text(feedback), /章节摘要\.md/);
   assert.match(harness.text(feedback), /NOT_ASSESSED/);
   assert.match(harness.text(feedback), /NOT_GRANTED/);
+  const provenance = harness.collect(tree, (node) => node.props?.role === "status")
+    .find((node) => /候选交接来源核验/.test(harness.text(node)));
+  assert.ok(provenance, "candidate restoration must expose a provenance status block");
+  assert.match(harness.text(provenance), /待作者审阅候选/);
+  assert.match(harness.text(provenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
+  assert.match(harness.text(provenance), /候选指纹 [a-f0-9]{8}…[a-f0-9]{8}/);
+  assert.match(harness.text(provenance), /来源配套资料尚未随候选重新核对/);
+  assert.doesNotMatch(harness.text(provenance), /作者候选替换的第二章合成正文|author-candidate-handoff\.zip|C-01/);
+  assert.deepEqual(JSON.parse(harness.localStorage.getItem(book.offlineBookCandidateProvenanceKey(restoredId))), {
+    source_archive_sha256: "a".repeat(64),
+    candidate_archive_sha256: expectedCandidateHash,
+    companion_freshness_status: "NOT_REASSESSED",
+    candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW",
+  });
+
+  // A fresh page instance can recover the metadata by the restored copy ID.
+  const reopenedHarness = createWorkspaceHarness(Object.fromEntries(harness.storage.entries()));
+  let reopenedTree = reopenedHarness.render({ bookId: restoredId, chapterNumber: 1 });
+  reopenedTree = reopenedHarness.render({ bookId: restoredId, chapterNumber: 1 });
+  const refreshedProvenance = reopenedHarness.find(reopenedTree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
+  assert.ok(refreshedProvenance);
+  assert.match(reopenedHarness.text(refreshedProvenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
+  reopenedHarness.cleanup();
+
+  // The active page can open the restored copy and recover its metadata too.
+  harness.render({ bookId: restoredId, chapterNumber: 1 });
+  tree = harness.render({ bookId: restoredId, chapterNumber: 1 });
+  const reopenedProvenance = harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
+  assert.ok(reopenedProvenance);
+  assert.match(harness.text(reopenedProvenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
+  assert.equal(harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")), null);
+
+  // A route switch hides old-copy provenance and links on the first render, before its effect runs.
+  tree = harness.render({ bookId: "other-copy", chapterNumber: 1 });
+  assert.equal(harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息"), null);
+  assert.equal(harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")), null);
+  tree = harness.render();
+
+  // Importing an ordinary delivery ZIP must clear candidate-only provenance.
+  const deliveryButton = harness.find(tree, (node) => node.type === "button" && harness.text(node) === "下载本机保存稿 ZIP");
+  deliveryButton.props.onClick();
+  const deliveryDownload = harness.downloads[harness.downloads.length - 1];
+  const deliveryFile = {
+    name: "ordinary-delivery.zip",
+    size: deliveryDownload.blob.bytes.length,
+    async arrayBuffer() { return deliveryDownload.blob.arrayBuffer(); },
+  };
+  const deliveryInput = backupInput(harness, tree);
+  await deliveryInput.props.onChange({ currentTarget: { files: [deliveryFile], value: deliveryFile.name } });
+  await settleImport();
+  tree = harness.render();
+  assert.equal(harness.localStorage.getItem(book.offlineBookCandidateProvenanceKey("restored-synthetic-copy-2")), null,
+    "ordinary delivery restore must not persist candidate-only provenance");
+  assert.equal(harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息"), null,
+    "ordinary delivery restore must not retain candidate provenance");
   const openCopy = harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本"));
-  assert.equal(openCopy.props.href, "/offline-writing?book=restored-synthetic-copy-id&chapter=1");
+  assert.equal(openCopy.props.href, "/offline-writing?book=restored-synthetic-copy-2&chapter=1");
   harness.cleanup();
 });
 

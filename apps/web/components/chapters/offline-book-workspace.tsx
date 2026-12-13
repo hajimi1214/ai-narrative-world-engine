@@ -5,8 +5,8 @@ import { Download, FileUp, RefreshCw, Save } from "lucide-react";
 import OfflineNotesPage from "./offline-note-editor";
 import { OfflineAuthorDecisions } from "./offline-author-decisions";
 import { offlineNoteCharacterCount } from "../../app/offline-notes";
-import { offlineBookChapterId, offlineBookMarkdown, offlineBookMaxBytes, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook } from "../../app/offline-book";
-import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookCandidateHandoffMaxBytes, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip, parseOfflineCandidateHandoffZip } from "../../app/offline-book-delivery";
+import { offlineBookChapterId, offlineBookMarkdown, offlineBookMaxBytes, offlineBookText, parseOfflineBook, readOfflineBook, readOfflineBookCandidateProvenance, readOfflineBookTitle, restoreOfflineBook, saveOfflineBookTitle, serializeOfflineBook, type OfflineBookCandidateProvenance } from "../../app/offline-book";
+import { buildOfflineBookDelivery, createOfflineBookDeliveryZip, offlineBookCandidateHandoffMaxBytes, offlineBookDeliveryFilename, offlineBookDeliveryMaxBytes, parseOfflineBookDeliveryZip, parseOfflineCandidateHandoffZip, type OfflineCandidateHandoff } from "../../app/offline-book-delivery";
 import { buildOfflineBookEpub, offlineBookEpubFilename } from "../../app/offline-book-epub";
 import { SectionCard } from "../ui/primitives";
 
@@ -20,6 +20,36 @@ function createRestoredBookId() {
   return `restored-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 
+function shortHash(value: string) {
+  return `${value.slice(0, 8)}…${value.slice(-8)}`;
+}
+
+function companionFreshnessLabel(status: OfflineCandidateHandoff["companionFreshnessStatus"]) {
+  return status === "NOT_REASSESSED"
+    ? "来源配套资料尚未随候选重新核对"
+    : "来源包没有随候选包含配套资料";
+}
+
+type CandidateProvenance = Pick<OfflineCandidateHandoff, "sourceArchiveSha256" | "candidateArchiveSha256" | "companionFreshnessStatus" | "candidateStatus">;
+
+function storedCandidateProvenance(handoff: CandidateProvenance): OfflineBookCandidateProvenance {
+  return {
+    source_archive_sha256: handoff.sourceArchiveSha256,
+    candidate_archive_sha256: handoff.candidateArchiveSha256,
+    companion_freshness_status: handoff.companionFreshnessStatus,
+    candidate_status: handoff.candidateStatus,
+  };
+}
+
+function displayedCandidateProvenance(stored: OfflineBookCandidateProvenance): CandidateProvenance {
+  return {
+    sourceArchiveSha256: stored.source_archive_sha256,
+    candidateArchiveSha256: stored.candidate_archive_sha256,
+    companionFreshnessStatus: stored.companion_freshness_status,
+    candidateStatus: stored.candidate_status,
+  };
+}
+
 export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string; chapterNumber: number }) {
   const [summary, setSummary] = useState<{ written: number; characters: number } | null>(null);
   const [bookTitle, setBookTitle] = useState("");
@@ -30,9 +60,15 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [restoredBookId, setRestoredBookId] = useState<string | null>(null);
+  const [restoredBookIdOwner, setRestoredBookIdOwner] = useState<string | null>(null);
+  const [handoffMetadata, setHandoffMetadata] = useState<CandidateProvenance | null>(null);
+  const [handoffMetadataOwner, setHandoffMetadataOwner] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const importInput = useRef<HTMLInputElement>(null);
-  const importInFlight = useRef(false);
+  const importRequest = useRef<object | null>(null);
+  const importGeneration = useRef(0);
+  const activeBookId = useRef(bookId);
+  activeBookId.current = bookId;
   const mounted = useRef(true);
   const savedBookTitleRef = useRef<string | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -133,11 +169,29 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
 
   useEffect(() => {
     mounted.current = true;
+    const generation = ++importGeneration.current;
+    importRequest.current = null;
+    setImporting(false);
+    setRestoredBookId(null);
+    setRestoredBookIdOwner(null);
+    try {
+      const provenance = readOfflineBookCandidateProvenance(window.localStorage, bookId);
+      setHandoffMetadata(provenance ? displayedCandidateProvenance(provenance) : null);
+      setHandoffMetadataOwner(provenance ? bookId : null);
+    } catch {
+      setHandoffMetadata(null);
+      setHandoffMetadataOwner(null);
+    }
     loadBookTitle();
     refreshSummary();
     const refresh = () => refreshSummary();
     window.addEventListener("storage", refresh);
-    return () => { mounted.current = false; window.removeEventListener("storage", refresh); };
+    return () => {
+      mounted.current = false;
+      if (importGeneration.current === generation) importGeneration.current += 1;
+      importRequest.current = null;
+      window.removeEventListener("storage", refresh);
+    };
   }, [bookId]);
 
   function downloadBook(format: "json" | "md" | "txt") {
@@ -207,44 +261,67 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
   }
 
   async function importBook(file: File, input: HTMLInputElement) {
-    if (importInFlight.current) return;
-    importInFlight.current = true;
+    if (importRequest.current) return;
+    const requestToken = {};
+    const requestBookId = bookId;
+    const requestGeneration = importGeneration.current;
+    importRequest.current = requestToken;
+    const isCurrentRequest = () => mounted.current
+      && activeBookId.current === requestBookId
+      && importGeneration.current === requestGeneration
+      && importRequest.current === requestToken;
     setImporting(true);
     setError("");
     setMessage("");
+    // A new restore replaces the prior import context. Candidate provenance
+    // must never carry over while an ordinary delivery or JSON backup is read.
+    setHandoffMetadata(null);
     try {
       const name = file.name.toLowerCase();
       const isZip = name.endsWith(".zip");
       if ((!isZip && !name.endsWith(".json")) || file.size > (isZip ? offlineBookCandidateHandoffMaxBytes : offlineBookMaxBytes)) throw new Error("invalid backup");
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!mounted.current) return;
+      if (!isCurrentRequest()) return;
       let book: ReturnType<typeof parseOfflineBook>;
       let handoffMessage = "";
+      let importedHandoffMetadata: CandidateProvenance | null = null;
       if (isZip) {
         try {
           const handoff = await parseOfflineCandidateHandoffZip(bytes);
           book = handoff.book;
+          importedHandoffMetadata = {
+            sourceArchiveSha256: handoff.sourceArchiveSha256,
+            candidateArchiveSha256: handoff.candidateArchiveSha256,
+            companionFreshnessStatus: handoff.companionFreshnessStatus,
+            candidateStatus: handoff.candidateStatus,
+          };
           handoffMessage = handoff.sourceCompanionFilesNotInCandidate.length
             ? `来源包中的配套资料未随候选更新，需人工复核：${handoff.sourceCompanionFilesNotInCandidate.join("、")}。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。`
             : "此交接包没有附带来源配套资料。候选尚未经过文学审校或质量批准。";
         } catch {
+          setHandoffMetadata(null);
           book = parseOfflineBookDeliveryZip(bytes);
         }
       } else {
         book = parseOfflineBook(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       }
-      if (!mounted.current) return;
+      if (!isCurrentRequest()) return;
       const newBookId = createRestoredBookId();
-      restoreOfflineBook(window.localStorage, book, newBookId);
+      restoreOfflineBook(window.localStorage, book, newBookId, importedHandoffMetadata ? storedCandidateProvenance(importedHandoffMetadata) : undefined);
       setRestoredBookId(newBookId);
+      setRestoredBookIdOwner(bookId);
+      setHandoffMetadata(importedHandoffMetadata);
+      setHandoffMetadataOwner(importedHandoffMetadata ? bookId : null);
       setMessage(handoffMessage
         ? `作者候选已恢复为独立本机副本。原稿和当前编辑内容保留。${handoffMessage}点击下方链接打开副本。`
         : "十二章备份已恢复为独立本机副本。原稿和当前编辑内容保留；点击下方链接打开副本。");
     } catch {
-      if (mounted.current) { setError("恢复失败：请选择有效的整书 JSON 备份或本工作台导出的本机保存稿 ZIP，并确认本机存储可用。原稿未被替换。"); setMessage(""); }
+      if (isCurrentRequest()) { setError("恢复失败：请选择有效的整书 JSON 备份或本工作台导出的本机保存稿 ZIP，并确认本机存储可用。原稿未被替换。"); setMessage(""); }
     } finally {
-      importInFlight.current = false;
-      if (mounted.current) { input.value = ""; setImporting(false); }
+      if (importRequest.current === requestToken) {
+        importRequest.current = null;
+        if (isCurrentRequest()) { input.value = ""; setImporting(false); }
+      }
     }
   }
 
@@ -290,7 +367,10 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       </div>
       {error && <p className="field-error" role="alert">{error}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
-      {restoredBookId && <a className="button" href={href(1, restoredBookId)}>打开恢复副本</a>}
+      {handoffMetadata && handoffMetadataOwner === bookId && <div className="muted" role="status" aria-label="候选交接来源信息">
+        <strong>候选交接来源核验</strong>：状态为“{handoffMetadata.candidateStatus === "CANDIDATE_FOR_AUTHOR_REVIEW" ? "待作者审阅候选" : "候选状态未知"}”；来源指纹 {shortHash(handoffMetadata.sourceArchiveSha256)}，候选指纹 {shortHash(handoffMetadata.candidateArchiveSha256)}；{companionFreshnessLabel(handoffMetadata.companionFreshnessStatus)}。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。
+      </div>}
+      {restoredBookId && restoredBookIdOwner === bookId && <a className="button" href={href(1, restoredBookId)}>打开恢复副本</a>}
       <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON、本工作台保存稿 ZIP 或作者候选交接 ZIP 均可恢复为新副本，不覆盖原稿或项目正式正文。JSON 上限 16 MiB，交接 ZIP 上限 51 MiB。</p>
       <p className="muted">ZIP 仅支持本工作台保存稿 ZIP 或作者候选交接 ZIP。其他压缩包请先解压，再选择其中的整书 JSON 备份。</p>
     </SectionCard>

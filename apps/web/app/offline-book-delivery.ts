@@ -66,11 +66,16 @@ export const offlineBookDeliveryMaxBytes = 3 * offlineBookMaxBytes + 1024 * 1024
 export const offlineBookCandidateHandoffMaxBytes = offlineBookDeliveryMaxBytes + 2 * 1024 * 1024;
 
 export type OfflineCandidateSourceArchiveType = "FOUR_FILE_WORKBENCH" | "ELEVEN_FILE_FULL_BUNDLE";
+export type OfflineCandidateCompanionFreshnessStatus = "NOT_REASSESSED" | "NOT_INCLUDED";
 
 export type OfflineCandidateHandoff = {
   book: OfflineBookBackup;
   sourceArchiveType: OfflineCandidateSourceArchiveType;
   sourceCompanionFilesNotInCandidate: string[];
+  sourceArchiveSha256: string;
+  candidateArchiveSha256: string;
+  companionFreshnessStatus: OfflineCandidateCompanionFreshnessStatus;
+  candidateStatus: "CANDIDATE_FOR_AUTHOR_REVIEW";
 };
 
 const candidateHandoffNames = ["candidate.zip", "decision-result.json", "candidate-status.json", "README.txt"] as const;
@@ -513,6 +518,10 @@ export async function parseOfflineCandidateHandoffZip(bytes: Uint8Array): Promis
     book,
     sourceArchiveType,
     sourceCompanionFilesNotInCandidate: expectedCompanions.slice(),
+    sourceArchiveSha256: candidateStatus.source_archive_sha256,
+    candidateArchiveSha256: candidateStatus.candidate_archive_sha256,
+    companionFreshnessStatus: candidateStatus.companion_freshness_status,
+    candidateStatus: candidateStatus.status,
   };
 }
 
