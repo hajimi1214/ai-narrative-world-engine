@@ -339,6 +339,25 @@ test("Han counts include unified and compatibility ideographs but exclude other 
   assert.deepEqual(plain(deliveryCheck.missing_chapters), Array.from({ length: 10 }, (_, index) => index + 3));
 });
 
+test("Unicode 17 Han counting covers extensions H, I, J and their exact boundaries", () => {
+  const source = backupFixture(false);
+  const samples = [
+    ["\u{31350}", 1], ["\u{323AF}", 1], ["\u{323B0}", 1], ["\u{33479}", 1],
+    ["\u{2EBF0}", 1], ["\u{2EE5D}", 1], ["\u{2EBEF}", 0], ["\u{2EE5E}", 0],
+    ["\u{3134F}", 0], ["\u{3347A}", 0], ["\uFAFF\u{2FA1F}", 2], ["🌊，。\u{E0100}", 0],
+  ];
+  samples.forEach(([body], index) => {
+    source.chapters[index].body = body;
+    source.chapters[index].saved_at = savedAt;
+  });
+  const { files } = delivery.buildOfflineBookDelivery(source);
+  const check = JSON.parse(files.find((file) => file.name === "delivery-check.json").content);
+  assert.deepEqual(check.chapters.map((chapter) => chapter.han_character_count), samples.map(([, count]) => count));
+  assert.equal(check.total_han_character_count, 8);
+  assert.equal(check.count_method, "Unicode code points (offlineNoteCharacterCount)");
+  assert.equal(check.han_count_method, "Unicode Unified_Ideograph + CJK compatibility ranges U+F900–U+FAFF, U+2F800–U+2FA1F");
+});
+
 test("chapter length reference includes 2500 and 3500 Han characters without changing structural or quality status", () => {
   const source = backupFixture(false);
   const lengths = [2499, 2500, 3500, 3501];

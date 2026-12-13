@@ -6,7 +6,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import unicodedata
 import unittest
 import warnings
 import zipfile
@@ -42,6 +41,20 @@ WEB_TRIM_CHARS = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
+UNICODE_17_UNIFIED_IDEOGRAPH_AND_COMPATIBILITY_RANGES = (
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xF900, 0xFAFF),
+    (0x20000, 0x2A6DF),
+    (0x2A700, 0x2B81D),
+    (0x2B820, 0x2CEAD),
+    (0x2CEB0, 0x2EBE0),
+    (0x2EBF0, 0x2EE5D),
+    (0x2F800, 0x2FA1F),
+    (0x30000, 0x3134A),
+    (0x31350, 0x33479),
+)
+HAN_COUNT_METHOD = "Unicode Unified_Ideograph + CJK compatibility ranges U+F900–U+FAFF, U+2F800–U+2FA1F"
 
 
 def _web_compatible_chapter_title(chapter):
@@ -51,13 +64,15 @@ def _web_compatible_chapter_title(chapter):
 
 
 def _han_count(text):
-    return sum(
-        1
-        for character in text
-        if (name := unicodedata.name(character, "")).startswith(
-            ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")
-        )
-    )
+    count = 0
+    for code_point in map(ord, text):
+        for start, end in UNICODE_17_UNIFIED_IDEOGRAPH_AND_COMPATIBILITY_RANGES:
+            if code_point < start:
+                break
+            if code_point <= end:
+                count += 1
+                break
+    return count
 
 
 def _make_book(bodies=None):
@@ -137,7 +152,7 @@ def _make_check(book):
         "total_saved_character_count": character_count,
         "count_method": "Unicode code points (offlineNoteCharacterCount)",
         "total_han_character_count": total_han_count,
-        "han_count_method": "Unicode Unified_Ideograph + CJK compatibility ranges",
+        "han_count_method": HAN_COUNT_METHOD,
         "chapter_length_reference": {
             "min_han_characters": 2500,
             "max_han_characters": 3500,
@@ -360,6 +375,23 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
         result = validator.validate_archive(path)
 
         self.assertEqual(result["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+
+    def test_unicode_17_han_count_extension_boundaries(self):
+        samples = (
+            ("\U00031350", 1), ("\U000323AF", 1), ("\U000323B0", 1), ("\U00033479", 1),
+            ("\U0002EBF0", 1), ("\U0002EE5D", 1), ("\U0002EBEF", 0), ("\U0002EE5E", 0),
+            ("\U0003134F", 0), ("\U0003347A", 0), ("\uFAFF\U0002FA1F", 2), ("🌊，。\U000E0100", 0),
+        )
+        for text, expected in samples:
+            with self.subTest(code_points=[f"U+{ord(char):04X}" for char in text]):
+                self.assertEqual(validator._han_count(text), expected)
+        book = _make_book([text for text, _expected in samples])
+        check = _make_check(book)
+        self.assertEqual([row["han_character_count"] for row in check["chapters"]], [expected for _text, expected in samples])
+        self.assertEqual(check["count_method"], "Unicode code points (offlineNoteCharacterCount)")
+        self.assertEqual(check["han_count_method"], HAN_COUNT_METHOD)
+        path = self._write_archive(book, check)
+        self.assertEqual(validator.validate_archive(path)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
 
     def test_tampered_han_count_is_rejected(self):
         book = _make_book(["汉" for _ in range(12)])

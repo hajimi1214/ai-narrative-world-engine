@@ -90,7 +90,37 @@ const sourceCompanionNames = [
   "设定·时间线·伏笔索引.md",
 ].sort();
 
-const hanCharacterPattern = new RegExp("[\\p{Unified_Ideograph}\\uF900-\\uFAFF\\u{2F800}-\\u{2FA1F}]", "gu");
+// Freeze Unicode 17.0.0 PropList.txt ranges to avoid runtime Unicode-version drift.
+// Retain the existing full compatibility blocks alongside Unified_Ideograph.
+const unicode17UnifiedIdeographAndCompatibilityRanges = [
+  [0x3400, 0x4dbf],
+  [0x4e00, 0x9fff],
+  [0xf900, 0xfaff],
+  [0x20000, 0x2a6df],
+  [0x2a700, 0x2b81d],
+  [0x2b820, 0x2cead],
+  [0x2ceb0, 0x2ebe0],
+  [0x2ebf0, 0x2ee5d],
+  [0x2f800, 0x2fa1f],
+  [0x30000, 0x3134a],
+  [0x31350, 0x33479],
+] as const;
+
+export function offlineBookHanCharacterCount(value: string) {
+  let count = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const codePoint = value.codePointAt(index)!;
+    if (codePoint > 0xffff) index += 1;
+    for (const [start, end] of unicode17UnifiedIdeographAndCompatibilityRanges) {
+      if (codePoint < start) break;
+      if (codePoint <= end) {
+        count += 1;
+        break;
+      }
+    }
+  }
+  return count;
+}
 
 function writeUint16(value: number) {
   const bytes = new Uint8Array(2);
@@ -135,7 +165,7 @@ function hasExpectedDeliveryFiles(files: OfflineBookDeliveryFile[]) {
 
 function buildDeliveryCheck(book: OfflineBookBackup): OfflineBookDeliveryCheck {
   const chapters: OfflineBookDeliveryChapterCheck[] = book.chapters.map((chapter) => {
-    const hanCharacterCount = (chapter.body.match(hanCharacterPattern) ?? []).length;
+    const hanCharacterCount = offlineBookHanCharacterCount(chapter.body);
     return {
       number: chapter.number,
       title: chapter.title,

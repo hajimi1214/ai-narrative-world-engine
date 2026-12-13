@@ -6,7 +6,6 @@ import io
 import struct
 import stat
 import sys
-import unicodedata
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
@@ -37,6 +36,21 @@ FULL_BUNDLE_NAMES = NAMES | {
     "设定·时间线·伏笔索引.md",
 }
 FULL_BUNDLE_TEXT_NAMES = FULL_BUNDLE_NAMES - NAMES - {"manuscript.epub"}
+# Freeze Unicode 17.0.0 PropList.txt ranges to avoid runtime Unicode-version drift.
+# Retain the existing full compatibility blocks alongside Unified_Ideograph.
+UNICODE_17_UNIFIED_IDEOGRAPH_AND_COMPATIBILITY_RANGES = (
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xF900, 0xFAFF),
+    (0x20000, 0x2A6DF),
+    (0x2A700, 0x2B81D),
+    (0x2B820, 0x2CEAD),
+    (0x2CEB0, 0x2EBE0),
+    (0x2EBF0, 0x2EE5D),
+    (0x2F800, 0x2FA1F),
+    (0x30000, 0x3134A),
+    (0x31350, 0x33479),
+)
 TRIM_CHARS = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
@@ -70,13 +84,15 @@ def _count(value):
 
 
 def _han_count(value):
-    return sum(
-        unicodedata.name(character, "").startswith((
-            "CJK UNIFIED IDEOGRAPH-",
-            "CJK COMPATIBILITY IDEOGRAPH-",
-        ))
-        for character in value
-    )
+    count = 0
+    for code_point in map(ord, value):
+        for start, end in UNICODE_17_UNIFIED_IDEOGRAPH_AND_COMPATIBILITY_RANGES:
+            if code_point < start:
+                break
+            if code_point <= end:
+                count += 1
+                break
+    return count
 
 
 def _safe_zip_name(name):
