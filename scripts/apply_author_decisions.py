@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import zipfile
@@ -26,6 +27,18 @@ ISSUE_IDS = tuple(f"C-{number:02d}" for number in range(1, 6))
 RESOLUTIONS = {"UNDECIDED", "DEFER", "KEEP", "REPLACE_CHAPTER"}
 DECISION_MAX_BYTES = 1024 * 1024
 REPLACEMENT_MAX_BYTES = 16 * 1024 * 1024
+WORKSPACE_ARCHIVE_MAX_BYTES = 82 * 1024 * 1024
+WORKSPACE_README_MAX_BYTES = 16 * 1024
+WORKSPACE_BASE_FILES = {"author-decisions.json", "source-index.json", "README.txt"}
+WORKSPACE_REPLACEMENT_FILES = {f"replacement-{issue_id}.txt" for issue_id in ISSUE_IDS}
+WORKSPACE_FILE_LIMITS = {
+    # ZIP exports share the archive budget, while loose JSON stays capped at 1 MiB.
+    "author-decisions.json": WORKSPACE_ARCHIVE_MAX_BYTES,
+    "source-index.json": DECISION_MAX_BYTES,
+    "README.txt": WORKSPACE_README_MAX_BYTES,
+    **{name: REPLACEMENT_MAX_BYTES for name in WORKSPACE_REPLACEMENT_FILES},
+}
+WORKSPACE_LOCAL_HEADER = struct.Struct("<IHHHHHIIIHH")
 HANDOFF_SCHEMA = "offline-candidate-handoff.v1"
 HANDOFF_FILES = ("candidate.zip", "decision-result.json", "candidate-status.json", "README.txt")
 HANDOFF_CANDIDATE_FILES = ("book.json", "delivery-check.json", "manuscript.md", "manuscript.txt")
@@ -142,8 +155,8 @@ def _prepare(source_path, output_path):
     return _summary("DECISIONS_PREPARED", decisions)
 
 
-def _validate_source_index(path, chapters):
-    index = validator._json(_regular_bytes(path, DECISION_MAX_BYTES))
+def _validate_source_index(raw, chapters):
+    index = validator._json(raw)
     if not isinstance(index, list) or len(index) != 12:
         raise ValueError
     for number, row in enumerate(index, start=1):
@@ -166,15 +179,15 @@ def _replacement_path(value, decisions_path):
     return path
 
 
-def _load_decisions(path, source_hash, chapters):
-    envelope = validator._json(_regular_bytes(path, DECISION_MAX_BYTES))
+def _load_decisions(raw, source_hash, chapters, read_replacement):
+    envelope = validator._json(raw)
     if (not isinstance(envelope, dict) or envelope.get("schema_version") != DECISIONS_SCHEMA
             or envelope.get("source_archive_sha256") != source_hash):
         raise ValueError
     rows = envelope.get("decisions")
     if not isinstance(rows, list) or len(rows) != len(ISSUE_IDS):
         raise ValueError
-    by_issue, replacements, replacement_paths = {}, {}, []
+    by_issue, replacements = {}, {}
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("issue_id"), str)
                 or row["issue_id"] not in ISSUE_IDS or row["issue_id"] in by_issue
@@ -192,14 +205,12 @@ def _load_decisions(path, source_hash, chapters):
                 or number in replacements
                 or row.get("expected_body_sha256") != _body_hash(chapters[number]["body"])):
             raise ValueError
-        replacement_path = _replacement_path(row.get("replacement_file"), path)
-        body = _regular_bytes(replacement_path, REPLACEMENT_MAX_BYTES).decode("utf-8", "strict")
+        body = read_replacement(row).decode("utf-8", "strict")
         if (not body.strip(validator.TRIM_CHARS)
                 or _body_hash(body) == row["expected_body_sha256"]):
             raise ValueError
         replacements[number] = body
-        replacement_paths.append(replacement_path)
-    return [by_issue[issue_id] for issue_id in ISSUE_IDS], replacements, replacement_paths
+    return [by_issue[issue_id] for issue_id in ISSUE_IDS], replacements
 
 
 def _candidate_book(book, replacements, saved_at):
@@ -331,17 +342,108 @@ def _candidate_handoff_archive(files):
     return stream.getvalue()
 
 
-def _apply(source_path, decisions_path, output_path):
-    source_index_path = decisions_path.parent / "source-index.json"
+def _load_workspace_zip(path, source_hash, chapters):
+    raw = _regular_bytes(path, WORKSPACE_ARCHIVE_MAX_BYTES)
+    source = io.BytesIO(raw)
+    validator._preflight_zip_directory(source, max_entries=len(WORKSPACE_FILE_LIMITS))
+    with zipfile.ZipFile(source, "r") as archive:
+        entries = archive.infolist()
+        if archive.comment or not 3 <= len(entries) <= len(WORKSPACE_FILE_LIMITS):
+            raise ValueError
+        by_name = {}
+        expected_offset = 0
+        # The web writer lays out contiguous Store records. Match each local
+        # header to the central directory before reading any member contents.
+        for entry in entries:
+            name = entry.filename
+            file_type = stat.S_IFMT(entry.external_attr >> 16)
+            if (name not in WORKSPACE_FILE_LIMITS or name in by_name
+                    or entry.orig_filename != name
+                    or entry.comment or entry.extra
+                    or file_type not in (0, stat.S_IFREG) or entry.external_attr & 0x410
+                    or entry.compress_type != zipfile.ZIP_STORED
+                    or entry.flag_bits != 0x0800 or entry.extract_version >= 45
+                    or entry.file_size != entry.compress_size
+                    or entry.file_size > WORKSPACE_FILE_LIMITS[name]
+                    or entry.header_offset != expected_offset):
+                raise ValueError
+
+            name_bytes = name.encode("utf-8", "strict")
+            if len(raw) - entry.header_offset < WORKSPACE_LOCAL_HEADER.size:
+                raise ValueError
+            (signature, _version, flags, method, _time, _date, checksum,
+             compressed_size, uncompressed_size, name_size, extra_size) = (
+                WORKSPACE_LOCAL_HEADER.unpack_from(raw, entry.header_offset)
+            )
+            name_start = entry.header_offset + WORKSPACE_LOCAL_HEADER.size
+            data_start = name_start + name_size + extra_size
+            data_end = data_start + compressed_size
+            if (signature != 0x04034B50 or flags != 0x0800
+                    or method != zipfile.ZIP_STORED or checksum != entry.CRC
+                    or compressed_size != entry.compress_size
+                    or uncompressed_size != entry.file_size
+                    or name_size != len(name_bytes) or extra_size != 0
+                    or data_end > archive.start_dir
+                    or raw[name_start:name_start + name_size] != name_bytes):
+                raise ValueError
+            expected_offset = data_end
+            by_name[name] = entry
+
+        if (expected_offset != archive.start_dir
+                or not WORKSPACE_BASE_FILES.issubset(by_name)):
+            raise ValueError
+
+        def read_member(name):
+            entry = by_name[name]
+            # ZipFile validates each member's CRC as it is read.
+            content = archive.read(entry)
+            if len(content) != entry.file_size:
+                raise ValueError
+            return content
+
+        replacement_names = set()
+
+        def read_replacement(row):
+            name = f"replacement-{row['issue_id']}.txt"
+            if row.get("replacement_file") != name or name not in by_name:
+                raise ValueError
+            replacement_names.add(name)
+            return read_member(name)
+
+        read_member("README.txt").decode("utf-8", "strict")
+        _validate_source_index(read_member("source-index.json"), chapters)
+        decisions, replacements = _load_decisions(
+            read_member("author-decisions.json"), source_hash, chapters, read_replacement
+        )
+        if by_name.keys() != WORKSPACE_BASE_FILES | replacement_names:
+            raise ValueError
+    return decisions, replacements
+
+
+def _apply(source_path, workspace_path, output_path):
+    workspace_is_zip = workspace_path.suffix.lower() == ".zip"
+    inputs = [source_path, workspace_path]
+    if not workspace_is_zip:
+        source_index_path = workspace_path.parent / "source-index.json"
+        inputs.append(source_index_path)
     # Validate the requested destination before creating any scratch files or
-    # reading source contents. The full overlap check is repeated after the
-    # replacement files have been resolved below.
-    output = _new_output(output_path, [source_path, decisions_path, source_index_path])
+    # reading source contents, and repeat the check with any loose replacements.
+    output = _new_output(output_path, inputs)
     raw, book, _check, chapters, source_names = _load_source(source_path, output.parent)
     source_hash = _sha256(raw)
-    _validate_source_index(source_index_path, chapters)
-    decisions, replacements, replacement_paths = _load_decisions(decisions_path, source_hash, chapters)
-    output = _new_output(output_path, [source_path, decisions_path, source_index_path, *replacement_paths])
+    if workspace_is_zip:
+        decisions, replacements = _load_workspace_zip(workspace_path, source_hash, chapters)
+    else:
+        def read_replacement(row):
+            path = _replacement_path(row.get("replacement_file"), workspace_path)
+            inputs.append(path)
+            return _regular_bytes(path, REPLACEMENT_MAX_BYTES)
+
+        _validate_source_index(_regular_bytes(source_index_path, DECISION_MAX_BYTES), chapters)
+        decisions, replacements = _load_decisions(
+            _regular_bytes(workspace_path, DECISION_MAX_BYTES), source_hash, chapters, read_replacement
+        )
+    output = _new_output(output_path, inputs)
     changed = [{
         "chapter_number": number,
         "before_body_sha256": _body_hash(chapters[number]["body"]),

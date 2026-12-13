@@ -142,6 +142,32 @@ class AuthorDecisionCliTests(unittest.TestCase):
     def _save_decisions(self, path, decisions):
         path.write_text(json.dumps(decisions, ensure_ascii=False), encoding="utf-8")
 
+    def _write_exported_workspace_zip(self, path, decisions, index, replacements=None, extra_members=()):
+        replacements = replacements or {}
+        files = [
+            ("author-decisions.json", json.dumps(decisions, ensure_ascii=False, indent=2) + "\n"),
+            ("source-index.json", json.dumps(index, ensure_ascii=False, indent=2) + "\n"),
+        ]
+        for row in decisions["decisions"]:
+            if row["resolution"] == "REPLACE_CHAPTER":
+                files.append((row["replacement_file"], replacements[row["issue_id"]]))
+        files.append((
+            "README.txt",
+            "作者决定工作区（本机文件）\n\n"
+            "本 ZIP 不包含来源 ZIP。应用决定时请同时提供匹配的来源 ZIP。\n"
+            "此工作区不代表文学评估或质量批准：NOT_ASSESSED / NOT_GRANTED。\n",
+        ))
+        files.extend(extra_members)
+
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name, content in files:
+                entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                entry.compress_type = zipfile.ZIP_STORED
+                entry.create_system = 3
+                entry.external_attr = (0o100600 << 16)
+                archive.writestr(entry, content.encode("utf-8"))
+        fixtures._patch_utf8_flags(path)
+
     def _replacement(self, decisions, chapter_number=2, filename="replacement.txt", issue_index=0):
         chapter = self.book["chapters"][chapter_number - 1]
         decisions["decisions"][issue_index].update({
@@ -278,6 +304,70 @@ class AuthorDecisionCliTests(unittest.TestCase):
             self.assertNotIn(PRIVATE_NOTE, sidecar)
             self.assertNotIn(PRIVATE_BODY, sidecar)
             self.assertNotIn(str(self.directory), sidecar)
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_apply_accepts_web_exported_workspace_zip_and_builds_handoff(self):
+        _, _, decisions, index = self._prepare()
+        self._replacement(decisions, filename="replacement-C-01.txt")
+        replacement_body = "SYNTHETIC_WEB_ZIP_REPLACEMENT\n网页导出替换稿🌊。"
+        workspace = self.directory / "web-exported-workspace.zip"
+        self._write_exported_workspace_zip(
+            workspace,
+            decisions,
+            index,
+            replacements={"C-01": replacement_body},
+        )
+        output = self.directory / "web-zip-candidate"
+
+        process, summary = self._run("apply", self.source, workspace, output)
+
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "CANDIDATE_CREATED")
+        with zipfile.ZipFile(output / "candidate.zip") as candidate:
+            book = json.loads(candidate.read("book.json"))
+        self.assertEqual(book["chapters"][1]["body"], replacement_body)
+        with zipfile.ZipFile(output / "candidate-handoff.zip") as handoff:
+            self.assertEqual(set(handoff.namelist()), {
+                "candidate.zip", "decision-result.json", "candidate-status.json", "README.txt",
+            })
+            status = json.loads(handoff.read("candidate-status.json"))
+        self.assertEqual(status["status"], "CANDIDATE_FOR_AUTHOR_REVIEW")
+        self.assertEqual(status["quality_approval"], "NOT_GRANTED")
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_apply_rejects_extra_member_in_exported_workspace_zip(self):
+        _, _, decisions, index = self._prepare()
+        workspace = self.directory / "workspace-with-extra-member.zip"
+        self._write_exported_workspace_zip(
+            workspace,
+            decisions,
+            index,
+            extra_members=(("unexpected.txt", "SYNTHETIC_UNEXPECTED_MEMBER"),),
+        )
+        output = self.directory / "extra-member-output"
+
+        process, summary = self._run("apply", self.source, workspace, output)
+
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "INVALID_DECISIONS")
+        self.assertFalse(output.exists())
+        self.assertEqual(self.source.read_bytes(), self.original_source)
+
+    def test_apply_accepts_author_note_over_one_mib_in_exported_workspace_zip(self):
+        _, _, decisions, index = self._prepare()
+        private_note_sentinel = "SYNTHETIC_OVERSIZED_AUTHOR_NOTE_DO_NOT_PRINT"
+        decisions["decisions"][0]["author_note"] = private_note_sentinel + ("N" * (1024 * 1024 + 1))
+        workspace = self.directory / "oversized-author-note-workspace.zip"
+        self._write_exported_workspace_zip(workspace, decisions, index)
+        output = self.directory / "oversized-author-note-output"
+
+        process, summary = self._run("apply", self.source, workspace, output)
+
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(summary["status"], "DECISIONS_RECORDED")
+        self.assertNotIn(private_note_sentinel, process.stdout)
+        result = json.loads((output / "decision-result.json").read_text("utf-8"))
+        self.assertFalse(any("author_note" in row for row in result["decisions"]))
         self.assertEqual(self.source.read_bytes(), self.original_source)
 
     def test_boundary_titles_survive_author_decision_candidate_rendering(self):
