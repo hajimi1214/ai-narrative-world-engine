@@ -91,6 +91,15 @@ python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\author-de
 
 上例第二个参数是网页下载的工作区 ZIP 原文件。最后一个参数必须指向尚不存在的新输出目录。若有有效 `REPLACE_CHAPTER`，CLI 会生成候选及 `candidate-handoff.zip`。没有替换时只记录决定，不产生章节候选。后续可在网页入口将 `candidate-handoff.zip` 恢复为新的独立本机稿，具体流程见下文。整个过程的文学评估始终为 `NOT_ASSESSED`，质量批准始终为 `NOT_GRANTED`。
 
+### 一键运行准备、应用与结构检查
+
+在 Windows 工具包根目录打开命令提示符，可使用打包内的 `run-author-decision-flow.cmd` 串起整个本机流程：
+
+```bat
+run-author-decision-flow.cmd "D:\Books\source.zip" "D:\Books\author-decisions.json" "D:\Books\flow-output"
+```
+
+第三个参数应是尚不存在或可创建内容的输出根目录。包装器先在其下准备来源绑定工作区，再应用作者决定；若生成 `candidate.zip`，会立即调用同包结构校验器。只记录决定时输出 `DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED`；生成候选且结构检查通过时输出 `CANDIDATE_STRUCTURALLY_CHECKED_QUALITY_NOT_GRANTED`。后者只表示结构检查通过，不是文学评估或质量批准。来源包不会被修改；候选可能含私人正文，请只保存在本机。
 ### 命令行准备与应用
 
 ```bat
