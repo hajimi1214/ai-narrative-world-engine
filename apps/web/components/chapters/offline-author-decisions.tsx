@@ -413,6 +413,13 @@ export function OfflineAuthorDecisions() {
       // Export only the last confirmed IndexedDB snapshot: unsaved text must not
       // accidentally look like a portable, recoverable decision workspace.
       if (dirtyRef.current) throw new Error("unsaved");
+      const incomplete = snapshot.decisions.find((item) => item.resolution === "REPLACE_CHAPTER"
+        && (item.chapter_number === null || !(snapshot.replacements[item.issue_id] ?? "").trim()));
+      if (incomplete) {
+        setError(`${incomplete.issue_id} 的替换稿尚未完整：请选择替换章节并填写非空正文。已保存的填写仍保留，可继续编辑或下载填写草稿 JSON。`);
+        decisionSelects.current[incomplete.issue_id]?.focus();
+        return;
+      }
       const zip = await createOfflineAuthorDecisionWorkspaceZip(snapshot);
       if (!ownsOperation(activity)) return;
       if (editSequence.current !== startingEditSequence || dirtyRef.current) throw new Error("changed");

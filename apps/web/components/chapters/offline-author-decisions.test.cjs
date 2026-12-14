@@ -1039,3 +1039,22 @@ test("source-matched issue summaries appear after loading a workspace without im
   assert.equal(harness.reviewLoadCalls.length, 0, "issue summaries do not require the optional position index");
   harness.unmount();
 });
+
+test("CLI export identifies the incomplete replacement without losing saved input", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.select("C-01 作者决定", "REPLACE_CHAPTER");
+  harness.setTextInput("C-01 作者说明", "synthetic note retained");
+  await harness.button("保存作者决定到本机").props.onClick();
+  await flush();
+  harness.render();
+  await harness.button("导出 CLI 决定工作区 ZIP").props.onClick();
+  await flush();
+  harness.render();
+  assert.match(harness.text(harness.tree), /C-01 的替换稿尚未完整/);
+  assert.equal(harness.exportCalls, 0);
+  assert.equal(harness.savedDrafts.get(sourceHash).decisions[0].author_note, "synthetic note retained");
+  harness.unmount();
+});
