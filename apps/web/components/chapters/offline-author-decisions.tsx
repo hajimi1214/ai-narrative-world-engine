@@ -454,7 +454,7 @@ export function OfflineAuthorDecisions() {
   const usedChapters = new Set((draft?.decisions ?? []).filter((item) => item.resolution === "REPLACE_CHAPTER" && item.chapter_number !== null).map((item) => item.chapter_number!));
   const undecidedCount = draft?.decisions.filter((item) => item.resolution === "UNDECIDED").length ?? 0;
 
-  return <SectionCard title="离线作者决定工作区" description="只在当前浏览器记录 C-01 至 C-05 作者决定。先用 CLI prepare 准备决定 JSON 与章节索引；网页以来源 ZIP 的 SHA-256 绑定，不修改来源稿或正式正文。">
+  return <SectionCard title="离线作者决定工作区" description="只在当前浏览器记录 C-01 至 C-05 作者决定。先用 CLI prepare 准备决定 JSON 与章节索引；网页以来源 ZIP 的 SHA-256 绑定，不修改来源稿或正式正文。"><p role="status">{draft ? `剩余未决定：${draft.decisions.filter((item) => item.resolution === "UNDECIDED").length} 项` : "尚未载入来源工作区"}</p>
     <div className="stack" style={{ minWidth: 0, gap: 14 }}>
       <p className="muted">选择原始来源 ZIP，以及 prepare 生成的 author-decisions.json 与 source-index.json。首次载入须三项齐全；相同来源的本机草稿恢复可只选来源 ZIP。浏览器只核对来源 ZIP 字节哈希、决定结构和索引形状；来源 ZIP 正文与索引哈希是否一致由 CLI apply 再次验证。</p>
       <div className="form-grid">
