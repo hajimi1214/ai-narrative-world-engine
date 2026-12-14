@@ -79,6 +79,8 @@ function createComponentHarness({ savedDrafts = new Map(), savedReviewCues = new
   const exportedBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]);
   let exportedDraft = null;
   let fileInputClicks = 0;
+  const controls = new Map();
+  let focusedControl = null;
 
   const mocks = {
     authorDecisionIssueIds: issueIds,
@@ -271,8 +273,16 @@ function createComponentHarness({ savedDrafts = new Map(), savedReviewCues = new
     tree = component();
     walk(tree, (node) => {
       const label = node.props?.["aria-label"];
+      const ref = node.props?.ref;
+      if (typeof ref === "function" && label) {
+        let control = controls.get(label);
+        if (!control) {
+          control = { focus() { focusedControl = label; }, scrollIntoView() {} };
+          controls.set(label, control);
+        }
+        ref(control);
+      }
       if (!label || node.type !== "input" || node.props.type !== "file") return;
-      const ref = node.props.ref;
       if (!ref || !ref.current) {
         const input = { files: [], _value: "", get value() { return this._value; }, set value(value) { this._value = value; if (value === "") this.files = []; }, click() { fileInputClicks += 1; } };
         if (ref) ref.current = input;
@@ -324,6 +334,7 @@ function createComponentHarness({ savedDrafts = new Map(), savedReviewCues = new
     get reviewCueSaveCalls() { return reviewCueSaveCalls; },
     get exportedDraft() { return exportedDraft; },
     get fileInputClicks() { return fileInputClicks; },
+    get focusedControl() { return focusedControl; },
     unmount() { effectCleanup?.(); },
     window,
     document,
@@ -1053,7 +1064,7 @@ test("CLI export identifies the incomplete replacement without losing saved inpu
   await harness.button("导出 CLI 决定工作区 ZIP").props.onClick();
   await flush();
   harness.render();
-  assert.match(harness.text(harness.tree), /C-01 的替换稿尚未完整/);
+  assert.match(harness.text(harness.tree), /C-01 尚未选择替换章节/);
   assert.equal(harness.exportCalls, 0);
   assert.equal(harness.savedDrafts.get(sourceHash).decisions[0].author_note, "synthetic note retained");
   harness.unmount();
@@ -1075,4 +1086,49 @@ test("the next-undecided action follows the fixed issue order", async () => {
   assert.match(harness.text(harness.tree), /已定位到 C-02/);
   assert.match(harness.text(harness.find(harness.tree, (node) => node.props?.["aria-label"] === "成书待办")), /还有 4 项未决定/);
   harness.unmount();
+});
+
+
+test("CLI export focuses and labels the exact missing replacement field for a non-first issue", async () => {
+  const missingChapter = createComponentHarness();
+  missingChapter.render();
+  await loadFirstWorkspace(missingChapter);
+  missingChapter.render();
+  missingChapter.select("C-03 作者决定", "REPLACE_CHAPTER");
+  missingChapter.setTextInput("C-03 作者说明", "synthetic retained note");
+  await missingChapter.button("保存作者决定到本机").props.onClick();
+  await flush();
+  missingChapter.render();
+  await missingChapter.button("导出 CLI 决定工作区 ZIP").props.onClick();
+  await flush();
+  missingChapter.render();
+  const chapterField = missingChapter.find(missingChapter.tree, (node) => node.props?.["aria-label"] === "C-03 替换章节");
+  const chapterError = missingChapter.find(missingChapter.tree, (node) => node.props?.role === "alert");
+  assert.equal(missingChapter.focusedControl, "C-03 替换章节");
+  assert.equal(chapterField.props["aria-describedby"], chapterError.props.id);
+  assert.match(missingChapter.text(chapterError), /C-03 尚未选择替换章节/);
+  assert.equal(missingChapter.exportCalls, 0);
+  assert.equal(missingChapter.find(missingChapter.tree, (node) => node.props?.["aria-label"] === "C-03 作者说明").props.value, "synthetic retained note");
+  missingChapter.unmount();
+
+  const emptyBody = createComponentHarness();
+  emptyBody.render();
+  await loadFirstWorkspace(emptyBody);
+  emptyBody.render();
+  emptyBody.select("C-04 作者决定", "REPLACE_CHAPTER");
+  emptyBody.select("C-04 替换章节", "8");
+  await emptyBody.button("保存作者决定到本机").props.onClick();
+  await flush();
+  emptyBody.render();
+  await emptyBody.button("导出 CLI 决定工作区 ZIP").props.onClick();
+  await flush();
+  emptyBody.render();
+  const bodyField = emptyBody.find(emptyBody.tree, (node) => node.props?.["aria-label"] === "C-04 替换章节正文");
+  const bodyError = emptyBody.find(emptyBody.tree, (node) => node.props?.role === "alert");
+  assert.equal(emptyBody.focusedControl, "C-04 替换章节正文");
+  assert.equal(bodyField.props["aria-describedby"], bodyError.props.id);
+  assert.match(emptyBody.text(bodyError), /C-04 的替换正文为空/);
+  assert.equal(emptyBody.find(emptyBody.tree, (node) => node.props?.["aria-label"] === "C-04 替换章节").props.value, 8);
+  assert.equal(emptyBody.exportCalls, 0);
+  emptyBody.unmount();
 });

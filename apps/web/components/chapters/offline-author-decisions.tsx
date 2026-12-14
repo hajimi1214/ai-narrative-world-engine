@@ -103,6 +103,8 @@ export function OfflineAuthorDecisions() {
   const workspaceInput = useRef<HTMLInputElement>(null);
   const reviewInput = useRef<HTMLInputElement>(null);
   const decisionSelects = useRef<Record<string, HTMLSelectElement | null>>({});
+  const replacementChapterSelects = useRef<Record<string, HTMLSelectElement | null>>({});
+  const replacementBodies = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const sourceBytesRef = useRef<Uint8Array | null>(null);
   const mounted = useRef(true);
   const operationSequence = useRef(0);
@@ -416,8 +418,12 @@ export function OfflineAuthorDecisions() {
       const incomplete = snapshot.decisions.find((item) => item.resolution === "REPLACE_CHAPTER"
         && (item.chapter_number === null || !(snapshot.replacements[item.issue_id] ?? "").trim()));
       if (incomplete) {
-        setError(`${incomplete.issue_id} 的替换稿尚未完整：请选择替换章节并填写非空正文。已保存的填写仍保留，可继续编辑或下载填写草稿 JSON。`);
-        decisionSelects.current[incomplete.issue_id]?.focus();
+        const missingChapter = incomplete.chapter_number === null;
+        setError(missingChapter
+          ? `${incomplete.issue_id} 尚未选择替换章节。已保存的填写仍保留，请补选章节后重新导出。`
+          : `${incomplete.issue_id} 的替换正文为空。已保存的填写仍保留，请补充完整正文后重新导出。`);
+        if (missingChapter) replacementChapterSelects.current[incomplete.issue_id]?.focus();
+        else replacementBodies.current[incomplete.issue_id]?.focus();
         return;
       }
       const zip = await createOfflineAuthorDecisionWorkspaceZip(snapshot);
@@ -510,14 +516,14 @@ export function OfflineAuthorDecisions() {
                 } : row) }));
               }}>{authorDecisionResolutions.map((resolution) => <option key={resolution} value={resolution}>{resolutionLabels[resolution]}</option>)}</select></label>
               {item.resolution === "REPLACE_CHAPTER" && <>
-                <label className="field"><span>要替换的章节</span><select aria-label={`${item.issue_id} 替换章节`} value={item.chapter_number ?? ""} onChange={(event) => {
+                <label className="field"><span>要替换的章节</span><select ref={(node) => { replacementChapterSelects.current[item.issue_id] = node; }} aria-label={`${item.issue_id} 替换章节`} aria-describedby={error.startsWith(`${item.issue_id} 尚未选择替换章节`) ? "offline-author-decision-error" : undefined} value={item.chapter_number ?? ""} onChange={(event) => {
                   const raw = event.target.value;
                   const chapterNumber = raw ? Number(raw) : null;
                   updateDraft((current) => ({ ...current, decisions: current.decisions.map((row) => row.issue_id === item.issue_id ? {
                     ...row, chapter_number: chapterNumber, expected_body_sha256: chapterNumber ? current.source_index[chapterNumber - 1]?.body_sha256 ?? null : null, replacement_file: null,
                   } : row) }));
                 }}><option value="">选择章节</option>{Array.from({ length: 12 }, (_, index) => index + 1).map((number) => <option key={number} value={number} disabled={number === 3 || unavailable.has(number)}>{number === 3 ? "第3章（冻结）" : `第${number}章`}</option>)}</select><small className="muted">第 3 章冻结；每个章节最多被一项决定替换。</small></label>
-                <label className="field"><span>完整替换章稿（UTF-8）</span><textarea aria-label={`${item.issue_id} 替换章节正文`} rows={8} value={draft.replacements[item.issue_id] ?? ""} onChange={(event) => {
+                <label className="field"><span>完整替换章稿（UTF-8）</span><textarea ref={(node) => { replacementBodies.current[item.issue_id] = node; }} aria-label={`${item.issue_id} 替换章节正文`} aria-describedby={error.startsWith(`${item.issue_id} 的替换正文为空`) ? "offline-author-decision-error" : undefined} rows={8} value={draft.replacements[item.issue_id] ?? ""} onChange={(event) => {
                   const body = event.target.value;
                   updateDraft((current) => ({ ...current, replacements: { ...current.replacements, [item.issue_id]: body } }));
                 }} /><small className="muted">草稿可不完整并先保存；导出时须非空、UTF-8、不超过 {(authorDecisionReplacementMaxBytes / (1024 * 1024)).toFixed(0)} MiB，且哈希必须不同于来源章。</small></label>
@@ -547,7 +553,7 @@ export function OfflineAuthorDecisions() {
         </div>
         <p className="muted" role="status">文学评估：NOT_ASSESSED · 质量批准：NOT_GRANTED。决定表保存或 ZIP 导出不会应用决定；候选只由作者在本机显式运行 apply_author_decisions.py 生成。</p>
       </>}
-      {error && <p className="field-error" role="alert">{error}</p>}
+      {error && <p id="offline-author-decision-error" className="field-error" role="alert">{error}</p>}
       {reviewError && <p className="field-error" role="alert">{reviewError}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
     </div>
