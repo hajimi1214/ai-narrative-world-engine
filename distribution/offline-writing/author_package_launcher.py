@@ -107,6 +107,15 @@ def show_feedback(messagebox, kind: str, title: str, detail: str) -> None:
         print(f"{title}\n{detail}")
 
 
+def result_detail(status: str, output: Path) -> str:
+    detail = (
+        "已生成独立候选。请在工作台恢复下列目录中的 candidate-handoff.zip，再打开恢复副本。"
+        if status == "CANDIDATE_CREATED"
+        else "已记录决定。此次没有章节替换，请在下列目录查看 decision-result.json。"
+    )
+    return f"{detail}\n\n{output.name}\n\nNOT_ASSESSED / NOT_GRANTED"
+
+
 def run_console(root: Path, read=input) -> int:
     try:
         source = collect_source_archive(root, read=read)
@@ -119,14 +128,36 @@ def run_console(root: Path, read=input) -> int:
             status, output = apply_workspace(root, Path(selected_workspace), source)
         else:
             status, output = apply_workspace(root, Path(selected_workspace))
-        print(f"{status}\n结果目录 {output.name}\nNOT_ASSESSED / NOT_GRANTED")
+        print(f"{status}\n{result_detail(status, output)}")
         return 0
     except Exception:
         print("处理失败。请检查来源版本与 ZIP 后重试。")
         return 1
 
 
-def main() -> int:
+def apply_workspace_in_console(selected: str | None = None, read=input) -> int:
+    root = Path(__file__).resolve().parent
+    try:
+        selected_workspace = prompt_for_workspace(read) if selected is None else str(selected)
+        selected_workspace = selected_workspace.strip().strip('"')
+        if not selected_workspace:
+            return 0
+        status, output = apply_workspace(root, Path(selected_workspace))
+        print(f"{status}\n{result_detail(status, output)}")
+        return 0
+    except Exception:
+        print("处理失败。请检查来源版本与 ZIP 后重试。")
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) > 1:
+        print("参数无效。请仅提供一个网页导出的作者决定 ZIP。")
+        return 1
+    if arguments:
+        return apply_workspace_in_console(arguments[0])
+
     root = Path(__file__).resolve().parent
     try:
         import tkinter as tk
@@ -150,12 +181,7 @@ def main() -> int:
             status, output = apply_workspace(root, Path(selected), source)
         else:
             status, output = apply_workspace(root, Path(selected))
-        detail = (
-            "已生成独立候选。请在工作台恢复下列目录中的 candidate-handoff.zip，再打开恢复副本。"
-            if status == "CANDIDATE_CREATED"
-            else "已记录决定。此次没有章节替换，请在下列目录查看 decision-result.json。"
-        )
-        show_feedback(messagebox, "info", "作者决定处理完成", f"{detail}\n\n{output.name}\n\n文学评估 NOT_ASSESSED，质量批准 NOT_GRANTED。")
+        show_feedback(messagebox, "info", "作者决定处理完成", result_detail(status, output))
         return 0
     except Exception:
         show_feedback(messagebox, "error", "作者决定处理失败", "工作区无效或本机存储不可用。请保留来源和决定文件，检查来源版本与 ZIP 后重试。")
@@ -165,5 +191,7 @@ def main() -> int:
             window.destroy()
         except Exception:
             pass
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

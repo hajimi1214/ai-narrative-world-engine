@@ -13,6 +13,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import patch
 
 if __package__:
     from . import test_apply_author_decisions as cli
@@ -125,7 +126,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
              mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
              mock.patch("builtins.__import__", side_effect=without_tkinter), \
              redirect_stdout(io.StringIO()) as output:
-            result = self.launcher.main()
+            result = self.launcher.main([])
         return result, events, source_prompt, workspace_prompt, apply, output.getvalue()
 
     def test_flat_console_main_selects_source_then_workspace_and_applies_once(self):
@@ -259,7 +260,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         with mock.patch.object(self.launcher, "__file__", str(launcher_copy)), mock.patch.dict(sys.modules, {"tkinter": tkinter}), mock.patch.object(
             self.launcher, "apply_workspace", return_value=apply_result, side_effect=apply_error
         ) as apply, redirect_stdout(output):
-            exit_code = self.launcher.main()
+            exit_code = self.launcher.main([])
         return exit_code, output.getvalue(), apply, messages, window
 
     def _run_flat_gui_main(self, flat_root, selected_paths):
@@ -278,7 +279,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
              mock.patch.dict(sys.modules, {"tkinter": tkinter}), \
              mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
              redirect_stdout(output):
-            result = self.launcher.main()
+            result = self.launcher.main([])
         return result, filedialog.askopenfilename, apply, messagebox, output.getvalue()
 
     def test_complete_package_main_uses_bundled_source_implicitly(self):
@@ -294,7 +295,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
              mock.patch.dict(sys.modules, {"tkinter": tkinter}), \
              mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
              redirect_stdout(io.StringIO()):
-            result = self.launcher.main()
+            result = self.launcher.main([])
 
         self.assertEqual(result, 0)
         dialog.askopenfilename.assert_called_once()
@@ -392,6 +393,48 @@ class AuthorPackageLauncherTests(unittest.TestCase):
                 self.assertEqual(apply.call_count, int(bool(selected)))
                 self.assertNotIn("PRIVATE_", text)
                 window.destroy.assert_called_once()
+    def test_cli_zip_argument_creates_candidate_without_echoing_path_or_body(self):
+        self._export(replace=True)
+        output = io.StringIO()
+        apply_workspace = self.launcher.apply_workspace
+        with patch.object(
+            self.launcher,
+            "apply_workspace",
+            side_effect=lambda _root, workspace: apply_workspace(self.root, Path(workspace)),
+        ), redirect_stdout(output):
+            result = self.launcher.main([str(self.workspace)])
+
+        self.assertEqual(result, 0)
+        self.assertIn("CANDIDATE_CREATED", output.getvalue())
+        self.assertIn("candidate-handoff.zip", output.getvalue())
+        self.assertIn("NOT_ASSESSED / NOT_GRANTED", output.getvalue())
+        self.assertNotIn(str(self.workspace), output.getvalue())
+        self.assertNotIn(cli.PRIVATE_BODY, output.getvalue())
+        candidates = list(self.root.glob("candidate-output-*"))
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue((candidates[0] / "candidate-handoff.zip").is_file())
+
+    def test_cli_rejects_extra_arguments_without_echoing_them(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = self.launcher.main(["private-first.zip", "private-second.zip"])
+
+        self.assertEqual(result, 1)
+        self.assertIn("参数无效", output.getvalue())
+        self.assertNotIn("private-first.zip", output.getvalue())
+        self.assertNotIn("private-second.zip", output.getvalue())
+        self.assertFalse(list(self.root.glob("candidate-output-*")))
+
+    def test_cli_failure_does_not_echo_path_or_create_output(self):
+        secret_path = self.fixture.directory / "secret-workspace.zip"
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = self.launcher.main([str(secret_path)])
+
+        self.assertEqual(result, 1)
+        self.assertIn("处理失败", output.getvalue())
+        self.assertNotIn(str(secret_path), output.getvalue())
+        self.assertFalse(list(self.root.glob("candidate-output-*")))
 
 
 if __name__ == "__main__":
