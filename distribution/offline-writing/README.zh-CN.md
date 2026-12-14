@@ -99,7 +99,7 @@ python apply_author_decisions.py apply "D:\Books\source.zip" "D:\Books\author-de
 run-author-decision-flow.cmd "D:\Books\source.zip" "D:\Books\author-decisions.json" "D:\Books\flow-output"
 ```
 
-第三个参数应是尚不存在或可创建内容的输出根目录。包装器先在其下准备来源绑定工作区，再应用作者决定；若生成 `candidate.zip`，会立即调用同包结构校验器。只记录决定时输出 `DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED`；生成候选且结构检查通过时输出 `CANDIDATE_STRUCTURALLY_CHECKED_QUALITY_NOT_GRANTED`。后者只表示结构检查通过，不是文学评估或质量批准。来源包不会被修改；候选可能含私人正文，请只保存在本机。
+第三个参数必须是尚不存在的新输出根目录，且其父目录必须已存在并可写。包装器创建该目录，再在其下准备来源绑定工作区，再应用作者决定；若生成 `candidate.zip`，会立即调用同包结构校验器。只记录决定时输出 `DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED`；生成候选且结构检查通过时输出 `CANDIDATE_STRUCTURALLY_CHECKED_QUALITY_NOT_GRANTED`。后者只表示结构检查通过，不是文学评估或质量批准。来源包不会被修改；候选可能含私人正文，请只保存在本机。
 ### 命令行准备与应用
 
 ```bat
