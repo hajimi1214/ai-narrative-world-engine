@@ -25,6 +25,8 @@ RUNTIME_FILES = (
     "validate-delivery.cmd",
     "validate-continuity-ledger.cmd",
     "README.zh-CN.md",
+    "START-HERE.txt",
+    "AUTHOR_WORKFLOW_CHECKLIST.zh-CN.md",
 )
 VALIDATOR_FILES = (
     "validate_offline_delivery.py",
