@@ -101,6 +101,7 @@ export function OfflineAuthorDecisions() {
   const indexInput = useRef<HTMLInputElement>(null);
   const workspaceInput = useRef<HTMLInputElement>(null);
   const reviewInput = useRef<HTMLInputElement>(null);
+  const decisionSelects = useRef<Record<string, HTMLSelectElement | null>>({});
   const sourceBytesRef = useRef<Uint8Array | null>(null);
   const mounted = useRef(true);
   const operationSequence = useRef(0);
@@ -129,6 +130,16 @@ export function OfflineAuthorDecisions() {
     if (!mounted.current) return;
     setBusy(false);
     setSaving(false);
+  }
+
+  function focusNextUndecided() {
+    const current = draftRef.current;
+    if (!current) return;
+    const next = current.decisions.find((item) => item.resolution === "UNDECIDED");
+    if (!next) { setMessage("C-01 至 C-05 均已填写决定；如需修改，请直接选择对应条目。"); return; }
+    decisionSelects.current[next.issue_id]?.focus();
+    decisionSelects.current[next.issue_id]?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setMessage(`已定位到 ${next.issue_id}，请填写作者决定。`);
   }
 
   function setDirtyState(value: boolean) {
@@ -480,7 +491,7 @@ export function OfflineAuthorDecisions() {
             const unavailable = new Set(Array.from(usedChapters).filter((number) => number !== item.chapter_number));
             return <fieldset key={item.issue_id} className="stack" style={{ minWidth: 0, border: "1px solid var(--border)", borderRadius: 8, padding: 12, gap: 10 }}>
               <legend style={{ padding: "0 6px", fontWeight: 650 }}>{issueLabels[item.issue_id]}</legend>
-              <label className="field"><span>作者决定</span><select aria-label={`${item.issue_id} 作者决定`} value={item.resolution} onChange={(event) => {
+              <label className="field"><span>作者决定</span><select ref={(node) => { decisionSelects.current[item.issue_id] = node; }} aria-label={`${item.issue_id} 作者决定`} value={item.resolution} onChange={(event) => {
                 const resolution = event.target.value as AuthorDecisionResolution;
                 updateDraft((current) => ({ ...current, decisions: current.decisions.map((row) => row.issue_id === item.issue_id ? {
                   ...row, resolution,
