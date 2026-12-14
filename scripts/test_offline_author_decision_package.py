@@ -19,6 +19,7 @@ SOURCE_BUILDER = REPOSITORY_ROOT / "scripts" / "build-offline-writing-package.ps
 SOURCE_DECISION_TOOL = REPOSITORY_ROOT / "scripts" / "apply_author_decisions.py"
 SOURCE_DELIVERY_VALIDATOR = REPOSITORY_ROOT / "scripts" / "validate_offline_delivery.py"
 SOURCE_CONTINUITY_VALIDATOR = REPOSITORY_ROOT / "scripts" / "validate_continuity_ledger.py"
+SOURCE_CONTINUITY_CREATOR = REPOSITORY_ROOT / "scripts" / "create_continuity_ledger.py"
 SOURCE_AUTHOR_LAUNCHER = REPOSITORY_ROOT / "distribution" / "offline-writing" / "author_package_launcher.py"
 FAKE_REVISION = "0123456789abcdef0123456789abcdef01234567"
 
@@ -48,7 +49,7 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
 
             scripts.mkdir(parents=True)
             (scripts / SOURCE_BUILDER.name).write_bytes(SOURCE_BUILDER.read_bytes())
-            for source in (SOURCE_DECISION_TOOL, SOURCE_DELIVERY_VALIDATOR, SOURCE_CONTINUITY_VALIDATOR):
+            for source in (SOURCE_DECISION_TOOL, SOURCE_DELIVERY_VALIDATOR, SOURCE_CONTINUITY_VALIDATOR, SOURCE_CONTINUITY_CREATOR):
                 shutil.copyfile(source, scripts / source.name)
 
             assets = static_root / "_next" / "static" / "chunks"
@@ -64,9 +65,14 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
             for name in (
                 "serve_offline.py",
                 "start-offline-writing.cmd",
+                "run-author-decision-flow.cmd",
+                "apply-author-decisions.cmd",
                 "validate-delivery.cmd",
                 "validate-continuity-ledger.cmd",
+                "create-continuity-ledger.cmd",
                 "README.zh-CN.md",
+                "START-HERE.txt",
+                "AUTHOR_WORKFLOW_CHECKLIST.zh-CN.md",
                 "author_package_launcher.py",
             ):
                 source = SOURCE_AUTHOR_LAUNCHER if name == "author_package_launcher.py" else None
@@ -112,7 +118,7 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
                 check=False,
             )
 
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, f"{result.stderr}\\n{result.stdout}")
             self.assertEqual(result.stderr, "")
             summary = json.loads(result.stdout)
             self.assertEqual(summary["status"], "OFFLINE_TOOLKIT_PACKAGED")
@@ -174,6 +180,8 @@ class OfflineAuthorDecisionPackageTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path, "r") as archive:
                 archive_names = set(archive.namelist())
                 self.assertEqual(archive_names, set(files_by_path) | {"package-manifest.json"})
+                self.assertIn("create_continuity_ledger.py", archive_names)
+                self.assertIn("create-continuity-ledger.cmd", archive_names)
                 packaged_manifest = json.loads(archive.read("package-manifest.json").decode("utf-8"))
                 self.assertEqual(packaged_manifest, manifest)
                 for name, source in expected_sources.items():

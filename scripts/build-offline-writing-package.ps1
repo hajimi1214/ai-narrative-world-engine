@@ -168,7 +168,10 @@ pause
 popd
 '@
   $payload += [PSCustomObject]@{ Content = $applyLauncherCommand; Relative = "2-apply-author-decisions.cmd" }
-  foreach ($name in @("validate_offline_delivery.py", "validate_continuity_ledger.py", "apply_author_decisions.py")) {
+  $ledgerCreatorCommand = Join-Path $runtimeRoot "create-continuity-ledger.cmd"
+  Assert-RegularItem $ledgerCreatorCommand $false
+  $payload += [PSCustomObject]@{ Source = $ledgerCreatorCommand; Relative = "create-continuity-ledger.cmd" }
+  foreach ($name in @("validate_offline_delivery.py", "validate_continuity_ledger.py", "create_continuity_ledger.py", "apply_author_decisions.py")) {
     $scriptPath = Join-Path $repoRoot "scripts\$name"
     Assert-RegularItem $scriptPath $false
     $payload += [PSCustomObject]@{ Source = $scriptPath; Relative = $name }
