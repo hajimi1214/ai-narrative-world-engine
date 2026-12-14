@@ -1058,3 +1058,21 @@ test("CLI export identifies the incomplete replacement without losing saved inpu
   assert.equal(harness.savedDrafts.get(sourceHash).decisions[0].author_note, "synthetic note retained");
   harness.unmount();
 });
+
+
+test("the next-undecided action follows the fixed issue order", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.button("定位下一项未决定").props.onClick();
+  harness.render();
+  assert.match(harness.text(harness.tree), /已定位到 C-01/);
+  harness.select("C-01 作者决定", "KEEP");
+  harness.render();
+  harness.button("定位下一项未决定").props.onClick();
+  harness.render();
+  assert.match(harness.text(harness.tree), /已定位到 C-02/);
+  assert.match(harness.text(harness.find(harness.tree, (node) => node.props?.["aria-label"] === "成书待办")), /还有 4 项未决定/);
+  harness.unmount();
+});

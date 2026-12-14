@@ -494,6 +494,7 @@ export function OfflineAuthorDecisions() {
           <p className="muted">{undecidedCount > 0 ? `待作者填写：还有 ${undecidedCount} 项未决定，程序不会代为决定。可先保存未完成的填写，稍后继续。` : "未决定项：0。已填写的决定仍需作者核对，不代表文学评估或质量批准。"}</p>
           <p className="muted">费用对账待办：在真实模型续写或正式审核前，须按既有流程完成费用对账并确认费用闸门允许，再通过平台正常流程执行。本离线页不读取费用账本、不核实实时余额，也不调用模型。</p>
         </div>
+        {undecidedCount > 0 && <div className="row" style={{ flexWrap: "wrap" }}><button type="button" className="secondary" onClick={focusNextUndecided} disabled={busy || saving}>定位下一项未决定</button></div>}
         <div className="stack" style={{ gap: 12 }}>
           {draft.decisions.map((item) => {
             const unavailable = new Set(Array.from(usedChapters).filter((number) => number !== item.chapter_number));
