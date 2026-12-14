@@ -1010,3 +1010,20 @@ test("cancelling the review index chooser does not call the helper or discard th
   assert.match(harness.text(harness.tree), /有未保存修改/);
   harness.unmount();
 });
+
+test("a source review question remains visible when its item has no locator positions", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  harness.mocks.loadOfflineAuthorReview = async () => ({
+    issues: Object.fromEntries(issueIds.map((id) => [id, []])),
+    paragraphs: {},
+    questions: { "C-02": "待作者核实：合成零位置问题摘要。摘要不代表证据或已核实。" },
+  });
+  await importReviewIndex(harness);
+  harness.render();
+  assert.match(harness.text(harness.tree), /合成零位置问题摘要/);
+  assert.equal(reviewLocationButton(harness), null);
+  harness.unmount();
+});

@@ -41,6 +41,14 @@ export type OfflineAuthorReviewResult = {
 };
 
 const issueSet = new Set<string>(authorDecisionIssueIds);
+const tidalEchoV12SourceArchiveSha256 = "9d87b573b9a15f91a2f3284898d29848d5b29693d2e370e07671e621f4999b31";
+const tidalEchoV12ReviewQuestions: Partial<Record<AuthorDecisionIssueId, string>> = {
+  "C-01": "请核实第6章与第10章测量对象及基准关系是否一致。",
+  "C-02": "请核实第3章与第11章关于第七盏灯及七灯系统的对应关系。",
+  "C-03": "请核实第4、9、12章档案来源各自承担的证明范围。",
+  "C-04": "请核实第7、11、12章审计进度、档案授权与个人同意之间的关系。",
+  "C-05": "请核实第10至12章低潮试行、风暴撤离与通行状态的边界。",
+};
 const resolutionSet = new Set<string>(authorDecisionResolutions);
 const sourceNames = [
   "book.json", "delivery-check.json", "manuscript.txt", "manuscript.md",
@@ -127,6 +135,11 @@ export function parseOfflineAuthorDecisionReviewIndex(json: string, expectedSour
   } catch { throw safeError(); }
 }
 
+export function offlineAuthorDecisionReviewQuestion(sourceArchiveSha256: string, issueId: AuthorDecisionIssueId, indexQuestion?: string): string {
+  const question = indexQuestion?.trim() || (sourceArchiveSha256 === tidalEchoV12SourceArchiveSha256 ? tidalEchoV12ReviewQuestions[issueId] : undefined);
+  return question ? `待作者核实：${question}（问题摘要不代表证据或已核实。）` : "仅供人工回看，不代表证据或已核实。请作者自行判断。";
+}
+
 export async function loadOfflineAuthorReviewFromCueIndex(cueValue: unknown, sourceBytes: Uint8Array, draft: OfflineAuthorDecisionDraft): Promise<OfflineAuthorReviewResult> {
   try {
     const sourceHash = await sha256Hex(sourceBytes);
@@ -146,7 +159,7 @@ export async function loadOfflineAuthorReviewFromCueIndex(cueValue: unknown, sou
     for (const item of index.items) for (const location of item.locations) {
       if (location.paragraph_number > paragraphs[location.chapter_number].length) throw safeError();
     }
-    const questions = Object.fromEntries(index.items.map((item) => [item.issue_id, item.question ? `待作者核实：${item.question}（问题摘要不代表证据或已核实。）` : "仅供人工回看，不代表证据或已核实。请作者自行判断。"])) as OfflineAuthorReviewResult["questions"];
+    const questions = Object.fromEntries(index.items.map((item) => [item.issue_id, offlineAuthorDecisionReviewQuestion(sourceHash, item.issue_id, item.question)])) as OfflineAuthorReviewResult["questions"];
     return { issues, paragraphs, questions };
   } catch { throw safeError(); }
 }

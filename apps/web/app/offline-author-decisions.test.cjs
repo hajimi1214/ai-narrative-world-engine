@@ -816,3 +816,12 @@ test("IndexedDB failure returns a safe error and does not claim the draft was sa
     rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash));
   }
 });
+
+test("issue summaries are restricted to the matching source and remain review-only", () => {
+  const source = "9d87b573b9a15f91a2f3284898d29848d5b29693d2e370e07671e621f4999b31";
+  const question = helper.offlineAuthorDecisionReviewQuestion(source, "C-01");
+  assert.match(question, /第6章与第10章/);
+  assert.match(question, /待作者核实/);
+  assert.match(question, /不代表证据或已核实/);
+  assert.doesNotMatch(helper.offlineAuthorDecisionReviewQuestion("f".repeat(64), "C-01"), /第6章与第10章/);
+});
