@@ -61,6 +61,24 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertEqual(output.parent, self.root.resolve())
         self.assertEqual([item.name for item in output.iterdir()], ["decision-result.json"])
 
+    def test_result_feedback_names_pending_items_without_private_text(self):
+        self._export()
+        status, output = self.launcher.apply_workspace(self.root, self.workspace)
+        detail = self.launcher.result_detail(status, output)
+        self.assertIn("5/5", detail)
+        self.assertIn("C-01、C-02、C-03、C-04、C-05", detail)
+        self.assertIn("重新导出 ZIP", detail)
+        self.assertIn("NOT_ASSESSED / NOT_GRANTED", detail)
+        self.assertNotIn(cli.PRIVATE_BODY, detail)
+
+    def test_result_feedback_invalid_metadata_is_sanitized(self):
+        output = self.root / "feedback"
+        output.mkdir()
+        (output / "decision-result.json").write_text('{"decisions":"PRIVATE MARKER"}', encoding="utf-8")
+        detail = self.launcher.result_detail("DECISIONS_RECORDED", output)
+        self.assertIn("未能读取未决项摘要", detail)
+        self.assertNotIn("PRIVATE MARKER", detail)
+
     def test_replacement_creates_a_separate_unapproved_handoff(self):
         self._export(replace=True)
         status, output = self.launcher.apply_workspace(self.root, self.workspace)

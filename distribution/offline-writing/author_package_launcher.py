@@ -1,6 +1,7 @@
 """Select an exported author workspace and create a separate local candidate."""
 
 import importlib.util
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -113,7 +114,27 @@ def result_detail(status: str, output: Path) -> str:
         if status == "CANDIDATE_CREATED"
         else "已记录决定。此次没有章节替换，请在下列目录查看 decision-result.json。"
     )
-    return f"{detail}\n\n{output.name}\n\nNOT_ASSESSED / NOT_GRANTED"
+    pending = ""
+    try:
+        result_path = output / "decision-result.json"
+        if result_path.stat().st_size > 65536:
+            raise ValueError("Invalid result metadata")
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        rows = result["decisions"]
+        issue_ids = [f"C-{number:02d}" for number in range(1, 6)]
+        if (result.get("schema_version") != "author-decision-result.v1"
+                or not isinstance(rows, list) or len(rows) != 5
+                or any(not isinstance(row, dict) for row in rows)
+                or [row.get("issue_id") for row in rows] != issue_ids):
+            raise ValueError("Invalid result metadata")
+        remaining = [issue for issue, row in zip(issue_ids, rows)
+                     if row.get("resolution") == "UNDECIDED"]
+        if remaining:
+            pending = (f"\n\n仍有 {len(remaining)}/5 项待作者决定：{'、'.join(remaining)}。"
+                       "请回到作者决定工作台，载入原工作区草稿续填，保存并重新导出 ZIP 后再次应用。")
+    except (OSError, ValueError, KeyError, TypeError):
+        pending = "\n\n未能读取未决项摘要；请在作者决定工作台核对五项状态。"
+    return f"{detail}{pending}\n\n{output.name}\n\nNOT_ASSESSED / NOT_GRANTED"
 
 
 def run_console(root: Path, read=input) -> int:
