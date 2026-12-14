@@ -66,6 +66,64 @@ function Test-PathsOverlap([string] $First, [string] $Second) {
     $secondPath.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Assert-BuildRoot([string] $Path, [string] $WebRoot) {
+  if (-not [IO.Path]::IsPathRooted($Path) -or
+      -not [IO.Path]::GetPathRoot($Path).EndsWith([string][IO.Path]::DirectorySeparatorChar)) {
+    throw "Build directory must be absolute."
+  }
+  $buildPath = Get-NormalizedFullPath $Path
+  $parentPath = Get-NormalizedFullPath ([IO.Path]::GetDirectoryName($buildPath))
+  if (-not $parentPath.Equals((Get-NormalizedFullPath $WebRoot), [StringComparison]::OrdinalIgnoreCase) -or
+      [IO.Path]::GetFileName($buildPath) -cnotmatch '^\.offline-writing-build(?:-[0-9a-f]{32})?$') {
+    throw "Invalid isolated static build cache."
+  }
+  Assert-RegularAncestors $buildPath
+  $existing = Get-Item -LiteralPath $buildPath -Force -ErrorAction SilentlyContinue
+  if ($null -ne $existing) { Assert-RegularItem $buildPath $true }
+  return $buildPath
+}
+
+function Test-OwnedBuildRoot([string] $Path) {
+  $markerPath = Join-Path $Path ".offline-package-build"
+  $marker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+  if ($null -eq $marker -or $marker.PSIsContainer -or
+      ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    return $false
+  }
+  return [IO.File]::ReadAllText($markerPath) -ceq "offline-package-build.v1`n"
+}
+
+function Select-BuildRoot([string] $WebRoot, [bool] $ReadOnly) {
+  $requestedRoot = [Environment]::GetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", "Process")
+  if ($null -ne $requestedRoot) {
+    $selectedRoot = Assert-BuildRoot $requestedRoot $WebRoot
+    if (-not $ReadOnly -and (Test-Path -LiteralPath $selectedRoot) -and -not (Test-OwnedBuildRoot $selectedRoot)) {
+      throw "Build directory is not owned by this script."
+    }
+    return $selectedRoot
+  }
+  $defaultRoot = Assert-BuildRoot (Join-Path $WebRoot ".offline-writing-build") $WebRoot
+  if ($ReadOnly -or -not (Test-Path -LiteralPath $defaultRoot) -or (Test-OwnedBuildRoot $defaultRoot)) {
+    return $defaultRoot
+  }
+  do {
+    $fallbackRoot = Join-Path $WebRoot (".offline-writing-build-" + [Guid]::NewGuid().ToString("N"))
+  } while (Test-Path -LiteralPath $fallbackRoot)
+  return Assert-BuildRoot $fallbackRoot $WebRoot
+}
+
+function Test-BuildCacheOverlap([string] $Path, [string] $WebRoot, [string] $SelectedRoot) {
+  if ((Test-PathsOverlap $Path $SelectedRoot) -or
+      (Test-PathsOverlap $Path (Join-Path $WebRoot ".offline-writing-build"))) {
+    return $true
+  }
+  $normalizedPath = Get-NormalizedFullPath $Path
+  $webPrefix = (Get-NormalizedFullPath $WebRoot) + [IO.Path]::DirectorySeparatorChar
+  if (-not $normalizedPath.StartsWith($webPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+  $firstChild = $normalizedPath.Substring($webPrefix.Length).Split([IO.Path]::DirectorySeparatorChar)[0]
+  return $firstChild -imatch '^\.offline-writing-build(?:-[0-9a-f]{32})?$'
+}
+
 function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix) {
   Assert-RegularItem $Directory $true
   foreach ($item in Get-ChildItem -LiteralPath $Directory -Force) {
@@ -87,12 +145,13 @@ function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix) {
 
 try {
   $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
-  $buildRoot = Join-Path $repoRoot "apps\web\.offline-writing-build"
+  $webRoot = Join-Path $repoRoot "apps\web"
+  $buildRoot = Select-BuildRoot $webRoot ([bool]$SkipBuild)
   $staticRoot = Join-Path $buildRoot "out"
   $runtimeRoot = Join-Path $repoRoot "distribution\offline-writing"
   $packageRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
   $zipPath = $packageRoot.TrimEnd([char[]]@("\", "/")) + ".zip"
-  if ((Test-PathsOverlap $packageRoot $buildRoot) -or (Test-PathsOverlap $zipPath $buildRoot)) {
+  if ((Test-BuildCacheOverlap $packageRoot $webRoot $buildRoot) -or (Test-BuildCacheOverlap $zipPath $webRoot $buildRoot)) {
     throw "Package destination overlaps the isolated static build cache."
   }
   foreach ($sourceRoot in @($staticRoot, $runtimeRoot, (Join-Path $repoRoot "scripts"))) {
@@ -111,8 +170,14 @@ try {
     $buildScript = Join-Path $repoRoot "scripts\build-offline-writing-static.cjs"
     Assert-RegularItem $buildScript $false
     $node = Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    & $node.Source $buildScript
-    if ($LASTEXITCODE -ne 0) { throw "Isolated static build failed." }
+    $previousBuildRoot = [Environment]::GetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", "Process")
+    try {
+      [Environment]::SetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", $buildRoot, "Process")
+      & $node.Source $buildScript
+      if ($LASTEXITCODE -ne 0) { throw "Isolated static build failed." }
+    } finally {
+      [Environment]::SetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", $previousBuildRoot, "Process")
+    }
   }
 
   Assert-RegularItem $staticRoot $true

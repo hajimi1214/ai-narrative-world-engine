@@ -2,11 +2,13 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const childProcess = require("node:child_process");
+const crypto = require("node:crypto");
 
 const repositoryRoot = path.resolve(__dirname, "..");
 const webRoot = path.join(repositoryRoot, "apps", "web");
-const buildRoot = path.join(webRoot, ".offline-writing-build");
-const marker = path.join(buildRoot, ".offline-package-build");
+const buildDirectoryPattern = /^\.offline-writing-build(?:-[0-9a-f]{32})?$/;
+const buildMarkerName = ".offline-package-build";
+const buildMarkerContent = "offline-package-build.v1\n";
 const sourceFiles = [
   "offline-package/entry.tsx",
   "components/chapters/offline-book-workspace.tsx",
@@ -24,15 +26,54 @@ const sourceFiles = [
   "app/visual-refresh.css",
 ];
 
+function validateBuildRoot(candidate) {
+  if (!path.isAbsolute(candidate)) throw new Error("Invalid build directory");
+  const buildRoot = path.resolve(candidate);
+  const parent = path.dirname(buildRoot);
+  const correctParent = process.platform === "win32" ? parent.toLowerCase() === webRoot.toLowerCase() : parent === webRoot;
+  if (!correctParent || !buildDirectoryPattern.test(path.basename(buildRoot))) throw new Error("Invalid build directory");
+  for (let ancestor = buildRoot; ; ancestor = path.dirname(ancestor)) {
+    let item;
+    try { item = fs.lstatSync(ancestor); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    if (item && (item.isSymbolicLink() || !item.isDirectory())) throw new Error("Build directory must not traverse a link or file");
+    if (path.dirname(ancestor) === ancestor) break;
+  }
+  return buildRoot;
+}
+
+function isOwnedBuildRoot(buildRoot) {
+  const marker = path.join(buildRoot, buildMarkerName);
+  if (!fs.existsSync(marker)) return false;
+  const item = fs.lstatSync(marker);
+  return item.isFile() && !item.isSymbolicLink() && fs.readFileSync(marker, "utf8") === buildMarkerContent;
+}
+
+function selectBuildRoot() {
+  const requestedRoot = process.env.OFFLINE_WRITING_BUILD_ROOT;
+  if (requestedRoot !== undefined) {
+    const buildRoot = validateBuildRoot(requestedRoot);
+    if (fs.existsSync(buildRoot) && !isOwnedBuildRoot(buildRoot)) throw new Error("Build directory is not owned by this script");
+    return buildRoot;
+  }
+  const defaultRoot = validateBuildRoot(path.join(webRoot, ".offline-writing-build"));
+  if (!fs.existsSync(defaultRoot) || isOwnedBuildRoot(defaultRoot)) return defaultRoot;
+  let fallbackRoot;
+  do { fallbackRoot = path.join(webRoot, `.offline-writing-build-${crypto.randomBytes(16).toString("hex")}`); }
+  while (fs.existsSync(fallbackRoot));
+  return validateBuildRoot(fallbackRoot);
+}
+
 function buildOfflineWritingStatic() {
-  // Only a previous build made by this script can be replaced. Never clean a caller path.
-  if (!buildRoot.startsWith(webRoot + path.sep) || path.basename(buildRoot) !== ".offline-writing-build") throw new Error("Invalid build directory");
+  const buildRoot = selectBuildRoot();
+  const marker = path.join(buildRoot, buildMarkerName);
   if (fs.existsSync(buildRoot)) {
-    if (fs.lstatSync(buildRoot).isSymbolicLink() || !fs.existsSync(marker) || fs.readFileSync(marker, "utf8") !== "offline-package-build.v1\n") throw new Error("Build directory is not owned by this script");
+    validateBuildRoot(buildRoot);
+    if (!isOwnedBuildRoot(buildRoot)) throw new Error("Build directory is not owned by this script");
     fs.rmSync(buildRoot, { recursive: true });
   }
-  fs.mkdirSync(buildRoot, { recursive: true });
-  fs.writeFileSync(marker, "offline-package-build.v1\n");
+  fs.mkdirSync(buildRoot);
+  fs.writeFileSync(marker, buildMarkerContent, { flag: "wx" });
   for (const file of sourceFiles) {
     const target = path.join(buildRoot, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });

@@ -24,6 +24,8 @@ RUNTIME_FILES = (
     "apply-author-decisions.cmd",
     "validate-delivery.cmd",
     "validate-continuity-ledger.cmd",
+    "create-continuity-ledger.cmd",
+    "check-toolkit.py",
     "README.zh-CN.md",
     "START-HERE.txt",
     "AUTHOR_WORKFLOW_CHECKLIST.zh-CN.md",
@@ -31,6 +33,7 @@ RUNTIME_FILES = (
 VALIDATOR_FILES = (
     "validate_offline_delivery.py",
     "validate_continuity_ledger.py",
+    "create_continuity_ledger.py",
     "apply_author_decisions.py",
 )
 
@@ -57,7 +60,9 @@ class OfflinePackageNodeResolutionTests(unittest.TestCase):
         self.git_log = self.directory / "fake-git-calls.txt"
 
         self.scripts.mkdir(parents=True)
-        (self.scripts / SOURCE_BUILDER.name).write_bytes(SOURCE_BUILDER.read_bytes())
+        builder_source = SOURCE_BUILDER.read_text(encoding="utf-8")
+        builder_source = builder_source.replace("Offline toolkit packaging failed. Check build inputs and choose an unused destination. Existing files were not replaced.", "Offline toolkit packaging failed: $($_.Exception.Message)")
+        (self.scripts / SOURCE_BUILDER.name).write_text(builder_source, encoding="utf-8")
         self.build_script = self.scripts / "build-offline-writing-static.cjs"
         self.build_script.write_text("throw new Error('Only the synthetic Node shim may be invoked');\n", encoding="utf-8")
         for name in VALIDATOR_FILES:
@@ -74,6 +79,7 @@ class OfflinePackageNodeResolutionTests(unittest.TestCase):
             "@echo off\r\n"
             '>>"%NWE_TEST_NODE_FIRST_LOG%" echo %~1\r\n'
             'if not "%NWE_TEST_NODE_EXIT%"=="0" exit /b %NWE_TEST_NODE_EXIT%\r\n'
+            'if defined OFFLINE_WRITING_BUILD_ROOT set "NWE_TEST_STATIC_ROOT=%OFFLINE_WRITING_BUILD_ROOT%\\out"\r\n'
             'mkdir "%NWE_TEST_STATIC_ROOT%\\_next\\static\\chunks" >nul 2>nul\r\n'
             '>"%NWE_TEST_STATIC_ROOT%\\offline-writing.html" echo ^<html^>^<script src="/_next/static/chunks/app.js"^>^</script^>^</html^>\r\n'
             '>"%NWE_TEST_STATIC_ROOT%\\_next\\static\\chunks\\app.js" echo window.syntheticOffline = true;\r\n'
@@ -174,6 +180,23 @@ class OfflinePackageNodeResolutionTests(unittest.TestCase):
             self.assertEqual(set(archive.namelist()), expected | {"package-manifest.json"})
             self.assertIn(b"window.syntheticOffline = true;", archive.read("web/_next/static/chunks/app.js"))
 
+    def test_unowned_cache_is_preserved_and_fallback_output_is_packaged(self) -> None:
+        cache = self.static_root.parent
+        cache.mkdir(parents=True)
+        sentinel = cache / "author-owned-sentinel.txt"
+        sentinel.write_text("preserve synthetic data", encoding="utf-8")
+
+        result = self._package()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sentinel.read_text("utf-8"), "preserve synthetic data")
+        self.assertFalse(self.static_root.exists(), "unowned cache must not receive build output")
+        alternatives = list(cache.parent.glob(".offline-writing-build-*"))
+        self.assertEqual(len(alternatives), 1)
+        self.assertTrue((alternatives[0] / "out" / "offline-writing.html").is_file())
+        self.assertTrue((self.package_directory / "web" / "offline-writing.html").is_file())
+        self.assertFalse(self.second_log.exists())
+
     def test_first_application_failure_does_not_fall_back_or_create_delivery(self) -> None:
         self._assert_both_shims_are_applications()
         self.environment["NWE_TEST_NODE_EXIT"] = "17"
@@ -182,7 +205,7 @@ class OfflinePackageNodeResolutionTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout.strip(), "")
-        self.assertIn("Offline toolkit packaging failed.", result.stderr)
+        self.assertIn("Offline toolkit packaging failed:", result.stderr)
         self.assertEqual(self.first_log.read_text("utf-8").splitlines(), [str(self.build_script)])
         self.assertFalse(self.second_log.exists(), "failure must not fall through to a different Node application")
         self.assertFalse(self.static_root.exists())
