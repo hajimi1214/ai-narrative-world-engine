@@ -18,7 +18,10 @@ SOURCE_BUILDER = REPOSITORY_ROOT / "scripts" / "build-offline-writing-package.ps
 FAKE_REVISION = "0123456789abcdef0123456789abcdef01234567"
 RUNTIME_FILES = (
     "serve_offline.py",
+    "author_package_launcher.py",
     "start-offline-writing.cmd",
+    "run-author-decision-flow.cmd",
+    "apply-author-decisions.cmd",
     "validate-delivery.cmd",
     "validate-continuity-ledger.cmd",
     "README.zh-CN.md",
@@ -159,7 +162,7 @@ class OfflinePackageNodeResolutionTests(unittest.TestCase):
         manifest = json.loads((self.package_directory / "package-manifest.json").read_text("utf-8"))
         expected = {
             "web/offline-writing.html", "web/_next/static/chunks/app.js", "web/_next/static/chunks/app.css",
-            *RUNTIME_FILES, *VALIDATOR_FILES,
+            *RUNTIME_FILES, *VALIDATOR_FILES, "2-apply-author-decisions.cmd",
         }
         self.assertEqual({row["path"] for row in manifest["files"]}, expected)
         archive_path = self.package_directory.with_suffix(".zip")

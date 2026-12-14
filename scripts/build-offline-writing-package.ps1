@@ -145,7 +145,7 @@ try {
       $payload += [PSCustomObject]@{ Source = $dataPath; Relative = "web/$relative" }
     }
   }
-  foreach ($name in @("serve_offline.py", "start-offline-writing.cmd", "validate-delivery.cmd", "validate-continuity-ledger.cmd", "README.zh-CN.md")) {
+  foreach ($name in @("serve_offline.py", "start-offline-writing.cmd", "run-author-decision-flow.cmd", "apply-author-decisions.cmd", "validate-delivery.cmd", "validate-continuity-ledger.cmd", "README.zh-CN.md")) {
     $source = Join-Path $runtimeRoot $name
     Assert-RegularItem $source $false
     $payload += [PSCustomObject]@{ Source = $source; Relative = $name }
