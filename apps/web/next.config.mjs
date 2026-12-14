@@ -1,5 +1,6 @@
 /** Keep the live development server isolated from production build output. */
 const nextConfig = {
+  staticPageGenerationTimeout: 180,
   distDir: process.env.NODE_ENV === "development" ? ".next-dev" : ".next",
   async headers() {
     return [
