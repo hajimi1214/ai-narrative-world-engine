@@ -707,6 +707,19 @@ export async function saveOfflineAuthorDecisionDraft(value: unknown, factory?: I
   return draft;
 }
 
+function normalizeStoredOfflineAuthorReviewCueIndex(value: unknown): { index: OfflineAuthorReviewCueIndex; migrated: boolean } {
+  if (!isRecord(value) || !Array.isArray(value.items)) return { index: validateOfflineAuthorReviewCueIndex(value), migrated: false };
+  let migrated = false;
+  const items = value.items.map((item) => {
+    if (!isRecord(item) || !Object.prototype.hasOwnProperty.call(item, "question")) return item;
+    if (!exactKeys(item, ["issue_id", "locations", "question"]) || typeof item.question !== "string" || Array.from(item.question).length > 500) throw safeError();
+    migrated = true;
+    return { issue_id: item.issue_id, locations: item.locations };
+  });
+  const candidate = migrated ? { source_archive_sha256: value.source_archive_sha256, items } : value;
+  return { index: validateOfflineAuthorReviewCueIndex(candidate), migrated };
+}
+
 function validateOfflineAuthorReviewCueIndex(value: unknown): OfflineAuthorReviewCueIndex {
   if (!isRecord(value) || !exactKeys(value, ["source_archive_sha256", "items"])
     || typeof value.source_archive_sha256 !== "string" || !shaPattern.test(value.source_archive_sha256)
@@ -743,9 +756,15 @@ export async function loadOfflineAuthorDecisionReviewCueIndex(sourceArchiveSha25
       const request = transaction.objectStore(reviewCueStoreName).get(sourceArchiveSha256);
       request.onsuccess = () => {
         try {
-          const result = request.result ? validateOfflineAuthorReviewCueIndex(request.result) : null;
-          if (result && result.source_archive_sha256 !== sourceArchiveSha256) throw safeError();
-          resolve(result);
+          if (!request.result) { resolve(null); return; }
+          const normalized = normalizeStoredOfflineAuthorReviewCueIndex(request.result);
+          if (normalized.index.source_archive_sha256 !== sourceArchiveSha256) throw safeError();
+          if (!normalized.migrated) { resolve(normalized.index); return; }
+          const migration = database.transaction(reviewCueStoreName, "readwrite");
+          migration.objectStore(reviewCueStoreName).put(normalized.index);
+          migration.oncomplete = () => resolve(normalized.index);
+          migration.onerror = () => reject(safeError());
+          migration.onabort = () => reject(safeError());
         } catch { reject(safeError()); }
       };
       request.onerror = () => reject(safeError());

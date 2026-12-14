@@ -791,6 +791,21 @@ test("IndexedDB v1-to-v2 upgrade adds review cues without migrating or changing 
   assert.equal(factory.__state.stores.get("drafts").records.size, 1, "the cue index never creates or replaces author draft records");
 });
 
+test("legacy local review cues drop old question text while preserving source-bound positions", async () => {
+  const legacy = {
+    source_archive_sha256: sourceHash,
+    items: issueIds.map((issue_id, index) => ({ issue_id, locations: index === 0 ? [{ chapter_number: 2, paragraph_number: 2 }] : [], question: "SYNTHETIC_LEGACY_UNTRUSTED_TEXT" })),
+  };
+  const factory = createIndexedDbFactory({ initialVersion: 2, initialStores: [{ name: "review-cues", keyPath: "source_archive_sha256" }], seedRecords: { "review-cues": [legacy] } });
+  const restored = await helper.loadOfflineAuthorDecisionReviewCueIndex(sourceHash, factory);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored)), {
+    source_archive_sha256: sourceHash,
+    items: issueIds.map((issue_id, index) => ({ issue_id, locations: index === 0 ? [{ chapter_number: 2, paragraph_number: 2 }] : [] })),
+  });
+  const persisted = factory.__state.stores.get("review-cues").records.get(sourceHash);
+  assert.doesNotMatch(JSON.stringify(persisted), /SYNTHETIC_LEGACY_UNTRUSTED_TEXT|question/);
+});
+
 test("IndexedDB failure returns a safe error and does not claim the draft was saved", async () => {
   const draft = validDraft();
   await assert.rejects(helper.saveOfflineAuthorDecisionDraft(draft, createIndexedDbFactory({ failOpen: true })), (error) => {
