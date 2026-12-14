@@ -803,18 +803,11 @@ test("IndexedDB failure returns a safe error and does not claim the draft was sa
   });
 });
 
- test("source-bound question metadata is optional, bounded and retained", async () => {
+test("review locator indexes reject question text so positions-only privacy remains enforceable", async () => {
   const base = reviewIndex();
-  base.items[0].question = "  请核实合成物件的来源关系。  ";
-  const parsed = helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash);
-  assert.equal(parsed.items[0].question, "请核实合成物件的来源关系。");
-  const factory = createIndexedDbFactory();
-  await helper.saveOfflineAuthorDecisionReviewCueIndex(parsed, factory);
-  assert.equal((await helper.loadOfflineAuthorDecisionReviewCueIndex(sourceHash, factory)).items[0].question, parsed.items[0].question);
-  for (const question of ["", "  ", 3, "界".repeat(501)]) {
-    base.items[0].question = question;
-    rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash));
-  }
+  base.items[0].question = "SYNTHETIC_UNTRUSTED_TEXT";
+  rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash));
+  await assert.rejects(helper.saveOfflineAuthorDecisionReviewCueIndex({ source_archive_sha256: sourceHash, items: issueIds.map((issue_id) => ({ issue_id, locations: [], question: "SYNTHETIC_UNTRUSTED_TEXT" })) }, createIndexedDbFactory()));
 });
 
 test("issue summaries are restricted to the matching source and remain review-only", () => {
@@ -822,6 +815,7 @@ test("issue summaries are restricted to the matching source and remain review-on
   const question = helper.offlineAuthorDecisionReviewQuestion(source, "C-01");
   assert.match(question, /第6章与第10章/);
   assert.match(question, /待作者核实/);
+  assert.match(question, /未作数字签名认证/);
   assert.match(question, /不代表证据或已核实/);
   assert.doesNotMatch(helper.offlineAuthorDecisionReviewQuestion("f".repeat(64), "C-01"), /第6章与第10章/);
 });
