@@ -22,6 +22,7 @@ import {
   saveOfflineAuthorDecisionDraft,
   saveOfflineAuthorDecisionReviewCueIndex,
   serializeOfflineAuthorDecisionBackup,
+  serializeOfflineAuthorDecisionSummary,
   validateOfflineAuthorDecisionDraft,
   type AuthorDecisionIssueId,
   type AuthorDecisionResolution,
@@ -46,6 +47,13 @@ const resolutionLabels: Record<AuthorDecisionResolution, string> = {
 
 function decodeUtf8(bytes: Uint8Array) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function downloadText(filename: string, text: string, type: string) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const anchor = document.createElement("a");
+  anchor.href = url; anchor.download = filename; anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function downloadWorkspace(bytes: Uint8Array) {
@@ -408,6 +416,12 @@ export function OfflineAuthorDecisions() {
     }
   }
 
+  function exportDraftSummary() {
+    const current = draftRef.current;
+    if (!current) return;
+    downloadText("author-decision-summary.md", serializeOfflineAuthorDecisionSummary(current), "text/markdown;charset=utf-8");
+  }
+
   function exportDraftBackup() {
     const current = draftRef.current;
     if (!current || busy || saving || operationLock.current) return;
@@ -507,6 +521,7 @@ export function OfflineAuthorDecisions() {
         </section>}
         <div className="row" style={{ flexWrap: "wrap" }}>
           <button type="button" className="secondary" onClick={() => void saveDraft()} disabled={saving || busy} aria-busy={saving}><Save size={15} />{saving ? "正在保存本机草稿…" : "保存作者决定到本机"}</button>
+          <button type="button" className="secondary" onClick={exportDraftSummary} disabled={busy || saving}><Download size={15} />下载作者决定摘要</button>
           <button type="button" className="secondary" onClick={exportDraftBackup} disabled={busy || saving} aria-busy={false}><Download size={15} />下载填写草稿 JSON</button>
           <button type="button" className="secondary" onClick={() => void exportWorkspace()} disabled={busy || saving || dirty} aria-busy={busy}><Download size={15} />导出 CLI 决定工作区 ZIP</button>
         </div>

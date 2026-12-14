@@ -254,6 +254,16 @@ async function rejectAsyncWithoutLeaking(action) {
   });
 }
 
+test("decision summary is review-only and keeps JSON/ZIP as the import formats", () => {
+  const draft = validDraft();
+  const summary = helper.serializeOfflineAuthorDecisionSummary(draft);
+  assert.match(summary, /C-01/);
+  assert.match(summary, /C-05/);
+  assert.match(summary, /NOT_ASSESSED/);
+  assert.match(summary, /NOT_GRANTED/);
+  assert.match(summary, /does not apply decisions/);
+});
+
 test("source bytes bind the imported author decisions to their exact archive hash", async () => {
   const loaded = await helper.loadOfflineAuthorDecisionSource(sourceBytes, decisionJson, sourceIndexJson);
   assert.equal(loaded.sourceArchiveSha256, sourceHash);

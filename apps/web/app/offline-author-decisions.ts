@@ -480,6 +480,23 @@ export function serializeOfflineAuthorDecisionBackup(draftValue: unknown): strin
   return serialized;
 }
 
+export function serializeOfflineAuthorDecisionSummary(draftValue: unknown): string {
+  const draft = validateOfflineAuthorDecisionDraft(draftValue);
+  const shortHash = draft.source_archive_sha256.slice(0, 12);
+  const rows = draft.decisions.map((item) => "- " + item.issue_id + ": " + item.resolution + (item.chapter_number ? " (chapter " + item.chapter_number + ")" : ""));
+  return [
+    "# Author decision review summary",
+    "",
+    "- Source archive: `" + shortHash + "…`",
+    "- Literary quality: NOT_ASSESSED",
+    "- Quality approval: NOT_GRANTED",
+    "",
+    "## Decisions",
+    ...rows,
+    "",
+    "This summary is for review only. Import the JSON or workspace ZIP to continue editing; it does not apply decisions or modify source prose.",
+  ].join("\n") + "\n";
+}
 export function parseOfflineAuthorDecisionBackup(json: string, sourceArchiveSha256: string): OfflineAuthorDecisionDraft {
   if (typeof json !== "string" || !shaPattern.test(sourceArchiveSha256)
     || new TextEncoder().encode(json).byteLength > authorDecisionBackupMaxBytes) throw safeError();
