@@ -32,7 +32,7 @@ export type OfflineAuthorDecisionDraft = {
 };
 
 export type OfflineAuthorReviewLocation = { chapter_number: number; paragraph_number: number };
-export type OfflineAuthorReviewCueItem = { issue_id: AuthorDecisionIssueId; locations: OfflineAuthorReviewLocation[] };
+export type OfflineAuthorReviewCueItem = { issue_id: AuthorDecisionIssueId; locations: OfflineAuthorReviewLocation[]; question?: string };
 export type OfflineAuthorReviewCueIndex = { source_archive_sha256: string; items: OfflineAuthorReviewCueItem[] };
 export type OfflineAuthorReviewResult = {
   issues: Record<AuthorDecisionIssueId, { chapter: number; paragraph: number }[]>;
@@ -96,11 +96,12 @@ export function parseOfflineAuthorDecisionReviewIndex(json: string, expectedSour
     const items: OfflineAuthorReviewCueItem[] = [];
     const seenIssues = new Set<string>();
     for (const raw of value.items) {
-      if (!isRecord(raw) || !exactKeys(raw, ["item_id", "assessment", "reason_code", "author_decision_present", "revision_applied_present", "candidate_locator_count", "candidate_paragraphs_by_chapter"])
+      if (!isRecord(raw) || !exactKeys(raw, ["item_id", "assessment", "reason_code", "author_decision_present", "revision_applied_present", "candidate_locator_count", "candidate_paragraphs_by_chapter", ...("question" in raw ? ["question"] : [])])
         || typeof raw.item_id !== "string" || !issueSet.has(raw.item_id) || seenIssues.has(raw.item_id)
         || raw.assessment !== "INSUFFICIENT_EVIDENCE" || raw.reason_code !== "NO_INDEPENDENT_SOURCE_OR_AUTHOR_DECISION"
         || raw.author_decision_present !== false || raw.revision_applied_present !== false
         || !Number.isSafeInteger(raw.candidate_locator_count) || (raw.candidate_locator_count as number) < 0 || !isRecord(raw.candidate_paragraphs_by_chapter)) throw safeError();
+      if ("question" in raw && (typeof raw.question !== "string" || !raw.question.trim() || Array.from(raw.question).length > 500)) throw safeError();
       if (raw.item_id !== authorDecisionIssueIds[items.length]) throw safeError();
       seenIssues.add(raw.item_id);
       const locations: OfflineAuthorReviewLocation[] = [];
@@ -119,7 +120,7 @@ export function parseOfflineAuthorDecisionReviewIndex(json: string, expectedSour
         }
       }
       if (locations.length !== raw.candidate_locator_count) throw safeError();
-      items.push({ issue_id: raw.item_id as AuthorDecisionIssueId, locations });
+      items.push({ issue_id: raw.item_id as AuthorDecisionIssueId, locations, ...(typeof raw.question === "string" ? { question: raw.question.trim() } : {}) });
     }
     if (authorDecisionIssueIds.some((issueId) => !seenIssues.has(issueId))) throw safeError();
     return { source_archive_sha256: expectedSourceArchiveSha256, items };
@@ -145,7 +146,7 @@ export async function loadOfflineAuthorReviewFromCueIndex(cueValue: unknown, sou
     for (const item of index.items) for (const location of item.locations) {
       if (location.paragraph_number > paragraphs[location.chapter_number].length) throw safeError();
     }
-    const questions = Object.fromEntries(index.items.map((item) => [item.issue_id, "仅供人工回看，不代表证据或已核实。请作者自行判断。"])) as OfflineAuthorReviewResult["questions"];
+    const questions = Object.fromEntries(index.items.map((item) => [item.issue_id, item.question ? `待作者核实：${item.question}（问题摘要不代表证据或已核实。）` : "仅供人工回看，不代表证据或已核实。请作者自行判断。"])) as OfflineAuthorReviewResult["questions"];
     return { issues, paragraphs, questions };
   } catch { throw safeError(); }
 }
@@ -701,8 +702,9 @@ function validateOfflineAuthorReviewCueIndex(value: unknown): OfflineAuthorRevie
   const seen = new Set<string>();
   const items: OfflineAuthorReviewCueItem[] = [];
   for (const item of value.items) {
-    if (!isRecord(item) || !exactKeys(item, ["issue_id", "locations"]) || typeof item.issue_id !== "string"
+    if (!isRecord(item) || !exactKeys(item, ["issue_id", "locations", ...("question" in item ? ["question"] : [])]) || typeof item.issue_id !== "string"
       || !issueSet.has(item.issue_id) || seen.has(item.issue_id) || !Array.isArray(item.locations)) throw safeError();
+    if ("question" in item && (typeof item.question !== "string" || !item.question.trim() || Array.from(item.question).length > 500)) throw safeError();
     seen.add(item.issue_id);
     const identities = new Set<string>();
     const locations: OfflineAuthorReviewLocation[] = [];
@@ -715,7 +717,7 @@ function validateOfflineAuthorReviewCueIndex(value: unknown): OfflineAuthorRevie
       identities.add(identity);
       locations.push({ chapter_number: location.chapter_number as number, paragraph_number: location.paragraph_number as number });
     }
-    items.push({ issue_id: item.issue_id as AuthorDecisionIssueId, locations });
+    items.push({ issue_id: item.issue_id as AuthorDecisionIssueId, locations, ...(typeof item.question === "string" ? { question: item.question.trim() } : {}) });
   }
   if (authorDecisionIssueIds.some((issueId) => !seen.has(issueId))) throw safeError();
   return { source_archive_sha256: value.source_archive_sha256, items };

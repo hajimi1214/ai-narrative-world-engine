@@ -802,3 +802,17 @@ test("IndexedDB failure returns a safe error and does not claim the draft was sa
     return true;
   });
 });
+
+ test("source-bound question metadata is optional, bounded and retained", async () => {
+  const base = reviewIndex();
+  base.items[0].question = "  请核实合成物件的来源关系。  ";
+  const parsed = helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash);
+  assert.equal(parsed.items[0].question, "请核实合成物件的来源关系。");
+  const factory = createIndexedDbFactory();
+  await helper.saveOfflineAuthorDecisionReviewCueIndex(parsed, factory);
+  assert.equal((await helper.loadOfflineAuthorDecisionReviewCueIndex(sourceHash, factory)).items[0].question, parsed.items[0].question);
+  for (const question of ["", "  ", 3, "界".repeat(501)]) {
+    base.items[0].question = question;
+    rejectWithoutLeaking(() => helper.parseOfflineAuthorDecisionReviewIndex(JSON.stringify(base), sourceHash));
+  }
+});
