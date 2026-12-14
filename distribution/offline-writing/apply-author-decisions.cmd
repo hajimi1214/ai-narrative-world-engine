@@ -29,7 +29,7 @@ set "RESULT=%ERRORLEVEL%"
 goto finish
 :usage
 echo Usage: apply-author-decisions.cmd prepare SOURCE_ZIP WORKSPACE_DIR 1>&2
-echo        apply-author-decisions.cmd apply SOURCE_ZIP DECISIONS_JSON OUTPUT_DIR 1>&2
+echo        apply-author-decisions.cmd apply SOURCE_ZIP WORKSPACE_ZIP_OR_DECISIONS_JSON OUTPUT_DIR 1>&2
 set "RESULT=2"
 :finish
 popd

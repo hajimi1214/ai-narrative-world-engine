@@ -1,10 +1,16 @@
-# 离线写作包：从这里开始
+《潮汐回声》离线作者工作台
 
-1. 解压完整 ZIP 到本机可写目录；保留全部文件结构。
-2. 双击 `start-offline-writing.cmd`，在浏览器打开显示的本机 `/offline-writing` 页面。
-3. 如使用作者决定流程，请先阅读 `AUTHOR_WORKFLOW_CHECKLIST.zh-CN.md` 与 `README.zh-CN.md`。
-4. 页面中导入原始来源 ZIP，填写并保存决定；需要恢复时选择 JSON/ZIP 副本。
-5. 可在命令提示符中运行 `run-author-decision-flow.cmd SOURCE_ZIP DECISIONS_JSON NEW_OUTPUT_ROOT`，执行来源准备、决定应用和候选结构检查。
-6. 只有状态显示候选已生成且结构检查通过，才继续恢复候选副本；逐章核对、编辑并显式保存。
+1. 将整个 ZIP 解压到一个稳定的本机目录，双击 start-offline-writing.cmd。
+2. 在启动器窗口复制它显示的本机地址；默认是 http://127.0.0.1:8765/offline-writing，端口被占用时会选择并记录一个备用端口。每次使用窗口显示的地址。
+3. 首次准备决定工作区：在包目录打开命令提示符，运行 `apply-author-decisions.cmd prepare "D:\Books\source.zip" "D:\Books\decision-workspace"`。工作区目录必须尚不存在。
+4. 在页面载入同一来源 ZIP、decision-workspace\author-decisions.json 和 source-index.json，填写 C-01 至 C-05 并点击“保存作者决定到本机”。作者决定由作者本人填写；网页不修改来源稿。
+5. 点击“导出 CLI 决定工作区 ZIP”后，在包目录运行：
 
-本工具包只处理本机数据，不调用模型、API 或数据库。结构检查不是文学评估或质量批准；状态保持 `NOT_ASSESSED` / `NOT_GRANTED`。请勿上传或提交包含正文的 ZIP、替换稿或本机数据库。
+   apply-author-decisions.cmd apply "D:\Books\source.zip" "D:\Books\decision-workspace.zip" "D:\Books\candidate-output"
+
+   输出目录必须尚不存在。若存在替换章节，结果包含 candidate-handoff.zip；没有替换时只记录决定，不生成候选。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。
+6. 如已生成 candidate-handoff.zip，在页面用“从 JSON / ZIP 恢复独立副本”导入，打开恢复副本、核对并保存；导出整书 JSON/ZIP 后运行 `validate-delivery.cmd "交付 ZIP 路径"`。
+
+详细步骤：AUTHOR_WORKFLOW_CHECKLIST.zh-CN.md
+包自检：python check-toolkit.py
+本工具仅在本机运行，不调用 API、模型或数据库。
