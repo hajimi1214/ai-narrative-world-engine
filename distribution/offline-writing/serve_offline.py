@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 import stat
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,10 +13,70 @@ from urllib.parse import unquote, urlsplit
 
 
 HOST = "127.0.0.1"
-PORT = 8765
+PREFERRED_PORT = 8765
+PORT_CANDIDATES = tuple(range(PREFERRED_PORT, PREFERRED_PORT + 32))
 PACKAGE_DIR = Path(__file__).resolve().parent
 WEB_ROOT = PACKAGE_DIR / "web"
+PORT_FILE = PACKAGE_DIR / ".offline-writing-port"
+PORT = PREFERRED_PORT
 START_URL = f"http://{HOST}:{PORT}/offline-writing"
+
+
+def _load_saved_port(port_file: Path, candidates: tuple[int, ...]) -> int | None:
+    try:
+        mode = port_file.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode) or port_file.stat().st_size > 16:
+        raise ValueError("Invalid saved local port") from None
+    try:
+        text = port_file.read_text(encoding="ascii").strip()
+        port = int(text)
+    except (OSError, UnicodeError, ValueError):
+        raise ValueError("Invalid saved local port") from None
+    if str(port) != text or port not in candidates:
+        raise ValueError("Invalid saved local port") from None
+    return port
+
+
+def _persist_port(port_file: Path, port: int) -> None:
+    try:
+        with port_file.open("x", encoding="ascii", newline="") as output:
+            output.write(f"{port}\n")
+            output.flush()
+            os.fsync(output.fileno())
+    except FileExistsError:
+        raise
+    except OSError:
+        raise OSError("Unable to save local origin") from None
+
+
+def _select_server(port_file: Path = PORT_FILE, candidates: tuple[int, ...] = PORT_CANDIDATES) -> tuple[LoopbackServer, int]:
+    """Bind a stable loopback origin and persist its first selected port."""
+    if not candidates or any(not isinstance(port, int) or port < 1024 or port > 65535 for port in candidates):
+        raise ValueError("Invalid port candidates")
+    saved_port = _load_saved_port(port_file, candidates)
+    if saved_port is not None:
+        return LoopbackServer((HOST, saved_port), OfflineRequestHandler), saved_port
+
+    for port in candidates:
+        try:
+            server = LoopbackServer((HOST, port), OfflineRequestHandler)
+        except OSError:
+            continue
+        try:
+            _persist_port(port_file, port)
+        except FileExistsError:
+            server.server_close()
+            winner = _load_saved_port(port_file, candidates)
+            if winner is None:
+                raise OSError("Local origin selection changed") from None
+            return LoopbackServer((HOST, winner), OfflineRequestHandler), winner
+        except OSError:
+            server.server_close()
+            raise
+        return server, port
+    raise OSError("No stable local port is available") from None
 
 
 def _entry_file() -> Path | None:
@@ -197,10 +258,15 @@ def main() -> int:
         sys.stderr.write("离线工作台文件缺失。请重新解压完整的离线写作包。\n")
         return 2
 
+    global PORT, START_URL
     try:
-        server = LoopbackServer((HOST, PORT), OfflineRequestHandler)
+        server, PORT = _select_server()
+        START_URL = f"http://{HOST}:{PORT}/offline-writing"
+    except ValueError:
+        sys.stderr.write("离线工作台启动失败：保存的本机端口配置无效。请保留本机稿数据并重新解压离线包。\n")
+        return 3
     except OSError:
-        sys.stderr.write("离线工作台启动失败：本机端口 8765 不可用。请关闭占用该端口的程序后重试。\n")
+        sys.stderr.write("离线工作台启动失败：无法建立稳定的本机来源。请检查包目录可写，或关闭占用已记录端口的程序后重试。\n")
         return 3
 
     sys.stdout.write(f"本机离线写作工作台已启动：{START_URL}\n按 Ctrl+C 停止。\n")
