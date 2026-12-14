@@ -82,6 +82,7 @@ function createComponentHarness({ savedDrafts = new Map(), savedReviewCues = new
 
   const mocks = {
     authorDecisionIssueIds: issueIds,
+    offlineAuthorDecisionReviewQuestion(hash, issueId) { return hash === sourceHash ? `待作者核实：${issueId} 合成来源问题摘要。不代表证据或已核实。` : "仅供人工回看，不代表证据或已核实。请作者自行判断。"; },
     authorDecisionResolutions: resolutions,
     authorDecisionBackupMaxBytes: 82 * 1024 * 1024,
     authorDecisionJsonMaxBytes: 1024 * 1024,
@@ -1025,5 +1026,16 @@ test("a source review question remains visible when its item has no locator posi
   harness.render();
   assert.match(harness.text(harness.tree), /合成零位置问题摘要/);
   assert.equal(reviewLocationButton(harness), null);
+  harness.unmount();
+});
+
+test("source-matched issue summaries appear after loading a workspace without importing locator metadata", async () => {
+  const harness = createComponentHarness();
+  harness.render();
+  await loadFirstWorkspace(harness);
+  harness.render();
+  assert.match(harness.text(harness.tree), /C-01 合成来源问题摘要/);
+  assert.match(harness.text(harness.tree), /C-05 合成来源问题摘要/);
+  assert.equal(harness.reviewLoadCalls.length, 0, "issue summaries do not require the optional position index");
   harness.unmount();
 });
