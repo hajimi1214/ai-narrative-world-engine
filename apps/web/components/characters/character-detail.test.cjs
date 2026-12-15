@@ -408,6 +408,9 @@ test("memory search is local, scoped to the memory tab, and distinguishes no mat
   assert.match(source, /filterCharacterMemories\(memories\.data \|\| \[\], memoryQuery\)/);
   assert.match(source, /没有匹配结果/);
   assert.match(source, /暂无记忆记录/);
+  assert.match(source, /<p role="status" aria-live="polite">显示 \{visibleMemories\.length\} \/ \{memories\.data\.length\} 条记忆<\/p>/);
+  assert.match(source, /const hasMemoryFilter = memoryQuery\.trim\(\)\.length > 0/);
+  assert.match(source, /\{hasMemoryFilter && <button type="button" className="secondary" onClick=\{\(\) => setMemoryFilter\(\{ projectId, characterId, query: "" \}\)\}>清除筛选<\/button>\}/);
   assert.match(source, /filterCharacterMemories\(memories\.data \|\| \[\], memoryQuery\)[\s\S]*?清除筛选/);
   assert.match(source, /aria-label="筛选人物记忆"/);
   assert.match(source, /setMemoryFilter\(\{ projectId, characterId, query: event\.target\.value \}\)/);
