@@ -18,6 +18,7 @@ set "PYTHON=py -3"
 :dispatch
 if /i "%~1"=="prepare" goto prepare
 if /i "%~1"=="apply" goto apply
+if /i "%~1"=="verify-output" goto verify_output
 goto usage
 :prepare
 %PYTHON% apply_author_decisions.py prepare "%~2" "%~3"
@@ -27,9 +28,14 @@ goto finish
 %PYTHON% apply_author_decisions.py apply "%~2" "%~3" "%~4"
 set "RESULT=%ERRORLEVEL%"
 goto finish
+:verify_output
+%PYTHON% apply_author_decisions.py verify-output "%~2"
+set "RESULT=%ERRORLEVEL%"
+goto finish
 :usage
 echo Usage: apply-author-decisions.cmd prepare SOURCE_ZIP WORKSPACE_DIR 1>&2
 echo        apply-author-decisions.cmd apply SOURCE_ZIP WORKSPACE_ZIP_OR_DECISIONS_JSON OUTPUT_DIR 1>&2
+echo        apply-author-decisions.cmd verify-output OUTPUT_DIR 1>&2
 set "RESULT=2"
 :finish
 popd

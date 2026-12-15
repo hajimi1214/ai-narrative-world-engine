@@ -503,6 +503,62 @@ def _apply(source_path, workspace_path, output_path):
     return _summary(status, decisions, len(changed))
 
 
+def _validate_handoff(path):
+    """Validate an outer candidate handoff without extracting or exposing content."""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size > WORKSPACE_ARCHIVE_MAX_BYTES:
+        raise ValueError
+    with zipfile.ZipFile(path, "r") as archive:
+        infos = archive.infolist()
+        if tuple(info.filename for info in infos) != HANDOFF_FILES or len({info.filename for info in infos}) != len(HANDOFF_FILES):
+            raise ValueError
+        for info in infos:
+            if info.is_dir() or info.flag_bits != 0x0800 or info.compress_type != zipfile.ZIP_STORED or info.extra or info.comment:
+                raise ValueError
+        candidate_raw = archive.read("candidate.zip")
+        result_raw = archive.read("decision-result.json")
+        status_raw = archive.read("candidate-status.json")
+        if not archive.read("README.txt"):
+            raise ValueError
+    with tempfile.TemporaryDirectory(prefix=".author-handoff-", dir=path.parent) as temporary:
+        candidate_path = Path(temporary) / "candidate.zip"
+        _write_private(candidate_path, candidate_raw)
+        candidate_result = validator.validate_archive(candidate_path)
+    if candidate_result.get("status") != "READY_FOR_STRUCTURAL_HANDOFF":
+        raise ValueError
+    result = validator._json(result_raw)
+    status = validator._json(status_raw)
+    if (not isinstance(result, dict) or result.get("status") != "CANDIDATE_CREATED"
+            or result.get("check_type") != "STRUCTURE_ONLY"
+            or result.get("literary_quality_status") != "NOT_ASSESSED"
+            or result.get("quality_approval") != "NOT_GRANTED"):
+        raise ValueError
+    if (not isinstance(status, dict) or status.get("schema_version") != HANDOFF_SCHEMA
+            or status.get("status") != "CANDIDATE_FOR_AUTHOR_REVIEW"
+            or status.get("check_type") != "STRUCTURE_ONLY"
+            or status.get("literary_quality_status") != "NOT_ASSESSED"
+            or status.get("quality_approval") != "NOT_GRANTED"
+            or status.get("formal_quality_approval") != "NOT_GRANTED"):
+        raise ValueError
+    if status.get("candidate_archive_sha256") != _sha256(candidate_raw) or result.get("candidate_archive_sha256") != _sha256(candidate_raw):
+        raise ValueError
+    return True
+
+
+def _verify_output(output_path):
+    output = Path(output_path)
+    result_path = output / "decision-result.json"
+    if not result_path.is_file():
+        raise ValueError
+    result = validator._json(_regular_bytes(result_path, DECISION_MAX_BYTES))
+    if result.get("status") == "DECISIONS_RECORDED":
+        return "DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED"
+    if result.get("status") != "CANDIDATE_CREATED":
+        raise ValueError
+    _validate_handoff(output / "candidate-handoff.zip")
+    return "CANDIDATE_STRUCTURALLY_CHECKED_QUALITY_NOT_GRANTED"
+
+
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
     try:
@@ -510,6 +566,8 @@ def main(argv=None) -> int:
             result = _prepare(Path(args[1]), Path(args[2]))
         elif len(args) == 4 and args[0] == "apply":
             result = _apply(Path(args[1]), Path(args[2]), Path(args[3]))
+        elif len(args) == 2 and args[0] == "verify-output":
+            result = {"status": _verify_output(Path(args[1]))}
         else:
             raise ValueError
         exit_code = 0

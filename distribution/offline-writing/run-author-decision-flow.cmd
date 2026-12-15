@@ -14,9 +14,9 @@ call apply-author-decisions.cmd apply "%SOURCE%" "%WORKSPACE%" "%OUTPUT%\candida
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" goto finish
 if not exist "%OUTPUT%\candidate-output\decision-result.json" goto missing_result
-if not exist "%OUTPUT%\candidate-output\candidate-handoff.zip" goto recorded
-echo CANDIDATE_CREATED_NOT_QUALITY_APPROVED
-set "RESULT=0"
+call apply-author-decisions.cmd verify-output "%OUTPUT%\candidate-output"
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" goto invalid_result
 goto finish
 :usage
 echo Usage: run-author-decision-flow.cmd SOURCE_ZIP WORKSPACE_ZIP OUTPUT_ROOT 1>&2
@@ -34,6 +34,10 @@ goto finish
 :recorded
 echo DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED
 set "RESULT=0"
+goto finish
+:invalid_result
+echo AUTHOR_FLOW_OUTPUT_INVALID_QUALITY_NOT_GRANTED 1>&2
+set "RESULT=2"
 :finish
 popd
 exit /b %RESULT%
