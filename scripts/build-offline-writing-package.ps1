@@ -24,10 +24,10 @@ function Assert-RegularItem([string] $Path, [bool] $Directory) {
 function Assert-RegularAncestors([string] $Path) {
   $candidate = [IO.DirectoryInfo]::new($Path)
   while ($null -ne $candidate) {
-    if ($candidate.Exists) {
-      if (($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Package destination must not traverse a link."
-      }
+    $item = Get-Item -LiteralPath $candidate.FullName -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item -and
+        (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $item.PSIsContainer)) {
+      throw "Package paths must not traverse a link or file."
     }
     $candidate = $candidate.Parent
   }
@@ -42,6 +42,25 @@ function Get-NormalizedFullPath([string] $Path) {
     return $root
   }
   return $trimmed
+}
+
+function Assert-RepositorySourceDirectory([string] $Path, [string] $RepositoryRoot) {
+  $sourcePath = Get-NormalizedFullPath $Path
+  $repositoryPath = Get-NormalizedFullPath $RepositoryRoot
+  $repositoryPrefix = $repositoryPath + [IO.Path]::DirectorySeparatorChar
+  if (-not $sourcePath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Package input must remain inside the repository."
+  }
+  # Checking the leaf alone misses a junction in distribution or another ancestor.
+  Assert-RegularAncestors $sourcePath
+  Assert-RegularItem $sourcePath $true
+  $resolvedRepository = Get-NormalizedFullPath ((Resolve-Path -LiteralPath $repositoryPath -ErrorAction Stop).ProviderPath)
+  $resolvedPath = Get-NormalizedFullPath ((Resolve-Path -LiteralPath $sourcePath -ErrorAction Stop).ProviderPath)
+  $resolvedPrefix = $resolvedRepository + [IO.Path]::DirectorySeparatorChar
+  if (-not $resolvedPath.StartsWith($resolvedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Resolved package input must remain inside the repository."
+  }
+  return $resolvedPath
 }
 
 function Test-PathsOverlap([string] $First, [string] $Second) {
@@ -85,24 +104,29 @@ function Assert-BuildRoot([string] $Path, [string] $WebRoot) {
 
 function Test-OwnedBuildRoot([string] $Path) {
   $markerPath = Join-Path $Path ".offline-package-build"
+  $expectedMarker = "offline-package-build.v1`n"
   $marker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
   if ($null -eq $marker -or $marker.PSIsContainer -or
-      ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+      $marker.Length -ne $expectedMarker.Length) {
     return $false
   }
-  return [IO.File]::ReadAllText($markerPath) -ceq "offline-package-build.v1`n"
+  return [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($markerPath)) -ceq $expectedMarker
 }
 
 function Select-BuildRoot([string] $WebRoot, [bool] $ReadOnly) {
   $requestedRoot = [Environment]::GetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", "Process")
   if ($null -ne $requestedRoot) {
     $selectedRoot = Assert-BuildRoot $requestedRoot $WebRoot
-    if (-not $ReadOnly -and (Test-Path -LiteralPath $selectedRoot) -and -not (Test-OwnedBuildRoot $selectedRoot)) {
+    if (($ReadOnly -or (Test-Path -LiteralPath $selectedRoot)) -and -not (Test-OwnedBuildRoot $selectedRoot)) {
       throw "Build directory is not owned by this script."
     }
     return $selectedRoot
   }
   $defaultRoot = Assert-BuildRoot (Join-Path $WebRoot ".offline-writing-build") $WebRoot
+  if ($ReadOnly -and -not (Test-OwnedBuildRoot $defaultRoot)) {
+    throw "Build directory is not owned by this script."
+  }
   if ($ReadOnly -or -not (Test-Path -LiteralPath $defaultRoot) -or (Test-OwnedBuildRoot $defaultRoot)) {
     return $defaultRoot
   }
@@ -124,15 +148,15 @@ function Test-BuildCacheOverlap([string] $Path, [string] $WebRoot, [string] $Sel
   return $firstChild -imatch '^\.offline-writing-build(?:-[0-9a-f]{32})?$'
 }
 
-function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix) {
-  Assert-RegularItem $Directory $true
+function Get-StaticAssetFiles([string] $Directory, [string] $RelativePrefix, [string] $RepositoryRoot) {
+  $Directory = Assert-RepositorySourceDirectory $Directory $RepositoryRoot
   foreach ($item in Get-ChildItem -LiteralPath $Directory -Force) {
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $item.Name.StartsWith(".")) {
       throw "Static assets must not contain links or hidden inputs."
     }
     $relative = "$RelativePrefix/$($item.Name)"
     if ($item.PSIsContainer) {
-      Get-StaticAssetFiles $item.FullName $relative
+      Get-StaticAssetFiles $item.FullName $relative $RepositoryRoot
     } else {
       $extension = $item.Extension.ToLowerInvariant()
       if ($extension -notin @(".js", ".css", ".woff", ".woff2", ".ttf", ".otf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".avif", ".gif")) {
@@ -148,13 +172,24 @@ try {
   $webRoot = Join-Path $repoRoot "apps\web"
   $buildRoot = Select-BuildRoot $webRoot ([bool]$SkipBuild)
   $staticRoot = Join-Path $buildRoot "out"
-  $runtimeRoot = Join-Path $repoRoot "distribution\offline-writing"
+  # Check existing output paths before the builder can clean or traverse them.
+  # Missing directories are allowed so the first build can create its output.
+  foreach ($staticSourcePath in @(
+    $staticRoot,
+    (Join-Path $staticRoot "_next\static"),
+    (Join-Path $staticRoot "offline-writing")
+  )) {
+    # Validate known nested output paths before Node can clean or traverse them.
+    Assert-RegularAncestors $staticSourcePath
+  }
+  $runtimeRoot = Assert-RepositorySourceDirectory (Join-Path $repoRoot "distribution\offline-writing") $repoRoot
+  $scriptsRoot = Assert-RepositorySourceDirectory (Join-Path $repoRoot "scripts") $repoRoot
   $packageRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
   $zipPath = $packageRoot.TrimEnd([char[]]@("\", "/")) + ".zip"
   if ((Test-BuildCacheOverlap $packageRoot $webRoot $buildRoot) -or (Test-BuildCacheOverlap $zipPath $webRoot $buildRoot)) {
     throw "Package destination overlaps the isolated static build cache."
   }
-  foreach ($sourceRoot in @($staticRoot, $runtimeRoot, (Join-Path $repoRoot "scripts"))) {
+  foreach ($sourceRoot in @($staticRoot, $runtimeRoot, $scriptsRoot)) {
     $prefix = $sourceRoot.TrimEnd([char[]]@("\", "/")) + [IO.Path]::DirectorySeparatorChar
     if ($packageRoot.Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase) -or
         $packageRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
@@ -167,7 +202,7 @@ try {
   }
 
   if (-not $SkipBuild) {
-    $buildScript = Join-Path $repoRoot "scripts\build-offline-writing-static.cjs"
+    $buildScript = Join-Path $scriptsRoot "build-offline-writing-static.cjs"
     Assert-RegularItem $buildScript $false
     $node = Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $previousBuildRoot = [Environment]::GetEnvironmentVariable("OFFLINE_WRITING_BUILD_ROOT", "Process")
@@ -180,11 +215,14 @@ try {
     }
   }
 
+  $staticRoot = Assert-RepositorySourceDirectory $staticRoot $repoRoot
   Assert-RegularItem $staticRoot $true
   $routeCandidates = @("offline-writing.html", "offline-writing/index.html")
   $routeFiles = @()
   foreach ($relative in $routeCandidates) {
     $routePath = Join-Path $staticRoot $relative
+    # Validate every parent before Test-Path or reading a nested route file.
+    Assert-RegularAncestors ([IO.Path]::GetDirectoryName($routePath))
     if (Test-Path -LiteralPath $routePath -PathType Leaf) {
       Assert-RegularItem $routePath $false
       $routeFiles += [PSCustomObject]@{ Source = $routePath; Relative = "web/$relative" }
@@ -196,7 +234,8 @@ try {
   if (-not $routeHtml.Contains("/_next/static/")) { throw "Offline entry page has no runtime assets." }
 
   $assetRoot = Join-Path $staticRoot "_next\static"
-  $assets = @(Get-StaticAssetFiles $assetRoot "web/_next/static")
+  $assetRoot = Assert-RepositorySourceDirectory $assetRoot $repoRoot
+  $assets = @(Get-StaticAssetFiles $assetRoot "web/_next/static" $repoRoot)
   if (-not ($assets | Where-Object { $_.Relative.EndsWith(".js") }) -or
       -not ($assets | Where-Object { $_.Relative.EndsWith(".css") })) {
     throw "Offline static runtime is incomplete."
@@ -205,6 +244,8 @@ try {
   # Next's optional route data accompanies the exact same isolated page only.
   foreach ($relative in @("offline-writing.txt", "offline-writing/index.txt")) {
     $dataPath = Join-Path $staticRoot $relative
+    # Nested route data may otherwise traverse an _next-style junction.
+    Assert-RegularAncestors ([IO.Path]::GetDirectoryName($dataPath))
     if (Test-Path -LiteralPath $dataPath -PathType Leaf) {
       Assert-RegularItem $dataPath $false
       $payload += [PSCustomObject]@{ Source = $dataPath; Relative = "web/$relative" }
@@ -237,7 +278,7 @@ popd
   Assert-RegularItem $ledgerCreatorCommand $false
   $payload += [PSCustomObject]@{ Source = $ledgerCreatorCommand; Relative = "create-continuity-ledger.cmd" }
   foreach ($name in @("validate_offline_delivery.py", "validate_continuity_ledger.py", "create_continuity_ledger.py", "apply_author_decisions.py")) {
-    $scriptPath = Join-Path $repoRoot "scripts\$name"
+    $scriptPath = Join-Path $scriptsRoot $name
     Assert-RegularItem $scriptPath $false
     $payload += [PSCustomObject]@{ Source = $scriptPath; Relative = $name }
   }
