@@ -13,6 +13,7 @@ if errorlevel 1 exit /b 2
 call apply-author-decisions.cmd apply "%SOURCE%" "%WORKSPACE%" "%OUTPUT%\candidate-output"
 set "RESULT=%ERRORLEVEL%"
 if not "%RESULT%"=="0" goto finish
+if not exist "%OUTPUT%\candidate-output\decision-result.json" goto missing_result
 if not exist "%OUTPUT%\candidate-output\candidate-handoff.zip" goto recorded
 echo CANDIDATE_CREATED_NOT_QUALITY_APPROVED
 set "RESULT=0"
@@ -26,6 +27,10 @@ exit /b 2
 :output_error
 echo Output root must be a new writable directory. 1>&2
 exit /b 2
+:missing_result
+echo AUTHOR_FLOW_OUTPUT_MISSING_QUALITY_NOT_GRANTED 1>&2
+set "RESULT=2"
+goto finish
 :recorded
 echo DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED
 set "RESULT=0"
