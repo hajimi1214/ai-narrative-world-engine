@@ -975,6 +975,61 @@ function createExportRuntime(name) {
   return { runtime, export: exportFunction.run, switchProjectEffect: effectFunction.run, requests, state };
 }
 
+function createReviewDocumentExportRuntime({ storageValue, clickError = null } = {}) {
+  const functionCode = ts.transpileModule(`exports.run = ${namedFunctionSource("downloadContinuityReviewDocument")};`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const state = { exporting: [], errors: [], messages: [], downloads: [], removedAnchors: 0, revokedUrls: [] };
+  const runtime = {
+    exports: {},
+    params: { id: "project-a" },
+    currentProjectId: { current: "project-a" },
+    exportRequestSequence: { current: 0 },
+    draftReviews: {
+      "review:project-a:snapshot-1:scene:scene-1": {
+        status: "NEEDS_REVISION",
+        note: "尚未保存的草稿，不应进入导出文件",
+      },
+    },
+    safeContinuityProjectId: helper.safeContinuityProjectId,
+    readContinuityReviewDocument,
+    serializeContinuityReviewDocument: (...args) => reviewWorklist.serializeContinuityReviewDocument(...args),
+    Date: class { toISOString() { return "2026-12-11T12:00:00.000Z"; } },
+    setExporting(value) { state.exporting.push(value); },
+    setError(value) { state.errors.push(value); },
+    setMessage(value) { state.messages.push(value); },
+    Blob: class FakeBlob {
+      constructor(parts, options) { this.parts = parts; this.type = options.type; state.blobs = [...(state.blobs || []), this]; }
+    },
+    URL: {
+      createObjectURL(blob) { state.createdBlob = blob; return "blob:review-export"; },
+      revokeObjectURL(url) { state.revokedUrls.push(url); },
+    },
+    window: {
+      localStorage: { getItem() { return storageValue ?? null; } },
+      document: {
+        createElement(name) {
+          assert.equal(name, "a");
+          return {
+            set href(value) { this._href = value; },
+            set download(value) { this._download = value; },
+            click() {
+              if (clickError) throw clickError;
+              state.downloads.push({ href: this._href, filename: this._download });
+            },
+            remove() { state.removedAnchors += 1; },
+          };
+        },
+        body: { appendChild() {} },
+      },
+      setTimeout(callback) { callback(); },
+    },
+  };
+  const exports = {};
+  vm.runInNewContext(functionCode, runtime);
+  return { runtime, run: runtime.exports.run || exports.run, state };
+}
+
 function requestsFor(requests, projectId, exportName) {
   const exportPaths = exportName === "downloadNarrativeLedger"
     ? ["/timeline?active_only=false", "/foreshadowings"]
@@ -1266,7 +1321,7 @@ test("snapshot version metadata without a snapshot id cannot trigger a download"
 test("the saved review worklist is rendered only for incomplete snapshot coverage", () => {
   const worklistSection = namedFunctionSource("ContinuityReviewWorklist");
   assert.match(source, /buildContinuityReviewWorklist\(params\.id, continuitySnapshot\?\.id, publishedScenes, worldTimeCompleteness\)/);
-  assert.match(source, /worldTimeCompleteness\?\.status === "INCOMPLETE" && <ContinuityReviewWorklist key=\{`\$\{params\.id\}:\$\{reviewSnapshotGeneration\.current\}`\} projectId=\{params\.id\} items=\{reviewWorklist\} readingSnapshot=\{loadingVolumeId !== null\} onDirtyChange=/);
+  assert.match(source, /worldTimeCompleteness\?\.status === "INCOMPLETE" && <ContinuityReviewWorklist(?=[^>]*key=\{`\$\{params\.id\}:\$\{reviewSnapshotGeneration\.current\}`\})(?=[^>]*projectId=\{params\.id\})(?=[^>]*items=\{reviewWorklist\})(?=[^>]*readingSnapshot=\{loadingVolumeId !== null\})(?=[^>]*onDirtyChange=)[^>]*>/);
   assert.match(worklistSection, /continuityEvidenceChapterHref\(projectId, item\.chapterNumber\)/,
     "worklist rows should reuse the existing safe chapter-link helper");
   assert.match(worklistSection, /chapterHref \? <> · <Link href=\{chapterHref\}>打开对应章节<\/Link><\/> : " · 缺少章节定位"/);
@@ -1277,6 +1332,56 @@ test("the saved review worklist is rendered only for incomplete snapshot coverag
   assert.match(worklistSection, /if \(readingSnapshot\) return;/);
   assert.match(worklistSection, /data-no-page-draft/,
     "local review notes should not be captured by the generic page draft mechanism");
+});
+
+test("review document export downloads only saved records and cleans up its download resources", () => {
+  const storageValue = JSON.stringify({
+    schema_version: 1,
+    project_id: "project-a",
+    items: {
+      "review:project-a:snapshot-1:scene:scene-1": {
+        status: "VERIFIED",
+        note: "已保存审读备注",
+      },
+    },
+  });
+  const harness = createReviewDocumentExportRuntime({ storageValue });
+  harness.run();
+
+  assert.equal(harness.state.downloads.length, 1);
+  assert.equal(harness.state.downloads[0].filename, "continuity-review-project-a-2026-12-11.json");
+  assert.equal(harness.state.createdBlob.type, "application/json;charset=utf-8");
+  const exported = JSON.parse(harness.state.createdBlob.parts[0]);
+  assert.deepEqual(JSON.parse(JSON.stringify(exported)), {
+    schema_version: 1,
+    project_id: "project-a",
+    items: {
+      "review:project-a:snapshot-1:scene:scene-1": {
+        status: "VERIFIED",
+        note: "已保存审读备注",
+      },
+    },
+  });
+  assert.doesNotMatch(harness.state.createdBlob.parts[0], /尚未保存的草稿/);
+  assert.deepEqual(harness.state.messages, ["", "本机连续性审读记录 JSON 已下载。仅包含当前项目已保存的状态与备注，不包含未保存编辑。"]);
+  assert.deepEqual(harness.state.exporting, [true, false]);
+  assert.equal(harness.state.removedAnchors, 1);
+  assert.deepEqual(harness.state.revokedUrls, ["blob:review-export"]);
+});
+
+test("review document export reports a fixed error and still cleans up after a failed download", () => {
+  const harness = createReviewDocumentExportRuntime({
+    storageValue: JSON.stringify({ schema_version: 1, project_id: "project-a", items: {} }),
+    clickError: new Error("private path and note must not be exposed"),
+  });
+  harness.run();
+
+  assert.deepEqual(harness.state.errors, ["", "无法导出本机连续性审读记录；未生成下载文件。"]);
+  assert.deepEqual(harness.state.messages, [""]);
+  assert.equal(harness.state.downloads.length, 0);
+  assert.equal(harness.state.removedAnchors, 1);
+  assert.deepEqual(harness.state.revokedUrls, ["blob:review-export"]);
+  assert.deepEqual(harness.state.exporting, [true, false]);
 });
 
 test("review rows use the existing chapter workbench route for valid chapter numbers", () => {
