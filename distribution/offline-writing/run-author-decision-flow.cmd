@@ -11,10 +11,12 @@ if errorlevel 1 goto output_error
 pushd "%~dp0" >nul 2>nul
 if errorlevel 1 exit /b 2
 call apply-author-decisions.cmd apply "%SOURCE%" "%WORKSPACE%" "%OUTPUT%\candidate-output"
-if errorlevel 1 exit /b %ERRORLEVEL%
+set "RESULT=%ERRORLEVEL%"
+if not "%RESULT%"=="0" goto finish
 if not exist "%OUTPUT%\candidate-output\candidate-handoff.zip" goto recorded
 echo CANDIDATE_CREATED_NOT_QUALITY_APPROVED
-exit /b 0
+set "RESULT=0"
+goto finish
 :usage
 echo Usage: run-author-decision-flow.cmd SOURCE_ZIP WORKSPACE_ZIP OUTPUT_ROOT 1>&2
 exit /b 2
@@ -26,4 +28,7 @@ echo Output root must be a new writable directory. 1>&2
 exit /b 2
 :recorded
 echo DECISIONS_RECORDED_NO_CANDIDATE_QUALITY_NOT_GRANTED
-exit /b 0
+set "RESULT=0"
+:finish
+popd
+exit /b %RESULT%
