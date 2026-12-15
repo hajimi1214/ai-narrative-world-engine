@@ -1341,11 +1341,16 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   assert.match(harness.text(feedback), /NOT_ASSESSED/);
   assert.match(harness.text(feedback), /NOT_GRANTED/);
   const provenance = harness.collect(tree, (node) => node.props?.role === "status")
-    .find((node) => /候选交接来源核验/.test(harness.text(node)));
+    .find((node) => /候选交接完整性与来源声明/.test(harness.text(node)));
   assert.ok(provenance, "candidate restoration must expose a provenance status block");
   assert.match(harness.text(provenance), /待作者审阅候选/);
   assert.match(harness.text(provenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
   assert.match(harness.text(provenance), /候选指纹 [a-f0-9]{8}…[a-f0-9]{8}/);
+  assert.match(harness.text(provenance), /包内声明的来源指纹/);
+  assert.match(harness.text(provenance), /导入时核验的候选指纹/);
+  assert.match(harness.text(provenance), /未提供原始来源 ZIP，来源声明未经独立核验/);
+  assert.match(harness.text(provenance), /这些指纹也不核验后续本机编辑/);
+  assert.doesNotMatch(harness.text(provenance), /候选交接来源核验/);
   assert.match(harness.text(provenance), /来源配套资料尚未随候选重新核对/);
   assert.doesNotMatch(harness.text(provenance), /作者候选替换的第二章合成正文|author-candidate-handoff\.zip|C-01/);
   assert.deepEqual(JSON.parse(harness.localStorage.getItem(book.offlineBookCandidateProvenanceKey(restoredId))), {
@@ -1362,6 +1367,7 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   const refreshedProvenance = reopenedHarness.find(reopenedTree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
   assert.ok(refreshedProvenance);
   assert.match(reopenedHarness.text(refreshedProvenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
+  assert.match(reopenedHarness.text(refreshedProvenance), /来源声明未经独立核验/);
   reopenedHarness.cleanup();
 
   // The active page can open the restored copy and recover its metadata too.
@@ -1370,6 +1376,7 @@ test("author candidate handoff ZIP restores a separate copy and flags unrefreshe
   const reopenedProvenance = harness.find(tree, (node) => node.props?.["aria-label"] === "候选交接来源信息");
   assert.ok(reopenedProvenance);
   assert.match(harness.text(reopenedProvenance), /来源指纹 aaaaaaaa…aaaaaaaa/);
+  assert.match(harness.text(reopenedProvenance), /来源声明未经独立核验/);
   assert.equal(harness.find(tree, (node) => node.type === "a" && harness.text(node).includes("打开恢复副本")), null);
 
   // A route switch hides old-copy provenance and links on the first render, before its effect runs.

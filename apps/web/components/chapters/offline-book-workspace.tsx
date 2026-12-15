@@ -462,7 +462,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       {error && <p className="field-error" role="alert">{error}</p>}
       {message && <p className="success-state" role="status">{message}</p>}
       {handoffMetadata && handoffMetadataOwner === bookId && <div className="muted" role="status" aria-label="候选交接来源信息">
-        <strong>候选交接来源核验</strong>：状态为“{handoffMetadata.candidateStatus === "CANDIDATE_FOR_AUTHOR_REVIEW" ? "待作者审阅候选" : "候选状态未知"}”；来源指纹 {shortHash(handoffMetadata.sourceArchiveSha256)}，候选指纹 {shortHash(handoffMetadata.candidateArchiveSha256)}；{companionFreshnessLabel(handoffMetadata.companionFreshnessStatus)}。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。
+        <strong>候选交接完整性与来源声明</strong>：状态为“{handoffMetadata.candidateStatus === "CANDIDATE_FOR_AUTHOR_REVIEW" ? "待作者审阅候选" : "候选状态未知"}”；包内声明的来源指纹 {shortHash(handoffMetadata.sourceArchiveSha256)}，导入时核验的候选指纹 {shortHash(handoffMetadata.candidateArchiveSha256)}；{companionFreshnessLabel(handoffMetadata.companionFreshnessStatus)}。未提供原始来源 ZIP，来源声明未经独立核验；这些指纹也不核验后续本机编辑。文学评估仍为 NOT_ASSESSED，质量批准仍为 NOT_GRANTED。
       </div>}
       {restoredBookId && restoredBookIdOwner === bookId && <a className="button" href={href(1, restoredBookId)}>打开恢复副本</a>}
       <p className="muted">浏览器清理数据或更换设备会失去本机稿；整书 JSON、本工作台保存稿 ZIP 或作者候选交接 ZIP 均可恢复为新副本，不覆盖原稿或项目正式正文。JSON 上限 16 MiB，交接 ZIP 上限 51 MiB。</p>
