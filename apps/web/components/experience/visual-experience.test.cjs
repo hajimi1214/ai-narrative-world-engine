@@ -53,7 +53,7 @@ assert.equal(effects.length, 2, "motion initialization and document synchronizat
 assert.equal(clickHandlers.length, 1, "the pause button should expose one toggle handler");
 
 test("tablet motion control moves clear of form controls and hides while editing", () => {
-  assert.ok(styles.includes("@media(min-width:561px) and (max-width:900px){\n  .motion-control{right:13px;bottom:12px}\n}"));
+  assert.ok(styles.includes("@media(min-width:561px) and (max-width:900px){\n  .motion-control{right:13px;bottom:12px}\n  body:has(#offline-note-body) .motion-control{position:absolute;top:112px;bottom:auto}\n}"));
   assert.ok(styles.includes("@media(max-width:900px){body:has(input:focus,textarea:focus,select:focus) .motion-control{visibility:hidden;opacity:0;pointer-events:none}}"));
 });
 

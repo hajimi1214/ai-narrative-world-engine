@@ -72,6 +72,7 @@ html[data-motion=paused] *,html[data-motion=paused] *:before,html[data-motion=pa
 }
 @media(min-width:561px) and (max-width:900px){
   .motion-control{right:13px;bottom:12px}
+  body:has(#offline-note-body) .motion-control{position:absolute;top:112px;bottom:auto}
 }
 @media(max-width:900px){body:has(input:focus,textarea:focus,select:focus) .motion-control{visibility:hidden;opacity:0;pointer-events:none}}
 @media(max-width:480px){
