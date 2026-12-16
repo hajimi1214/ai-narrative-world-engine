@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(path.join(__dirname, "visual-experience.tsx"), "utf8");
+const styles = fs.readFileSync(path.join(__dirname, "../../app/visual-refresh.css"), "utf8").replace(/\r\n/g, "\n");
 const sourceFile = ts.createSourceFile("visual-experience.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const helperNames = ["readMotionPaused", "writeMotionPaused"];
 const helperDeclarations = sourceFile.statements.filter((statement) =>
@@ -50,6 +51,11 @@ const collectComponentCallbacks = (node) => {
 collectComponentCallbacks(component);
 assert.equal(effects.length, 2, "motion initialization and document synchronization effects should remain separate");
 assert.equal(clickHandlers.length, 1, "the pause button should expose one toggle handler");
+
+test("tablet motion control moves clear of form controls and hides while editing", () => {
+  assert.ok(styles.includes("@media(min-width:561px) and (max-width:900px){\n  .motion-control{right:13px;bottom:12px}\n}"));
+  assert.ok(styles.includes("@media(max-width:900px){body:has(input:focus,textarea:focus,select:focus) .motion-control{visibility:hidden;opacity:0;pointer-events:none}}"));
+});
 
 test("motion preference reads fall back when localStorage access or getItem fails", () => {
   const throwingStorage = { getItem() { throw new Error("storage denied"); } };

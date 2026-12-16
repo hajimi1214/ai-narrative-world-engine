@@ -69,8 +69,11 @@ html[data-motion=paused] *,html[data-motion=paused] *:before,html[data-motion=pa
 @media(max-width:560px){
   .token-budget-control{grid-template-columns:minmax(0,1fr)}
   .token-budget-control>button{width:100%}
-  body:has(input:focus,textarea:focus,select:focus) .motion-control{visibility:hidden;opacity:0;pointer-events:none}
 }
+@media(min-width:561px) and (max-width:900px){
+  .motion-control{right:13px;bottom:12px}
+}
+@media(max-width:900px){body:has(input:focus,textarea:focus,select:focus) .motion-control{visibility:hidden;opacity:0;pointer-events:none}}
 @media(max-width:480px){
   .showcase-caption{gap:6px}
   .showcase-caption-copy{justify-content:flex-start;text-align:left}
