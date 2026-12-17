@@ -1339,37 +1339,41 @@ def reserve_connection_attempt(
         if any(attempt.get("request_fingerprint") == request_fingerprint for attempt in attempts):
             raise ValueError("TIDAL_ECHO_CONNECTION_CONFIGURATION_ALREADY_TESTED")
 
-        control = record.get("additional_spend_control")
-        cost_reservation_micros = None
-        if isinstance(control, dict):
-            from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
+        from .ai.errors import COST_BUDGET_EXCEEDED, ModelProviderError
 
-            if not _spend_control_allows_requests(control):
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED", accounted_calls=0)
-            schedule_as_of = control.get("price_schedule", {}).get("as_of")
-            try:
-                schedule_time = datetime.fromisoformat(str(schedule_as_of).replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID", accounted_calls=0) from exc
-            if schedule_time.tzinfo is None or (datetime.now(timezone.utc) - schedule_time).total_seconds() > 7 * 24 * 60 * 60:
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_STALE", accounted_calls=0)
-            if model != control.get("model_id") or base_url.rstrip("/") != control.get("base_url"):
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_ROUTE_NOT_PRICED", accounted_calls=0)
-            if estimated_input_tokens is None or type(max_output_tokens) is not int or max_output_tokens <= 0:
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_CONNECTION_COST_ESTIMATE_REQUIRED", accounted_calls=0)
-            cost_reservation_micros = _request_cost_reserve_micros(
-                estimated_input_tokens,
-                max_output_tokens,
-                1,
-                control,
+        control = record.get("additional_spend_control")
+        if not isinstance(control, dict):
+            raise ModelProviderError(
+                COST_BUDGET_EXCEEDED,
+                "TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED",
+                accounted_calls=0,
             )
-            projected = (
-                int(control["estimated_spend_micros"])
-                + int(control["reserved_spend_micros"])
-                + cost_reservation_micros
-            )
-            if projected > int(control["additional_limit_micros"]):
-                raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED", accounted_calls=0)
+        if not _spend_control_allows_requests(control):
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_RECONCILIATION_REQUIRED", accounted_calls=0)
+        schedule_as_of = control.get("price_schedule", {}).get("as_of")
+        try:
+            schedule_time = datetime.fromisoformat(str(schedule_as_of).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_DATE_INVALID", accounted_calls=0) from exc
+        if schedule_time.tzinfo is None or (datetime.now(timezone.utc) - schedule_time).total_seconds() > 7 * 24 * 60 * 60:
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_PRICE_SCHEDULE_STALE", accounted_calls=0)
+        if model != control.get("model_id") or base_url.rstrip("/") != control.get("base_url"):
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_SPEND_ROUTE_NOT_PRICED", accounted_calls=0)
+        if estimated_input_tokens is None or type(max_output_tokens) is not int or max_output_tokens <= 0:
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_CONNECTION_COST_ESTIMATE_REQUIRED", accounted_calls=0)
+        cost_reservation_micros = _request_cost_reserve_micros(
+            estimated_input_tokens,
+            max_output_tokens,
+            1,
+            control,
+        )
+        projected = (
+            int(control["estimated_spend_micros"])
+            + int(control["reserved_spend_micros"])
+            + cost_reservation_micros
+        )
+        if projected > int(control["additional_limit_micros"]):
+            raise ModelProviderError(COST_BUDGET_EXCEEDED, "TIDAL_ECHO_ADDITIONAL_SPEND_LIMIT_REACHED", accounted_calls=0)
 
         attempt = {
             "attempt_number": len(attempts) + 1,

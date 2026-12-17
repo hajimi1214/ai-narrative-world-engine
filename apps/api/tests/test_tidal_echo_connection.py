@@ -436,7 +436,7 @@ def test_tidal_echo_provider_ledger_cannot_be_disabled_by_environment_flag(tmp_p
 
 def test_tidal_echo_connection_ledger_records_failure_and_requires_configuration_change(tmp_path: Path):
     workspace = tmp_path / "tidal-echo"
-    ledger(workspace, base_url="https://newapi.moeraku.com/v1")
+    ledger(workspace, additional_limit_cny=1.0, base_url="https://newapi.moeraku.com/v1")
     route = {
         "project_id": "tidal-project",
         "provider": "openai_compatible",
@@ -445,7 +445,7 @@ def test_tidal_echo_connection_ledger_records_failure_and_requires_configuration
         "credential_fingerprint": "synthetic-fingerprint-v1",
     }
 
-    attempt = reserve_connection_attempt(workspace, **route)
+    attempt = reserve_connection_attempt(workspace, **route, estimated_input_tokens=20)
     assert attempt["status"] == "IN_FLIGHT"
     status = connection_attempt_status(workspace, **route)
     assert status["attempt_count"] == 1
@@ -477,11 +477,22 @@ def test_tidal_echo_connection_ledger_records_failure_and_requires_configuration
     assert status["provider_cost_status"] == "UNKNOWN"
     assert "credential_fingerprint" not in status
 
+    reconciled = reconcile_unknown_capability_cost(
+        workspace,
+        project_id=route["project_id"],
+        call_id=f"connection-attempt-{attempt['attempt_number']}",
+        billed_cost_cny=0.001,
+        billing_reference="synthetic connection-test invoice row",
+    )
+    assert reconciled["status"] == "ACTIVE"
+
     with pytest.raises(ValueError, match="TIDAL_ECHO_CONNECTION_CONFIGURATION_ALREADY_TESTED"):
-        reserve_connection_attempt(workspace, **route)
+        reserve_connection_attempt(workspace, **route, estimated_input_tokens=20)
 
     changed_route = {**route, "credential_fingerprint": "synthetic-fingerprint-v2"}
-    next_attempt = reserve_connection_attempt(workspace, **changed_route)
+    next_attempt = reserve_connection_attempt(
+        workspace, **changed_route, estimated_input_tokens=20,
+    )
     assert next_attempt["attempt_number"] == 2
 
     saved = json.loads((workspace / "provider-call-ledger.json").read_text(encoding="utf-8"))
@@ -1464,6 +1475,55 @@ def test_known_usage_is_charged_at_peak_rates_and_stays_within_budget(tmp_path: 
     assert control["estimated_spend_micros"] == 880
     assert control["reserved_spend_micros"] == 0
     assert control["status"] == "ACTIVE"
+
+
+@pytest.mark.parametrize(
+    ("control_state", "invalid_value"),
+    [
+        ("missing", None),
+        ("invalid_none", None),
+        ("invalid_list", []),
+        ("invalid_string", "damaged"),
+        ("invalid_number", 0),
+    ],
+)
+def test_connection_attempt_fails_closed_without_dictionary_spend_control(
+    tmp_path: Path, control_state: str, invalid_value: object,
+):
+    workspace = tmp_path / f"tidal-echo-no-control-{control_state}"
+    ledger(workspace, additional_limit_cny=1.0)
+    ledger_path = workspace / "provider-call-ledger.json"
+    record = json.loads(ledger_path.read_text(encoding="utf-8"))
+    if control_state == "missing":
+        record.pop("additional_spend_control")
+    else:
+        record["additional_spend_control"] = invalid_value
+    ledger_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    before = ledger_path.read_bytes()
+
+    with pytest.raises(ModelProviderError) as blocked:
+        reserve_connection_attempt(
+            workspace,
+            project_id="tidal-project",
+            provider="openai_compatible",
+            base_url=BASE_URL,
+            model=MODEL_ID,
+            credential_fingerprint="synthetic-credential",
+            estimated_input_tokens=20,
+            max_output_tokens=64,
+        )
+
+    assert blocked.value.code == COST_BUDGET_EXCEEDED
+    assert blocked.value.accounted_calls == 0
+    after = ledger_path.read_bytes()
+    assert after == before
+    saved = json.loads(after)
+    attempts = saved.get("attempts", [])
+    assert not any(attempt.get("status") == "IN_FLIGHT" for attempt in attempts)
+    if control_state == "missing":
+        assert "additional_spend_control" not in saved
+    else:
+        assert saved["additional_spend_control"] == invalid_value
 
 
 def test_connection_test_reserves_the_same_additional_spend_budget(tmp_path: Path):
