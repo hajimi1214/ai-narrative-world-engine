@@ -400,7 +400,8 @@ def takeover_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
 def return_run_control(project_id: str, run_id: str, payload: AuthorControlReturnPayload, db: Session = Depends(get_db)):
     db.scalar(select(Project).where(Project.id == project_id).with_for_update())
     run = _run_or_404(db, project_id, run_id, for_update=True)
-    if run.status != AutoDirectorRunStatus.PAUSED or run.pause_reason != "AUTHOR_TAKEOVER":
+    takeover_pending = run.pause_reason == "AUTHOR_TAKEOVER" or (run.context or {}).get("author_control_return_required") is True
+    if run.status != AutoDirectorRunStatus.PAUSED or not takeover_pending:
         raise HTTPException(status_code=409, detail={"code": "AUTHOR_TAKEOVER_NOT_ACTIVE"})
     context = dict(run.context or {})
     if (context.get("author_control_return_required") or not context.get("author_control_returned_at")

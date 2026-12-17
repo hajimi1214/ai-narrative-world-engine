@@ -19,6 +19,7 @@ const requiredFunctions = [
   "chapterWorkbenchHref",
   "acquireOperationLockToken",
   "releaseOperationLockToken",
+  "authorControlReturnTimestamp",
 ];
 for (const name of requiredFunctions) assert.ok(declarations.has(name), `${name} should remain defined in the page`);
 const compiled = ts.transpileModule(requiredFunctions
@@ -32,6 +33,7 @@ vm.runInNewContext(compiled, { exports: helper });
 const operationFunctions = [
   "acquireOperationLockToken",
   "releaseOperationLockToken",
+  "authorControlReturnTimestamp",
   "acquireOperationLock",
   "releaseOperationLock",
   "beginOperationRequest",
@@ -104,6 +106,7 @@ function createOperationHarness(initialProjectId = "project-a") {
     setMessage(value) { state.message = value; },
     setActionError(value) { state.actionError = value; },
     setError(value) { state.error = value; },
+    setRun(value) { state.run = typeof value === "function" ? value(state.run) : value; },
     setCompletionProposal(value) { state.completionProposalUpdates.push(value); state.completionProposal = value; },
     setOperationFailure(reason, fallback) { state.actionError = reason instanceof Error ? reason.message : fallback; },
     acquireOperationLockToken: helper.acquireOperationLockToken,
@@ -117,14 +120,16 @@ function createOperationHarness(initialProjectId = "project-a") {
     },
   };
 
-  function projectRuntime(projectId, volumeId = `volume-${projectId}`, runId = `run-${projectId}`, pauseReason, requestedRunId) {
+  function projectRuntime(projectId, volumeId = `volume-${projectId}`, runId = `run-${projectId}`, pauseReason, requestedRunId, runContext = {}) {
+    const activeRun = state.run?.id === runId ? state.run : { id: runId, status: "PAUSED", pause_reason: pauseReason, context: { volume_id: volumeId, ...runContext } };
+    state.run = activeRun;
     const runtime = {
       exports: {},
       ...shared,
       params: { id: projectId },
       requestedRunId,
       volume: { id: volumeId },
-      run: { id: runId, status: "PAUSED", pause_reason: pauseReason },
+      run: activeRun,
       window: { confirm(message) { state.confirmationMessages.push(message); return state.confirmationAccepted; } },
       completionProposal: state.completionProposal,
       ApiError: class ApiError extends Error {},
@@ -322,6 +327,30 @@ test("operation lock blocks duplicate writes and can only be released by its own
   assert.equal(helper.releaseOperationLockToken(second, second), null);
 });
 
+test("returned-control marker requires explicit backend clearance, confirmation, and timestamp", () => {
+  const returnedRun = {
+    id: "run-1",
+    context: {
+      author_control_return_required: false,
+      author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION",
+      author_control_returned_at: "2026-12-17T00:00:00Z",
+    },
+  };
+  assert.equal(helper.authorControlReturnTimestamp(returnedRun, "run-1"), "2026-12-17T00:00:00Z");
+  assert.equal(helper.authorControlReturnTimestamp(returnedRun, "run-2"), undefined, "another run's marker must not apply");
+  for (const patch of [
+    { author_control_return_required: true },
+    { author_control_return_required: undefined },
+    { author_control_return_confirmation: "NOT_CONFIRMED" },
+    { author_control_return_confirmation: undefined },
+    { author_control_returned_at: " " },
+    { author_control_returned_at: undefined },
+  ]) {
+    const candidate = { ...returnedRun, context: { ...returnedRun.context, ...patch } };
+    assert.equal(helper.authorControlReturnTimestamp(candidate, "run-1"), undefined, JSON.stringify(patch));
+  }
+});
+
 test("an old successful project action cannot replace or refresh the new project's pending operation", async () => {
   const harness = createOperationHarness("project-a");
   const projectA = harness.projectRuntime("project-a");
@@ -498,7 +527,12 @@ test("confirmed AUTHOR_TAKEOVER returns control before continuing and reports su
   assert.deepEqual(JSON.parse(harness.requests[0].options.body), { confirmation: "RETURN_CONTROL_TO_AUTOMATION" });
   assert.equal(harness.state.message, "", "return intent alone must not show success");
 
-  harness.requests[0].resolve({ ok: true });
+  harness.requests[0].resolve({
+    id: "run-project-a",
+    status: "PAUSED",
+    pause_reason: "AUTHOR_TAKEOVER",
+    context: { author_control_return_required: false, author_control_returned_at: "2026-12-17T00:00:00Z", author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION" },
+  });
   await new Promise(setImmediate);
   assert.equal(harness.requests.length, 2);
   assert.equal(harness.requests[1].endpoint, "/projects/project-a/volumes/volume-project-a/continue");
@@ -518,8 +552,11 @@ test("failed return-control never resumes or displays success", async () => {
   const operation = project.action("continue");
 
   harness.requests[0].reject(new Error("return-control failed"));
+  await new Promise(setImmediate);
+  assert.equal(harness.requests.length, 2, "a failed response is reconciled against the authoritative run state");
+  harness.requests[1].resolve({ id: "run-project-a", context: {} });
   assert.equal(await operation, false);
-  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests.length, 2);
   assert.equal(harness.state.message, "");
   assert.equal(harness.state.actionError, "return-control failed");
   assert.equal(harness.state.busy, false);
@@ -532,14 +569,116 @@ test("failed continue after control return does not display success", async () =
   const project = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER");
   const operation = project.action("continue");
 
-  harness.requests[0].resolve({ ok: true });
+  harness.requests[0].resolve({
+    id: "run-project-a",
+    status: "PAUSED",
+    pause_reason: "AUTHOR_TAKEOVER",
+    context: { author_control_return_required: false, author_control_returned_at: "2026-12-17T00:00:00Z", author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION" },
+  });
   await new Promise(setImmediate);
   harness.requests[1].reject(new Error("continue failed"));
   assert.equal(await operation, false);
-  assert.equal(harness.state.message, "");
+  assert.match(harness.state.message, /控制权已交还.*续跑结果尚未确认/);
+  assert.doesNotMatch(harness.state.message, /尚未续跑/);
   assert.equal(harness.state.actionError, "continue failed");
   assert.equal(harness.state.busy, false);
   assert.equal(harness.operationLockRef.current, null);
+  assert.equal(harness.state.run.context.author_control_returned_at, "2026-12-17T00:00:00Z");
+
+  const retry = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER").action("continue");
+  assert.equal(harness.state.confirmationMessages.length, 1, "a saved return marker must suppress a second confirmation");
+  assert.equal(harness.requests.length, 3, "manual retry sends only the continuation request");
+  assert.equal(harness.requests[2].endpoint, "/projects/project-a/volumes/volume-project-a/continue");
+  harness.requests[2].resolve({ ok: true });
+  assert.equal(await retry, true);
+  assert.equal(harness.requests.filter((request) => request.endpoint.endsWith("/return-control")).length, 1);
+});
+
+test("a lost return-control response is reconciled without automatically continuing", async () => {
+  const harness = createOperationHarness();
+  harness.state.confirmationAccepted = true;
+  const project = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER");
+  const operation = project.action("continue");
+
+  harness.requests[0].reject(new Error("response lost after commit"));
+  await new Promise(setImmediate);
+  assert.equal(harness.requests[1].endpoint, "/projects/project-a/author-guided-volume/runs/run-project-a");
+  harness.requests[1].resolve({
+    id: "run-project-a",
+    status: "PAUSED",
+    pause_reason: "AUTHOR_TAKEOVER",
+    context: { author_control_return_required: false, author_control_returned_at: "2026-12-17T00:00:00Z", author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION" },
+  });
+  assert.equal(await operation, false);
+  assert.equal(harness.requests.length, 2, "reconciliation must never automatically retry continue");
+  assert.match(harness.state.message, /服务端已确认控制权交还.*刷新核对运行状态/);
+  assert.doesNotMatch(harness.state.message, /尚未续跑/);
+  assert.equal(harness.state.run.context.author_control_returned_at, "2026-12-17T00:00:00Z");
+
+  const retry = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER").action("continue");
+  assert.equal(harness.requests.length, 3);
+  assert.equal(harness.requests[2].endpoint, "/projects/project-a/volumes/volume-project-a/continue");
+  harness.requests[2].resolve({ ok: true });
+  assert.equal(await retry, true);
+  assert.equal(harness.requests.filter((request) => request.endpoint.endsWith("/return-control")).length, 1);
+});
+
+test("a server-marked AUTHOR_TAKEOVER run retries continue without reconfirming or returning control", async () => {
+  const harness = createOperationHarness();
+  const project = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER", undefined, {
+    author_control_returned_at: "2026-12-17T00:00:00Z",
+    author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION",
+    author_control_return_required: false,
+  });
+  const operation = project.action("continue");
+
+  assert.equal(harness.state.confirmationMessages.length, 0);
+  assert.equal(harness.requests.length, 1);
+  assert.equal(harness.requests[0].endpoint, "/projects/project-a/volumes/volume-project-a/continue");
+  harness.requests[0].resolve({ ok: true });
+  assert.equal(await operation, true);
+  assert.equal(harness.requests.filter((request) => request.endpoint.endsWith("/return-control")).length, 0);
+});
+
+test("persistent return-required marker still requires hand-back when pause reason changed", async () => {
+  const harness = createOperationHarness();
+  const project = harness.projectRuntime("project-a", undefined, undefined, "USER_PAUSED", undefined, {
+    author_control_return_required: true,
+  });
+  harness.state.confirmationAccepted = false;
+
+  assert.equal(await project.action("continue"), false);
+  assert.equal(harness.state.confirmationMessages.length, 1);
+  assert.equal(harness.requests.length, 0);
+});
+
+test("confirmed return-control reconciles a pending marker after pause reason changed", async () => {
+  const harness = createOperationHarness();
+  harness.state.confirmationAccepted = true;
+  const runId = "run-project-a";
+  const project = harness.projectRuntime("project-a", undefined, undefined, "USER_PAUSED", undefined, {
+    author_control_return_required: true,
+  });
+  const operation = project.action("continue");
+
+  assert.equal(harness.state.confirmationMessages.length, 1);
+  assert.equal(harness.requests[0].endpoint, `/projects/project-a/author-guided-volume/runs/${runId}/return-control`);
+  harness.requests[0].resolve({
+    id: runId,
+    status: "PAUSED",
+    pause_reason: "USER_PAUSED",
+    context: {
+      author_control_return_required: false,
+      author_control_returned_at: "2026-12-17T00:00:00Z",
+      author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION",
+    },
+  });
+  await new Promise(setImmediate);
+
+  assert.equal(harness.requests[1].endpoint, "/projects/project-a/volumes/volume-project-a/continue");
+  harness.requests[1].resolve({ ok: true });
+  assert.equal(await operation, true);
+  assert.match(harness.state.message, /控制权已交还给自动化/);
 });
 
 test("confirmed AUTHOR_TAKEOVER preserves the exact-run continue route", async () => {
@@ -550,7 +689,12 @@ test("confirmed AUTHOR_TAKEOVER preserves the exact-run continue route", async (
   const operation = project.action("continue");
 
   assert.equal(harness.requests[0].endpoint, "/projects/project-a/author-guided-volume/runs/run%2Fselected/return-control");
-  harness.requests[0].resolve({ ok: true });
+  harness.requests[0].resolve({
+    id: runId,
+    status: "PAUSED",
+    pause_reason: "AUTHOR_TAKEOVER",
+    context: { author_control_return_required: false, author_control_returned_at: "2026-12-17T00:00:00Z", author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION" },
+  });
   await new Promise(setImmediate);
   assert.equal(harness.requests[1].endpoint, "/projects/project-a/author-guided-volume/runs/run%2Fselected/continue");
   harness.requests[1].resolve({ ok: true });
@@ -570,6 +714,32 @@ test("a project change during return-control prevents the old run from continuin
   assert.equal(await operation, false);
   assert.equal(harness.requests.length, 1, "the stale return-control response must not trigger continue");
   assert.equal(harness.state.message, "B 当前状态");
+});
+
+test("a late continue failure after hand-back cannot pollute the next project's state", async () => {
+  const harness = createOperationHarness();
+  harness.state.confirmationAccepted = true;
+  const projectA = harness.projectRuntime("project-a", undefined, undefined, "AUTHOR_TAKEOVER");
+  const operation = projectA.action("continue");
+  harness.requests[0].resolve({
+    id: "run-project-a",
+    status: "PAUSED",
+    pause_reason: "AUTHOR_TAKEOVER",
+    context: { author_control_return_required: false, author_control_returned_at: "2026-12-17T00:00:00Z", author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION" },
+  });
+  await new Promise(setImmediate);
+  assert.equal(harness.requests.length, 2);
+
+  const projectB = harness.switchProject(projectA, "project-b");
+  harness.state.message = "B 当前状态";
+  harness.state.actionError = "";
+  harness.requests[1].reject(new Error("A continue failed late"));
+  assert.equal(await operation, false);
+
+  assert.equal(harness.state.run.id, "run-project-b");
+  assert.equal(harness.state.message, "B 当前状态");
+  assert.equal(harness.state.actionError, "");
+  assert.equal(harness.currentProjectId.current, projectB.params.id);
 });
 
 test("budget continuation keeps its existing body and bypasses control hand-back", async () => {

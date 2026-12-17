@@ -1832,7 +1832,8 @@ def return_author_guided_run_control(project_id: str, run_id: str, payload: Auth
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")
-    if run.status != AutoDirectorRunStatus.PAUSED or run.pause_reason != "AUTHOR_TAKEOVER":
+    takeover_pending = run.pause_reason == "AUTHOR_TAKEOVER" or (run.context or {}).get("author_control_return_required") is True
+    if run.status != AutoDirectorRunStatus.PAUSED or not takeover_pending:
         raise HTTPException(status_code=409, detail={"code": "AUTHOR_TAKEOVER_NOT_ACTIVE"})
     context = dict(run.context or {})
     if (context.get("author_control_return_required") or not context.get("author_control_returned_at")

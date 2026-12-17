@@ -149,6 +149,30 @@ def test_auto_director_takeover_requires_explicit_return_before_resume(monkeypat
     assert client.get(second_url).json()["pause_reason"] == "AUTHOR_TAKEOVER"
 
 
+@pytest.mark.parametrize(
+    "run_mode,route",
+    [("FULL_AUTO", "auto-director"), ("AUTHOR_GUIDED_VOLUME", "author-guided-volume")],
+)
+def test_explicit_control_return_accepts_persisted_marker_after_pause_reason_changes(
+    monkeypatch, run_mode, route,
+):
+    client, project_id = _client(monkeypatch, [])
+    run_id = _seed_author_takeover_run(
+        api_module.SessionLocal, project_id, run_mode, "required_flag",
+    )
+    url = f"/projects/{project_id}/{route}/runs/{run_id}/return-control"
+
+    response = client.post(url, json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"})
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "PAUSED"
+    assert result["pause_reason"] == "AUTHOR_PAUSED"
+    assert result["context"]["author_control_return_required"] is False
+    assert result["context"]["author_control_return_confirmation"] == "RETURN_CONTROL_TO_AUTOMATION"
+    assert result["context"]["author_control_returned_at"]
+
+
 @pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
 @pytest.mark.parametrize("source_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
 @pytest.mark.parametrize("takeover_marker", ["pause_reason", "required_flag"])
