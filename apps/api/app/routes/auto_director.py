@@ -170,6 +170,20 @@ def resume_preflight(
     db: Session = Depends(get_db),
 ):
     run = _run_or_404(db, project_id, run_id)
+    resume_block_reason = None
+    project_runs = db.scalars(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id))
+    for project_run in project_runs:
+        context = project_run.context or {}
+        if project_run.pause_reason != "AUTHOR_TAKEOVER" and not context.get("author_control_return_required"):
+            continue
+        try:
+            require_author_takeover_returned(project_run)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            if detail.get("code") != "AUTHOR_CONTROL_RETURN_REQUIRED":
+                raise
+            resume_block_reason = detail["code"]
+            break
     run_status = enum_value(run.status)
     lease_until = run.worker_lease_until
     if lease_until and lease_until.tzinfo is None:
@@ -194,7 +208,9 @@ def resume_preflight(
         "remaining_cny": None,
         "request_reserve_cny": None,
     }
-    workspace_value = os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
+    if resume_block_reason:
+        spend_preflight["reason_code"] = resume_block_reason
+    workspace_value = None if resume_block_reason else os.getenv("TIDAL_ECHO_WORKSPACE_ROOT")
     if workspace_value:
         workspace = Path(workspace_value).resolve()
         try:
@@ -216,10 +232,11 @@ def resume_preflight(
     return {
         "run_status": run_status,
         "run_stage": enum_value(run.current_stage),
-        "status_allows_resume_attempt": run_status not in {
+        "status_allows_resume_attempt": resume_block_reason is None and run_status not in {
             AutoDirectorRunStatus.RUNNING.value,
             AutoDirectorRunStatus.COMPLETED.value,
         },
+        "resume_block_reason": resume_block_reason,
         "worker_lease_active": worker_lease_active,
         "spend_preflight": spend_preflight,
         "side_effects": "NONE; this endpoint does not resume a run or create a spend reservation.",

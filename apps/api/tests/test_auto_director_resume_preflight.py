@@ -2,11 +2,13 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.api as api_module
+import app.routes.auto_director as auto_director_route
 from app.db import Base
 from app.main import app
 from app.models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, Project
@@ -90,7 +92,7 @@ def test_resume_preflight_without_request_estimate_is_read_only_and_not_exact(
         f"/projects/{project_id}/auto-director/runs/{run_id}/resume-preflight",
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     body = response.json()
     assert body["run_status"] == "FAILED"
     assert body["status_allows_resume_attempt"] is True
@@ -127,7 +129,7 @@ def test_resume_preflight_reports_one_request_preview_without_changing_run_or_le
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     body = response.json()
     assert body["spend_preflight"]["eligible"] is True
     assert body["spend_preflight"]["exact_reservation_available"] is True
@@ -173,3 +175,99 @@ def test_resume_preflight_flags_active_lease_and_non_resumable_run(
     assert completed_response.json()["status_allows_resume_attempt"] is False
     with completed_factory() as db:
         assert db.get(AutoDirectorRun, completed_run).status == AutoDirectorRunStatus.COMPLETED
+
+
+@pytest.mark.parametrize("pause_reason", ["AUTHOR_TAKEOVER", "USER_PAUSED"])
+def test_resume_preflight_blocks_unreturned_takeover_without_previewing_spend(
+    tmp_path, monkeypatch, pause_reason,
+):
+    client, session_factory, project_id, run_id = _api(monkeypatch, run_status=AutoDirectorRunStatus.PAUSED)
+    workspace = tmp_path / "synthetic-takeover-preflight-workspace"
+    workspace.mkdir()
+    (workspace / "workspace-summary.json").write_text(
+        json.dumps({"project_id": project_id}), encoding="utf-8",
+    )
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    preview_calls = []
+
+    def preview_spend(*args, **kwargs):
+        preview_calls.append((args, kwargs))
+        raise AssertionError("takeover-pending preflight must not inspect spend state")
+
+    monkeypatch.setattr(auto_director_route, "preview_capability_reservation", preview_spend)
+    with session_factory() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.pause_reason = pause_reason
+        run.context = {"author_control_return_required": True, "prompt": "private synthetic prompt"}
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project_id}/auto-director/runs/{run_id}/resume-preflight",
+        params={
+            "provider": "openai_compatible", "base_url": BASE_URL, "model": MODEL_ID,
+            "provider_retry_limit": 0, "estimated_input_tokens": 100, "max_output_tokens": 5_000,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["run_status"] == "PAUSED"
+    assert body["status_allows_resume_attempt"] is False
+    assert body["resume_block_reason"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    assert body["spend_preflight"]["eligible"] is False
+    assert body["spend_preflight"]["reason_code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    assert body["side_effects"].startswith("NONE")
+    assert "private synthetic prompt" not in response.text
+    assert preview_calls == []
+    with session_factory() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        assert run.status == AutoDirectorRunStatus.PAUSED
+        assert run.pause_reason == pause_reason
+        assert run.context["author_control_return_required"] is True
+
+
+def test_resume_preflight_uses_normal_preview_after_explicit_control_return(
+    tmp_path, monkeypatch,
+):
+    client, session_factory, project_id, run_id = _api(monkeypatch, run_status=AutoDirectorRunStatus.PAUSED)
+    workspace = tmp_path / "synthetic-returned-preflight-workspace"
+    workspace.mkdir()
+    (workspace / "workspace-summary.json").write_text(
+        json.dumps({"project_id": project_id}), encoding="utf-8",
+    )
+    monkeypatch.setenv("TIDAL_ECHO_WORKSPACE_ROOT", str(workspace))
+    preview_calls = []
+
+    def preview_spend(*args, **kwargs):
+        preview_calls.append((args, kwargs))
+        return {"eligible": True, "exact_reservation_available": True, "reason_code": "READY_FOR_SINGLE_REQUEST"}
+
+    monkeypatch.setattr(auto_director_route, "preview_capability_reservation", preview_spend)
+    with session_factory() as db:
+        run = db.get(AutoDirectorRun, run_id)
+        run.pause_reason = "AUTHOR_TAKEOVER"
+        run.context = {
+            "author_control_return_required": False,
+            "author_control_returned_at": "2026-12-17T00:00:00Z",
+            "author_control_return_confirmation": "RETURN_CONTROL_TO_AUTOMATION",
+        }
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project_id}/auto-director/runs/{run_id}/resume-preflight",
+        params={
+            "provider": "openai_compatible", "base_url": BASE_URL, "model": MODEL_ID,
+            "provider_retry_limit": 0, "estimated_input_tokens": 100, "max_output_tokens": 5_000,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status_allows_resume_attempt"] is True
+    assert body["resume_block_reason"] is None
+    assert body["spend_preflight"]["eligible"] is True
+    assert body["spend_preflight"]["reason_code"] == "READY_FOR_SINGLE_REQUEST"
+    assert len(preview_calls) == 1
+    assert preview_calls[0][1]["project_id"] == project_id
+    with session_factory() as db:
+        assert db.get(AutoDirectorRun, run_id).status == AutoDirectorRunStatus.PAUSED
