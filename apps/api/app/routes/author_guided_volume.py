@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from ..api_types import AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION, AuthorCharacterPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
+from ..api_types import AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION, AuthorCharacterPayload, AuthorControlReturnPayload, AuthorGuidancePayload, AuthorGuidedRunCreatePayload, AuthorGuidedRunRetryPayload, AuthorGuidedWorldInformationResolutionPayload, BookAutomationSettingsPayload, PlotDirectionPayload, VolumeActionPayload, VolumeContinuePayload, VolumeContractUpdatePayload
 from ..author_guided_volume import AuthorGuidedVolumeError, AuthorGuidedVolumeService, _auto_next_volume_missing_fields, _contract_payload, _enum, _volume_payload, _window_payload
 from ..execution_trace import stable_fingerprint
 from ..character_mind import ContextBudgetController
@@ -23,7 +23,7 @@ from ..author_recovery import budget_usage, configured_token_budget, recovery_pa
 from ..settings import get_settings
 from ..tidal_echo_connection import DEFAULT_OUTPUT_TOKEN_CAP, preview_capability_reservation, read_additional_spend_summary
 from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MARKER, AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON, LLMWorldResolver, WorldResolutionContextBuilder
-from .common import get_db, require_project, validate_pov_character
+from .common import get_db, require_author_takeover_returned, require_project, require_project_automation_control_returned, validate_pov_character
 from .auto_director import _retry_checkpoint, _retry_limit_reached
 
 router = APIRouter(tags=["author-guided-volume"])
@@ -1030,7 +1030,11 @@ def _wake_volume_run(db: Session, project_id: str, volume_id: str) -> AutoDirect
 def _resume_volume_run(db: Session, project_id: str, volume_id: str) -> AutoDirectorRun | None:
     """Apply the shared checkpoint retry policy before changing volume/window state."""
     run = _wake_volume_run(db, project_id, volume_id)
-    if not run or run.status == AutoDirectorRunStatus.RUNNING:
+    if not run:
+        return run
+
+    require_author_takeover_returned(run)
+    if run.status == AutoDirectorRunStatus.RUNNING:
         return run
 
     checkpoint = _retry_checkpoint(db, run)
@@ -1038,6 +1042,9 @@ def _resume_volume_run(db: Session, project_id: str, volume_id: str) -> AutoDire
         return run
     if checkpoint is not None or run.status in {AutoDirectorRunStatus.FAILED, AutoDirectorRunStatus.BLOCKED}:
         retry_author_guided_run(project_id, run.id, db)
+        # The retry route commits internally, so reacquire the shared project lock
+        # before the caller mutates volume or planning-window state.
+        require_project_automation_control_returned(db, project_id)
     elif run.status == AutoDirectorRunStatus.PAUSED:
         # Deliberate author pauses and safe budget pauses have no failed
         # checkpoint; resume without spending a recovery attempt.
@@ -1062,6 +1069,11 @@ def _resume_volume_run(db: Session, project_id: str, volume_id: str) -> AutoDire
     return run
 
 
+def _require_volume_automation_control_returned(db: Session, project_id: str) -> None:
+    # Serialize every volume restart against project-wide takeovers and new run creation.
+    require_project_automation_control_returned(db, project_id)
+
+
 def _run_for_volume(db: Session, project_id: str, volume: VolumeContract) -> AutoDirectorRun | None:
     """Create an idempotent worker run when an author starts a later volume."""
     run = _wake_volume_run(db, project_id, volume.id)
@@ -1079,6 +1091,7 @@ def _run_for_volume(db: Session, project_id: str, volume: VolumeContract) -> Aut
     ).order_by(AutoDirectorRun.updated_at.desc(), AutoDirectorRun.id.desc()))
     if not source:
         return None
+    require_author_takeover_returned(source)
     key = f"author-volume-{contract.id}-volume-{volume.volume_number}"
     existing = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id, AutoDirectorRun.idempotency_key == key))
     if existing:
@@ -1170,6 +1183,7 @@ def create_author_guided_run(project_id: str, payload: AuthorGuidedRunCreatePayl
     existing = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id, AutoDirectorRun.idempotency_key == key))
     if existing:
         return _run_payload(db, existing)
+    require_project_automation_control_returned(db, project_id)
     validate_pov_character(db, project_id, payload.pov_character_id)
     contract = AuthorGuidedVolumeService().ensure_contract(db, project, data)
     volume = AuthorGuidedVolumeService().ensure_volume(db, project, contract, data.get("volume") or {})
@@ -1404,13 +1418,14 @@ def resolve_author_guided_world_information(
     if payload.contract_version != AUTHOR_GUIDED_WORLD_RESOLUTION_CONTRACT_VERSION:
         raise _world_resolution_conflict("WORLD_RESOLUTION_CONTRACT_UNSUPPORTED")
 
-    require_project(db, project_id)
+    require_project_automation_control_returned(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(
         AutoDirectorRun.id == run_id,
         AutoDirectorRun.project_id == project_id,
     ).with_for_update())
     if not run or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")
+    require_author_takeover_returned(run)
 
     requested_branch = db.get(ChapterWorldBranch, payload.branch_id)
     if (
@@ -1496,8 +1511,10 @@ def list_author_guided_runs(project_id: str, db: Session = Depends(get_db)):
 
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/continue")
 def continue_author_guided_run(project_id: str, run_id: str, payload: VolumeContinuePayload | None = None, db: Session = Depends(get_db)):
-    require_project(db, project_id); run = db.get(AutoDirectorRun, run_id)
+    require_project_automation_control_returned(db, project_id)
+    run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME": raise HTTPException(status_code=404, detail="Author-guided run not found")
+    require_author_takeover_returned(run)
     if run.status == AutoDirectorRunStatus.RUNNING:
         return _run_payload(db, run)
     revoke_claim(run)
@@ -1753,10 +1770,11 @@ def _queue_one_shot_retry_overage(
 
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/retry")
 def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(get_db), payload: AuthorGuidedRunRetryPayload | None = None):
-    require_project(db, project_id)
+    require_project_automation_control_returned(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")
+    require_author_takeover_returned(run)
     if run.status == AutoDirectorRunStatus.COMPLETED:
         raise HTTPException(status_code=409, detail={"code": "RUN_ALREADY_COMPLETED"})
     if run.pause_reason == "TOKEN_BUDGET_EXCEEDED":
@@ -1791,19 +1809,49 @@ def retry_author_guided_run(project_id: str, run_id: str, db: Session = Depends(
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/takeover")
 def takeover_author_guided_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
     require_project(db, project_id)
-    run = db.get(AutoDirectorRun, run_id)
+    db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")
     revoke_claim(run)
-    run.context = {**(run.context or {}), "stop_requested": True, "resume_stage": _enum(run.current_stage)}
+    context = dict(run.context or {})
+    context.pop("author_control_returned_at", None)
+    context.pop("author_control_return_confirmation", None)
+    context["author_control_return_required"] = True
+    if run.current_stage != AutoDirectorStage.PAUSED:
+        context["resume_stage"] = _enum(run.current_stage)
+    run.context = {**context, "stop_requested": True}
     run.status = AutoDirectorRunStatus.PAUSED; run.current_stage = AutoDirectorStage.PAUSED; run.pause_reason = "AUTHOR_TAKEOVER"; run.next_action = "作者已接管，可从现有检查点进入手动工作台。"
     db.commit(); return _run_payload(db, run)
 
 
+@router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/return-control")
+def return_author_guided_run_control(project_id: str, run_id: str, payload: AuthorControlReturnPayload, db: Session = Depends(get_db)):
+    require_project(db, project_id)
+    run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
+    if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
+        raise HTTPException(status_code=404, detail="Author-guided run not found")
+    if run.status != AutoDirectorRunStatus.PAUSED or run.pause_reason != "AUTHOR_TAKEOVER":
+        raise HTTPException(status_code=409, detail={"code": "AUTHOR_TAKEOVER_NOT_ACTIVE"})
+    context = dict(run.context or {})
+    if (context.get("author_control_return_required") or not context.get("author_control_returned_at")
+            or context.get("author_control_return_confirmation") != payload.confirmation):
+        context["author_control_returned_at"] = datetime.utcnow().isoformat(timespec="microseconds") + "Z"
+        context["author_control_return_confirmation"] = payload.confirmation
+        context["author_control_return_required"] = False
+        run.context = context
+        run.next_action = "作者已明确交还控制权；运行仍保持暂停，可从保存的检查点继续。"
+        db.commit()
+    return _run_payload(db, run)
+
+
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/pause")
 def pause_author_guided_run(project_id: str, run_id: str, payload: VolumeActionPayload, db: Session = Depends(get_db)):
-    require_project(db, project_id); run = db.get(AutoDirectorRun, run_id)
+    require_project(db, project_id)
+    run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME": raise HTTPException(status_code=404, detail="Author-guided run not found")
+    if run.pause_reason == "AUTHOR_TAKEOVER":
+        return _run_payload(db, run)
     revoke_claim(run)
     run.context = {**(run.context or {}), "resume_stage": _enum(run.current_stage), "stop_requested": True}
     run.status = AutoDirectorRunStatus.PAUSED; run.current_stage = AutoDirectorStage.PAUSED; run.pause_reason = payload.reason or "AUTHOR_PAUSED"; run.next_action = "作者可以继续当前卷或接管修改。"
@@ -1855,6 +1903,7 @@ def prepare_next_volume(project_id: str, volume_id: str, db: Session = Depends(g
 @router.post("/projects/{project_id}/volumes/{volume_id}/start")
 def start_volume(project_id: str, volume_id: str, payload: VolumeContinuePayload | None = None, db: Session = Depends(get_db)):
     volume = _volume_or_404(db, project_id, volume_id)
+    _require_volume_automation_control_returned(db, project_id)
     _ensure_auto_cross_volume_uses_original_run(volume)
     if volume.status == VolumeContractStatus.SEALED: raise HTTPException(status_code=409, detail={"code": "VOLUME_SEALED"})
     _apply_token_budget_increase(db, _wake_volume_run(db, project_id, volume.id), payload)
@@ -1868,6 +1917,7 @@ def start_volume(project_id: str, volume_id: str, payload: VolumeContinuePayload
 @router.post("/projects/{project_id}/volumes/{volume_id}/continue")
 def continue_volume(project_id: str, volume_id: str, payload: VolumeContinuePayload | None = None, db: Session = Depends(get_db)):
     volume = _volume_or_404(db, project_id, volume_id)
+    _require_volume_automation_control_returned(db, project_id)
     _ensure_auto_cross_volume_uses_original_run(volume)
     if volume.status == VolumeContractStatus.SEALED: raise HTTPException(status_code=409, detail={"code": "VOLUME_SEALED"})
     run = _wake_volume_run(db, project_id, volume.id) or _run_for_volume(db, project_id, volume)
@@ -1881,6 +1931,7 @@ def continue_volume(project_id: str, volume_id: str, payload: VolumeContinuePayl
 @router.post("/projects/{project_id}/volumes/{volume_id}/extend")
 def extend_volume(project_id: str, volume_id: str, payload: VolumeContinuePayload | None = None, db: Session = Depends(get_db)):
     volume = _volume_or_404(db, project_id, volume_id)
+    _require_volume_automation_control_returned(db, project_id)
     _ensure_auto_cross_volume_uses_original_run(volume)
     if volume.status == VolumeContractStatus.SEALED: raise HTTPException(status_code=409, detail={"code": "VOLUME_SEALED"})
     _apply_token_budget_increase(db, _wake_volume_run(db, project_id, volume.id), payload)

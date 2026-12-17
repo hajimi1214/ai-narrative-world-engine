@@ -2374,11 +2374,173 @@ def test_author_run_takeover_and_continue_are_durable(monkeypatch):
     run_id = created["id"]
     takeover = client.post(f"/projects/{project_id}/author-guided-volume/runs/{run_id}/takeover")
     assert takeover.status_code == 200 and takeover.json()["pause_reason"] == "AUTHOR_TAKEOVER"
+    run_url = f"/projects/{project_id}/author-guided-volume/runs/{run_id}"
+    returned = client.post(f"{run_url}/return-control", json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"})
+    assert returned.status_code == 200
+    assert returned.json()["status"] == "PAUSED" and returned.json()["pause_reason"] == "AUTHOR_TAKEOVER"
+    assert returned.json()["context"]["author_control_return_confirmation"] == "RETURN_CONTROL_TO_AUTOMATION"
+    assert client.post(f"{run_url}/return-control", json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"}).status_code == 200
     continued = client.post(f"/projects/{project_id}/author-guided-volume/runs/{run_id}/continue")
     assert continued.status_code == 200
     assert continued.json()["id"] == run_id and continued.json()["status"] == "RUNNING"
     with Session() as db:
         assert db.get(AutoDirectorRun, run_id).context["execute_window"] is True
+
+
+def test_author_takeover_blocks_every_resume_route_until_explicit_control_return(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    created = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"idempotency_key": "takeover-return-gate"}).json()
+    run_id = created["id"]
+    volume_id = created["context"]["volume_id"]
+    next_volume = VolumeContract(
+        project_id=project_id,
+        book_contract_id=created["context"]["book_contract_id"],
+        volume_number=2,
+        title="合成续卷",
+    )
+    with Session() as db:
+        db.add(next_volume)
+        db.commit()
+        next_volume_id = next_volume.id
+    run_url = f"/projects/{project_id}/author-guided-volume/runs/{run_id}"
+    assert client.post(f"{run_url}/takeover").status_code == 200
+    second_run = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={"idempotency_key": "takeover-new-run-bypass"},
+    )
+    assert second_run.status_code == 409
+    assert second_run.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+
+    bypass_requests = [
+        (f"{run_url}/continue", None),
+        (f"{run_url}/retry", None),
+        (f"/projects/{project_id}/auto-director/runs/{run_id}/resume", None),
+        (f"/projects/{project_id}/auto-director/runs/{run_id}/retry", None),
+        (f"/projects/{project_id}/auto-director/runs/{run_id}/adopt-chapter", None),
+        (f"/projects/{project_id}/auto-director/runs/{run_id}/select-direction", {"direction": {"title": "synthetic"}}),
+        (f"/projects/{project_id}/volumes/{volume_id}/start", None),
+        (f"/projects/{project_id}/volumes/{volume_id}/continue", None),
+        (f"/projects/{project_id}/volumes/{volume_id}/extend", None),
+        (f"/projects/{project_id}/volumes/{next_volume_id}/start", None),
+        (f"/projects/{project_id}/volumes/{next_volume_id}/continue", None),
+        (f"/projects/{project_id}/volumes/{next_volume_id}/extend", None),
+    ]
+    for url, payload in bypass_requests:
+        response = client.post(url, json=payload) if payload is not None else client.post(url)
+        assert response.status_code == 409, (url, response.text)
+        assert response.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+        run = client.get(run_url).json()
+        assert run["status"] == "PAUSED" and run["pause_reason"] == "AUTHOR_TAKEOVER"
+        assert not (run.get("context") or {}).get("author_control_returned_at")
+        assert (run.get("context") or {}).get("author_control_return_required") is True
+
+    assert client.post(f"{run_url}/return-control", json={"confirmation": "NOT_CONFIRMED"}).status_code == 422
+    inactive = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{run_id}/return-control",
+        json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    )
+    assert inactive.status_code == 200
+    assert inactive.json()["status"] == "PAUSED" and inactive.json()["pause_reason"] == "AUTHOR_TAKEOVER"
+    assert inactive.json()["context"]["author_control_return_required"] is False
+    assert client.post(f"{run_url}/takeover").status_code == 200
+    retakeover = client.get(run_url).json()
+    assert retakeover["context"]["author_control_return_required"] is True
+    assert not retakeover["context"].get("author_control_returned_at")
+    assert client.post(f"{run_url}/pause", json={"reason": "attempted takeover bypass"}).status_code == 200
+    assert client.post(f"/projects/{project_id}/auto-director/runs/{run_id}/pause").status_code == 200
+    assert client.get(run_url).json()["pause_reason"] == "AUTHOR_TAKEOVER"
+    continued = client.post(f"{run_url}/continue")
+    assert continued.status_code == 409
+    assert continued.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    returned = client.post(f"{run_url}/return-control", json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"})
+    assert returned.status_code == 200 and returned.json()["status"] == "PAUSED"
+    continued = client.post(f"{run_url}/continue")
+    assert continued.status_code == 200 and continued.json()["status"] == "RUNNING"
+
+
+def test_return_control_cannot_be_authorized_without_takeover(monkeypatch):
+    client, _, project_id = _setup(monkeypatch)
+    created = client.post(f"/projects/{project_id}/author-guided-volume/runs", json={"idempotency_key": "return-without-takeover"}).json()
+    response = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs/{created['id']}/return-control",
+        json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "AUTHOR_TAKEOVER_NOT_ACTIVE"
+
+
+def test_volume_start_uses_project_takeover_gate_for_other_run_modes(monkeypatch):
+    client, Session, project_id = _setup(monkeypatch)
+    author_run = client.post(
+        f"/projects/{project_id}/author-guided-volume/runs",
+        json={"idempotency_key": "volume-lock-author-source"},
+    ).json()
+    volume_id = author_run["context"]["volume_id"]
+    book_contract_id = author_run["context"]["book_contract_id"]
+    successor = VolumeContract(
+        project_id=project_id,
+        book_contract_id=book_contract_id,
+        volume_number=2,
+        title="合成续卷",
+    )
+    with Session() as db:
+        db.add(successor)
+        db.commit()
+        successor_id = successor.id
+
+    full_auto = client.post(
+        f"/projects/{project_id}/auto-director/runs",
+        json={"inspiration": "synthetic cross-mode takeover", "idempotency_key": "volume-lock-full-auto"},
+    )
+    assert full_auto.status_code == 201, full_auto.text
+    full_auto_url = f"/projects/{project_id}/auto-director/runs/{full_auto.json()['id']}"
+    takeover = client.post(f"{full_auto_url}/takeover")
+    assert takeover.status_code == 200, takeover.text
+
+    response = client.post(f"/projects/{project_id}/volumes/{successor_id}/start")
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    with Session() as db:
+        successor_runs = db.scalars(
+            select(AutoDirectorRun).where(
+                AutoDirectorRun.project_id == project_id,
+                AutoDirectorRun.context["volume_id"].as_string() == successor_id,
+            )
+        ).all()
+    assert successor_runs == []
+
+
+def test_volume_retry_rechecks_takeover_after_nested_retry_commit(monkeypatch):
+    import app.routes.author_guided_volume as author_route
+    from fastapi import HTTPException
+
+    run = SimpleNamespace(
+        id="synthetic-run",
+        status=AutoDirectorRunStatus.FAILED,
+        current_stage=AutoDirectorStage.FAILED,
+        pause_reason="MODEL_OUTPUT_INVALID",
+        context={},
+    )
+    events = []
+    monkeypatch.setattr(author_route, "_wake_volume_run", lambda *_args: run)
+    monkeypatch.setattr(author_route, "_retry_checkpoint", lambda *_args: object())
+
+    def commit_retry(*_args):
+        events.append("retry-committed")
+
+    def check_project_gate(*_args):
+        events.append("project-gate-rechecked")
+        raise HTTPException(status_code=409, detail={"code": "AUTHOR_CONTROL_RETURN_REQUIRED"})
+
+    monkeypatch.setattr(author_route, "retry_author_guided_run", commit_retry)
+    monkeypatch.setattr(author_route, "require_project_automation_control_returned", check_project_gate)
+
+    with pytest.raises(HTTPException) as failure:
+        author_route._resume_volume_run(object(), "synthetic-project", "synthetic-volume")
+
+    assert failure.value.status_code == 409
+    assert events == ["retry-committed", "project-gate-rechecked"]
 
 
 @pytest.mark.parametrize("attempt,maximum,expected", [(1, 2, "RUNNING"), (3, 2, "BLOCKED"), (1, 0, "BLOCKED")])

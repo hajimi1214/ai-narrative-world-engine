@@ -119,6 +119,11 @@ class VolumeActionPayload(BaseModel):
     author_confirmed: bool = False
 
 
+class AuthorControlReturnPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmation: Literal["RETURN_CONTROL_TO_AUTOMATION"]
+
+
 class BookAutomationSettingsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     auto_cross_volume: bool

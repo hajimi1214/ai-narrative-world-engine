@@ -9,20 +9,22 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..auto_director import AutoDirectorError, AutoDirectorOrchestrator, enum_value, fingerprint, score_direction
-from ..api_types import AutoDirectorResumePayload, AutoDirectorRunCreatePayload, DirectionSelectionPayload
+from ..api_types import AuthorControlReturnPayload, AutoDirectorResumePayload, AutoDirectorRunCreatePayload, DirectionSelectionPayload
 from ..models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, Project
 from ..author_recovery import recovery_payload, revoke_claim
 from ..author_recovery import budget_usage, configured_token_budget
 from ..tidal_echo_connection import preview_capability_reservation
 from ..world_resolution import AUTHOR_ACCEPTED_UNRESOLVED_MODE, AUTHOR_ACCEPTED_UNRESOLVED_REASON
-from .common import get_db, require_project, validate_pov_character
+from .common import get_db, require_author_takeover_returned, require_project, require_project_automation_control_returned, validate_pov_character
 
 router = APIRouter(tags=["auto-director"])
 
 
-def _run_or_404(db: Session, project_id: str, run_id: str) -> AutoDirectorRun:
+def _run_or_404(db: Session, project_id: str, run_id: str, *, for_update: bool = False) -> AutoDirectorRun:
     require_project(db, project_id)
-    run = db.get(AutoDirectorRun, run_id)
+    run = (db.scalar(select(AutoDirectorRun).where(
+        AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id,
+    ).with_for_update()) if for_update else db.get(AutoDirectorRun, run_id))
     if not run or run.project_id != project_id:
         raise HTTPException(status_code=404, detail="Auto director run not found")
     return run
@@ -131,6 +133,7 @@ def create_run(project_id: str, payload: AutoDirectorRunCreatePayload, db: Sessi
     existing = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id, AutoDirectorRun.idempotency_key == idempotency_key))
     if existing:
         return _payload(db, existing)
+    require_project_automation_control_returned(db, project_id)
     validate_pov_character(db, project_id, payload.pov_character_id)
     if payload.name and project.name == "未命名小说": project.name = payload.name
     if payload.inspiration: project.story_seed = payload.inspiration
@@ -226,12 +229,17 @@ def resume_preflight(
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/pause")
 def pause_run(project_id: str, run_id: str, payload: dict | None = None, db: Session = Depends(get_db)):
-    run = _run_or_404(db, project_id, run_id); revoke_claim(run); run.context = {**(run.context or {}), "resume_stage": enum_value(run.current_stage), "stop_requested": True}; run.status = AutoDirectorRunStatus.PAUSED; run.current_stage = AutoDirectorStage.PAUSED; run.pause_reason = (payload or {}).get("reason", "USER_PAUSED"); run.next_action = "点击继续恢复自动导演。"; db.commit(); return _payload(db, run)
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    if run.pause_reason == "AUTHOR_TAKEOVER":
+        return _payload(db, run)
+    revoke_claim(run); run.context = {**(run.context or {}), "resume_stage": enum_value(run.current_stage), "stop_requested": True}; run.status = AutoDirectorRunStatus.PAUSED; run.current_stage = AutoDirectorStage.PAUSED; run.pause_reason = (payload or {}).get("reason", "USER_PAUSED"); run.next_action = "点击继续恢复自动导演。"; db.commit(); return _payload(db, run)
 
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/resume")
 def resume_run(project_id: str, run_id: str, payload: AutoDirectorResumePayload | None = Body(default=None), db: Session = Depends(get_db)):
-    run = _run_or_404(db, project_id, run_id)
+    require_project_automation_control_returned(db, project_id)
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    require_author_takeover_returned(run)
     if run.status == AutoDirectorRunStatus.COMPLETED:
         raise HTTPException(status_code=409, detail={"code": "RUN_ALREADY_COMPLETED"})
     if run.status == AutoDirectorRunStatus.RUNNING:
@@ -325,10 +333,11 @@ def _retry_run(
     payload: AutoDirectorResumePayload | None,
     allow_author_guided: bool = False,
 ):
-    require_project(db, project_id)
+    require_project_automation_control_returned(db, project_id)
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id, AutoDirectorRun.project_id == project_id).with_for_update())
     if not run:
         raise HTTPException(status_code=404, detail="Auto director run not found")
+    require_author_takeover_returned(run)
     if run.status == AutoDirectorRunStatus.COMPLETED:
         raise HTTPException(status_code=409, detail={"code": "RUN_ALREADY_COMPLETED", "message": "已采用正文的运行不可重新生成。"})
     if run.status == AutoDirectorRunStatus.RUNNING:
@@ -369,12 +378,46 @@ def _retry_run(
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/takeover")
 def takeover_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
-    run = _run_or_404(db, project_id, run_id); revoke_claim(run); run.context = {**(run.context or {}), "stop_requested": True, "resume_stage": enum_value(run.current_stage)}; run.status = AutoDirectorRunStatus.PAUSED; run.current_stage = AutoDirectorStage.PAUSED; run.pause_reason = "AUTHOR_TAKEOVER"; run.next_action = "作者已接管，可从现有检查点进入手动工作台。"; db.commit(); return _payload(db, run)
+    db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    revoke_claim(run)
+    context = dict(run.context or {})
+    context.pop("author_control_returned_at", None)
+    context.pop("author_control_return_confirmation", None)
+    context["author_control_return_required"] = True
+    if run.current_stage != AutoDirectorStage.PAUSED:
+        context["resume_stage"] = enum_value(run.current_stage)
+    run.context = {**context, "stop_requested": True}
+    run.status = AutoDirectorRunStatus.PAUSED
+    run.current_stage = AutoDirectorStage.PAUSED
+    run.pause_reason = "AUTHOR_TAKEOVER"
+    run.next_action = "作者已接管，可从现有检查点进入手动工作台。"
+    db.commit()
+    return _payload(db, run)
+
+
+@router.post("/projects/{project_id}/auto-director/runs/{run_id}/return-control")
+def return_run_control(project_id: str, run_id: str, payload: AuthorControlReturnPayload, db: Session = Depends(get_db)):
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    if run.status != AutoDirectorRunStatus.PAUSED or run.pause_reason != "AUTHOR_TAKEOVER":
+        raise HTTPException(status_code=409, detail={"code": "AUTHOR_TAKEOVER_NOT_ACTIVE"})
+    context = dict(run.context or {})
+    if (context.get("author_control_return_required") or not context.get("author_control_returned_at")
+            or context.get("author_control_return_confirmation") != payload.confirmation):
+        context["author_control_returned_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        context["author_control_return_confirmation"] = payload.confirmation
+        context["author_control_return_required"] = False
+        run.context = context
+        run.next_action = "作者已明确交还控制权；运行仍保持暂停，可从保存的检查点继续。"
+        db.commit()
+    return _payload(db, run)
 
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/select-direction")
 def select_direction(project_id: str, run_id: str, payload: DirectionSelectionPayload, db: Session = Depends(get_db)):
-    run = _run_or_404(db, project_id, run_id)
+    require_project_automation_control_returned(db, project_id)
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    require_author_takeover_returned(run)
     try:
         choices = run.context.get("directions") or []
         selected = payload.direction or (choices[payload.direction_index or 0] if 0 <= (payload.direction_index or 0) < len(choices) else None)
@@ -389,7 +432,9 @@ def select_direction(project_id: str, run_id: str, payload: DirectionSelectionPa
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/adopt-chapter")
 def adopt_chapter(project_id: str, run_id: str, db: Session = Depends(get_db)):
-    run = _run_or_404(db, project_id, run_id)
+    require_project_automation_control_returned(db, project_id)
+    run = _run_or_404(db, project_id, run_id, for_update=True)
+    require_author_takeover_returned(run)
     try:
         run = AutoDirectorOrchestrator().adopt_chapter(db, run); db.commit(); return _payload(db, run)
     except Exception as exc:

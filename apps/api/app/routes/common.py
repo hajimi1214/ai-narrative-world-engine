@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..model_router import ProviderCredentialResolver
-from ..models import Character, Project, ProjectModelConfig
+from ..models import AutoDirectorRun, Character, Project, ProjectModelConfig
 
 
 class Payload(BaseModel):
@@ -51,6 +51,34 @@ def require_project(db: Session, project_id: str) -> Project:
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
+
+
+def require_author_takeover_returned(run: Any) -> None:
+    context = run.context or {}
+    if run.pause_reason != "AUTHOR_TAKEOVER" and not context.get("author_control_return_required"):
+        return
+    returned_at = context.get("author_control_returned_at")
+    if (context.get("author_control_return_required")
+            or not isinstance(returned_at, str) or not returned_at.strip()
+            or context.get("author_control_return_confirmation") != "RETURN_CONTROL_TO_AUTOMATION"):
+        raise HTTPException(status_code=409, detail={
+            "code": "AUTHOR_CONTROL_RETURN_REQUIRED",
+            "message": "作者接管期间不会自动续写。请先明确交还控制权，再从保存的检查点继续。",
+        })
+
+
+def require_project_automation_control_returned(
+    db: Session,
+    project_id: str,
+) -> None:
+    project = db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    query = select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)
+    for run in db.scalars(query):
+        context = run.context or {}
+        if run.pause_reason == "AUTHOR_TAKEOVER" or context.get("author_control_return_required"):
+            require_author_takeover_returned(run)
 
 
 def validate_pov_character(db: Session, project_id: str, character_id: str | None) -> None:

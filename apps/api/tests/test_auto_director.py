@@ -71,6 +71,273 @@ def _chapter_plan_payload(cast_refs, scene_beats):
     }
 
 
+def _seed_author_takeover_run(Session, project_id, run_mode, takeover_marker):
+    with Session() as db:
+        run = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key=f"synthetic-takeover-{run_mode}-{takeover_marker}",
+            status=AutoDirectorRunStatus.PAUSED,
+            current_stage=AutoDirectorStage.PAUSED,
+            run_mode=run_mode,
+            pause_reason=("AUTHOR_TAKEOVER" if takeover_marker == "pause_reason" else "AUTHOR_PAUSED"),
+            context=({} if takeover_marker == "pause_reason" else {"author_control_return_required": True}),
+        )
+        db.add(run)
+        db.commit()
+        return run.id
+
+
+def _post_auto_director_run_create(client, project_id, entrypoint, idempotency_key):
+    if entrypoint == "auto_director":
+        path = f"/projects/{project_id}/auto-director/runs"
+        payload = {"inspiration": "synthetic takeover gate", "idempotency_key": idempotency_key}
+    else:
+        path = f"/projects/{project_id}/author-guided-volume/runs"
+        payload = {
+            "title": "Synthetic takeover gate",
+            "premise": "Synthetic fixture only",
+            "idempotency_key": idempotency_key,
+        }
+    return client.post(path, json=payload)
+
+
+def test_auto_director_takeover_requires_explicit_return_before_resume(monkeypatch):
+    client, project_id = _client(monkeypatch, [])
+    created = client.post(
+        f"/projects/{project_id}/auto-director/runs",
+        json={"inspiration": "synthetic fixture only", "idempotency_key": "takeover-return-gate"},
+    )
+    assert created.status_code == 201, created.text
+    run_id = created.json()["id"]
+    url = f"/projects/{project_id}/auto-director/runs/{run_id}"
+    takeover = client.post(f"{url}/takeover")
+    assert takeover.status_code == 200 and takeover.json()["pause_reason"] == "AUTHOR_TAKEOVER"
+
+    for action in ("resume", "retry", "adopt-chapter"):
+        blocked = client.post(f"{url}/{action}")
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+        current = client.get(url).json()
+        assert current["status"] == "PAUSED" and current["pause_reason"] == "AUTHOR_TAKEOVER"
+        assert not current["context"].get("author_control_returned_at")
+
+    returned = client.post(
+        f"{url}/return-control",
+        json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    )
+    assert returned.status_code == 200, returned.text
+    assert returned.json()["status"] == "PAUSED"
+    assert returned.json()["context"]["author_control_return_confirmation"] == "RETURN_CONTROL_TO_AUTOMATION"
+    repeated = client.post(f"{url}/return-control", json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"})
+    assert repeated.json()["context"]["author_control_returned_at"] == returned.json()["context"]["author_control_returned_at"]
+    assert client.post(f"{url}/takeover").status_code == 200
+    assert client.post(f"{url}/pause", json={"reason": "ordinary pause cannot release takeover"}).status_code == 200
+    assert client.get(url).json()["pause_reason"] == "AUTHOR_TAKEOVER"
+    assert client.post(f"{url}/resume").status_code == 409
+    assert client.post(f"{url}/return-control", json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"}).status_code == 200
+    resumed = client.post(f"{url}/resume")
+    assert resumed.status_code == 200 and resumed.json()["status"] == "RUNNING"
+
+    second = client.post(
+        f"/projects/{project_id}/auto-director/runs",
+        json={"inspiration": "another synthetic fixture", "idempotency_key": "takeover-return-invalid-confirm"},
+    ).json()
+    second_url = f"/projects/{project_id}/auto-director/runs/{second['id']}"
+    client.post(f"{second_url}/takeover")
+    invalid = client.post(f"{second_url}/return-control", json={"confirmation": "NOT_CONFIRMED"})
+    assert invalid.status_code == 422
+    assert client.get(second_url).json()["pause_reason"] == "AUTHOR_TAKEOVER"
+
+
+@pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
+@pytest.mark.parametrize("source_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+@pytest.mark.parametrize("takeover_marker", ["pause_reason", "required_flag"])
+def test_project_wide_takeover_rejects_new_runs_without_return(
+    monkeypatch, entrypoint, source_mode, takeover_marker,
+):
+    client, project_id = _client(monkeypatch, [])
+    source_run_id = _seed_author_takeover_run(
+        api_module.SessionLocal, project_id, source_mode, takeover_marker,
+    )
+
+    response = _post_auto_director_run_create(
+        client, project_id, entrypoint,
+        f"synthetic-new-run-{entrypoint}-{source_mode}-{takeover_marker}",
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    with api_module.SessionLocal() as db:
+        project_runs = db.scalars(
+            select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)
+        ).all()
+        assert [run.id for run in project_runs] == [source_run_id]
+        assert not any(run.status == AutoDirectorRunStatus.RUNNING for run in project_runs)
+
+
+@pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
+@pytest.mark.parametrize("source_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+def test_run_creation_returns_idempotent_takeover_run_without_starting_another(
+    monkeypatch, entrypoint, source_mode,
+):
+    client, project_id = _client(monkeypatch, [])
+    idempotency_key = f"synthetic-existing-{entrypoint}-{source_mode}"
+    with api_module.SessionLocal() as db:
+        source = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key=idempotency_key,
+            status=AutoDirectorRunStatus.PAUSED,
+            current_stage=AutoDirectorStage.PAUSED,
+            run_mode=source_mode,
+            pause_reason="AUTHOR_TAKEOVER",
+            context={"author_control_return_required": True},
+        )
+        db.add(source)
+        db.commit()
+        source_run_id = source.id
+
+    response = _post_auto_director_run_create(client, project_id, entrypoint, idempotency_key)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["id"] == source_run_id
+    with api_module.SessionLocal() as db:
+        project_runs = db.scalars(
+            select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)
+        ).all()
+        assert [run.id for run in project_runs] == [source_run_id]
+        assert not any(run.status == AutoDirectorRunStatus.RUNNING for run in project_runs)
+
+
+@pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
+@pytest.mark.parametrize("source_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+def test_run_creation_is_allowed_after_explicit_control_return(
+    monkeypatch, entrypoint, source_mode,
+):
+    client, project_id = _client(monkeypatch, [])
+    source_run_id = _seed_author_takeover_run(
+        api_module.SessionLocal, project_id, source_mode, "pause_reason",
+    )
+    source_url = f"/projects/{project_id}/auto-director/runs/{source_run_id}"
+    returned = client.post(
+        f"{source_url}/return-control",
+        json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    )
+    assert returned.status_code == 200, returned.text
+    assert returned.json()["context"]["author_control_returned_at"]
+
+    response = _post_auto_director_run_create(
+        client, project_id, entrypoint, f"synthetic-after-return-{entrypoint}-{source_mode}",
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["id"] != source_run_id
+
+
+@pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
+def test_run_creation_is_allowed_without_unreturned_takeover(monkeypatch, entrypoint):
+    client, project_id = _client(monkeypatch, [])
+
+    response = _post_auto_director_run_create(
+        client, project_id, entrypoint, f"synthetic-no-takeover-{entrypoint}",
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "RUNNING"
+
+
+@pytest.mark.parametrize("takeover_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+@pytest.mark.parametrize("target_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+def test_project_takeover_blocks_resuming_another_existing_run(monkeypatch, takeover_mode, target_mode):
+    client, project_id = _client(monkeypatch, [])
+    takeover_id = _seed_author_takeover_run(
+        api_module.SessionLocal, project_id, takeover_mode, "pause_reason",
+    )
+    with api_module.SessionLocal() as db:
+        target = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key=f"synthetic-target-{target_mode}",
+            status=AutoDirectorRunStatus.PAUSED,
+            current_stage=AutoDirectorStage.PAUSED,
+            run_mode=target_mode,
+            pause_reason="AUTHOR_PAUSED",
+            context={},
+        )
+        db.add(target)
+        db.commit()
+        target_id = target.id
+    if target_mode == "AUTHOR_GUIDED_VOLUME":
+        target_url = f"/projects/{project_id}/author-guided-volume/runs/{target_id}"
+        resume_action = "continue"
+    else:
+        target_url = f"/projects/{project_id}/auto-director/runs/{target_id}"
+        resume_action = "resume"
+
+    blocked = client.post(f"{target_url}/{resume_action}")
+
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+    assert client.get(f"/projects/{project_id}/auto-director/runs/{target_id}").json()["status"] == "PAUSED"
+    takeover_url = f"/projects/{project_id}/auto-director/runs/{takeover_id}"
+    returned = client.post(
+        f"{takeover_url}/return-control",
+        json={"confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    )
+    assert returned.status_code == 200, returned.text
+    resumed = client.post(f"{target_url}/{resume_action}")
+    assert resumed.status_code == 200 and resumed.json()["status"] == "RUNNING"
+
+
+@pytest.mark.parametrize("entrypoint", ["auto_director", "author_guided_volume"])
+@pytest.mark.parametrize("source_mode", ["FULL_AUTO", "AUTHOR_GUIDED_VOLUME"])
+def test_project_wide_takeover_does_not_block_another_project(
+    monkeypatch, entrypoint, source_mode,
+):
+    client, project_id = _client(monkeypatch, [])
+    source_run_id = _seed_author_takeover_run(
+        api_module.SessionLocal, project_id, source_mode, "pause_reason",
+    )
+    with api_module.SessionLocal() as db:
+        other_project = Project(name="Synthetic unrelated project")
+        db.add(other_project)
+        db.commit()
+        other_project_id = other_project.id
+
+    response = _post_auto_director_run_create(
+        client, other_project_id, entrypoint, f"synthetic-other-project-{entrypoint}-{source_mode}",
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["project_id"] == other_project_id
+    assert client.get(f"/projects/{project_id}/auto-director/runs/{source_run_id}").json()["pause_reason"] == "AUTHOR_TAKEOVER"
+
+
+@pytest.mark.parametrize("context", [
+    {},
+    {"author_control_returned_at": "2026-12-17T00:00:00Z"},
+    {"author_control_returned_at": " ", "author_control_return_confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+    {"author_control_returned_at": "2026-12-17T00:00:00Z", "author_control_return_confirmation": "NOT_CONFIRMED"},
+    {"author_control_return_required": True, "author_control_returned_at": "2026-12-17T00:00:00Z", "author_control_return_confirmation": "RETURN_CONTROL_TO_AUTOMATION"},
+])
+def test_takeover_return_gate_rejects_legacy_or_incomplete_confirmation(context):
+    from fastapi import HTTPException
+    from app.routes.common import require_author_takeover_returned
+
+    run = SimpleNamespace(pause_reason="AUTHOR_TAKEOVER", context=context)
+    with pytest.raises(HTTPException) as failure:
+        require_author_takeover_returned(run)
+    assert failure.value.status_code == 409
+    assert failure.value.detail["code"] == "AUTHOR_CONTROL_RETURN_REQUIRED"
+
+
+def test_takeover_return_gate_survives_changed_pause_reason():
+    from fastapi import HTTPException
+    from app.routes.common import require_author_takeover_returned
+
+    run = SimpleNamespace(pause_reason="USER_PAUSED", context={"author_control_return_required": True})
+    with pytest.raises(HTTPException):
+        require_author_takeover_returned(run)
+
+
 @pytest.mark.parametrize(
     "payload_type",
     [AutoDirectorRunCreatePayload, AutoDirectorResumePayload],
