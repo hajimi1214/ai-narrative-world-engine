@@ -398,6 +398,7 @@ def takeover_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
 
 @router.post("/projects/{project_id}/auto-director/runs/{run_id}/return-control")
 def return_run_control(project_id: str, run_id: str, payload: AuthorControlReturnPayload, db: Session = Depends(get_db)):
+    db.scalar(select(Project).where(Project.id == project_id).with_for_update())
     run = _run_or_404(db, project_id, run_id, for_update=True)
     if run.status != AutoDirectorRunStatus.PAUSED or run.pause_reason != "AUTHOR_TAKEOVER":
         raise HTTPException(status_code=409, detail={"code": "AUTHOR_TAKEOVER_NOT_ACTIVE"})

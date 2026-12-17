@@ -1828,6 +1828,7 @@ def takeover_author_guided_run(project_id: str, run_id: str, db: Session = Depen
 @router.post("/projects/{project_id}/author-guided-volume/runs/{run_id}/return-control")
 def return_author_guided_run_control(project_id: str, run_id: str, payload: AuthorControlReturnPayload, db: Session = Depends(get_db)):
     require_project(db, project_id)
+    db.scalar(select(Project).where(Project.id == project_id).with_for_update())
     run = db.scalar(select(AutoDirectorRun).where(AutoDirectorRun.id == run_id).with_for_update())
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")

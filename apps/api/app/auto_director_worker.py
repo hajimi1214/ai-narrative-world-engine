@@ -6,7 +6,7 @@ import threading
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from .ai.errors import (
@@ -17,7 +17,7 @@ from .ai.errors import (
 from .author_guided_volume import AuthorGuidedVolumeService
 from .auto_director import AutoDirectorOrchestrator
 from .db import SessionLocal
-from .models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus
+from .models import AutoDirectorRun, AutoDirectorRunStatus, AutoDirectorStage, AutoDirectorStep, AutoDirectorStepStatus, Project
 from .author_recovery import (
     LostRunClaim, budget_usage, clear_retry, configured_token_budget,
     is_transient, provider_failure, release_claim, revoke_claim, retry_limit, unknown_call_reserve, utc_now,
@@ -43,26 +43,73 @@ class AutoDirectorWorker:
             or_(AutoDirectorRun.worker_lease_until.is_(None), AutoDirectorRun.worker_lease_until <= now),
         )
         with self.session_factory() as db:
-            candidate = db.execute(
-                select(AutoDirectorRun.id, AutoDirectorRun.worker_claim_token, AutoDirectorRun.run_mode,
-                       AutoDirectorRun.settings, AutoDirectorRun.context)
-                .where(*eligible).order_by(AutoDirectorRun.updated_at, AutoDirectorRun.id).limit(1)
-            ).first()
-            if not candidate:
-                return None
-            token = str(uuid4())
-            values = {"worker_claim_token": token, "worker_lease_until": now + timedelta(seconds=self.lease_seconds), "next_retry_at": None}
-            if candidate.worker_claim_token:
-                values["recovery_usage_uncertain"] = True
-                values["context"] = {
-                    **(candidate.context or {}),
-                    "recovery_reserved_tokens": int((candidate.context or {}).get("recovery_reserved_tokens") or 0) + unknown_call_reserve(
-                        candidate.settings, candidate.context,
-                    ),
-                }
-            claimed = db.execute(update(AutoDirectorRun).where(AutoDirectorRun.id == candidate.id, *eligible).values(**values))
-            db.commit()
-            return (candidate.id, token) if claimed.rowcount == 1 else None
+            excluded_projects: set[str] = set()
+            skipped_runs: set[str] = set()
+            cursor_updated_at = None
+            cursor_run_id = None
+            while True:
+                query = select(
+                    AutoDirectorRun.id, AutoDirectorRun.project_id, AutoDirectorRun.worker_claim_token, AutoDirectorRun.run_mode,
+                    AutoDirectorRun.settings, AutoDirectorRun.context, AutoDirectorRun.updated_at,
+                ).where(*eligible)
+                if cursor_updated_at is not None:
+                    query = query.where(or_(
+                        AutoDirectorRun.updated_at > cursor_updated_at,
+                        and_(
+                            AutoDirectorRun.updated_at == cursor_updated_at,
+                            AutoDirectorRun.id > cursor_run_id,
+                        ),
+                    ))
+                candidates = db.execute(
+                    query.order_by(AutoDirectorRun.updated_at, AutoDirectorRun.id).limit(50)
+                ).all()
+                if not candidates:
+                    db.rollback()
+                    return None
+
+                for candidate in candidates:
+                    if candidate.project_id in excluded_projects or candidate.id in skipped_runs:
+                        continue
+                    db.scalar(select(Project).where(Project.id == candidate.project_id).with_for_update())
+                    if self._project_requires_control_return(db, candidate.project_id):
+                        excluded_projects.add(candidate.project_id)
+                        db.rollback()
+                        continue
+                    token = str(uuid4())
+                    values = {"worker_claim_token": token, "worker_lease_until": now + timedelta(seconds=self.lease_seconds), "next_retry_at": None}
+                    if candidate.worker_claim_token:
+                        values["recovery_usage_uncertain"] = True
+                        values["context"] = {
+                            **(candidate.context or {}),
+                            "recovery_reserved_tokens": int((candidate.context or {}).get("recovery_reserved_tokens") or 0) + unknown_call_reserve(
+                                candidate.settings, candidate.context,
+                            ),
+                        }
+                    claimed = db.execute(update(AutoDirectorRun).where(AutoDirectorRun.id == candidate.id, *eligible).values(**values))
+                    if claimed.rowcount == 1:
+                        db.commit()
+                        return (candidate.id, token)
+                    skipped_runs.add(candidate.id)
+                    db.rollback()
+
+                cursor_updated_at = candidates[-1].updated_at
+                cursor_run_id = candidates[-1].id
+
+    @staticmethod
+    def _project_requires_control_return(db, project_id: str) -> bool:
+        rows = db.execute(select(AutoDirectorRun.pause_reason, AutoDirectorRun.context).where(
+            AutoDirectorRun.project_id == project_id,
+        )).all()
+        for pause_reason, context_value in rows:
+            context = context_value or {}
+            if pause_reason != "AUTHOR_TAKEOVER" and not context.get("author_control_return_required"):
+                continue
+            returned_at = context.get("author_control_returned_at")
+            if (context.get("author_control_return_required")
+                    or not isinstance(returned_at, str) or not returned_at.strip()
+                    or context.get("author_control_return_confirmation") != "RETURN_CONTROL_TO_AUTOMATION"):
+                return True
+        return False
 
     @staticmethod
     def _fence(db, run_id: str, token: str) -> None:
@@ -338,6 +385,11 @@ class AutoDirectorWorker:
             with self.session_factory() as db:
                 run = db.get(AutoDirectorRun, run_id)
                 if not run or run.worker_claim_token != token:
+                    return True
+                db.scalar(select(Project).where(Project.id == run.project_id).with_for_update())
+                if self._project_requires_control_return(db, run.project_id):
+                    release_claim(run)
+                    db.commit()
                     return True
                 initial_stage = getattr(run.current_stage, "value", run.current_stage)
                 try:

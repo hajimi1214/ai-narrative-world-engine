@@ -60,6 +60,132 @@ def test_only_one_worker_claims_and_stale_lease_can_be_recovered(active_run):
             second._fence(db, *new_claim)
 
 
+def test_worker_does_not_claim_another_run_while_project_takeover_is_unreturned(active_run):
+    _, sessions, project_id, takeover_run_id = active_run
+    with sessions() as db:
+        takeover = db.get(AutoDirectorRun, takeover_run_id)
+        takeover.status = AutoDirectorRunStatus.PAUSED
+        takeover.current_stage = AutoDirectorStage.PAUSED
+        takeover.pause_reason = "AUTHOR_TAKEOVER"
+        takeover.context = {"author_control_return_required": True}
+        other = AutoDirectorRun(
+            project_id=project_id,
+            idempotency_key="worker-project-takeover-other-run",
+            run_mode="FULL_AUTO",
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=AutoDirectorStage.FRAMING,
+            context={},
+        )
+        db.add(other)
+        db.commit()
+        other_run_id = other.id
+
+    worker = AutoDirectorWorker(sessions)
+    assert worker._claim() is None
+    with sessions() as db:
+        assert db.get(AutoDirectorRun, other_run_id).worker_claim_token is None
+        assert db.get(AutoDirectorRun, takeover_run_id).pause_reason == "AUTHOR_TAKEOVER"
+        takeover = db.get(AutoDirectorRun, takeover_run_id)
+        takeover.context = {
+            "author_control_return_required": False,
+            "author_control_returned_at": "2026-12-17T00:00:00Z",
+            "author_control_return_confirmation": "RETURN_CONTROL_TO_AUTOMATION",
+        }
+        db.commit()
+    returned_claim = worker._claim()
+    assert returned_claim and returned_claim[0] == other_run_id
+    with sessions() as db:
+        other = db.get(AutoDirectorRun, other_run_id)
+        other.worker_claim_token = None
+        other.worker_lease_until = None
+        db.commit()
+
+
+def test_worker_rechecks_project_takeover_after_claim_before_advancing(active_run, monkeypatch):
+    _, sessions, project_id, active_run_id = active_run
+    takeover_run = AutoDirectorRun(
+        project_id=project_id,
+        idempotency_key="worker-takeover-after-claim",
+        run_mode="AUTHOR_GUIDED_VOLUME",
+        status=AutoDirectorRunStatus.PAUSED,
+        current_stage=AutoDirectorStage.PAUSED,
+        pause_reason="AUTHOR_PAUSED",
+        context={},
+    )
+    with sessions() as db:
+        db.add(takeover_run)
+        db.commit()
+        takeover_run_id = takeover_run.id
+
+    worker = AutoDirectorWorker(sessions)
+    claim = worker._claim()
+    assert claim and claim[0] == active_run_id
+
+    with sessions() as db:
+        takeover = db.get(AutoDirectorRun, takeover_run_id)
+        takeover.pause_reason = "AUTHOR_TAKEOVER"
+        takeover.context = {"author_control_return_required": True}
+        db.commit()
+
+    monkeypatch.setattr(worker, "_claim", lambda: claim)
+    monkeypatch.setattr(worker, "_advance", lambda *_args: pytest.fail("worker must not advance after project takeover"))
+
+    assert worker.run_once() is True
+    with sessions() as db:
+        assert db.get(AutoDirectorRun, active_run_id).worker_claim_token is None
+        assert db.get(AutoDirectorRun, takeover_run_id).pause_reason == "AUTHOR_TAKEOVER"
+
+
+def test_worker_does_not_starve_other_projects_behind_taken_over_candidates(active_run):
+    _, sessions, project_id, takeover_run_id = active_run
+    with sessions() as db:
+        takeover = db.get(AutoDirectorRun, takeover_run_id)
+        takeover.status = AutoDirectorRunStatus.PAUSED
+        takeover.current_stage = AutoDirectorStage.PAUSED
+        takeover.pause_reason = "AUTHOR_TAKEOVER"
+        takeover.context = {"author_control_return_required": True}
+        blocked = [
+            AutoDirectorRun(
+                project_id=project_id,
+                idempotency_key=f"blocked-worker-candidate-{index}",
+                run_mode="FULL_AUTO",
+                status=AutoDirectorRunStatus.RUNNING,
+                current_stage=AutoDirectorStage.FRAMING,
+                context={},
+                updated_at=datetime(2000, 1, 1) + timedelta(seconds=index),
+            )
+            for index in range(51)
+        ]
+        other_project = Project(name="Synthetic independent worker project")
+        db.add_all([*blocked, other_project])
+        db.flush()
+        eligible = AutoDirectorRun(
+            project_id=other_project.id,
+            idempotency_key="eligible-after-blocked-page",
+            run_mode="FULL_AUTO",
+            status=AutoDirectorRunStatus.RUNNING,
+            current_stage=AutoDirectorStage.FRAMING,
+            context={},
+            updated_at=datetime(2001, 1, 1),
+        )
+        db.add(eligible)
+        db.commit()
+        eligible_id = eligible.id
+
+    claimed = AutoDirectorWorker(sessions)._claim()
+
+    assert claimed and claimed[0] == eligible_id
+    with sessions() as db:
+        eligible = db.get(AutoDirectorRun, eligible_id)
+        assert eligible.worker_claim_token == claimed[1]
+        for candidate in db.scalars(select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)).all():
+            if candidate.id != takeover_run_id:
+                assert candidate.worker_claim_token is None
+        eligible.worker_claim_token = None
+        eligible.worker_lease_until = None
+        db.commit()
+
+
 @pytest.mark.parametrize("code,status,expected", [
     (MODEL_RATE_LIMITED, 429, True),
     (MODEL_TIMEOUT, None, True),
