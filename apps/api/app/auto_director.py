@@ -990,8 +990,9 @@ class AutoDirectorOrchestrator:
             self._plan_and_first_chapter(db, run, project)
         except Exception as exc:
             if run.run_mode in {"AUTHOR_GUIDED_VOLUME", "FULL_AUTO"}:
+                from sqlalchemy.exc import OperationalError
                 from .author_recovery import LostRunClaim, provider_failure
-                if isinstance(exc, LostRunClaim) or getattr(exc, "code", None) in {"TOKEN_BUDGET_EXCEEDED", COST_BUDGET_EXCEEDED}:
+                if isinstance(exc, (LostRunClaim, OperationalError)) or getattr(exc, "code", None) in {"TOKEN_BUDGET_EXCEEDED", COST_BUDGET_EXCEEDED}:
                     raise
                 exc = provider_failure(exc) or exc
             active_step = db.get(AutoDirectorStep, (run.context or {}).get("active_step_id")) if (run.context or {}).get("active_step_id") else None
@@ -1614,8 +1615,9 @@ class AutoDirectorOrchestrator:
             except Exception as exc:
                 if not durable_stages:
                     raise
+                from sqlalchemy.exc import OperationalError
                 from .author_recovery import LostRunClaim, provider_failure
-                if isinstance(exc, LostRunClaim) or getattr(exc, "code", None) in {"TOKEN_BUDGET_EXCEEDED", COST_BUDGET_EXCEEDED}:
+                if isinstance(exc, (LostRunClaim, OperationalError)) or getattr(exc, "code", None) in {"TOKEN_BUDGET_EXCEEDED", COST_BUDGET_EXCEEDED}:
                     raise
                 # The runtime owns scene transactions and may already have
                 # rolled back the first attempt to write this checkpoint.

@@ -112,14 +112,25 @@ class AutoDirectorWorker:
         return False
 
     @staticmethod
-    def _fence(db, run_id: str, token: str) -> None:
+    def _fence(db, run_id: str, token: str, project_id: str | None = None) -> None:
         with db.no_autoflush:
-            result = db.execute(update(AutoDirectorRun).where(
-                AutoDirectorRun.id == run_id, AutoDirectorRun.worker_claim_token == token,
-            ).values(worker_claim_token=token, updated_at=AutoDirectorRun.updated_at)
+            conditions = [AutoDirectorRun.id == run_id, AutoDirectorRun.worker_claim_token == token]
+            if project_id is not None:
+                conditions.append(AutoDirectorRun.project_id == project_id)
+            result = db.execute(update(AutoDirectorRun).where(*conditions)
+                .values(worker_claim_token=token, updated_at=AutoDirectorRun.updated_at)
                 .execution_options(synchronize_session=False))
         if result.rowcount != 1:
             raise LostRunClaim()
+
+    def _assert_run_control(self, db, project_id: str, run_id: str, token: str) -> None:
+        with db.no_autoflush:
+            locked_project = db.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+            if not locked_project:
+                raise LostRunClaim()
+            self._fence(db, run_id, token, project_id)
+            if self._project_requires_control_return(db, project_id):
+                raise LostRunClaim()
 
     def _renew(self, stop: threading.Event, run_id: str, token: str) -> None:
         while not stop.wait(self.lease_seconds / 3):
@@ -317,12 +328,18 @@ class AutoDirectorWorker:
 
     def _advance(self, db, run: AutoDirectorRun, run_id: str, token: str) -> None:
         author = run.run_mode == "AUTHOR_GUIDED_VOLUME"
-        db.info["author_commit_fence"] = lambda session: self._fence(session, run_id, token)
+        project_id = run.project_id
+        db.info["author_progression_guard"] = lambda session: self._assert_run_control(session, project_id, run_id, token)
+        db.info["author_commit_fence"] = db.info["author_progression_guard"]
         if author:
             db.info["author_recovery"] = True
         db.info["auto_pending_total_tokens"] = 0
         db.info["auto_pending_reserved_tokens"] = 0
-        db.info["author_model_call_guard"] = lambda messages=None, model=None: self._check_model_call_budget(db, run, messages)
+        def guard_model_call(messages=None, model=None):
+            self._assert_run_control(db, project_id, run_id, token)
+            self._check_model_call_budget(db, run, messages)
+
+        db.info["author_model_call_guard"] = guard_model_call
         budget = configured_token_budget(run)
         if budget and budget_usage(run) >= budget:
             self._stop_for_budget(db, run)
@@ -386,15 +403,16 @@ class AutoDirectorWorker:
                 run = db.get(AutoDirectorRun, run_id)
                 if not run or run.worker_claim_token != token:
                     return True
-                db.scalar(select(Project).where(Project.id == run.project_id).with_for_update())
-                if self._project_requires_control_return(db, run.project_id):
+                project_id = run.project_id
+                db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+                if self._project_requires_control_return(db, project_id):
                     release_claim(run)
                     db.commit()
                     return True
                 initial_stage = getattr(run.current_stage, "value", run.current_stage)
                 try:
                     self._advance(db, run, run_id, token)
-                    self._fence(db, run_id, token)
+                    self._assert_run_control(db, project_id, run_id, token)
                     release_claim(run)
                     db.commit()
                 except LostRunClaim:
@@ -404,8 +422,10 @@ class AutoDirectorWorker:
                     # Release an uncontended claim promptly. If another transaction
                     # still holds SQLite's lock, its lease allows later recovery.
                     try:
-                        self._fence(db, run_id, token)
+                        self._assert_run_control(db, project_id, run_id, token)
                         run = db.get(AutoDirectorRun, run_id, populate_existing=True)
+                        if not run:
+                            raise LostRunClaim()
                         release_claim(run)
                         db.commit()
                     except (LostRunClaim, OperationalError):
@@ -413,8 +433,10 @@ class AutoDirectorWorker:
                 except Exception as exc:
                     db.rollback()
                     try:
-                        self._fence(db, run_id, token)
+                        self._assert_run_control(db, project_id, run_id, token)
                         run = db.get(AutoDirectorRun, run_id, populate_existing=True)
+                        if not run:
+                            raise LostRunClaim()
                         upstream = provider_failure(exc)
                         code = (upstream.code if upstream else getattr(exc, "code", None)) or "WORKER_UNEXPECTED_ERROR"
                         self._handle_failure(db, run, code=code, stage=initial_stage,
@@ -425,7 +447,7 @@ class AutoDirectorWorker:
                         context = dict(run.context or {})
                         context.update({"worker_error": str(exc)[:1000], "worker_error_code": code, "worker_stage": initial_stage})
                         run.context = context
-                        self._fence(db, run_id, token)
+                        self._assert_run_control(db, project_id, run_id, token)
                         release_claim(run)
                         db.commit()
                     except (LostRunClaim, OperationalError):

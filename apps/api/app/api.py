@@ -58,6 +58,7 @@ from .routes import writer as writer_routes
 from .routes import auto_director as auto_director_routes
 from .routes import author_guided_volume as author_guided_volume_routes
 from .routes import manuscript as manuscript_routes
+from .routes.common import require_project_automation_control_returned
 
 router = APIRouter()
 router.include_router(research_routes.router)
@@ -1117,7 +1118,11 @@ def director_gravity(project_id: str, db: Session = Depends(get_db)):
 @router.post("/projects/{project_id}/autonomous-runs", status_code=status.HTTP_201_CREATED)
 @router.post("/projects/{project_id}/autonomy/runs", status_code=status.HTTP_201_CREATED)
 def create_autonomous_run(project_id: str, payload: AutonomousRunCreatePayload, db: Session = Depends(get_db)):
-    require_project(db, project_id)
+    require_project_automation_control_returned(db, project_id)
+    if "auto_director_run_id" in payload.config:
+        raise HTTPException(status_code=422, detail={"code": "AUTONOMY_PARENT_LINK_RESERVED"})
+    if "chapter_world_branch_id" in payload.config:
+        raise HTTPException(status_code=422, detail={"code": "AUTONOMY_CHAPTER_BRANCH_RESERVED"})
     try:
         run = AutonomousWorldLoopService().create_run(db, project_id, scene_budget=payload.scene_budget, max_turns_per_scene=payload.max_turns_per_scene, performance_mode=payload.performance_mode.value, resolver_mode=payload.resolver_mode.value, config=payload.config, client_request_id=payload.client_request_id or payload.idempotency_key)
         db.commit(); db.refresh(run)
@@ -1133,6 +1138,30 @@ def create_autonomous_run(project_id: str, payload: AutonomousRunCreatePayload, 
 def list_autonomous_runs(project_id: str, db: Session = Depends(get_db)):
     require_project(db, project_id)
     return [AutonomousWorldLoopService.run_payload(run) for run in db.scalars(select(AutonomousWorldRun).where(AutonomousWorldRun.project_id == project_id).order_by(AutonomousWorldRun.created_at.desc(), AutonomousWorldRun.id.desc())).all()]
+
+
+def _standalone_autonomous_run_for_mutation(db: Session, project_id: str, run_id: str) -> AutonomousWorldRun:
+    if not db.get(Project, project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    existing = db.scalar(select(AutonomousWorldRun).where(
+        AutonomousWorldRun.id == run_id,
+        AutonomousWorldRun.project_id == project_id,
+    ))
+    if not existing:
+        raise HTTPException(status_code=404, detail="Autonomous run not found")
+    require_project_automation_control_returned(db, project_id)
+    run = db.scalar(select(AutonomousWorldRun).where(
+        AutonomousWorldRun.id == run_id,
+        AutonomousWorldRun.project_id == project_id,
+    ).with_for_update())
+    if not run:
+        raise HTTPException(status_code=404, detail="Autonomous run not found")
+    if (run.config or {}).get("auto_director_run_id"):
+        raise HTTPException(status_code=409, detail={
+            "code": "AUTONOMY_RUN_CONTROLLED_BY_AUTO_DIRECTOR",
+            "message": "该世界运行由自动导演管理，请从父导演运行的恢复/暂停入口操作。",
+        })
+    return run
 
 
 @router.get("/projects/{project_id}/autonomous-runs/{run_id}")
@@ -1154,8 +1183,7 @@ def list_autonomous_steps(project_id: str, run_id: str, db: Session = Depends(ge
 @router.post("/projects/{project_id}/autonomous-runs/{run_id}/advance")
 @router.post("/projects/{project_id}/autonomy/runs/{run_id}/advance")
 def advance_autonomous_run(project_id: str, run_id: str, payload: Payload, db: Session = Depends(get_db)):
-    run = db.get(AutonomousWorldRun, run_id)
-    if not run or run.project_id != project_id: raise HTTPException(status_code=404, detail="Autonomous run not found")
+    _standalone_autonomous_run_for_mutation(db, project_id, run_id)
     try:
         values = payload.model_dump(); limit = int(values.get("max_scenes", 1)); request_key = str(values.get("idempotency_key", values.get("request_key", "default"))); offset = int(values.get("request_offset", 0))
         result = AutonomousWorldLoopService().advance(db, run_id, max_scenes=limit, request_key=request_key, request_offset=offset); db.commit(); return result
@@ -1168,16 +1196,14 @@ def advance_autonomous_run(project_id: str, run_id: str, payload: Payload, db: S
 @router.post("/projects/{project_id}/autonomous-runs/{run_id}/pause")
 @router.post("/projects/{project_id}/autonomy/runs/{run_id}/pause")
 def pause_autonomous_run(project_id: str, run_id: str, payload: Payload | None = None, db: Session = Depends(get_db)):
-    run = db.get(AutonomousWorldRun, run_id)
-    if not run or run.project_id != project_id: raise HTTPException(status_code=404, detail="Autonomous run not found")
+    _standalone_autonomous_run_for_mutation(db, project_id, run_id)
     result = AutonomousWorldLoopService().pause(db, run_id, str((payload.model_dump() if payload else {}).get("reason", "USER_PAUSED"))); db.commit(); return AutonomousWorldLoopService.run_payload(result)
 
 
 @router.post("/projects/{project_id}/autonomous-runs/{run_id}/resume")
 @router.post("/projects/{project_id}/autonomy/runs/{run_id}/resume")
 def resume_autonomous_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
-    run = db.get(AutonomousWorldRun, run_id)
-    if not run or run.project_id != project_id: raise HTTPException(status_code=404, detail="Autonomous run not found")
+    _standalone_autonomous_run_for_mutation(db, project_id, run_id)
     try:
         result = AutonomousWorldLoopService().resume(db, run_id); db.commit(); return AutonomousWorldLoopService.run_payload(result)
     except ValueError as exc:
@@ -1193,8 +1219,7 @@ def resume_autonomous_run(project_id: str, run_id: str, db: Session = Depends(ge
 @router.post("/projects/{project_id}/autonomous-runs/{run_id}/cancel")
 @router.post("/projects/{project_id}/autonomy/runs/{run_id}/cancel")
 def cancel_autonomous_run(project_id: str, run_id: str, db: Session = Depends(get_db)):
-    run = db.get(AutonomousWorldRun, run_id)
-    if not run or run.project_id != project_id: raise HTTPException(status_code=404, detail="Autonomous run not found")
+    _standalone_autonomous_run_for_mutation(db, project_id, run_id)
     result = AutonomousWorldLoopService().cancel(db, run_id); db.commit(); return AutonomousWorldLoopService.run_payload(result)
 
 @router.post("/projects/{project_id}/director/ai-dry-run")

@@ -10,6 +10,7 @@ import traceback
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .character_mind import CharacterDecisionConstraintChecker
@@ -27,6 +28,7 @@ from .world_resolution import (
     WorldResolutionContextBuilder,
     is_author_accepted_unresolved_noop,
 )
+from .author_recovery import LostRunClaim
 from .state_delta import StateDeltaCandidateBuilder
 from .state_delta_validation import StateDeltaValidator
 from .execution_trace import ExecutionTraceRecorder, stable_fingerprint
@@ -60,10 +62,22 @@ class AutonomousWorldLoopService:
         branch_id = (run.config or {}).get("chapter_world_branch_id")
         if not branch_id:
             return None
-        from .models import ChapterWorldBranch
-        branch = db.get(ChapterWorldBranch, branch_id)
+        from .models import AutoDirectorRun, ChapterWorldBranch
+        branch = db.scalar(select(ChapterWorldBranch).where(
+            ChapterWorldBranch.id == branch_id,
+        ).execution_options(populate_existing=True))
         if not branch or branch.project_id != run.project_id:
             raise ValueError("CHAPTER_WORLD_BRANCH_NOT_FOUND")
+        parent_run_id = (run.config or {}).get("auto_director_run_id")
+        if (
+            not parent_run_id
+            or branch.run_id != parent_run_id
+            or not db.info.get("author_progression_guard")
+            or db.scalar(select(AutoDirectorRun.project_id).where(
+                AutoDirectorRun.id == parent_run_id,
+            )) != run.project_id
+        ):
+            raise ValueError("CHAPTER_WORLD_BRANCH_SCOPE_MISMATCH")
         ChapterWorldBranchService().activate(db, branch)
         return branch
 
@@ -431,12 +445,12 @@ class AutonomousWorldLoopService:
         return run
 
     def pause(self, db: Session, run_id: str, reason: str = "PAUSED") -> AutonomousWorldRun:
-        run = self._run(db, run_id)
+        run = self._progression_run(db, run_id)
         if run.status in self.terminal: raise ValueError("AUTONOMY_RUN_NOT_PAUSABLE")
         run.status = AutonomousRunStatus.PAUSED; run.stop_reason = reason; run.active = True; self._refresh_run_fingerprint(db, run); db.flush(); return run
 
     def resume(self, db: Session, run_id: str) -> AutonomousWorldRun:
-        run = self._run(db, run_id)
+        run = self._progression_run(db, run_id)
         self._activate_chapter_branch(db, run)
         if run.status in self.terminal: raise ValueError("AUTONOMY_RUN_NOT_RESUMABLE")
         RetconPendingReplayGuard().assert_progression_allowed(db, run.project_id)
@@ -448,7 +462,7 @@ class AutonomousWorldLoopService:
         run.status = AutonomousRunStatus.RUNNING; run.stop_reason = None; run.last_error_code = None; run.started_at = run.started_at or datetime.utcnow(); self._refresh_run_fingerprint(db, run); db.flush(); return run
 
     def cancel(self, db: Session, run_id: str) -> AutonomousWorldRun:
-        run = self._run(db, run_id)
+        run = self._progression_run(db, run_id)
         if run.status == AutonomousRunStatus.BLOCKED:
             # Normalize legacy rows that predate the terminal-active invariant.
             run.active = False; run.completed_at = run.completed_at or datetime.utcnow(); self._refresh_run_fingerprint(db, run); db.flush(); return run
@@ -460,6 +474,19 @@ class AutonomousWorldLoopService:
         step = db.scalar(select(AutonomousWorldStep).where(AutonomousWorldStep.run_id == run.id).order_by(AutonomousWorldStep.ordinal.desc()))
         return {"run": self.run_payload(run), "current_step": self.step_payload(step) if step else None}
 
+    @staticmethod
+    def _lock_project_for_progression(db: Session, project_id: str) -> None:
+        from .auto_director_worker import AutoDirectorWorker
+
+        with db.no_autoflush:
+            project = db.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+            if not project:
+                raise LookupError("PROJECT_NOT_FOUND")
+            # Column reads bypass stale identity-map values after a scene commit
+            # or rollback and share the worker's explicit-control-return policy.
+            if AutoDirectorWorker._project_requires_control_return(db, project_id):
+                raise ValueError("AUTHOR_CONTROL_RETURN_REQUIRED")
+
     def advance(self, db: Session, run_id: str, *, max_scenes: int = 1, request_key: str = "default", request_offset: int = 0, usage_collector=None) -> dict[str, Any]:
         def commit_scene_transaction():
             usage_flush = db.info.get("author_scene_usage_flush")
@@ -470,8 +497,11 @@ class AutonomousWorldLoopService:
                 fence(db)
             db.commit()
 
-        run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
-        if not run: raise LookupError("AUTONOMY_RUN_NOT_FOUND")
+        run = self._progression_run(db, run_id)
+        progression_guard = db.info.get("author_progression_guard")
+        if not progression_guard:
+            project_id = run.project_id
+            progression_guard = lambda session: self._lock_project_for_progression(session, project_id)
         if max_scenes < 1 or max_scenes > 20: raise ValueError("INVALID_ADVANCE_LIMIT")
         RetconPendingReplayGuard().assert_progression_allowed(db, run.project_id)
         steps: list[AutonomousWorldStep] = []
@@ -479,10 +509,13 @@ class AutonomousWorldLoopService:
         for offset in range(request_offset, request_offset + max_scenes):
             # The previous scene transaction commits and releases its lock.
             # Re-read all request state for every offset, including retries.
+            if progression_guard:
+                progression_guard(db)
             run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
             if not run:
                 raise LookupError("AUTONOMY_RUN_NOT_FOUND")
-            db.scalar(select(Project).where(Project.id == run.project_id).with_for_update())
+            if not progression_guard:
+                db.scalar(select(Project).where(Project.id == run.project_id).with_for_update())
             step = db.scalar(select(AutonomousWorldStep).where(
                 AutonomousWorldStep.run_id == run_id,
                 AutonomousWorldStep.request_key == request_key,
@@ -502,8 +535,13 @@ class AutonomousWorldLoopService:
                         break
                     try:
                         step = self.continue_step(db, run, step, usage_collector=usage_collector)
+                    except (LostRunClaim, OperationalError):
+                        db.rollback()
+                        raise
                     except Exception as exc:
                         db.rollback()
+                        if progression_guard:
+                            progression_guard(db)
                         failed_run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
                         if failed_run:
                             failed_run.status = AutonomousRunStatus.PAUSED
@@ -516,6 +554,8 @@ class AutonomousWorldLoopService:
                         raise ValueError(f"AUTONOMY_SCENE_FAILED:{exc}") from exc
                     steps.append(step)
                     db.flush(); commit_scene_transaction()
+                    if progression_guard:
+                        progression_guard(db)
                     run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
                     if step.status != AutonomousStepStatus.COMMITTED or run.status != AutonomousRunStatus.RUNNING:
                         break
@@ -540,10 +580,15 @@ class AutonomousWorldLoopService:
                 break
             try:
                 step = self.advance_one_scene(db, run, request_key, offset, usage_collector=usage_collector)
+            except (LostRunClaim, OperationalError):
+                db.rollback()
+                raise
             except Exception as exc:
                 # Earlier offsets were committed already.  Roll back only this
                 # Scene's transaction, then durably record a resumable pause.
                 db.rollback()
+                if progression_guard:
+                    progression_guard(db)
                 failed_run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
                 if failed_run:
                     failed_run.status = AutonomousRunStatus.PAUSED
@@ -558,6 +603,8 @@ class AutonomousWorldLoopService:
             # Each scene is a durable unit. A later scene can fail without
             # rolling back an already committed scene.
             db.flush(); commit_scene_transaction()
+            if progression_guard:
+                progression_guard(db)
             run = db.scalar(select(AutonomousWorldRun).where(AutonomousWorldRun.id == run_id).with_for_update())
             if step.status != AutonomousStepStatus.COMMITTED or run.status != AutonomousRunStatus.RUNNING:
                 break
@@ -922,6 +969,30 @@ class AutonomousWorldLoopService:
     def _run(self, db, run_id):
         run = db.get(AutonomousWorldRun, run_id)
         if not run: raise LookupError("AUTONOMY_RUN_NOT_FOUND")
+        return run
+
+    def _progression_run(self, db: Session, run_id: str) -> AutonomousWorldRun:
+        ownership = db.execute(select(
+            AutonomousWorldRun.project_id,
+            AutonomousWorldRun.config,
+        ).where(AutonomousWorldRun.id == run_id)).one_or_none()
+        if not ownership:
+            raise LookupError("AUTONOMY_RUN_NOT_FOUND")
+        project_id, config = ownership
+        managed = bool((config or {}).get("auto_director_run_id"))
+        guard = db.info.get("author_progression_guard")
+        if managed and not guard:
+            raise ValueError("AUTONOMY_RUN_CONTROLLED_BY_AUTO_DIRECTOR")
+        if guard:
+            guard(db)
+        else:
+            self._lock_project_for_progression(db, project_id)
+        run = db.scalar(select(AutonomousWorldRun).where(
+            AutonomousWorldRun.id == run_id,
+            AutonomousWorldRun.project_id == project_id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if not run:
+            raise LookupError("AUTONOMY_RUN_NOT_FOUND")
         return run
 
     @staticmethod

@@ -54,8 +54,11 @@ def require_project(db: Session, project_id: str) -> Project:
 
 
 def require_author_takeover_returned(run: Any) -> None:
-    context = run.context or {}
-    if run.pause_reason != "AUTHOR_TAKEOVER" and not context.get("author_control_return_required"):
+    _require_author_control_returned(run.pause_reason, run.context or {})
+
+
+def _require_author_control_returned(pause_reason: str | None, context: dict[str, Any]) -> None:
+    if pause_reason != "AUTHOR_TAKEOVER" and not context.get("author_control_return_required"):
         return
     returned_at = context.get("author_control_returned_at")
     if (context.get("author_control_return_required")
@@ -70,15 +73,23 @@ def require_author_takeover_returned(run: Any) -> None:
 def require_project_automation_control_returned(
     db: Session,
     project_id: str,
+    *,
+    for_update: bool = True,
 ) -> None:
-    project = db.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    project_query = select(Project).where(Project.id == project_id)
+    if for_update:
+        project_query = project_query.with_for_update()
+    project = db.scalar(project_query)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    query = select(AutoDirectorRun).where(AutoDirectorRun.project_id == project_id)
-    for run in db.scalars(query):
-        context = run.context or {}
-        if run.pause_reason == "AUTHOR_TAKEOVER" or context.get("author_control_return_required"):
-            require_author_takeover_returned(run)
+    query = select(
+        AutoDirectorRun.pause_reason,
+        AutoDirectorRun.context,
+    ).where(AutoDirectorRun.project_id == project_id)
+    for pause_reason, context_value in db.execute(query):
+        context = context_value or {}
+        if pause_reason == "AUTHOR_TAKEOVER" or context.get("author_control_return_required"):
+            _require_author_control_returned(pause_reason, context)
 
 
 def validate_pov_character(db: Session, project_id: str, character_id: str | None) -> None:

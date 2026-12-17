@@ -1108,8 +1108,9 @@ class AuthorGuidedVolumeService:
             return "PLANNED"
         except Exception as exc:
             if db.info.get("author_recovery"):
+                from sqlalchemy.exc import OperationalError
                 from .author_recovery import LostRunClaim, provider_failure
-                if isinstance(exc, LostRunClaim):
+                if isinstance(exc, (LostRunClaim, OperationalError)):
                     raise
                 exc = provider_failure(exc) or exc
             code = getattr(exc, "code", None) or "AUTHOR_WINDOW_PLANNING_FAILED"

@@ -1404,6 +1404,17 @@ def preflight_author_guided_world_information_cost(
     run = db.get(AutoDirectorRun, run_id)
     if not run or run.project_id != project_id or run.run_mode != "AUTHOR_GUIDED_VOLUME":
         raise HTTPException(status_code=404, detail="Author-guided run not found")
+    try:
+        require_project_automation_control_returned(db, project_id, for_update=False)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        if detail.get("code") != "AUTHOR_CONTROL_RETURN_REQUIRED":
+            raise
+        return _world_resolution_cost_preflight_payload(
+            detail["code"],
+            has_claim=bool(run.worker_claim_token),
+            lease_active=bool(run.worker_lease_until and run.worker_lease_until > utc_now()),
+        )
     return _world_resolution_cost_preflight(db, project_id, run)
 
 

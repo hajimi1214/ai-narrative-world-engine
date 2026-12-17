@@ -194,7 +194,10 @@ def test_branch_autonomy_uses_current_task_without_actor_contract(
     from app.planning import chapter_task_context
 
     plan, branch = create_planned_chapter_branch(session, world)
-    config = {"chapter_world_branch_id": branch.id}
+    config = {
+        "auto_director_run_id": branch.run_id,
+        "chapter_world_branch_id": branch.id,
+    }
     expected_number = 8
     if explicit_task:
         task = chapter_task_context(session, world.project.id, 9)
@@ -215,6 +218,7 @@ def test_branch_autonomy_uses_current_task_without_actor_contract(
     run = service.create_run(
         session, world.project.id, scene_budget=1, max_turns_per_scene=1, config=config,
     )
+    session.info["author_progression_guard"] = lambda _db: None
     session.commit()
 
     result = service.advance(session, run.id, request_key="implicit-branch-task")
@@ -245,8 +249,12 @@ def test_branch_task_missing_from_approved_plan_does_not_select_next_chapter(ses
         service = AutonomousWorldLoopService()
         run = service.create_run(
             session, world.project.id, scene_budget=1,
-            config={"chapter_world_branch_id": branch.id},
+            config={
+                "auto_director_run_id": branch.run_id,
+                "chapter_world_branch_id": branch.id,
+            },
         )
+        session.info["author_progression_guard"] = lambda _db: None
         session.commit()
         with pytest.raises(ValueError, match="^AUTONOMY_SCENE_FAILED:PLAN_CHAPTER_MISSING$"):
             service.advance(session, run.id, request_key="missing-branch-task")
