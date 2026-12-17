@@ -47,6 +47,23 @@ function selectRecoverableFullAutoRun(runs: unknown, requestIdempotencyKey: stri
     .sort((left, right) => String(right.updated_at || "").localeCompare(String(left.updated_at || "")) || right.id.localeCompare(left.id))[0];
 }
 
+function authorControlReturnTimestamp(value: unknown, runId: string): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const context = record.context && typeof record.context === "object" && !Array.isArray(record.context)
+    ? record.context as Record<string, unknown>
+    : undefined;
+  const timestamp = context?.author_control_returned_at;
+  return record.id === runId
+    && record.status === "PAUSED"
+    && context?.author_control_return_required === false
+    && context?.author_control_return_confirmation === "RETURN_CONTROL_TO_AUTOMATION"
+    && typeof timestamp === "string"
+    && timestamp.trim()
+    ? timestamp
+    : undefined;
+}
+
 const stages = ["IDEA", "FRAMING", "CAST_PREPARATION", "WORLD_BUILDING", "STORY_MACRO", "VOLUME_PLANNING", "CHAPTER_PLANNING", "CHAPTER_DETAIL", "CHAPTER_EXECUTION", "QUALITY_REVIEW", "QUALITY_REPAIR", "AUTHOR_ADOPTION", "NEXT_CHAPTER", "COMPLETED"];
 const labels: Record<string, string> = { IDEA: "灵感", FRAMING: "方向评分", CAST_PREPARATION: "角色准备", WORLD_BUILDING: "世界边界", STORY_MACRO: "故事主线", VOLUME_PLANNING: "卷纲", CHAPTER_PLANNING: "章节任务", CHAPTER_DETAIL: "章节详情", CHAPTER_EXECUTION: "章节正文", QUALITY_REVIEW: "质量审核", QUALITY_REPAIR: "自动修复", AUTHOR_ADOPTION: "自动采用", NEXT_CHAPTER: "下一章", COMPLETED: "整本完成", PAUSED: "已暂停", FAILED: "失败", BLOCKED: "已阻塞" };
 
@@ -67,6 +84,7 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
   useEffect(() => {
     actionRequestSequence.current += 1;
     setBusy(false);
+    return () => { actionRequestSequence.current += 1; };
   }, [params.id, requestedRunId, run?.id]);
   useEffect(() => {
     const endpoint = `/projects/${params.id}/auto-director/runs`;
@@ -214,30 +232,71 @@ export default function AutoDirectorPage({ params, searchParams }: { params: { i
     if (!run || !canOperate) return;
     const projectId = params.id;
     const runId = run.id;
+    const returningControl = name === "resume"
+      && (run.pause_reason === "AUTHOR_TAKEOVER" || run.context?.author_control_return_required === true);
+    let controlReturned = name === "resume" && Boolean(authorControlReturnTimestamp(run, runId));
+    if (returningControl && !controlReturned
+      && !window.confirm("交还控制权后，后台会继续生成内容，并继续消耗本次运行预算。确认将控制权交还给自动化并从保存的检查点继续吗？")) return;
+    const endpoint = `/projects/${projectId}/auto-director/runs/${encodeURIComponent(runId)}`;
     const requestId = ++actionRequestSequence.current;
     const isCurrentAction = () => requestId === actionRequestSequence.current
       && projectId === currentProjectId.current
       && projectId === params.id
       && requestedRunId === currentRequestedRunId.current
       && runId === currentRunId.current;
+    function rememberReturnedControl(value: unknown) {
+      if (!isCurrentAction() || !authorControlReturnTimestamp(value, runId)) return false;
+      controlReturned = true;
+      actionRevision.current += 1;
+      setRun((currentRun) => currentRun?.id === runId
+        ? { ...currentRun, ...(value as Run), context: { ...currentRun.context, ...(value as Run).context } }
+        : currentRun);
+      return true;
+    }
 
     actionRevision.current += 1;
     setBusy(true);
     setError("");
     try {
-      const next = await api(`/projects/${projectId}/auto-director/runs/${runId}/${name}`, {
+      if (returningControl && !controlReturned) {
+        let returnedRun: unknown;
+        try {
+          returnedRun = await api(`${endpoint}/return-control`, {
+            method: "POST",
+            body: JSON.stringify({ confirmation: "RETURN_CONTROL_TO_AUTOMATION" }),
+          });
+        } catch (returnError) {
+          if (!isCurrentAction()) return;
+          try { returnedRun = await api(endpoint); } catch { throw returnError; }
+          if (!isCurrentAction()) return;
+          if (!rememberReturnedControl(returnedRun)) throw returnError;
+          setError("已核对控制权交还；本次未发送继续请求。请先核对运行状态，再手动点击“继续”操作。");
+          return;
+        }
+        if (!isCurrentAction()) return;
+        if (!rememberReturnedControl(returnedRun)) throw new Error("INVALID_AUTHOR_CONTROL_RETURN_RESPONSE");
+      }
+      const next = await api(`${endpoint}/${name}`, {
         method: "POST",
         body: body ? JSON.stringify(body) : undefined,
       }) as Run;
       if (!isCurrentAction()) return;
       actionRevision.current += 1;
       setRun(next);
-      pollerRef.current?.refresh();
       if (name === "takeover") window.location.href = `/projects/${projectId}/director`;
     } catch (reason: unknown) {
-      if (isCurrentAction()) setError(reason instanceof ApiError ? reason.message : "操作失败");
+      if (isCurrentAction()) {
+        const detail = reason instanceof ApiError ? reason.message : "";
+        setError(controlReturned
+          ? `控制权已交还给自动化，但继续结果待核对（请求可能已提交）。请先刷新运行状态，再决定是否手动点击“继续”重试。${detail ? ` ${detail}` : ""}`
+          : returningControl ? `未能确认控制权交还；请刷新运行状态后重试。${detail ? ` ${detail}` : ""}` : detail || "操作失败");
+      }
     } finally {
-      if (isCurrentAction()) setBusy(false);
+      if (isCurrentAction()) {
+        actionRevision.current += 1;
+        pollerRef.current?.refresh();
+        setBusy(false);
+      }
     }
   }
   async function startRun() {

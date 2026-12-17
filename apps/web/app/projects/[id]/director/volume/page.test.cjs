@@ -330,6 +330,7 @@ test("operation lock blocks duplicate writes and can only be released by its own
 test("returned-control marker requires explicit backend clearance, confirmation, and timestamp", () => {
   const returnedRun = {
     id: "run-1",
+    status: "PAUSED",
     context: {
       author_control_return_required: false,
       author_control_return_confirmation: "RETURN_CONTROL_TO_AUTOMATION",
@@ -338,6 +339,8 @@ test("returned-control marker requires explicit backend clearance, confirmation,
   };
   assert.equal(helper.authorControlReturnTimestamp(returnedRun, "run-1"), "2026-12-17T00:00:00Z");
   assert.equal(helper.authorControlReturnTimestamp(returnedRun, "run-2"), undefined, "another run's marker must not apply");
+  assert.equal(helper.authorControlReturnTimestamp({ ...returnedRun, status: "RUNNING" }, "run-1"), undefined);
+  assert.equal(helper.authorControlReturnTimestamp({ ...returnedRun, status: undefined }, "run-1"), undefined);
   for (const patch of [
     { author_control_return_required: true },
     { author_control_return_required: undefined },

@@ -84,6 +84,7 @@ function authorControlReturnTimestamp(value: unknown, runId: string): string | u
     : undefined;
   const timestamp = context?.author_control_returned_at;
   return record.id === runId
+    && record.status === "PAUSED"
     && context?.author_control_return_required === false
     && typeof timestamp === "string"
     && timestamp.trim()
