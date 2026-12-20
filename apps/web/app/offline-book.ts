@@ -27,7 +27,6 @@ export type OfflineBookCandidateProvenance = {
 type ReadStorage = Pick<Storage, "getItem">;
 type WriteStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
-const invalidBackupMessage = "这不是有效的十二章本机写作备份，未导入。";
 const metadataSchemaVersion = "offline-book-metadata.v1";
 
 function cleanOfflineBookTitle(title: unknown): string | null {
@@ -52,6 +51,14 @@ export function offlineBookCandidateProvenanceKey(bookId: string) {
   offlineBookChapterId(bookId, 1);
   return `nwe-offline-book:v1:${bookId}:candidate-provenance`;
 }
+
+export function offlineBookRestoreStateKey(bookId: string) {
+  offlineBookChapterId(bookId, 1);
+  return 'nwe-offline-book:v1:' + bookId + ':restore-state';
+}
+
+const restorePending = JSON.stringify({ schema_version: "offline-book-restore-state.v1", status: "PENDING" });
+const restoreComplete = JSON.stringify({ schema_version: "offline-book-restore-state.v1", status: "COMPLETE" });
 
 function validateCandidateProvenance(value: unknown): OfflineBookCandidateProvenance {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid candidate provenance");
@@ -94,19 +101,36 @@ function validDate(value: unknown): value is string {
 }
 
 function validateOfflineBook(value: unknown): OfflineBookBackup {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(invalidBackupMessage);
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("整书 JSON 顶层不是对象；请重新选择整书备份文件。");
+  }
   const record = value as Record<string, unknown>;
   const title = cleanOfflineBookTitle(record.title);
-  if (record.schema_version !== "offline-book.v1" || title === null || !validDate(record.exported_at) || !Array.isArray(record.chapters) || record.chapters.length !== offlineBookChapterCount) {
-    throw new Error(invalidBackupMessage);
+  if (record.schema_version !== "offline-book.v1") {
+    throw new Error("备份版本缺失或不受支持；请从本机工作台重新导出 offline-book.v1 整书备份。");
+  }
+  if (title === null) throw new Error("备份书名缺失或超过 120 个字符；请修正书名后重新导出。");
+  if (!validDate(record.exported_at)) throw new Error("备份导出时间无效；请从本机工作台重新导出整书备份。");
+  if (!Array.isArray(record.chapters)) throw new Error("备份缺少章节列表；请从本机工作台重新导出整书 JSON。");
+  if (record.chapters.length !== offlineBookChapterCount) {
+    throw new Error("备份包含 " + record.chapters.length + " 个章节槽位；本机恢复需要 12 个槽位，但不要求每章都有正文。请重新导出完整整书备份。");
   }
 
   const seen = new Set<number>();
-  const chapters = record.chapters.map((value: unknown): OfflineBookChapter => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(invalidBackupMessage);
+  const chapters = record.chapters.map((value: unknown, index): OfflineBookChapter => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("第 " + (index + 1) + " 个章节项不是有效记录；请检查备份结构并重新导出。");
+    }
     const chapter = value as Record<string, unknown>;
-    if (typeof chapter.number !== "number" || !Number.isInteger(chapter.number) || chapter.number < 1 || chapter.number > offlineBookChapterCount || seen.has(chapter.number) || typeof chapter.title !== "string" || typeof chapter.body !== "string" || (chapter.saved_at !== null && !validDate(chapter.saved_at))) {
-      throw new Error(invalidBackupMessage);
+    if (typeof chapter.number !== "number" || !Number.isInteger(chapter.number) || chapter.number < 1 || chapter.number > offlineBookChapterCount) {
+      throw new Error("第 " + (index + 1) + " 个章节项编号无效；章节编号必须是 1 至 12 的整数。");
+    }
+    if (seen.has(chapter.number)) throw new Error("第 " + chapter.number + " 章编号重复；每个章节编号只能出现一次。");
+    if (typeof chapter.title !== "string" || typeof chapter.body !== "string") {
+      throw new Error("第 " + chapter.number + " 章标题或正文格式无效；两项都必须为文本。");
+    }
+    if (chapter.saved_at !== null && !validDate(chapter.saved_at)) {
+      throw new Error("第 " + chapter.number + " 章保存日期无效；请从本机工作台重新导出备份。");
     }
     seen.add(chapter.number);
     return { number: chapter.number, title: chapter.title, body: chapter.body, saved_at: chapter.saved_at };
@@ -173,13 +197,13 @@ export function readOfflineBook(storage: ReadStorage, bookId = "local", title = 
 }
 
 export function parseOfflineBook(raw: unknown): OfflineBookBackup {
-  if (typeof raw !== "string") throw new Error(invalidBackupMessage);
+  if (typeof raw !== "string") throw new Error("整书备份必须是 JSON 文本；请重新选择 .json 文件。");
   if (new TextEncoder().encode(raw).byteLength > offlineBookMaxBytes) throw new Error("整书备份不能超过 16 MiB。");
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
-    throw new Error(invalidBackupMessage);
+    throw new Error("JSON 语法错误；请检查括号、逗号和引号，或从本机工作台重新导出备份。");
   }
   return validateOfflineBook(value);
 }
@@ -200,40 +224,109 @@ export function offlineBookMarkdown(book: OfflineBookBackup) {
   return `# ${valid.title}\n\n本机工作稿\n\n${valid.chapters.map((chapter) => `## ${chapter.title.trim() || `第${chapter.number}章`}\n\n${chapter.body}`).join("\n\n")}`;
 }
 
+export type OfflineBookRestoreFailureCode = "STORAGE_READ_FAILED" | "TARGET_EXISTS" | "STORAGE_WRITE_FAILED";
+export type OfflineBookRestoreRollbackStatus = "NOT_NEEDED" | "NO_RESIDUAL" | "INCOMPLETE" | "UNVERIFIED";
+
+export class OfflineBookRestoreError extends Error {
+  constructor(
+    public readonly code: OfflineBookRestoreFailureCode,
+    public readonly rollbackStatus: OfflineBookRestoreRollbackStatus,
+    public readonly bookId: string,
+  ) {
+    const reason = code === "STORAGE_READ_FAILED"
+      ? "无法读取本机存储；请检查此浏览器的存储权限后重试。"
+      : code === "TARGET_EXISTS"
+        ? "恢复副本标识已存在；请重新导入生成新副本，已有副本不会被替换。"
+        : "本机存储写入失败；请检查存储空间和权限后重试。";
+    const residue = rollbackStatus === "NOT_NEEDED"
+      ? "本次未写入恢复副本。"
+      : rollbackStatus === "NO_RESIDUAL"
+        ? "已核实本次没有留下可见的新副本数据。"
+        : (rollbackStatus === "INCOMPLETE" ? "不完整副本可能保留了已写入章节。" : "无法核实失败副本的数据状态。")
+          + "副本标识：" + bookId + "。请打开该副本检查并导出仍可读取的章节，再用原备份恢复；不要清空整个浏览器存储。";
+    super(reason + residue + "原有本机写作稿未被覆盖。");
+    this.name = "OfflineBookRestoreError";
+  }
+}
+
+function inspectRestoreResidue(storage: WriteStorage, written: { key: string; raw: string }[]): OfflineBookRestoreRollbackStatus {
+  if (!written.length) return "NOT_NEEDED";
+  let incomplete = false;
+  let unverified = false;
+  for (const { key } of written) {
+    try {
+      // localStorage has no atomic compare-and-delete. Inspect only and keep
+      // values so another tab's concurrent write can never be removed here.
+      if (storage.getItem(key) !== null) incomplete = true;
+    } catch {
+      unverified = true;
+    }
+  }
+  return unverified ? "UNVERIFIED" : incomplete ? "INCOMPLETE" : "NO_RESIDUAL";
+}
+
+export function listOfflineBookRestoreResidues(storage: Pick<Storage, "length" | "key" | "getItem">): Array<{ bookId: string; rollbackStatus: "INCOMPLETE" | "UNVERIFIED" }> {
+  const ids: string[] = [];
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (!key) continue;
+      const chapterMatch = /^nwe-offline-note:v1:local-book\.v1:(restored-[a-zA-Z0-9_-]{1,71}):chapter-(?:[1-9]|1[0-2])$/.exec(key);
+      const provenanceMatch = /^nwe-offline-book:v1:(restored-[a-zA-Z0-9_-]{1,71}):(?:candidate-provenance|restore-state)$/.exec(key);
+      const id = chapterMatch?.[1] ?? provenanceMatch?.[1];
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+  } catch { return []; }
+  const residues: Array<{ bookId: string; rollbackStatus: "INCOMPLETE" | "UNVERIFIED" }> = [];
+  for (const bookId of ids) {
+    try {
+      const state = storage.getItem(offlineBookRestoreStateKey(bookId));
+      if (state === restorePending) residues.push({ bookId, rollbackStatus: "INCOMPLETE" });
+      else if (state !== null && state !== restoreComplete) residues.push({ bookId, rollbackStatus: "UNVERIFIED" });
+      else if (storage.getItem(offlineBookMetadataKey(bookId)) === null) residues.push({ bookId, rollbackStatus: "INCOMPLETE" });
+    } catch { residues.push({ bookId, rollbackStatus: "UNVERIFIED" }); }
+  }
+  return residues;
+}
 export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBackup, newBookId: string, candidateProvenance?: OfflineBookCandidateProvenance) {
   const valid = validateOfflineBook(backup);
   const provenance = candidateProvenance === undefined ? null : validateCandidateProvenance(candidateProvenance);
   const targets = valid.chapters.map((chapter) => ({ chapter, key: offlineNoteKey(offlineBookChapterId(newBookId, chapter.number)) }));
   const metadataKey = offlineBookMetadataKey(newBookId);
   const provenanceKey = offlineBookCandidateProvenanceKey(newBookId);
+  const stateKey = offlineBookRestoreStateKey(newBookId);
   const written: { key: string; raw: string }[] = [];
+  let phase: "read" | "write" = "read";
+  const writeNewValue = (key: string, raw: string) => {
+    phase = "read";
+    if (storage.getItem(key) !== null) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    written.push({ key, raw });
+    phase = "write";
+    storage.setItem(key, raw);
+  };
   try {
-    if (storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new Error("恢复副本标识已存在，请重新导入生成新副本。");
+    if (storage.getItem(stateKey) !== null || storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    writeNewValue(stateKey, restorePending);
     for (const { chapter, key } of targets) {
       if (!chapter.body && chapter.saved_at === null && chapter.title === `第${chapter.number}章`) continue;
-      if (storage.getItem(key) !== null) throw new Error("恢复副本标识已存在，请重新导入生成新副本。");
       const raw = serializeOfflineNote(chapter, chapter.saved_at ?? valid.exported_at);
-      written.push({ key, raw });
-      storage.setItem(key, raw);
+      writeNewValue(key, raw);
     }
-    const metadataRaw = JSON.stringify({ schema_version: metadataSchemaVersion, title: valid.title });
-    written.push({ key: metadataKey, raw: metadataRaw });
-    storage.setItem(metadataKey, metadataRaw);
     if (provenance) {
       const provenanceRaw = JSON.stringify(provenance);
-      written.push({ key: provenanceKey, raw: provenanceRaw });
-      storage.setItem(provenanceKey, provenanceRaw);
+      writeNewValue(provenanceKey, provenanceRaw);
     }
-  } catch {
-    // Only remove values written by this attempt; existing drafts belong to the author.
-    for (const { key, raw } of written) {
-      try {
-        if (storage.getItem(key) === raw) storage.removeItem(key);
-      } catch {
-        // A storage failure can leave an incomplete new copy, never replace the source.
-      }
-    }
-    throw new Error("无法保存恢复副本；原有本机写作稿未被覆盖，请检查存储空间后重试。");
+    // A normal title save can also create metadata, so use an independent
+    // restore state marker that only this successful path can complete.
+    const metadataRaw = JSON.stringify({ schema_version: metadataSchemaVersion, title: valid.title });
+    writeNewValue(metadataKey, metadataRaw);
+    phase = "read";
+    if (storage.getItem(stateKey) !== restorePending) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    phase = "write";
+    storage.setItem(stateKey, restoreComplete);
+  } catch (reason) {
+    const code = reason instanceof OfflineBookRestoreError ? reason.code : phase === "read" ? "STORAGE_READ_FAILED" : "STORAGE_WRITE_FAILED";
+    throw new OfflineBookRestoreError(code, inspectRestoreResidue(storage, written), newBookId);
   }
   return newBookId;
 }

@@ -29,19 +29,36 @@ const api = loadTypeScript("offline-book.ts", { "./offline-notes": notes });
 const savedAt = "2026-12-11T12:34:56.789Z";
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function memoryStorage(initial = {}, failWrite = () => false) {
+function memoryStorage(initial = {}, failWrite = () => false, hooks = {}) {
   const values = new Map(Object.entries(initial));
   const writes = [];
+  const removals = [];
+  const reads = new Map();
   return {
-    getItem(key) { return values.get(key) ?? null; },
+    get length() { return values.size; },
+    key(index) { return [...values.keys()][index] ?? null; },
+    getItem(key) {
+      const count = (reads.get(key) ?? 0) + 1;
+      reads.set(key, count);
+      if (hooks.failRead?.(key, count, values, writes, removals)) {
+        throw hooks.readError ?? new Error("synthetic storage read failure");
+      }
+      return values.get(key) ?? null;
+    },
     setItem(key, value) {
       writes.push({ key, value });
-      if (failWrite(key, value, writes.length)) throw new Error("synthetic storage quota failure");
+      hooks.beforeSet?.(key, value, values, writes, removals);
+      if (failWrite(key, value, writes.length)) throw hooks.writeError ?? new Error("synthetic storage quota failure");
       values.set(key, value);
     },
-    removeItem(key) { values.delete(key); },
+    removeItem(key) {
+      removals.push(key);
+      if (hooks.failRemove?.(key, values, writes, removals)) throw new Error("synthetic storage removal failure");
+      if (!hooks.ignoreRemove?.(key, values, writes, removals)) values.delete(key);
+    },
     snapshot() { return Object.fromEntries(values); },
     writes,
+    removals,
   };
 }
 
@@ -57,6 +74,39 @@ function backupFixture() {
       saved_at: index === 0 || index === 11 ? savedAt : null,
     })),
   };
+}
+
+function sparseBackup(...savedChapterNumbers) {
+  const saved = new Set(savedChapterNumbers);
+  const backup = backupFixture();
+  backup.chapters = backup.chapters.map((chapter) => saved.has(chapter.number)
+    ? chapter
+    : { number: chapter.number, title: `第${chapter.number}章`, body: "", saved_at: null });
+  return backup;
+}
+
+function expectRestoreFailure(storage, bookId, code, rollbackStatus, backup = backupFixture()) {
+  let failure;
+  assert.throws(() => api.restoreOfflineBook(storage, backup, bookId), (error) => {
+    assert.ok(error instanceof api.OfflineBookRestoreError, "restore failures must expose the exported error type");
+    assert.equal(error.name, "OfflineBookRestoreError");
+    assert.deepEqual(
+      { code: error.code, rollbackStatus: error.rollbackStatus, bookId: error.bookId },
+      { code, rollbackStatus, bookId },
+    );
+    assert.match(error.message, {
+      STORAGE_READ_FAILED: /存储权限/,
+      TARGET_EXISTS: /重新导入/,
+      STORAGE_WRITE_FAILED: /存储空间/,
+    }[code]);
+    if (rollbackStatus === "INCOMPLETE" || rollbackStatus === "UNVERIFIED") {
+      assert.ok(error.message.includes(bookId), "unresolved cleanup must identify the target copy");
+      assert.match(error.message, /不要清空整个浏览器存储/);
+    }
+    failure = error;
+    return true;
+  });
+  return failure;
 }
 
 test("chapter keys isolate books and all twelve chapter slots", () => {
@@ -137,6 +187,27 @@ test("whole-book import rejects malformed or ambiguous chapter sets before any w
   }
 });
 
+test("whole-book import gives actionable syntax, version, count and chapter-field errors", () => {
+  assert.throws(() => api.parseOfflineBook("{"), /JSON 语法错误/);
+  assert.throws(() => api.parseOfflineBook(JSON.stringify({ ...backupFixture(), schema_version: "offline-book.v9" })), /版本缺失或不受支持/);
+  assert.throws(() => api.parseOfflineBook(JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.slice(0, 11) })), /包含 11 个章节槽位.*不要求每章都有正文/);
+  assert.throws(() => api.parseOfflineBook(JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 1 ? { ...chapter, number: 1 } : chapter) })), /第 1 章编号重复/);
+  assert.throws(() => api.parseOfflineBook(JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 0 ? { ...chapter, body: 9 } : chapter) })), /第 1 章标题或正文格式无效/);
+});
+
+test("whole-book JSON validation names recoverable schema and chapter failures without exposing content", () => {
+  const cases = [
+    { value: "{", message: /JSON 语法错误/ },
+    { value: JSON.stringify({ ...backupFixture(), schema_version: "offline-book.v2" }), message: /版本缺失或不受支持/ },
+    { value: JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.slice(0, 11) }), message: /包含 11 个章节槽位.*需要 12 个槽位/ },
+    { value: JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 1 ? { ...chapter, number: 1 } : chapter) }), message: /第 1 章编号重复/ },
+    { value: JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 0 ? { ...chapter, number: 13 } : chapter) }), message: /章节项编号无效/ },
+    { value: JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 0 ? { ...chapter, body: 42 } : chapter) }), message: /第 1 章标题或正文格式无效/ },
+    { value: JSON.stringify({ ...backupFixture(), chapters: backupFixture().chapters.map((chapter, index) => index === 0 ? { ...chapter, saved_at: "not-a-date" } : chapter) }), message: /第 1 章保存日期无效/ },
+  ];
+  for (const item of cases) assert.throws(() => api.parseOfflineBook(item.value), item.message);
+});
+
 test("book backup normalizes chapter order while preserving Unicode, empty chapters and saved timestamps", () => {
   const book = backupFixture();
   book.chapters.reverse();
@@ -189,35 +260,177 @@ test("restoring refuses an occupied book metadata key before writing any chapter
   assert.equal(storage.writes.length, 0, "metadata collision must be found before writing chapter data");
 });
 
-test("a failed metadata write rolls back the partial copy and preserves the source book", () => {
+test("a failed metadata write preserves the partial copy for explicit salvage", () => {
   const sourceKey = notes.offlineNoteKey(api.offlineBookChapterId("local", 1));
   const sourceRaw = notes.serializeOfflineNote({ title: "原书合成稿", body: "必须完整保留。" }, savedAt);
   const sourceStorage = memoryStorage({ [sourceKey]: sourceRaw });
   const sourceBook = api.parseOfflineBook(api.serializeOfflineBook(api.readOfflineBook(sourceStorage, "local", "原书标题")));
-  const metadataKey = api.offlineBookMetadataKey("partial-copy");
+  const metadataKey = api.offlineBookMetadataKey("restored-partial-copy");
   const storage = memoryStorage({ [sourceKey]: sourceRaw }, (key) => key === metadataKey);
 
-  assert.throws(() => api.restoreOfflineBook(storage, sourceBook, "partial-copy"));
+  const failure = expectRestoreFailure(storage, "restored-partial-copy", "STORAGE_WRITE_FAILED", "INCOMPLETE", sourceBook);
   assert.equal(storage.getItem(sourceKey), sourceRaw, "a failed copy must not alter the source chapter");
-  assert.equal(storage.getItem(metadataKey), null, "failed metadata must not be left behind");
-  for (let number = 1; number <= 12; number += 1) {
-    assert.equal(storage.getItem(notes.offlineNoteKey(api.offlineBookChapterId("partial-copy", number))), null, `partial copy chapter ${number} must be removed`);
-  }
-  assert.deepEqual(storage.snapshot(), { [sourceKey]: sourceRaw });
+  assert.equal(storage.getItem(metadataKey), null, "failed metadata remains absent");
+  assert.ok(storage.getItem(notes.offlineNoteKey(api.offlineBookChapterId("restored-partial-copy", 1))));
+  assert.equal(api.listOfflineBookRestoreResidues(storage)[0].bookId, "restored-partial-copy");
+  assert.match(failure.message, /打开该副本检查并导出/);
 });
-
-test("storage failure during recovery leaves the original book untouched", () => {
+test("storage failure during recovery leaves the original book untouched and partial copy readable", () => {
   const key = notes.offlineNoteKey(api.offlineBookChapterId("local", 3));
   const original = notes.serializeOfflineNote({ title: "原本机合成稿", body: "不可丢失。" }, savedAt);
-  const storage = memoryStorage({ [key]: original }, (_key, _value, count) => count === 3);
-  assert.throws(() => api.restoreOfflineBook(storage, api.parseOfflineBook(JSON.stringify(backupFixture())), "failed-copy"));
+  const storage = memoryStorage({ [key]: original }, (_key, _value, count) => count === 4);
+  const failure = expectRestoreFailure(storage, "failed-copy", "STORAGE_WRITE_FAILED", "INCOMPLETE", api.parseOfflineBook(JSON.stringify(backupFixture())));
   assert.equal(storage.getItem(key), original);
-  assert.deepEqual(storage.snapshot(), { [key]: original }, "a failed new copy should be cleaned without modifying the source book");
-  assert.ok(storage.writes.every((write) => write.key !== key));
+  assert.ok(storage.getItem(notes.offlineNoteKey(api.offlineBookChapterId("failed-copy", 1))));
+  assert.equal(storage.snapshot()[key], original, "the source book must not be modified");
+  assert.match(failure.message, /打开该副本检查并导出/);
 });
-
 test("storage read failures cannot be mistaken for an empty readable book", () => {
   assert.throws(() => api.readOfflineBook({ getItem() { throw new Error("synthetic denied storage"); } }, "local"));
+});
+
+test("whole-book restore classifies a storage read refusal before writing", () => {
+  const bookId = "read-denied-copy";
+  const secretError = new Error("SYNTHETIC_READ_EXCEPTION_SECRET");
+  const storage = memoryStorage({}, undefined, {
+    failRead: () => true,
+    readError: secretError,
+  });
+
+  const failure = expectRestoreFailure(storage, bookId, "STORAGE_READ_FAILED", "NOT_NEEDED");
+  assert.equal(storage.writes.length, 0);
+  assert.deepEqual(storage.snapshot(), {});
+  assert.doesNotMatch(failure.message, /SYNTHETIC_READ_EXCEPTION_SECRET/);
+});
+
+test("failed first write reports no residual values and never attempts removal", () => {
+  const storage = memoryStorage({}, () => true);
+  const failure = expectRestoreFailure(storage, "restored-no-residue", "STORAGE_WRITE_FAILED", "NO_RESIDUAL", sparseBackup(1));
+  assert.deepEqual(storage.snapshot(), {});
+  assert.equal(storage.removals.length, 0);
+  assert.match(failure.message, /没有留下可见的新副本数据/);
+});
+
+test("candidate provenance is written before the completion marker so failures can be found on reload", () => {
+  const provenance = { source_archive_sha256: "a".repeat(64), candidate_archive_sha256: "b".repeat(64), companion_freshness_status: "NOT_INCLUDED", candidate_status: "CANDIDATE_FOR_AUTHOR_REVIEW" };
+  const bookId = "restored-candidate-residue";
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey);
+  assert.throws(() => api.restoreOfflineBook(storage, sparseBackup(), bookId, provenance), (error) => error.code === "STORAGE_WRITE_FAILED" && error.rollbackStatus === "INCOMPLETE");
+  assert.equal(storage.getItem(metadataKey), null);
+  assert.ok(storage.getItem(api.offlineBookCandidateProvenanceKey(bookId)));
+  assert.equal(api.listOfflineBookRestoreResidues(storage)[0].bookId, bookId);
+  assert.equal(storage.removals.length, 0);
+});
+
+test("renaming a partial restore never manufactures the independent completion marker", () => {
+  const bookId = "restored-rename-partial";
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey);
+  expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1));
+  const normalStorage = memoryStorage(storage.snapshot());
+  api.saveOfflineBookTitle(normalStorage, bookId, "失败副本改名");
+  assert.ok(normalStorage.getItem(metadataKey));
+  assert.equal(api.listOfflineBookRestoreResidues(normalStorage)[0].bookId, bookId);
+  assert.equal(JSON.parse(normalStorage.getItem(api.offlineBookRestoreStateKey(bookId))).status, "PENDING");
+  const complete = memoryStorage();
+  api.restoreOfflineBook(complete, sparseBackup(1), "restored-complete-copy");
+  api.saveOfflineBookTitle(complete, "restored-complete-copy", "成功副本改名");
+  assert.equal(api.listOfflineBookRestoreResidues(complete).length, 0);
+});
+
+test("whole-book restore reports an occupied target as a typed pre-write collision", () => {
+  const bookId = "occupied-copy";
+  const key = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const original = notes.serializeOfflineNote({ title: "既有合成副本", body: "保留原值。" }, savedAt);
+  const storage = memoryStorage({ [key]: original });
+
+  expectRestoreFailure(storage, bookId, "TARGET_EXISTS", "NOT_NEEDED");
+  assert.deepEqual(storage.snapshot(), { [key]: original });
+  assert.equal(storage.writes.length, 0);
+  assert.equal(storage.removals.length, 0);
+});
+
+test("whole-book restore retains a partial copy after a later write fails", () => {
+  const bookId = "rolled-back-copy";
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey);
+
+  const failure = expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1, 12));
+  assert.ok(storage.snapshot()[notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1))]);
+  assert.ok(storage.snapshot()[notes.offlineNoteKey(api.offlineBookChapterId(bookId, 12))]);
+  assert.equal(storage.removals.length, 0);
+  assert.match(failure.message, /副本标识：rolled-back-copy/);
+});
+
+test("whole-book restore never removes a partial value even when removal would fail", () => {
+  const bookId = "remove-denied-copy";
+  const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey, {
+    failRemove: (key) => key === chapterKey,
+  });
+
+  const failure = expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1));
+  assert.ok(storage.snapshot()[chapterKey], "the still-readable chapter identifies the leftover partial copy");
+  assert.equal(storage.removals.length, 0);
+  assert.match(failure.message, new RegExp(bookId));
+});
+
+test("whole-book restore marks residue unverified when inspection read fails", () => {
+  const bookId = "rollback-read-failed-copy";
+  const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey, {
+    failRead: (key, count) => key === chapterKey && count === 3,
+  });
+
+  expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "UNVERIFIED", sparseBackup(1));
+  assert.equal(storage.removals.length, 0);
+  assert.ok(storage.snapshot()[chapterKey]);
+});
+
+test("whole-book restore never calls removal while classifying a partial value", () => {
+  const bookId = "ineffective-remove-copy";
+  const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey, {
+    ignoreRemove: (key) => key === chapterKey,
+  });
+
+  expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1));
+  assert.ok(storage.snapshot()[chapterKey], "the no-op removal must leave the attempted chapter visible for recovery");
+  assert.equal(storage.removals.length, 0);
+});
+
+test("whole-book restore preserves a different value written by another tab during rollback", () => {
+  const bookId = "cross-tab-copy";
+  const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const otherTabValue = notes.serializeOfflineNote({ title: "另一个页签的合成稿", body: "不得回滚此值。" }, savedAt);
+  const storage = memoryStorage({}, (key) => key === metadataKey, {
+    beforeSet(key, _value, values) {
+      if (key === metadataKey) values.set(chapterKey, otherTabValue);
+    },
+  });
+
+  expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1));
+  assert.equal(storage.snapshot()[chapterKey], otherTabValue);
+  assert.equal(storage.removals.length, 0, "inspection must never delete another tab's changed chapter");
+});
+
+test("whole-book restore errors never expose the underlying storage exception", () => {
+  const bookId = "sanitized-write-error-copy";
+  const secretErrorText = "SYNTHETIC_WRITE_EXCEPTION_SECRET";
+  const metadataKey = api.offlineBookMetadataKey(bookId);
+  const storage = memoryStorage({}, (key) => key === metadataKey, {
+    writeError: new Error(secretErrorText),
+  });
+
+  const failure = expectRestoreFailure(storage, bookId, "STORAGE_WRITE_FAILED", "INCOMPLETE", sparseBackup(1));
+  assert.doesNotMatch(failure.message, new RegExp(secretErrorText));
+  assert.match(failure.message, /存储空间/);
+  assert.ok(storage.snapshot()[notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1))]);
 });
 
 test("a saved book title is trimmed and remains visible in reads and all whole-book exports", () => {
