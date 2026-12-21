@@ -57,8 +57,15 @@ export function offlineBookRestoreStateKey(bookId: string) {
   return 'nwe-offline-book:v1:' + bookId + ':restore-state';
 }
 
+export function offlineBookRestoreVerificationKey(bookId: string) {
+  offlineBookChapterId(bookId, 1);
+  return 'nwe-offline-book:v1:' + bookId + ':restore-verification';
+}
+
 const restorePending = JSON.stringify({ schema_version: "offline-book-restore-state.v1", status: "PENDING" });
 const restoreComplete = JSON.stringify({ schema_version: "offline-book-restore-state.v1", status: "COMPLETE" });
+const restoreVerificationPending = JSON.stringify({ schema_version: "offline-book-restore-verification.v1", status: "PENDING" });
+const restoreVerified = JSON.stringify({ schema_version: "offline-book-restore-verification.v1", status: "VERIFIED" });
 
 function validateCandidateProvenance(value: unknown): OfflineBookCandidateProvenance {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid candidate provenance");
@@ -276,7 +283,7 @@ export function listOfflineBookRestoreResidues(storage: Pick<Storage, "length" |
       const key = storage.key(index);
       if (!key) continue;
       const chapterMatch = /^nwe-offline-note:v1:local-book\.v1:(restored-[a-zA-Z0-9_-]{1,71}):chapter-(?:[1-9]|1[0-2])$/.exec(key);
-      const provenanceMatch = /^nwe-offline-book:v1:(restored-[a-zA-Z0-9_-]{1,71}):(?:candidate-provenance|restore-state)$/.exec(key);
+      const provenanceMatch = /^nwe-offline-book:v1:(restored-[a-zA-Z0-9_-]{1,71}):(?:candidate-provenance|restore-state|restore-verification)$/.exec(key);
       const id = chapterMatch?.[1] ?? provenanceMatch?.[1];
       if (id && !ids.includes(id)) ids.push(id);
     }
@@ -285,8 +292,9 @@ export function listOfflineBookRestoreResidues(storage: Pick<Storage, "length" |
   for (const bookId of ids) {
     try {
       const state = storage.getItem(offlineBookRestoreStateKey(bookId));
-      if (state === restorePending) residues.push({ bookId, rollbackStatus: "INCOMPLETE" });
-      else if (state !== null && state !== restoreComplete) residues.push({ bookId, rollbackStatus: "UNVERIFIED" });
+      const verification = storage.getItem(offlineBookRestoreVerificationKey(bookId));
+      if (state === restorePending || verification === restoreVerificationPending) residues.push({ bookId, rollbackStatus: "INCOMPLETE" });
+      else if ((verification !== null && verification !== restoreVerified) || (state !== null && state !== restoreComplete)) residues.push({ bookId, rollbackStatus: "UNVERIFIED" });
       else if (storage.getItem(offlineBookMetadataKey(bookId)) === null) residues.push({ bookId, rollbackStatus: "INCOMPLETE" });
     } catch { residues.push({ bookId, rollbackStatus: "UNVERIFIED" }); }
   }
@@ -299,6 +307,7 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
   const metadataKey = offlineBookMetadataKey(newBookId);
   const provenanceKey = offlineBookCandidateProvenanceKey(newBookId);
   const stateKey = offlineBookRestoreStateKey(newBookId);
+  const verificationKey = offlineBookRestoreVerificationKey(newBookId);
   const written: { key: string; raw: string }[] = [];
   let phase: "read" | "write" = "read";
   const writeNewValue = (key: string, raw: string) => {
@@ -313,7 +322,8 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
       ? null
       : serializeOfflineNote(chapter, chapter.saved_at ?? valid.exported_at);
   try {
-    if (storage.getItem(stateKey) !== null || storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    if (storage.getItem(stateKey) !== null || storage.getItem(verificationKey) !== null || storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    writeNewValue(verificationKey, restoreVerificationPending);
     writeNewValue(stateKey, restorePending);
     for (const { chapter, key } of targets) {
       const raw = expectedChapterRaw(chapter);
@@ -336,6 +346,7 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
       ...targets.map(({ chapter, key }) => ({ key, raw: expectedChapterRaw(chapter) })),
       { key: metadataKey, raw: metadataRaw },
       { key: provenanceKey, raw: provenanceRaw },
+      { key: verificationKey, raw: restoreVerificationPending },
       { key: stateKey, raw: restorePending },
     ];
     for (let pass = 0; pass < 2; pass += 1) {
@@ -344,6 +355,7 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
       }
     }
     phase = "write";
+    storage.setItem(verificationKey, restoreVerified);
     storage.setItem(stateKey, restoreComplete);
   } catch (reason) {
     const code = reason instanceof OfflineBookRestoreError ? reason.code : phase === "read" ? "STORAGE_READ_FAILED" : "STORAGE_WRITE_FAILED";

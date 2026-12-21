@@ -280,6 +280,39 @@ test("verification detects changes to the pending state marker", () => {
   assert.equal(storage.removals.length, 0);
 });
 
+test("a concurrent COMPLETE marker cannot classify a chapter-mismatched restore as complete", () => {
+  const bookId = "restored-complete-race";
+  const firstChapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
+  const changedChapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 2));
+  const changedChapter = notes.serializeOfflineNote({ title: "并发修改章节", body: "保留并发页签的值。" }, savedAt);
+  const completeState = JSON.stringify({ schema_version: "offline-book-restore-state.v1", status: "COMPLETE" });
+  let raced = false;
+  const storage = memoryStorage({}, undefined, undefined, (key, count, values) => {
+    if (!raced && key === firstChapterKey && count === 3) {
+      raced = true;
+      values.set(changedChapterKey, changedChapter);
+      values.set(api.offlineBookRestoreStateKey(bookId), completeState);
+    }
+  });
+
+  assert.throws(() => api.restoreOfflineBook(storage, backupFixture(), bookId), (error) =>
+    error instanceof api.OfflineBookRestoreError
+      && error.code === "STORAGE_VERIFY_FAILED"
+      && error.message === expectedVerificationMessage);
+  assert.equal(raced, true, "the concurrent writes occur during the first read-back pass");
+  assert.equal(storage.snapshot()[changedChapterKey], changedChapter, "the other tab's chapter remains available for recovery");
+  assert.equal(storage.snapshot()[api.offlineBookRestoreStateKey(bookId)], completeState, "the concurrent state marker is preserved");
+
+  const keys = Object.keys(storage.snapshot());
+  const residues = api.listOfflineBookRestoreResidues({
+    get length() { return keys.length; },
+    key(index) { return keys[index] ?? null; },
+    getItem(key) { return storage.getItem(key); },
+  });
+  assert.ok(residues.some((residue) => residue.bookId === bookId && residue.rollbackStatus === "INCOMPLETE"));
+  assert.equal(storage.removals.length, 0);
+});
+
 test("a storage read exception during verification remains STORAGE_READ_FAILED with fixed redacted guidance", () => {
   const bookId = "restored-readback-denied";
   const chapterKey = notes.offlineNoteKey(api.offlineBookChapterId(bookId, 1));
