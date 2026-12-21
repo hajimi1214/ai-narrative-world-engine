@@ -224,7 +224,7 @@ export function offlineBookMarkdown(book: OfflineBookBackup) {
   return `# ${valid.title}\n\n本机工作稿\n\n${valid.chapters.map((chapter) => `## ${chapter.title.trim() || `第${chapter.number}章`}\n\n${chapter.body}`).join("\n\n")}`;
 }
 
-export type OfflineBookRestoreFailureCode = "STORAGE_READ_FAILED" | "TARGET_EXISTS" | "STORAGE_WRITE_FAILED";
+export type OfflineBookRestoreFailureCode = "STORAGE_READ_FAILED" | "TARGET_EXISTS" | "STORAGE_WRITE_FAILED" | "STORAGE_VERIFY_FAILED";
 export type OfflineBookRestoreRollbackStatus = "NOT_NEEDED" | "NO_RESIDUAL" | "INCOMPLETE" | "UNVERIFIED";
 
 export class OfflineBookRestoreError extends Error {
@@ -233,12 +233,16 @@ export class OfflineBookRestoreError extends Error {
     public readonly rollbackStatus: OfflineBookRestoreRollbackStatus,
     public readonly bookId: string,
   ) {
-    const reason = code === "STORAGE_READ_FAILED"
+    const reason = code === "STORAGE_VERIFY_FAILED"
+      ? "恢复校验失败：完成标记未写入。请保留原备份和失败副本，打开恢复副本列表导出可读取章节，再用原备份创建新的恢复副本；不要清空整个浏览器存储。"
+      : code === "STORAGE_READ_FAILED"
       ? "无法读取本机存储；请检查此浏览器的存储权限后重试。"
       : code === "TARGET_EXISTS"
         ? "恢复副本标识已存在；请重新导入生成新副本，已有副本不会被替换。"
         : "本机存储写入失败；请检查存储空间和权限后重试。";
-    const residue = rollbackStatus === "NOT_NEEDED"
+    const residue = code === "STORAGE_VERIFY_FAILED"
+      ? ""
+      : rollbackStatus === "NOT_NEEDED"
       ? "本次未写入恢复副本。"
       : rollbackStatus === "NO_RESIDUAL"
         ? "已核实本次没有留下可见的新副本数据。"
@@ -304,24 +308,41 @@ export function restoreOfflineBook(storage: WriteStorage, backup: OfflineBookBac
     phase = "write";
     storage.setItem(key, raw);
   };
+  const expectedChapterRaw = (chapter: OfflineBookChapter): string | null =>
+    !chapter.body && chapter.saved_at === null && chapter.title === `第${chapter.number}章`
+      ? null
+      : serializeOfflineNote(chapter, chapter.saved_at ?? valid.exported_at);
   try {
     if (storage.getItem(stateKey) !== null || storage.getItem(metadataKey) !== null || storage.getItem(provenanceKey) !== null || targets.some(({ key }) => storage.getItem(key) !== null)) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
     writeNewValue(stateKey, restorePending);
     for (const { chapter, key } of targets) {
-      if (!chapter.body && chapter.saved_at === null && chapter.title === `第${chapter.number}章`) continue;
-      const raw = serializeOfflineNote(chapter, chapter.saved_at ?? valid.exported_at);
+      const raw = expectedChapterRaw(chapter);
+      if (raw === null) continue;
       writeNewValue(key, raw);
     }
+    const provenanceRaw = provenance ? JSON.stringify(provenance) : null;
     if (provenance) {
-      const provenanceRaw = JSON.stringify(provenance);
-      writeNewValue(provenanceKey, provenanceRaw);
+      writeNewValue(provenanceKey, provenanceRaw!);
     }
     // A normal title save can also create metadata, so use an independent
     // restore state marker that only this successful path can complete.
     const metadataRaw = JSON.stringify({ schema_version: metadataSchemaVersion, title: valid.title });
     writeNewValue(metadataKey, metadataRaw);
     phase = "read";
-    if (storage.getItem(stateKey) !== restorePending) throw new OfflineBookRestoreError("TARGET_EXISTS", "NOT_NEEDED", newBookId);
+    // localStorage has no stable cross-tab lock; two observations catch changes
+    // to earlier keys made while the first pass reads later keys, but are not
+    // an atomic transaction or a guarantee against changes after the final read.
+    const expectedValues: Array<{ key: string; raw: string | null }> = [
+      ...targets.map(({ chapter, key }) => ({ key, raw: expectedChapterRaw(chapter) })),
+      { key: metadataKey, raw: metadataRaw },
+      { key: provenanceKey, raw: provenanceRaw },
+      { key: stateKey, raw: restorePending },
+    ];
+    for (let pass = 0; pass < 2; pass += 1) {
+      for (const { key, raw } of expectedValues) {
+        if (storage.getItem(key) !== raw) throw new OfflineBookRestoreError("STORAGE_VERIFY_FAILED", "NOT_NEEDED", newBookId);
+      }
+    }
     phase = "write";
     storage.setItem(stateKey, restoreComplete);
   } catch (reason) {
