@@ -149,6 +149,7 @@ def freeze_record(directory: Path) -> Path:
         "status": "NOT_STARTED",
         "attempts": [],
     }
+    record["connection_test_project_id"] = "temporary-connection-project"
     manifest = b'{"manifest":"synthetic-test"}\n'
     (directory / "pilot-manifest.json").write_bytes(manifest)
     record["corpus_manifest_sha256"] = hashlib.sha256(manifest).hexdigest()
@@ -401,6 +402,59 @@ def test_connection_test_is_persistently_single_use_and_cost_unknown(tmp_path: P
             provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
             model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
         )
+
+
+def test_connection_test_rejects_project_mismatch_before_writing_attempt(tmp_path: Path):
+    path = freeze_record(tmp_path / "run")
+    root = path.parent
+    original_record = path.read_bytes()
+
+    with pytest.raises(ValueError, match="EXPERIMENT_CONNECTION_PROJECT_MISMATCH"):
+        reserve_connection_test(
+            root, project_id="different-project",
+            provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
+            model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+        )
+
+    assert not (root / "connection-test.json").exists()
+    assert path.read_bytes() == original_record
+
+
+@pytest.mark.parametrize(
+    ("bound_project_id", "include_binding", "requested_project_id"),
+    [
+        pytest.param(None, False, None, id="missing-binding-and-none-request"),
+        pytest.param(None, False, "temporary-connection-project", id="missing-binding-and-valid-request"),
+        pytest.param(None, True, None, id="none-binding-and-none-request"),
+        pytest.param("", True, "", id="empty-binding-and-empty-request"),
+        pytest.param(" \t ", True, " \t ", id="whitespace-binding-and-whitespace-request"),
+    ],
+)
+def test_connection_test_rejects_missing_project_binding_before_writing_attempt(
+    tmp_path: Path,
+    bound_project_id: str | None,
+    include_binding: bool,
+    requested_project_id: str | None,
+):
+    path = freeze_record(tmp_path / "run")
+    root = path.parent
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.pop("connection_test_project_id")
+    if include_binding:
+        record["connection_test_project_id"] = bound_project_id
+    record["frozen_design_fingerprint"] = experiment_design_fingerprint(record)
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    unbound_record = path.read_bytes()
+
+    with pytest.raises(ValueError, match="EXPERIMENT_CONNECTION_PROJECT_MISMATCH"):
+        reserve_connection_test(
+            root, project_id=requested_project_id,
+            provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
+            model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+        )
+
+    assert not (root / "connection-test.json").exists()
+    assert path.read_bytes() == unbound_record
 
 
 def test_connection_status_is_project_scoped_and_omits_response_body(tmp_path: Path):

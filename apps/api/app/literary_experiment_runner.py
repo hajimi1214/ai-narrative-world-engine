@@ -105,6 +105,13 @@ def reserve_connection_test(
     with _exclusive_file_lock(lock_path):
         record = _read_record(record_path)
         expected = record["connection_test"]
+        expected_project_id = record.get("connection_test_project_id") or expected.get("project_id")
+        if (
+            not isinstance(expected_project_id, str)
+            or not expected_project_id.strip()
+            or expected_project_id != project_id
+        ):
+            raise ValueError("EXPERIMENT_CONNECTION_PROJECT_MISMATCH")
         if (
             provider != expected["provider"]
             or base_url.rstrip("/") != expected["base_url"].rstrip("/")
