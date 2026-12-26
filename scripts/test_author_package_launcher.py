@@ -36,6 +36,10 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.fixture = cli.AuthorDecisionCliTests()
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
+        self.delivery_fixture = cli.fixtures.OfflineDeliveryValidatorTests()
+        self.delivery_fixture.setUp()
+        self.addCleanup(self.delivery_fixture.doCleanups)
+        self.delivery_archive = self.delivery_fixture._write_archive()
         self.root = self.fixture.directory / "作者 工作包"
         toolkit = self.root / "toolkit"
         toolkit.mkdir(parents=True)
@@ -137,10 +141,17 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         events = []
         source_prompt = mock.Mock(side_effect=lambda *_args: events.append("source") or source_value)
         workspace_prompt = mock.Mock(side_effect=lambda *_args: events.append("workspace") or workspace_value)
+        read_choice = mock.Mock(return_value="1")
+        real_console = self.launcher.run_console
         real_apply = self.launcher.apply_workspace
         with mock.patch.object(self.launcher, "__file__", str(flat_root / "author_package_launcher.py")), \
              mock.patch.object(self.launcher, "prompt_for_source", source_prompt), \
              mock.patch.object(self.launcher, "prompt_for_workspace", workspace_prompt), \
+             mock.patch.object(
+                 self.launcher,
+                 "run_console",
+                 side_effect=lambda root: real_console(root, read=read_choice),
+             ), \
              mock.patch.object(self.launcher, "apply_workspace", wraps=real_apply) as apply, \
              mock.patch("builtins.__import__", side_effect=without_tkinter), \
              redirect_stdout(io.StringIO()) as output:
@@ -159,8 +170,8 @@ class AuthorPackageLauncherTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(events, ["source", "workspace"])
-        source_prompt.assert_called_once_with(input)
-        workspace_prompt.assert_called_once_with(input)
+        source_prompt.assert_called_once()
+        workspace_prompt.assert_called_once()
         apply.assert_called_once()
         self.assertEqual(apply.call_args.args[0], flat_root)
         self.assertEqual(Path(apply.call_args.args[2]), self.fixture.source)
@@ -180,7 +191,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(events, ["source"])
-        source_prompt.assert_called_once_with(input)
+        source_prompt.assert_called_once()
         workspace_prompt.assert_not_called()
         apply.assert_not_called()
 
@@ -194,8 +205,8 @@ class AuthorPackageLauncherTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(events, ["source", "workspace"])
-        source_prompt.assert_called_once_with(input)
-        workspace_prompt.assert_called_once_with(input)
+        source_prompt.assert_called_once()
+        workspace_prompt.assert_called_once()
         apply.assert_not_called()
 
     def test_explicit_mismatched_source_fails_safely_without_output_or_source_change(self):
@@ -453,6 +464,117 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertIn("处理失败", output.getvalue())
         self.assertNotIn(str(secret_path), output.getvalue())
         self.assertFalse(list(self.root.glob("candidate-output-*")))
+
+    def test_cli_validate_prints_only_a_safe_structural_summary(self):
+        output = io.StringIO()
+        with mock.patch.object(
+            self.launcher, "__file__", str(self.root / "author_package_launcher.py")
+        ), redirect_stdout(output):
+            result = self.launcher.main(["validate", str(self.delivery_archive)])
+
+        text = output.getvalue()
+        self.assertEqual(result, 0)
+        self.assertIn("READY_FOR_STRUCTURAL_HANDOFF", text)
+        self.assertIn("STRUCTURE_ONLY", text)
+        self.assertIn("NOT_ASSESSED", text)
+        self.assertIn("NOT_GRANTED", text)
+        self.assertNotIn(str(self.delivery_archive), text)
+        self.assertNotIn(self.delivery_archive.name, text)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", text)
+        self.assertNotIn("合成正文", text)
+
+    def test_cli_validate_failure_uses_fixed_summary_without_path_or_zip_content(self):
+        invalid_archive = self.delivery_fixture.directory / "PRIVATE_INVALID_DELIVERY.zip"
+        invalid_archive.write_bytes(b"PRIVATE_ZIP_CONTENT_SENTINEL")
+        output = io.StringIO()
+
+        with mock.patch.object(
+            self.launcher, "__file__", str(self.root / "author_package_launcher.py")
+        ), redirect_stdout(output):
+            result = self.launcher.main(["validate", str(invalid_archive)])
+
+        text = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn("ZIP 核验未通过", text)
+        self.assertNotIn(str(invalid_archive), text)
+        self.assertNotIn(invalid_archive.name, text)
+        self.assertNotIn("PRIVATE_ZIP_CONTENT_SENTINEL", text)
+        self.assertNotIn("Traceback", text)
+
+    def _run_delivery_gui(self, choice, selected_path):
+        tkinter = SimpleNamespace(
+            Tk=mock.Mock(return_value=mock.Mock()),
+            filedialog=SimpleNamespace(askopenfilename=mock.Mock(return_value=selected_path)),
+            messagebox=SimpleNamespace(
+                askyesnocancel=mock.Mock(return_value=choice),
+                showinfo=mock.Mock(),
+                showerror=mock.Mock(),
+            ),
+        )
+        validate = mock.Mock(wraps=self.launcher.validate_delivery_archive)
+        with mock.patch.object(
+                 self.launcher, "__file__", str(self.root / "author_package_launcher.py")
+             ), \
+             mock.patch.dict(sys.modules, {"tkinter": tkinter}), \
+             mock.patch.object(self.launcher, "validate_delivery_archive", validate), \
+             redirect_stdout(io.StringIO()) as output:
+            result = self.launcher.main([])
+        return result, tkinter, validate, output.getvalue()
+
+    def test_gui_can_select_and_validate_delivery_archive(self):
+        result, tkinter, validate, output = self._run_delivery_gui(
+            True, str(self.delivery_archive)
+        )
+
+        self.assertEqual(result, 0)
+        tkinter.filedialog.askopenfilename.assert_called_once()
+        self.assertIn("整书交付 ZIP", tkinter.filedialog.askopenfilename.call_args.kwargs["title"])
+        validate.assert_called_once()
+        self.assertEqual(Path(validate.call_args.args[1]), self.delivery_archive)
+        tkinter.messagebox.showinfo.assert_called_once()
+        self.assertIn("READY_FOR_STRUCTURAL_HANDOFF", tkinter.messagebox.showinfo.call_args.args[1])
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output)
+
+    def test_gui_cancel_does_not_select_or_validate_a_delivery_archive(self):
+        result, tkinter, validate, _output = self._run_delivery_gui(None, "")
+
+        self.assertEqual(result, 0)
+        tkinter.filedialog.askopenfilename.assert_not_called()
+        validate.assert_not_called()
+        tkinter.messagebox.showinfo.assert_not_called()
+        tkinter.messagebox.showerror.assert_not_called()
+
+    def test_console_fallback_can_validate_delivery_archive(self):
+        answers = iter(["2", str(self.delivery_archive)])
+        real_console = self.launcher.run_console
+        validate = mock.Mock(wraps=self.launcher.validate_delivery_archive)
+        import_fn = builtins.__import__
+
+        def without_tkinter(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "tkinter":
+                raise ImportError("synthetic GUI unavailable")
+            return import_fn(name, globals, locals, fromlist, level)
+
+        output = io.StringIO()
+        with mock.patch.object(self.launcher, "__file__", str(self.root / "author_package_launcher.py")), \
+             mock.patch.object(
+                 self.launcher,
+                 "run_console",
+                 side_effect=lambda root: real_console(root, read=lambda: next(answers)),
+             ) as console, \
+             mock.patch.object(self.launcher, "validate_delivery_archive", validate), \
+             mock.patch("builtins.__import__", side_effect=without_tkinter), \
+             redirect_stdout(output):
+            result = self.launcher.main([])
+
+        self.assertEqual(result, 0)
+        console.assert_called_once()
+        validate.assert_called_once()
+        self.assertIn("READY_FOR_STRUCTURAL_HANDOFF", output.getvalue())
+        self.assertIn("NOT_ASSESSED", output.getvalue())
+        self.assertIn("NOT_GRANTED", output.getvalue())
+        self.assertNotIn(str(self.delivery_archive), output.getvalue())
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output.getvalue())
 
 
 if __name__ == "__main__":

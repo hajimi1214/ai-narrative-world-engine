@@ -48,6 +48,79 @@ def apply_workspace(root: Path, workspace: Path, source_archive: Path | None = N
             sys.modules["validate_offline_delivery"] = previous_validator
 
 
+def _invalid_delivery_result() -> dict:
+    return {
+        "status": "INVALID_ARCHIVE",
+        "check_type": "STRUCTURE_ONLY",
+        "planned_chapter_count": 12,
+        "saved_chapter_count": 0,
+        "missing_chapter_count": 0,
+        "saved_character_count": 0,
+        "literary_quality_status": "NOT_ASSESSED",
+        "quality_approval": "NOT_GRANTED",
+    }
+
+
+def validate_delivery_archive(root: Path, archive_path: Path) -> dict:
+    root = root.resolve(strict=True)
+    bundled_toolkit = root / "toolkit"
+    toolkit = bundled_toolkit if (bundled_toolkit / "validate_offline_delivery.py").is_file() else root
+    validator_path = toolkit / "validate_offline_delivery.py"
+    try:
+        archive_path = Path(archive_path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, TypeError):
+        return _invalid_delivery_result()
+    if not archive_path.is_file() or not validator_path.is_file():
+        return _invalid_delivery_result()
+
+    spec = importlib.util.spec_from_file_location("local_offline_delivery_validator", validator_path)
+    if spec is None or spec.loader is None:
+        return _invalid_delivery_result()
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+        result = module.validate_archive(archive_path)
+    except Exception:
+        return _invalid_delivery_result()
+    if (
+        not isinstance(result, dict)
+        or result.get("status") not in {"INCOMPLETE", "READY_FOR_STRUCTURAL_HANDOFF", "INVALID_ARCHIVE"}
+        or result.get("check_type") not in {"STRUCTURE_ONLY", "STRUCTURE_AND_PROVENANCE"}
+        or result.get("literary_quality_status") != "NOT_ASSESSED"
+        or result.get("quality_approval") != "NOT_GRANTED"
+    ):
+        return _invalid_delivery_result()
+    return result
+
+
+def validation_detail(result: dict) -> str:
+    if not isinstance(result, dict) or result.get("status") == "INVALID_ARCHIVE":
+        return "ZIP 核验未通过。未显示文件路径或内容。"
+    status = result.get("status")
+    check_type = result.get("check_type")
+    counts = [
+        result.get("planned_chapter_count"),
+        result.get("saved_chapter_count"),
+        result.get("missing_chapter_count"),
+        result.get("saved_character_count"),
+    ]
+    if (
+        status not in {"INCOMPLETE", "READY_FOR_STRUCTURAL_HANDOFF"}
+        or check_type not in {"STRUCTURE_ONLY", "STRUCTURE_AND_PROVENANCE"}
+        or any(type(value) is not int or value < 0 for value in counts)
+        or result.get("literary_quality_status") != "NOT_ASSESSED"
+        or result.get("quality_approval") != "NOT_GRANTED"
+    ):
+        return "ZIP 核验结果无法确认。未显示文件路径或内容。"
+    planned, saved, missing, characters = counts
+    return (
+        f"{status} · {check_type}\n"
+        f"计划章节：{planned}；已保存章节：{saved}；缺章：{missing}\n"
+        f"已保存字符数：{characters}\n"
+        "文学评估 NOT_ASSESSED；质量批准 NOT_GRANTED。结构核验不代表小说成书或文学批准。"
+    )
+
+
 def prompt_for_workspace(read=input) -> str:
     print("请将网页导出的作者决定 ZIP 拖入此窗口，或键入 ZIP 路径后按 Enter。")
     return read().strip().strip('"')
@@ -137,7 +210,7 @@ def result_detail(status: str, output: Path) -> str:
     return f"{detail}{pending}\n\n{output.name}\n\nNOT_ASSESSED / NOT_GRANTED"
 
 
-def run_console(root: Path, read=input) -> int:
+def _apply_in_console(root: Path, read=input) -> int:
     try:
         source = collect_source_archive(root, read=read)
         if source is None:
@@ -154,6 +227,35 @@ def run_console(root: Path, read=input) -> int:
     except Exception:
         print("处理失败。请检查来源版本与 ZIP 后重试。")
         return 1
+
+
+def _validate_in_console(root: Path, read=input) -> int:
+    print("请将成书交付 ZIP 路径粘贴到此窗口，然后按 Enter；留空可取消。")
+    try:
+        selected = read().strip().strip('"')
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    if not selected:
+        return 0
+    result = validate_delivery_archive(root, Path(selected))
+    print(validation_detail(result))
+    return 1 if result.get("status") == "INVALID_ARCHIVE" else 0
+
+
+def run_console(root: Path, read=input) -> int:
+    print("请选择操作：1 应用作者决定，2 核验成书交付 ZIP；直接按 Enter 取消。")
+    try:
+        choice = read().strip()
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    if not choice:
+        return 0
+    if choice == "1":
+        return _apply_in_console(root, read)
+    if choice != "2":
+        print("操作选项无效。")
+        return 2
+    return _validate_in_console(root, read)
 
 
 def apply_workspace_in_console(selected: str | None = None, read=input) -> int:
@@ -173,8 +275,13 @@ def apply_workspace_in_console(selected: str | None = None, read=input) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) == 2 and arguments[0] == "validate":
+        root = Path(__file__).resolve().parent
+        result = validate_delivery_archive(root, Path(arguments[1]))
+        print(validation_detail(result))
+        return 1 if result.get("status") == "INVALID_ARCHIVE" else 0
     if len(arguments) > 1:
-        print("参数无效。请仅提供一个网页导出的作者决定 ZIP。")
+        print("参数无效。用法：author_package_launcher.py [AUTHOR_WORKSPACE.zip] 或 validate DELIVERY.zip")
         return 1
     if arguments:
         return apply_workspace_in_console(arguments[0])
@@ -192,6 +299,42 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         return run_console(root)
     try:
+        choose_action = getattr(messagebox, "askyesnocancel", None)
+        try:
+            choice = choose_action(
+                "本机作者工具",
+                "选择“是”核验已导出的成书 ZIP；选择“否”应用作者决定；选择“取消”退出。",
+            ) if choose_action is not None else False
+        except Exception:
+            try:
+                window.destroy()
+            except Exception:
+                pass
+            window = None
+            return run_console(root)
+        if choice is None:
+            return 0
+        if choice:
+            try:
+                selected = filedialog.askopenfilename(
+                    title="选择整书交付 ZIP 进行结构核验",
+                    filetypes=[("整书交付 ZIP", "*.zip")],
+                )
+            except Exception:
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+                window = None
+                return _validate_in_console(root)
+            if not selected:
+                return 0
+            result = validate_delivery_archive(root, Path(selected))
+            detail = validation_detail(result)
+            kind = "error" if result.get("status") == "INVALID_ARCHIVE" else "info"
+            show_feedback(messagebox, kind, "整书交付 ZIP 核验", detail)
+            return 1 if kind == "error" else 0
+
         source = collect_source_archive(root, filedialog=filedialog)
         if source is None:
             return 0
@@ -205,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         show_feedback(messagebox, "info", "作者决定处理完成", result_detail(status, output))
         return 0
     except Exception:
-        show_feedback(messagebox, "error", "作者决定处理失败", "工作区无效或本机存储不可用。请保留来源和决定文件，检查来源版本与 ZIP 后重试。")
+        show_feedback(messagebox, "error", "本机作者工具处理失败", "交付 ZIP 核验或作者决定处理失败。请保留原文件，不要据此采用候选。")
         return 1
     finally:
         try:
