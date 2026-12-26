@@ -43,6 +43,15 @@ validate-delivery.cmd "D:\Books\my-book.zip"
 
 也可以将 ZIP 文件直接拖放到 `validate-delivery.cmd` 图标上执行。此方式会打开一个命令窗口，显示结果后窗口随即关闭；需要查看或保存 JSON 时，请使用上面的命令提示符方式。该脚本不会暂停等待按键，并会保留校验器的退出码。
 
+也可双击 `2-apply-author-decisions.cmd`，在操作选择框中选“是”核验已导出的整书 ZIP；选“否”进入作者决定应用流程，选“取消”退出。核验 ZIP 后可选择是否再核验配套的来源回执 JSON；回执核验会将其绑定到当前整书保存内容，文件选择取消时不会执行核验。图形界面不可用时，命令窗口提供同等操作菜单，任一步骤留空均取消。也可在工具包根目录直接运行：
+
+```bat
+python author_package_launcher.py validate "D:\Books\my-book.zip"
+python author_package_launcher.py validate "D:\Books\my-book.zip" --receipt "D:\Books\candidate-provenance-receipt.json"
+```
+
+前一条只核验 ZIP 结构，后一条还核验配套来源回执。成功摘要分别标记 `STRUCTURE_ONLY` 或 `STRUCTURE_AND_PROVENANCE`，并始终保留 `NOT_ASSESSED` 和 `NOT_GRANTED`；完整性或来源通过不代表小说成书、文学审校或正式批准。
+
 ## 记录连续性审读决定
 
 《潮汐回声》作者套件附有 `连续性审读决定台账.csv`。请先阅读候选 ZIP 中的 `全书连续性审读清单.md`，再在台账对应行填写作者决定、证据来源、涉及章节和后续动作。台账用清单 SHA-256 和行号绑定五个编号待核条目；它不会替作者判断事实或自动改写正文。重新生成清单后，应先核对行号和哈希，不能直接沿用旧绑定。

@@ -61,16 +61,24 @@ def _invalid_delivery_result() -> dict:
     }
 
 
-def validate_delivery_archive(root: Path, archive_path: Path) -> dict:
+def validate_delivery_archive(
+    root: Path,
+    archive_path: Path,
+    receipt_path: Path | None = None,
+) -> dict:
     root = root.resolve(strict=True)
     bundled_toolkit = root / "toolkit"
     toolkit = bundled_toolkit if (bundled_toolkit / "validate_offline_delivery.py").is_file() else root
     validator_path = toolkit / "validate_offline_delivery.py"
     try:
         archive_path = Path(archive_path).expanduser().resolve(strict=True)
+        receipt = (Path(receipt_path).expanduser()
+                   if receipt_path is not None else None)
     except (OSError, RuntimeError, TypeError):
         return _invalid_delivery_result()
     if not archive_path.is_file() or not validator_path.is_file():
+        return _invalid_delivery_result()
+    if receipt is not None and not receipt.is_file():
         return _invalid_delivery_result()
 
     spec = importlib.util.spec_from_file_location("local_offline_delivery_validator", validator_path)
@@ -79,7 +87,7 @@ def validate_delivery_archive(root: Path, archive_path: Path) -> dict:
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
-        result = module.validate_archive(archive_path)
+        result = module.validate_archive(archive_path, receipt)
     except Exception:
         return _invalid_delivery_result()
     if (
@@ -113,11 +121,17 @@ def validation_detail(result: dict) -> str:
     ):
         return "ZIP 核验结果无法确认。未显示文件路径或内容。"
     planned, saved, missing, characters = counts
+    provenance = (
+        "配套来源回执校验通过。"
+        if check_type == "STRUCTURE_AND_PROVENANCE"
+        else "未核验配套来源回执。"
+    )
     return (
         f"{status} · {check_type}\n"
         f"计划章节：{planned}；已保存章节：{saved}；缺章：{missing}\n"
         f"已保存字符数：{characters}\n"
-        "文学评估 NOT_ASSESSED；质量批准 NOT_GRANTED。结构核验不代表小说成书或文学批准。"
+        f"{provenance}\n"
+        "文学评估 NOT_ASSESSED；质量批准 NOT_GRANTED。完整性与来源核验不代表小说成书或文学批准。"
     )
 
 
@@ -229,15 +243,41 @@ def _apply_in_console(root: Path, read=input) -> int:
         return 1
 
 
-def _validate_in_console(root: Path, read=input) -> int:
-    print("请将成书交付 ZIP 路径粘贴到此窗口，然后按 Enter；留空可取消。")
-    try:
-        selected = read().strip().strip('"')
-    except (EOFError, KeyboardInterrupt):
-        return 0
+def _validate_in_console(
+    root: Path,
+    selected_archive: str | Path | None = None,
+    read=input,
+) -> int:
+    selected = selected_archive
+    if selected is None:
+        print("请将成书交付 ZIP 路径粘贴到此窗口，然后按 Enter；留空可取消。")
+        try:
+            selected = read().strip().strip('"')
+        except (EOFError, KeyboardInterrupt):
+            return 0
     if not selected:
         return 0
-    result = validate_delivery_archive(root, Path(selected))
+    print("是否同时核验配套来源回执？输入 1 核验回执，2 仅核验 ZIP，留空取消。")
+    try:
+        receipt_choice = read().strip()
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    if not receipt_choice:
+        return 0
+    if receipt_choice not in {"1", "2"}:
+        print("操作选项无效。")
+        return 2
+    receipt = None
+    if receipt_choice == "1":
+        print("请将配套来源回执 JSON 路径粘贴到此窗口，然后按 Enter；留空可取消。")
+        try:
+            receipt_value = read().strip().strip('"')
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if not receipt_value:
+            return 0
+        receipt = Path(receipt_value)
+    result = validate_delivery_archive(root, Path(selected), receipt)
     print(validation_detail(result))
     return 1 if result.get("status") == "INVALID_ARCHIVE" else 0
 
@@ -255,7 +295,7 @@ def run_console(root: Path, read=input) -> int:
     if choice != "2":
         print("操作选项无效。")
         return 2
-    return _validate_in_console(root, read)
+    return _validate_in_console(root, read=read)
 
 
 def apply_workspace_in_console(selected: str | None = None, read=input) -> int:
@@ -275,13 +315,18 @@ def apply_workspace_in_console(selected: str | None = None, read=input) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
-    if len(arguments) == 2 and arguments[0] == "validate":
+    if (len(arguments) == 2 and arguments[0] == "validate") or (
+        len(arguments) == 4
+        and arguments[0] == "validate"
+        and arguments[2] == "--receipt"
+    ):
         root = Path(__file__).resolve().parent
-        result = validate_delivery_archive(root, Path(arguments[1]))
+        receipt = Path(arguments[3]) if len(arguments) == 4 else None
+        result = validate_delivery_archive(root, Path(arguments[1]), receipt)
         print(validation_detail(result))
         return 1 if result.get("status") == "INVALID_ARCHIVE" else 0
     if len(arguments) > 1:
-        print("参数无效。用法：author_package_launcher.py [AUTHOR_WORKSPACE.zip] 或 validate DELIVERY.zip")
+        print("参数无效。用法：author_package_launcher.py [AUTHOR_WORKSPACE.zip] 或 validate DELIVERY.zip [--receipt RECEIPT.json]")
         return 1
     if arguments:
         return apply_workspace_in_console(arguments[0])
@@ -329,7 +374,38 @@ def main(argv: list[str] | None = None) -> int:
                 return _validate_in_console(root)
             if not selected:
                 return 0
-            result = validate_delivery_archive(root, Path(selected))
+            try:
+                receipt_choice = messagebox.askyesnocancel(
+                    "配套来源回执",
+                    "是否同时选择配套来源回执 JSON 进行来源核验？\n选择“是”核验回执；选择“否”仅核验 ZIP；选择“取消”退出。",
+                )
+            except Exception:
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+                window = None
+                return _validate_in_console(root, selected)
+            if receipt_choice is None:
+                return 0
+            receipt = None
+            if receipt_choice:
+                try:
+                    selected_receipt = filedialog.askopenfilename(
+                        title="选择配套来源回执 JSON",
+                        filetypes=[("来源回执 JSON", "*.json")],
+                    )
+                except Exception:
+                    try:
+                        window.destroy()
+                    except Exception:
+                        pass
+                    window = None
+                    return _validate_in_console(root, selected)
+                if not selected_receipt:
+                    return 0
+                receipt = Path(selected_receipt)
+            result = validate_delivery_archive(root, Path(selected), receipt)
             detail = validation_detail(result)
             kind = "error" if result.get("status") == "INVALID_ARCHIVE" else "info"
             show_feedback(messagebox, kind, "整书交付 ZIP 核验", detail)

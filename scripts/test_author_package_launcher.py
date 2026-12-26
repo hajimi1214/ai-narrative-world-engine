@@ -501,12 +501,17 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_ZIP_CONTENT_SENTINEL", text)
         self.assertNotIn("Traceback", text)
 
-    def _run_delivery_gui(self, choice, selected_path):
+    def _run_delivery_gui(self, choice, selected_paths, receipt_choice=False):
+        paths = (selected_paths if isinstance(selected_paths, (list, tuple))
+                 else [selected_paths])
+        message_choices = [choice]
+        if choice is True:
+            message_choices.append(receipt_choice)
         tkinter = SimpleNamespace(
             Tk=mock.Mock(return_value=mock.Mock()),
-            filedialog=SimpleNamespace(askopenfilename=mock.Mock(return_value=selected_path)),
+            filedialog=SimpleNamespace(askopenfilename=mock.Mock(side_effect=paths)),
             messagebox=SimpleNamespace(
-                askyesnocancel=mock.Mock(return_value=choice),
+                askyesnocancel=mock.Mock(side_effect=message_choices),
                 showinfo=mock.Mock(),
                 showerror=mock.Mock(),
             ),
@@ -545,7 +550,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         tkinter.messagebox.showerror.assert_not_called()
 
     def test_console_fallback_can_validate_delivery_archive(self):
-        answers = iter(["2", str(self.delivery_archive)])
+        answers = iter(["2", str(self.delivery_archive), "2"])
         real_console = self.launcher.run_console
         validate = mock.Mock(wraps=self.launcher.validate_delivery_archive)
         import_fn = builtins.__import__
@@ -574,6 +579,119 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertIn("NOT_ASSESSED", output.getvalue())
         self.assertIn("NOT_GRANTED", output.getvalue())
         self.assertNotIn(str(self.delivery_archive), output.getvalue())
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output.getvalue())
+
+    def _delivery_receipt(self, book=None, *, wrong_hash=False):
+        book = book or cli.fixtures._make_book()
+        receipt = self.delivery_fixture._receipt_for_book(book)
+        if wrong_hash:
+            receipt["current_book_sha256"] = "c" * 64
+        return self.delivery_fixture._write_receipt(book, raw=json.dumps(receipt, ensure_ascii=False))
+
+    def test_cli_validate_with_paired_receipt_reports_provenance_without_leaks(self):
+        book = cli.fixtures._make_book()
+        receipt = self._delivery_receipt(book)
+        output = io.StringIO()
+
+        with mock.patch.object(
+            self.launcher, "__file__", str(self.root / "author_package_launcher.py")
+        ), redirect_stdout(output):
+            result = self.launcher.main([
+                "validate", str(self.delivery_archive), "--receipt", str(receipt),
+            ])
+
+        text = output.getvalue()
+        self.assertEqual(result, 0)
+        self.assertIn("STRUCTURE_AND_PROVENANCE", text)
+        self.assertIn("配套来源回执校验通过", text)
+        self.assertIn("NOT_ASSESSED", text)
+        self.assertIn("NOT_GRANTED", text)
+        self.assertNotIn(str(self.delivery_archive), text)
+        self.assertNotIn(str(receipt), text)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", text)
+        self.assertNotIn("合成正文", text)
+
+    def test_cli_rejects_mismatched_receipt_with_fixed_failure_without_leaks(self):
+        receipt = self._delivery_receipt(wrong_hash=True)
+        output = io.StringIO()
+
+        with mock.patch.object(
+            self.launcher, "__file__", str(self.root / "author_package_launcher.py")
+        ), redirect_stdout(output):
+            result = self.launcher.main([
+                "validate", str(self.delivery_archive), "--receipt", str(receipt),
+            ])
+
+        text = output.getvalue()
+        self.assertEqual(result, 1)
+        self.assertIn("ZIP 核验未通过", text)
+        self.assertNotIn(str(self.delivery_archive), text)
+        self.assertNotIn(str(receipt), text)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", text)
+        self.assertNotIn("合成正文", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_gui_can_validate_delivery_archive_with_paired_receipt(self):
+        book = cli.fixtures._make_book()
+        receipt = self._delivery_receipt(book)
+        result, tkinter, validate, output = self._run_delivery_gui(
+            True, [str(self.delivery_archive), str(receipt)], receipt_choice=True
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(tkinter.filedialog.askopenfilename.call_count, 2)
+        self.assertIn("整书交付 ZIP", tkinter.filedialog.askopenfilename.call_args_list[0].kwargs["title"])
+        self.assertIn("来源回执 JSON", tkinter.filedialog.askopenfilename.call_args_list[1].kwargs["title"])
+        self.assertEqual(Path(validate.call_args.args[1]), self.delivery_archive)
+        self.assertEqual(Path(validate.call_args.args[2]), receipt)
+        self.assertIn("配套来源回执校验通过", tkinter.messagebox.showinfo.call_args.args[1])
+        self.assertNotIn(str(receipt), output)
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output)
+
+    def test_gui_cancelled_receipt_selection_does_not_validate_zip(self):
+        result, tkinter, validate, _output = self._run_delivery_gui(
+            True, [str(self.delivery_archive), ""], receipt_choice=True
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(tkinter.filedialog.askopenfilename.call_count, 2)
+        validate.assert_not_called()
+        tkinter.messagebox.showinfo.assert_not_called()
+        tkinter.messagebox.showerror.assert_not_called()
+
+    def test_console_fallback_can_validate_delivery_archive_with_paired_receipt(self):
+        book = cli.fixtures._make_book()
+        receipt = self._delivery_receipt(book)
+        answers = iter(["2", str(self.delivery_archive), "1", str(receipt)])
+        real_console = self.launcher.run_console
+        validate = mock.Mock(wraps=self.launcher.validate_delivery_archive)
+        import_fn = builtins.__import__
+
+        def without_tkinter(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "tkinter":
+                raise ImportError("synthetic GUI unavailable")
+            return import_fn(name, globals, locals, fromlist, level)
+
+        output = io.StringIO()
+        with mock.patch.object(self.launcher, "__file__", str(self.root / "author_package_launcher.py")), \
+             mock.patch.object(
+                 self.launcher,
+                 "run_console",
+                 side_effect=lambda root: real_console(root, read=lambda: next(answers)),
+             ), \
+             mock.patch.object(self.launcher, "validate_delivery_archive", validate), \
+             mock.patch("builtins.__import__", side_effect=without_tkinter), \
+             redirect_stdout(output):
+            result = self.launcher.main([])
+
+        self.assertEqual(result, 0)
+        validate.assert_called_once()
+        self.assertEqual(Path(validate.call_args.args[1]), self.delivery_archive)
+        self.assertEqual(Path(validate.call_args.args[2]), receipt)
+        self.assertIn("STRUCTURE_AND_PROVENANCE", output.getvalue())
+        self.assertIn("NOT_ASSESSED", output.getvalue())
+        self.assertIn("NOT_GRANTED", output.getvalue())
+        self.assertNotIn(str(receipt), output.getvalue())
         self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output.getvalue())
 
 
