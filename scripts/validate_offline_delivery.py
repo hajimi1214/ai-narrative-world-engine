@@ -537,7 +537,7 @@ def _validate(path, receipt_path=None):
         _validate_epub(contents["manuscript.epub"], by_number)
     if receipt_path is not None:
         _validate_receipt(receipt_path, book)
-    return {"status": status, "check_type": "STRUCTURE_AND_PROVENANCE" if receipt_path is not None else "STRUCTURE_ONLY", "planned_chapter_count": 12,
+    return {"status": status, "check_type": "STRUCTURE_AND_RECEIPT_SNAPSHOT" if receipt_path is not None else "STRUCTURE_ONLY", "planned_chapter_count": 12,
             "saved_chapter_count": 12 - len(missing), "missing_chapter_count": len(missing),
             "saved_character_count": saved_chars, "literary_quality_status": "NOT_ASSESSED",
             "quality_approval": "NOT_GRANTED"}

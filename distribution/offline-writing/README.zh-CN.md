@@ -50,7 +50,7 @@ python author_package_launcher.py validate "D:\Books\my-book.zip"
 python author_package_launcher.py validate "D:\Books\my-book.zip" --receipt "D:\Books\candidate-provenance-receipt.json"
 ```
 
-前一条只核验 ZIP 结构，后一条还核验配套来源回执。成功摘要分别标记 `STRUCTURE_ONLY` 或 `STRUCTURE_AND_PROVENANCE`，并始终保留 `NOT_ASSESSED` 和 `NOT_GRANTED`；完整性或来源通过不代表小说成书、文学审校或正式批准。
+前一条只核验 ZIP 结构，后一条还检查配套回执中的当前书稿快照哈希是否与 ZIP 内保存内容一致。成功摘要分别标记 `STRUCTURE_ONLY` 或 `STRUCTURE_AND_RECEIPT_SNAPSHOT`。回执声称的来源 ZIP 和候选 ZIP 哈希未与对应文件独立核对；因此这不表示来源归属已验证。摘要始终保留 `NOT_ASSESSED` 和 `NOT_GRANTED`，完整性或快照匹配不代表小说成书、文学审校或正式批准。
 
 ## 记录连续性审读决定
 

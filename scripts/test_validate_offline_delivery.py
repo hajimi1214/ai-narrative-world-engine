@@ -504,14 +504,20 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
         self.assertEqual(result.stderr, "")
 
-    def test_paired_provenance_receipt_changes_only_the_check_type(self):
+    def test_paired_receipt_confirms_snapshot_binding_only(self):
         book = _make_book()
         archive = self._write_archive(book, _make_check(book))
         receipt = self._write_receipt(book)
         expected = validator.validate_archive(archive)
 
         result = validator.validate_archive(archive, receipt)
-        self.assertEqual(result, {**expected, "check_type": "STRUCTURE_AND_PROVENANCE"})
+        self.assertEqual(
+            result,
+            {**expected, "check_type": "STRUCTURE_AND_RECEIPT_SNAPSHOT"},
+        )
+        receipt_claim = self._receipt_for_book(book)
+        self.assertEqual(receipt_claim["source_archive_sha256"], "a" * 64)
+        self.assertEqual(receipt_claim["candidate_archive_sha256"], "b" * 64)
         self.assertEqual(set(result), set(INVALID_RESULT))
         self.assertEqual(validator.validate_archive(archive), expected,
                          "legacy archive-only validation must keep STRUCTURE_ONLY semantics")
@@ -530,7 +536,10 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
 
         summary = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(summary, {**validator.validate_archive(archive), "check_type": "STRUCTURE_AND_PROVENANCE"})
+        self.assertEqual(
+            summary,
+            {**validator.validate_archive(archive), "check_type": "STRUCTURE_AND_RECEIPT_SNAPSHOT"},
+        )
         self.assertEqual(set(summary), set(INVALID_RESULT))
         self.assertNotIn(str(archive), result.stdout)
         self.assertNotIn(str(receipt), result.stdout)

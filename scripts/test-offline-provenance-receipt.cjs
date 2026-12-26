@@ -108,7 +108,7 @@ test("TypeScript receipt verifies the matching ZIP in Python and rejects changed
     const success = JSON.parse(matched.stdout);
     assert.deepEqual(Object.keys(success).sort(), summaryFields);
     assert.equal(success.status, "READY_FOR_STRUCTURAL_HANDOFF");
-    assert.equal(success.check_type, "STRUCTURE_AND_PROVENANCE");
+    assert.equal(success.check_type, "STRUCTURE_AND_RECEIPT_SNAPSHOT");
     assert.equal(success.planned_chapter_count, 12);
     assert.equal(success.saved_chapter_count, 12);
     assert.equal(success.missing_chapter_count, 0);

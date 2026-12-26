@@ -145,7 +145,7 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertEqual(set(summary), SUMMARY_FIELDS)
         self.assertEqual(summary["status"], "READY_FOR_STRUCTURAL_HANDOFF")
-        self.assertEqual(summary["check_type"], "STRUCTURE_AND_PROVENANCE")
+        self.assertEqual(summary["check_type"], "STRUCTURE_AND_RECEIPT_SNAPSHOT")
         self.assertEqual(summary["literary_quality_status"], "NOT_ASSESSED")
         self.assertEqual(summary["quality_approval"], "NOT_GRANTED")
         self.assertNotIn(str(self.archive_path), result.stdout)

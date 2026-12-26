@@ -93,7 +93,7 @@ def validate_delivery_archive(
     if (
         not isinstance(result, dict)
         or result.get("status") not in {"INCOMPLETE", "READY_FOR_STRUCTURAL_HANDOFF", "INVALID_ARCHIVE"}
-        or result.get("check_type") not in {"STRUCTURE_ONLY", "STRUCTURE_AND_PROVENANCE"}
+        or result.get("check_type") not in {"STRUCTURE_ONLY", "STRUCTURE_AND_RECEIPT_SNAPSHOT"}
         or result.get("literary_quality_status") != "NOT_ASSESSED"
         or result.get("quality_approval") != "NOT_GRANTED"
     ):
@@ -114,7 +114,7 @@ def validation_detail(result: dict) -> str:
     ]
     if (
         status not in {"INCOMPLETE", "READY_FOR_STRUCTURAL_HANDOFF"}
-        or check_type not in {"STRUCTURE_ONLY", "STRUCTURE_AND_PROVENANCE"}
+        or check_type not in {"STRUCTURE_ONLY", "STRUCTURE_AND_RECEIPT_SNAPSHOT"}
         or any(type(value) is not int or value < 0 for value in counts)
         or result.get("literary_quality_status") != "NOT_ASSESSED"
         or result.get("quality_approval") != "NOT_GRANTED"
@@ -122,8 +122,8 @@ def validation_detail(result: dict) -> str:
         return "ZIP 核验结果无法确认。未显示文件路径或内容。"
     planned, saved, missing, characters = counts
     provenance = (
-        "配套来源回执校验通过。"
-        if check_type == "STRUCTURE_AND_PROVENANCE"
+        "配套来源回执与当前书稿快照匹配；回执声称的来源 ZIP 和候选 ZIP 未独立核验。"
+        if check_type == "STRUCTURE_AND_RECEIPT_SNAPSHOT"
         else "未核验配套来源回执。"
     )
     return (

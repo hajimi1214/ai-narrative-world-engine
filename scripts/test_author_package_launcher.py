@@ -588,7 +588,7 @@ class AuthorPackageLauncherTests(unittest.TestCase):
             receipt["current_book_sha256"] = "c" * 64
         return self.delivery_fixture._write_receipt(book, raw=json.dumps(receipt, ensure_ascii=False))
 
-    def test_cli_validate_with_paired_receipt_reports_provenance_without_leaks(self):
+    def test_cli_validate_with_paired_receipt_reports_snapshot_scope_without_leaks(self):
         book = cli.fixtures._make_book()
         receipt = self._delivery_receipt(book)
         output = io.StringIO()
@@ -602,8 +602,11 @@ class AuthorPackageLauncherTests(unittest.TestCase):
 
         text = output.getvalue()
         self.assertEqual(result, 0)
-        self.assertIn("STRUCTURE_AND_PROVENANCE", text)
-        self.assertIn("配套来源回执校验通过", text)
+        self.assertIn("STRUCTURE_AND_RECEIPT_SNAPSHOT", text)
+        self.assertIn("当前书稿快照", text)
+        self.assertIn("来源 ZIP", text)
+        self.assertIn("候选 ZIP 未独立核验", text)
+        self.assertNotIn("来源回执校验通过", text)
         self.assertIn("NOT_ASSESSED", text)
         self.assertIn("NOT_GRANTED", text)
         self.assertNotIn(str(self.delivery_archive), text)
@@ -644,7 +647,9 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         self.assertIn("来源回执 JSON", tkinter.filedialog.askopenfilename.call_args_list[1].kwargs["title"])
         self.assertEqual(Path(validate.call_args.args[1]), self.delivery_archive)
         self.assertEqual(Path(validate.call_args.args[2]), receipt)
-        self.assertIn("配套来源回执校验通过", tkinter.messagebox.showinfo.call_args.args[1])
+        self.assertIn("当前书稿快照", tkinter.messagebox.showinfo.call_args.args[1])
+        self.assertIn("来源 ZIP", tkinter.messagebox.showinfo.call_args.args[1])
+        self.assertIn("候选 ZIP 未独立核验", tkinter.messagebox.showinfo.call_args.args[1])
         self.assertNotIn(str(receipt), output)
         self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", output)
 
@@ -688,7 +693,9 @@ class AuthorPackageLauncherTests(unittest.TestCase):
         validate.assert_called_once()
         self.assertEqual(Path(validate.call_args.args[1]), self.delivery_archive)
         self.assertEqual(Path(validate.call_args.args[2]), receipt)
-        self.assertIn("STRUCTURE_AND_PROVENANCE", output.getvalue())
+        self.assertIn("STRUCTURE_AND_RECEIPT_SNAPSHOT", output.getvalue())
+        self.assertIn("当前书稿快照", output.getvalue())
+        self.assertIn("候选 ZIP 未独立核验", output.getvalue())
         self.assertIn("NOT_ASSESSED", output.getvalue())
         self.assertIn("NOT_GRANTED", output.getvalue())
         self.assertNotIn(str(receipt), output.getvalue())
