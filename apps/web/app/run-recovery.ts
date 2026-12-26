@@ -98,6 +98,25 @@ export function recoveryLabel(run?: RunSummary | null) {
   return state ? recoveryLabels[state] : "状态待同步";
 }
 
+export function recoveryNextAction(run: RunSummary): string {
+  if (isCostBudgetPause(run)) return "核对供应商账单后决定是否继续";
+  if (isBudgetPause(run)) return "核对本次预算后决定是否继续";
+
+  const state = recoveryState(run);
+  if (state === "WAITING_RETRY") return "等待本地服务自动重试";
+  if (state === "NEEDS_AUTHOR") {
+    if (run.current_stage === "DIRECTION_SELECTION") {
+      return "确认创作方向后继续";
+    }
+    return "检查错误代码后选择重试或接管编辑";
+  }
+  if (state === "QUEUED") return "等待本地服务接手";
+  if (state === "RUNNING") return "查看当前创作进度";
+  if (state === "PAUSED") return "查看暂停原因后决定恢复或接管";
+  if (state === "COMPLETED") return "打开章节工作台查看已完成内容";
+  return "等待状态同步后再操作";
+}
+
 export function recoveryTime(value?: string | null) {
   if (!value) return undefined;
   // Existing SQLite timestamps are UTC with no suffix.

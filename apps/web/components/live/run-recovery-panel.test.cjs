@@ -82,3 +82,16 @@ test("the recovery panel keeps its existing state and checkpoint hints", () => {
   assert.match(panelSource, /最近保存的检查点：/);
   assert.match(panelSource, /\{stageHeading\}：\{runStageLabel\(stage\)\}/);
 });
+
+test("the recovery panel delegates the next-step text to the shared safe helper", () => {
+  assert.match(panelSource, /recoveryNextAction\(run\)/);
+  assert.match(panelSource, /className="run-recovery-next-action"[^>]*role="status"/);
+  assert.match(panelSource, /\{action\}/);
+});
+
+test("the recovery panel keeps backend next_action and unsafe error text out of its next-step rendering", () => {
+  assert.doesNotMatch(panelSource, /run\.next_action/);
+  assert.doesNotMatch(panelSource, /recovery\?\.error_code[^\n]*\{action\}/);
+  assert.match(panelSource, /safeErrorCode && <p>错误代码：\{safeErrorCode\}<\/p>/);
+  assert.match(panelSource, /最近保存的检查点：/);
+});

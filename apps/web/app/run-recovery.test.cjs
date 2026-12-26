@@ -93,6 +93,48 @@ test("a direction awaiting approval needs an explicit choice before resuming", (
   assert.equal(recovery.recoveryLabel(run), "等待作者确认方向");
 });
 
+test("recovery next action maps retry, author, queue, progress, pause, completion and unknown states", () => {
+  const cases = [
+    [{ id: "retry", status: "FAILED", recovery: { state: "WAITING_RETRY" } }, "等待本地服务自动重试"],
+    [{ id: "direction", status: "PAUSED", current_stage: "DIRECTION_SELECTION", recovery: { state: "PAUSED" } }, "确认创作方向后继续"],
+    [{ id: "author", status: "FAILED", recovery: { state: "NEEDS_AUTHOR" } }, "检查错误代码后选择重试或接管编辑"],
+    [{ id: "queued", status: "CREATED" }, "等待本地服务接手"],
+    [{ id: "running", status: "RUNNING" }, "查看当前创作进度"],
+    [{ id: "paused", status: "PAUSED" }, "查看暂停原因后决定恢复或接管"],
+    [{ id: "completed", status: "COMPLETED" }, "打开章节工作台查看已完成内容"],
+    [{ id: "unknown", status: "FUTURE_STATUS" }, "等待状态同步后再操作"],
+  ];
+  for (const [run, expected] of cases) {
+    assert.equal(recovery.recoveryNextAction(run), expected, run.id);
+  }
+});
+
+test("recovery next action distinguishes all budget pauses and never echoes unsafe backend text", () => {
+  for (const pause_reason of [
+    "RUN_CHAPTER_BUDGET_REACHED",
+    "TOKEN_BUDGET_EXCEEDED",
+    "MODEL_CALL_BUDGET_EXCEEDED",
+  ]) {
+    assert.equal(
+      recovery.recoveryNextAction({ id: pause_reason, status: "PAUSED", pause_reason }),
+      "核对本次预算后决定是否继续",
+    );
+  }
+  assert.equal(
+    recovery.recoveryNextAction({ id: "cost", status: "PAUSED", pause_reason: "COST_BUDGET_EXCEEDED" }),
+    "核对供应商账单后决定是否继续",
+  );
+  const malicious = "provider failed\nhttps://secret.example/path\nC:\\private\\response";
+  const action = recovery.recoveryNextAction({
+    id: "unsafe",
+    status: "FAILED",
+    next_action: malicious,
+    recovery: { state: "NEEDS_AUTHOR", error_code: malicious },
+  });
+  assert.equal(action, "检查错误代码后选择重试或接管编辑");
+  assert.doesNotMatch(action, /provider|https|secret|private|response/);
+});
+
 test("saved UTC times agree with explicit ISO offsets and invalid values are hidden", () => {
   assert.equal(
     recovery.recoveryTime("2026-11-21T09:04:36"),

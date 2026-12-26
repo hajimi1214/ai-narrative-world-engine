@@ -1,5 +1,6 @@
 import {
   recoveryLabel,
+  recoveryNextAction,
   recoveryState,
   recoveryTime,
   runBudgetSummary,
@@ -54,7 +55,6 @@ const branchStatusLabels: Record<string, string> = {
 
 export function RunRecoveryPanel({
   run,
-  nextAction,
 }: {
   run: RunSummary;
   nextAction?: string | null;
@@ -72,7 +72,7 @@ export function RunRecoveryPanel({
     state === "NEEDS_AUTHOR" && errorCode && /^[A-Z][A-Z0-9_]{1,79}$/.test(errorCode)
       ? errorCode
       : undefined;
-  const action = nextAction || run.next_action;
+  const action = recoveryNextAction(run);
   const context = run.context || {};
   const stage =
     state === "NEEDS_AUTHOR" || state === "WAITING_RETRY"
@@ -173,7 +173,7 @@ export function RunRecoveryPanel({
           )}
         </p>
       )}
-      {action && <p>{action}</p>}
+      <p className="run-recovery-next-action" role="status">下一步：{action}</p>
       {recovery?.usage_uncertain && (
         <p className="muted">
           上一次请求的用量待核对{unknownUsageCalls ? `（${unknownUsageCalls} 次调用）` : ""}
