@@ -44,7 +44,7 @@ from .quality import QualityAssessmentFreshnessChecker, QualityDomainError, Qual
 from .embeddings import CredentialVault, EmbeddingRoute, EmbeddingRouter, MemoryEmbeddingIndexService, OpenAICompatibleEmbeddingProvider, embedding_error_code
 from .backup import ProjectBackupService, MAX_ARCHIVE_BYTES
 from .research import KnowledgePacketBuilder, ResearchCorpusFingerprintBuilder, ResearchDomainError, ResearchIngestionService
-from .planning import ChapterPlanPatchPayload, PlanCreatePayload, PlanFraming, PlanPatchPayload, chapter_task_context, generate_plan, persist_plan, plan_payload, refresh_plan_state_boundary_audit, validate_plan_references
+from .planning import ChapterPlanPatchPayload, PlanCreatePayload, PlanFraming, PlanPatchPayload, chapter_task_context, chapter_task_quality_errors, generate_plan, persist_plan, plan_payload, refresh_plan_state_boundary_audit, validate_plan_references
 from .long_form import LongFormEvaluationService, LongFormWorkflowError
 from .creation import generate_creation_directions
 from .models import StoryPlan, StoryPlanArc, StoryPlanChapter, StoryPlanStatus, StoryPlanVolume
@@ -868,12 +868,9 @@ def approve_story_plan(project_id: str, plan_id: str, db: Session = Depends(get_
     ]
     if actor_errors:
         raise HTTPException(status_code=422, detail={"code": "PLAN_REFERENCE_INVALID", "errors": actor_errors})
-    missing = [chapter.number for chapter in chapters if not chapter.objective or not chapter.conflict or not chapter.end_state]
-    if missing:
-        raise HTTPException(status_code=409, detail={"code": "CHAPTER_TASK_INCOMPLETE", "chapters": missing})
-    beat_missing = [chapter.number for chapter in chapters if not 3 <= len(chapter.scene_beats or []) <= 6]
-    if beat_missing:
-        raise HTTPException(status_code=409, detail={"code": "SCENE_BEATS_INCOMPLETE", "chapters": beat_missing, "required": "3-6"})
+    quality_errors = chapter_task_quality_errors(chapters)
+    if quality_errors:
+        raise HTTPException(status_code=409, detail=quality_errors[0])
     plan.status = StoryPlanStatus.APPROVED
     db.commit(); db.refresh(plan)
     return plan_payload(db, plan)

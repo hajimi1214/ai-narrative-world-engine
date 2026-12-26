@@ -25,6 +25,7 @@ from app.literary_experiment_runner import (
     CONDITION_ORDER,
     create_chapter_units,
     create_legacy_baseline_project,
+    experiment_plan_from_task,
     finish_chapter_attempt,
     finish_connection_test,
     load_frozen_task,
@@ -33,6 +34,7 @@ from app.literary_experiment_runner import (
     reconcile_experiment_cost,
     reserve_connection_test,
     start_chapter_attempt,
+    task_cast_and_location,
 )
 from app.main import app
 from app.model_router import ProviderCredentialResolver
@@ -45,6 +47,7 @@ from app.models import (
     ProviderCredentialPurpose,
 )
 from app.writer import WriterChapterSourceBuilder, WriterContextBuilder, WriterPromptBuilder
+from app.planning import chapter_task_quality_errors
 
 
 @pytest.fixture()
@@ -161,6 +164,113 @@ def freeze_record(directory: Path) -> Path:
 
 def unit_id(task_id: str, condition: str, chapter_number: int) -> str:
     return f"{task_id}::{condition}::chapter-{chapter_number:02d}"
+
+
+def test_experiment_plan_from_task_meets_contract_for_all_manifest_tasks():
+    manifest_path = Path(__file__).parents[3] / "research/evaluation/pilot-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert len(manifest["tasks"]) == 4
+
+    for task in manifest["tasks"]:
+        character_ids, location = task_cast_and_location(task["id"])
+        plan = experiment_plan_from_task(
+            task, character_ids=character_ids, location=location,
+        )
+        chapters = plan["chapters"]
+        assert len(chapters) == 3
+        assert all(chapter["end_state"] for chapter in chapters)
+        assert all(3 <= len(chapter["scene_beats"]) <= 6 for chapter in chapters)
+        assert all(
+            all(isinstance(beat, str) and beat.strip() for beat in chapter["scene_beats"])
+            for chapter in chapters
+        )
+        assert chapter_task_quality_errors(chapters) == []
+
+        empty_events_task = json.loads(json.dumps(task, ensure_ascii=False))
+        for chapter in empty_events_task["chapters"]:
+            chapter["must_events"] = []
+        with pytest.raises(ValueError, match="LITERARY_EXPERIMENT_TASK_INVALID"):
+            experiment_plan_from_task(
+                empty_events_task, character_ids=character_ids, location=location,
+            )
+
+    malformed_events_task = json.loads(json.dumps(manifest["tasks"][0], ensure_ascii=False))
+    malformed_events_task["chapters"][0]["must_events"] = {"event": "wrong container"}
+    character_ids, location = task_cast_and_location(malformed_events_task["id"])
+    with pytest.raises(ValueError, match="LITERARY_EXPERIMENT_TASK_INVALID"):
+        experiment_plan_from_task(
+            malformed_events_task, character_ids=character_ids, location=location,
+        )
+
+
+@pytest.mark.parametrize(
+    ("objective", "conflict"),
+    [("  ", "对手拒绝交出记录"), ("确认潮汐记录", "\t")],
+    ids=["blank-objective", "blank-conflict"],
+)
+def test_chapter_task_quality_errors_rejects_blank_objective_or_conflict(objective, conflict):
+    chapter = {
+        "number": 1,
+        "objective": objective,
+        "conflict": conflict,
+        "end_state": {"planned_outcome": "留下可核对的记录"},
+        "scene_beats": ["建立现场", "核对证据", "形成选择"],
+    }
+
+    errors = chapter_task_quality_errors([chapter])
+
+    assert any(error["code"] == "CHAPTER_TASK_INCOMPLETE" for error in errors)
+
+
+@pytest.mark.parametrize(
+    "scene_beats",
+    [
+        "建立现场",
+        ["建立现场", "  ", "形成选择"],
+        ["建立现场", {}, "形成选择"],
+        ["建立现场", {"aliases": ["仅别名"]}, "形成选择"],
+        [
+            "建立现场",
+            {"event_ref": "beat-2", "label": "核对证据", "aliases": ["证据", 7]},
+            "形成选择",
+        ],
+    ],
+    ids=[
+        "non-list",
+        "blank-beat",
+        "empty-object",
+        "object-without-event-ref-or-label",
+        "aliases-with-non-string-member",
+    ],
+)
+def test_chapter_task_quality_errors_rejects_malformed_scene_beats(scene_beats):
+    chapter = {
+        "number": 1,
+        "objective": "确认潮汐记录",
+        "conflict": "对手拒绝交出记录",
+        "end_state": {"planned_outcome": "留下可核对的记录"},
+        "scene_beats": scene_beats,
+    }
+
+    errors = chapter_task_quality_errors([chapter])
+
+    assert any(error["code"] == "SCENE_BEATS_INCOMPLETE" for error in errors)
+
+
+def test_chapter_task_quality_errors_accepts_valid_structured_scene_beats():
+    chapter = {
+        "number": 1,
+        "objective": "确认潮汐记录",
+        "conflict": "对手拒绝交出记录",
+        "end_state": {"planned_outcome": "留下可核对的记录"},
+        "scene_beats": [
+            {"event_ref": "beat-1", "label": "建立现场", "aliases": ["抵达"]},
+            "核对证据",
+            {"event_ref": "beat-3", "label": "形成选择"},
+        ],
+    }
+
+    assert chapter_task_quality_errors([chapter]) == []
 
 
 def reconcile_zero_cost(record_path: Path) -> None:
@@ -625,7 +735,13 @@ def test_frozen_36_chapter_scripts_run_and_reconcile_with_fake_provider(
     manifest["tasks"] = [{
         **task,
         "chapters": [
-            {**chapter, "must_events": [], "forbidden_reveals": []}
+            {
+                **chapter,
+                "must_events": [
+                    f"合成测试事件：第{chapter['number']}章继续运行"
+                ],
+                "forbidden_reveals": [],
+            }
             for chapter in task["chapters"]
         ],
     } for task in manifest["tasks"]]
@@ -732,6 +848,35 @@ def test_frozen_36_chapter_scripts_run_and_reconcile_with_fake_provider(
                     },
                 }
             elif "quality_context" in prompt:
+                critic_request = json.loads(messages[-1]["content"])
+                prose = critic_request["quality_context"]["prose"]
+                mandatory_event_reviews = []
+                for spec in critic_request["mandatory_event_contract"]:
+                    label = spec["label"]
+                    start = prose.find(label)
+                    end = start + len(label) if start >= 0 else None
+                    mandatory_event_reviews.append({
+                        "requirement_ref": spec["requirement_ref"],
+                        "confirmed": start >= 0,
+                        "requirement_type": spec["requirement_type"],
+                        "event_ref": spec["event_ref"],
+                        "label": label,
+                        "start_offset": start if start >= 0 else None,
+                        "end_offset": end,
+                        "excerpt": prose[start:end] if start >= 0 else None,
+                        "reason": "合成正文包含该必需事件的原文。" if start >= 0 else "合成正文没有该事件。",
+                    })
+                forbidden_event_reviews = [{
+                    "requirement_ref": spec["requirement_ref"],
+                    "event_ref": spec["event_ref"],
+                    "label": spec["label"],
+                    "requirement_type": "forbidden_events",
+                    "present": False,
+                    "start_offset": None,
+                    "end_offset": None,
+                    "excerpt": None,
+                    "reason": "合成正文未包含禁写事件。",
+                } for spec in critic_request["forbidden_event_contract"]]
                 payload = {
                     "decision": "PASS",
                     "scores": {
@@ -748,13 +893,19 @@ def test_frozen_36_chapter_scripts_run_and_reconcile_with_fake_provider(
                         )
                     },
                     "findings": [],
+                    "mandatory_event_reviews": mandatory_event_reviews,
+                    "forbidden_event_reviews": forbidden_event_reviews,
                 }
             elif "chapter_title" in prompt and "source_manifest" in prompt:
                 writer_request = json.loads(messages[-1]["content"])
                 context = writer_request["context"]
                 payload = {
                     "chapter_title": context["chapter"]["title"],
-                    "prose": "她把记录按时间重新排好，逐项核对留下的标记。无法确认的部分单独注明，留待下一次复核。",
+                    "prose": (
+                        "她把记录按时间重新排好，逐项核对留下的标记。"
+                        "无法确认的部分单独注明，留待下一次复核。"
+                        f"合成测试事件：第{context['chapter']['number']}章继续运行。"
+                    ),
                     "scene_coverage": [
                         item["scene_id"]
                         for item in context["source_manifest"]["scenes"]
@@ -850,7 +1001,9 @@ def test_frozen_36_chapter_scripts_run_and_reconcile_with_fake_provider(
                     unit_id(task["id"], condition, chapter_number),
                     expected_cost_cny=1,
                 )
-                assert result["status"] == "COMPLETED", result
+                assert result["status"] == "COMPLETED", json.dumps(
+                    result, ensure_ascii=False, indent=2,
+                )
                 assert result["text_sha256"]
                 reconcile_fake_attempt_costs()
 
@@ -861,7 +1014,9 @@ def test_frozen_36_chapter_scripts_run_and_reconcile_with_fake_provider(
                 expected_cost_cny=1,
                 max_wait_seconds=120,
             )
-            assert result["status"] == "COMPLETED", result
+            assert result["status"] == "COMPLETED", json.dumps(
+                result, ensure_ascii=False, indent=2,
+            )
             assert result["adopted"] is True
             assert result["chapter_number"] == chapter_number
             assert result["confirmed_tokens"] > 0

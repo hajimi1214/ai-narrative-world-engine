@@ -587,8 +587,69 @@ def experiment_plan_from_task(
     target_chars_per_chapter: int = 1800,
 ) -> dict[str, Any]:
     chapters = task.get("chapters")
-    if not isinstance(chapters, list) or len(chapters) != 3 or len(character_ids) < 1:
+    core_tension = task.get("core_tension")
+    if (
+        not isinstance(chapters, list)
+        or len(chapters) != 3
+        or len(character_ids) < 1
+        or not isinstance(core_tension, str)
+        or not core_tension.strip()
+    ):
         raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+
+    planned_chapters = []
+    for chapter in chapters:
+        if not isinstance(chapter, dict):
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+        promise = chapter.get("promise")
+        if not isinstance(promise, str) or not promise.strip():
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+        must_events = chapter.get("must_events", [])
+        forbidden_reveals = chapter.get("forbidden_reveals", [])
+        if not isinstance(must_events, list) or not isinstance(forbidden_reveals, list):
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+        if any(not isinstance(event, str) or not event.strip() for event in must_events):
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+        if any(not isinstance(reveal, str) or not reveal.strip() for reveal in forbidden_reveals):
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+        must_events = [event.strip() for event in must_events]
+        forbidden_reveals = [reveal.strip() for reveal in forbidden_reveals]
+        if not must_events or len(must_events) > 4:
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+
+        scene_beats = [
+            f"推进本章承诺：{promise.strip()}",
+            f"呈现核心张力：{core_tension.strip()}",
+            *(f"落实必需事件：{event}" for event in must_events),
+        ]
+        if not 3 <= len(scene_beats) <= 6:
+            raise ValueError("LITERARY_EXPERIMENT_TASK_INVALID")
+
+        planned_chapters.append({
+            "number": chapter["number"],
+            "volume_number": 1,
+            "arc_number": 1,
+            "title": f"第{chapter['number']}章",
+            "summary": promise.strip(),
+            "objective": promise.strip(),
+            "conflict": core_tension.strip(),
+            "pov_mode": "THIRD_PERSON_LIMITED",
+            "pov_character_ref": character_ids[0],
+            "cast_refs": character_ids,
+            "location": location,
+            "start_state": {},
+            # Keep the pilot's declared target separate from realized story facts.
+            "end_state": {
+                "planned_outcome": promise.strip(),
+                "required_events": must_events,
+                "unresolved_reveals": forbidden_reveals,
+            },
+            "scene_beats": scene_beats,
+            "must_events": must_events,
+            "forbidden_reveals": forbidden_reveals,
+            "target_words": target_chars_per_chapter,
+            "locked": True,
+        })
     return {
         "framing": {
             "target_chapters": 3,
@@ -601,26 +662,7 @@ def experiment_plan_from_task(
         "anti_ai_rules": {},
         "arcs": [],
         "volumes": [],
-        "chapters": [{
-            "number": chapter["number"],
-            "volume_number": 1,
-            "arc_number": 1,
-            "title": f"第{chapter['number']}章",
-            "summary": chapter["promise"],
-            "objective": chapter["promise"],
-            "conflict": task.get("core_tension") or "",
-            "pov_mode": "THIRD_PERSON_LIMITED",
-            "pov_character_ref": character_ids[0],
-            "cast_refs": character_ids,
-            "location": location,
-            "start_state": {},
-            "end_state": {},
-            "scene_beats": [chapter["promise"], *(chapter.get("must_events") or [])],
-            "must_events": list(chapter.get("must_events") or []),
-            "forbidden_reveals": list(chapter.get("forbidden_reveals") or []),
-            "target_words": target_chars_per_chapter,
-            "locked": True,
-        } for chapter in chapters],
+        "chapters": planned_chapters,
     }
 
 

@@ -259,6 +259,67 @@ def validate_plan_references(db: Session, project_id: str, data: dict[str, Any])
     return errors
 
 
+def chapter_task_quality_errors(chapters: list[Any]) -> list[dict[str, Any]]:
+    """Return stable approval errors for incomplete chapter tasks."""
+    missing_task: list[int] = []
+    missing_beats: list[int] = []
+
+    def non_blank_text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def valid_scene_beat(value: Any) -> bool:
+        if non_blank_text(value):
+            return True
+        if not isinstance(value, dict):
+            return False
+        has_reference = any(
+            non_blank_text(value.get(field))
+            for field in ("label", "event_ref")
+        )
+        if not has_reference:
+            return False
+        if "aliases" in value:
+            aliases = value["aliases"]
+            if (
+                not isinstance(aliases, list)
+                or any(not isinstance(alias, str) for alias in aliases)
+            ):
+                return False
+        actor_ref = value.get("responsible_actor_ref")
+        if "responsible_actor_ref" in value and not non_blank_text(actor_ref):
+            return False
+        return True
+
+    for chapter in chapters:
+        def value(field: str, default: Any = None) -> Any:
+            if isinstance(chapter, dict):
+                return chapter.get(field, default)
+            return getattr(chapter, field, default)
+
+        number = value("number")
+        if (
+            not non_blank_text(value("objective"))
+            or not non_blank_text(value("conflict"))
+            or not isinstance(value("end_state"), dict)
+            or not value("end_state")
+        ):
+            missing_task.append(number)
+        scene_beats = value("scene_beats")
+        if (
+            not isinstance(scene_beats, list)
+            or not 3 <= len(scene_beats) <= 6
+            or any(not valid_scene_beat(beat) for beat in scene_beats)
+        ):
+            missing_beats.append(number)
+
+    errors: list[dict[str, Any]] = []
+    if missing_task:
+        errors.append({"code": "CHAPTER_TASK_INCOMPLETE", "chapters": missing_task})
+    if missing_beats:
+        errors.append({"code": "SCENE_BEATS_INCOMPLETE", "chapters": missing_beats, "required": "3-6"})
+    return errors
+
+
 def _default_chapter(number: int, framing: dict[str, Any], volume: int = 1, arc: int = 1, raw: dict[str, Any] | None = None) -> dict[str, Any]:
     raw = raw or {}
     number = int(raw.get("number", number))

@@ -26,7 +26,7 @@ from .ai.provider import classify_usage
 from .api_types import AutoDirectorRunCreatePayload
 from .creation import generate_creation_directions
 from .model_router import ModelRouter, ProviderCredentialResolver
-from .planning import chapter_task_context, generate_plan, persist_plan, refresh_plan_state_boundary_audit, validate_plan_references
+from .planning import chapter_task_context, chapter_task_quality_errors, generate_plan, persist_plan, refresh_plan_state_boundary_audit, validate_plan_references
 from .planning import _default_chapter
 from .llm_actor import _extract_single_json_object
 from .quality import QualityGateService, QualityRepairService
@@ -1552,8 +1552,16 @@ class AutoDirectorOrchestrator:
             generated["style_guide"] = {**_safe_style_guide(generated.get("style_guide")), **author_style}
             generated.setdefault("anti_ai_rules", {"forbidden_patterns": []})
             forbidden_content = generated["style_guide"].get("forbidden_content", [])
-            chapters = generated.get("chapters") or [_default_chapter(number, framing) for number in range(1, framing["target_chapters"] + 1)]
+            chapters = generated.get("chapters")
+            if not isinstance(chapters, list) or not chapters:
+                raise AutoDirectorError(
+                    "PLAN_CHAPTERS_REQUIRED",
+                    "章节规划为空；不会用通用默认章节冒充已批准计划。",
+                )
             generated["chapters"] = [{**chapter, "forbidden_events": _merge_forbidden_events(chapter.get("forbidden_events"), forbidden_content)} for chapter in chapters]
+            quality_errors = chapter_task_quality_errors(generated["chapters"])
+            if quality_errors:
+                raise AutoDirectorError(quality_errors[0]["code"], str(quality_errors[0]))
             errors = validate_plan_references(db, project.id, generated)
             if errors: raise AutoDirectorError("PLAN_REFERENCE_INVALID", str(errors))
             plan = persist_plan(
