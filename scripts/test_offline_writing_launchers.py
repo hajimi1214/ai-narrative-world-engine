@@ -52,11 +52,22 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         self.archive_path = self.caller_cwd / self.relative_archive
         self.relative_receipt = Path("nested folder (with spaces)") / "synthetic candidate receipt.json"
         self.receipt_path = self.caller_cwd / self.relative_receipt
+        self.relative_summary = Path("nested folder (with spaces)") / "synthetic validation summary.json"
+        self.summary_path = self.caller_cwd / self.relative_summary
 
-    def _invoke(self, receipt_relative_path: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def _invoke(
+        self,
+        receipt_relative_path: Path | None = None,
+        summary_relative_path: Path | None = None,
+        *,
+        explicit_receipt_flag: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
         command = f'"{self.toolkit / SOURCE_LAUNCHER.name}" "{self.relative_archive}"'
         if receipt_relative_path is not None:
-            command += f' "{receipt_relative_path}"'
+            receipt_flag = " --receipt" if explicit_receipt_flag else ""
+            command += f'{receipt_flag} "{receipt_relative_path}"'
+        if summary_relative_path is not None:
+            command += f' --summary-output "{summary_relative_path}"'
         return subprocess.run(
             f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"',
             cwd=self.caller_cwd,
@@ -172,6 +183,39 @@ class PortableValidatorLauncherTests(unittest.TestCase):
         self.assertNotIn("已保存候选编辑", result.stdout)
         self.assertNotIn("Traceback", result.stdout)
         self.assertNotIn("Error", result.stdout)
+
+    def test_cmd_launcher_forwards_summary_path_from_caller_directory(self) -> None:
+        book, _ = self._write_fixture_archive(tamper_markdown=False)
+
+        result = self._invoke(summary_relative_path=self.relative_summary)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(self.summary_path.is_file())
+        payload = json.loads(self.summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema_version"], "offline-delivery-validation-summary.v1")
+        self.assertEqual(payload["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(payload["quality_approval"], "NOT_GRANTED")
+        self.assertNotIn(str(self.archive_path), self.summary_path.read_text(encoding="utf-8"))
+        self.assertNotIn(str(self.summary_path), result.stdout)
+        self.assertNotIn(book["title"], result.stdout)
+
+    def test_cmd_launcher_accepts_explicit_receipt_flag_with_summary(self) -> None:
+        book, _ = self._write_fixture_archive(tamper_markdown=False)
+        self._write_fixture_receipt(book)
+
+        result = self._invoke(
+            receipt_relative_path=self.relative_receipt,
+            summary_relative_path=self.relative_summary,
+            explicit_receipt_flag=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(self.summary_path.is_file())
+        payload = json.loads(self.summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["check_type"], "STRUCTURE_AND_RECEIPT_SNAPSHOT")
+        self.assertNotIn(str(self.receipt_path), self.summary_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

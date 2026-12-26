@@ -37,7 +37,10 @@
 
 ```bat
 validate-delivery.cmd "D:\Books\my-book.zip"
+validate-delivery.cmd "D:\Books\my-book.zip" --summary-output "D:\Books\delivery-check.json"
 ```
+
+提供 `--summary-output` 时，校验器会在指定的新路径独占保存一份 `offline-delivery-validation-summary.v1` JSON。摘要只含交付 ZIP 的 SHA-256、固定状态、章节/字符计数和质量边界，不含路径、书名、正文或回执路径；已有目标文件不会被覆盖。该参数可与 `--receipt` 一起使用。
 
 校验器只读取包内容，不解压文件、不启动 API 或模型。有效且完整的结构返回 `READY_FOR_STRUCTURAL_HANDOFF`；格式正确但有空白章节的包返回 `INCOMPLETE`；损坏或与导出内容不一致的包返回 `INVALID_ARCHIVE` 和非零退出码。结果只包含固定状态、章节数、Unicode 码点字符数及质量边界字段，不包含路径、书名或正文。`NOT_ASSESSED` 和 `NOT_GRANTED` 表示没有进行文学评估或正式批准。
 

@@ -1,14 +1,46 @@
 @echo off
 setlocal DisableDelayedExpansion
 if "%~1"=="" goto usage_error
+set "TOOLKIT_DIR=%~dp0"
 set "ARCHIVE=%~f1"
-set "RECEIPT=%~f2"
-pushd "%~dp0" >nul 2>nul
+shift
+set "RECEIPT="
+set "SUMMARY="
+set "LEGACY_RECEIPT="
+
+:parse_arguments
+if "%~1"=="" goto arguments_ready
+if /i "%~1"=="--receipt" goto parse_receipt
+if /i "%~1"=="--summary-output" goto parse_summary
+if defined LEGACY_RECEIPT goto usage_error
+set "LEGACY_RECEIPT=%~f1"
+shift
+goto parse_arguments
+
+:parse_receipt
+if defined RECEIPT goto usage_error
+shift
+if "%~1"=="" goto usage_error
+set "RECEIPT=%~f1"
+shift
+goto parse_arguments
+
+:parse_summary
+if defined SUMMARY goto usage_error
+shift
+if "%~1"=="" goto usage_error
+set "SUMMARY=%~f1"
+shift
+goto parse_arguments
+
+:arguments_ready
+if defined LEGACY_RECEIPT (
+    if defined RECEIPT goto usage_error
+    set "RECEIPT=%LEGACY_RECEIPT%"
+)
+pushd "%TOOLKIT_DIR%" >nul 2>nul
 if errorlevel 1 goto package_error
-if not exist "%~dp0validate_offline_delivery.py" goto validator_error
-set "NWE_PORTABLE_ARCHIVE=%ARCHIVE%"
-set "NWE_PORTABLE_RECEIPT="
-if not "%RECEIPT%"=="" set "NWE_PORTABLE_RECEIPT=%RECEIPT%"
+if not exist "validate_offline_delivery.py" goto validator_error
 
 python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
 if not errorlevel 1 goto run_python
@@ -17,17 +49,37 @@ if not errorlevel 1 goto run_py
 goto python_error
 
 :run_python
-python -c "import os,runpy,sys; p='validate_offline_delivery.py'; r=os.environ.get('NWE_PORTABLE_RECEIPT'); sys.argv=[p, os.environ['NWE_PORTABLE_ARCHIVE']] + (['--receipt',r] if r else []); runpy.run_path(p,run_name='__main__')"
-set "RESULT=%ERRORLEVEL%"
-goto finish
+set "PYTHON_COMMAND=python"
+goto run_validator
 
 :run_py
-py -3 -c "import os,runpy,sys; p='validate_offline_delivery.py'; r=os.environ.get('NWE_PORTABLE_RECEIPT'); sys.argv=[p, os.environ['NWE_PORTABLE_ARCHIVE']] + (['--receipt',r] if r else []); runpy.run_path(p,run_name='__main__')"
+set "PYTHON_COMMAND=py -3"
+goto run_validator
+
+:run_validator
+if defined RECEIPT goto run_with_receipt
+if defined SUMMARY goto run_with_summary
+%PYTHON_COMMAND% validate_offline_delivery.py "%ARCHIVE%"
+goto capture_result
+
+:run_with_receipt
+if defined SUMMARY goto run_with_both
+%PYTHON_COMMAND% validate_offline_delivery.py "%ARCHIVE%" --receipt "%RECEIPT%"
+goto capture_result
+
+:run_with_summary
+%PYTHON_COMMAND% validate_offline_delivery.py "%ARCHIVE%" --summary-output "%SUMMARY%"
+goto capture_result
+
+:run_with_both
+%PYTHON_COMMAND% validate_offline_delivery.py "%ARCHIVE%" --receipt "%RECEIPT%" --summary-output "%SUMMARY%"
+
+:capture_result
 set "RESULT=%ERRORLEVEL%"
 goto finish
 
 :usage_error
-echo Usage: validate-delivery.cmd "full path to delivery ZIP" ["paired provenance receipt JSON"] 1>&2
+echo Usage: validate-delivery.cmd "delivery ZIP" [--receipt "receipt JSON"] [--summary-output "summary JSON"] 1>&2
 exit /b 2
 
 :validator_error

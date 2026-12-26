@@ -2,6 +2,8 @@
 
 import json
 import hashlib
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import os
 import struct
 import subprocess
@@ -611,6 +613,109 @@ class OfflineDeliveryValidatorTests(unittest.TestCase):
         self.assertNotIn(str(path), result.stdout)
         self.assertNotIn("PRIVATE_SYNTHETIC_BODY", result.stdout)
         self.assertEqual(result.stderr, "")
+
+    def test_summary_output_saves_fixed_fields_and_archive_hash_without_path_or_body(self):
+        archive = self._write_archive()
+        summary = self.directory / "delivery-summary.json"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--summary-output", str(summary)],
+            capture_output=True, text=True, env=self._subprocess_environment(), check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        payload = json.loads(summary.read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema_version"], "offline-delivery-validation-summary.v1")
+        self.assertEqual(payload["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(payload["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(payload["check_type"], "STRUCTURE_ONLY")
+        self.assertEqual(payload["quality_approval"], "NOT_GRANTED")
+        self.assertNotIn(str(archive), summary.read_text(encoding="utf-8"))
+        self.assertNotIn("PRIVATE_SYNTHETIC_TITLE", summary.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(result.stdout)["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+
+    def test_summary_output_with_receipt_preserves_snapshot_check_type(self):
+        archive = self._write_archive()
+        receipt = self._write_receipt(_make_book())
+        summary = self.directory / "receipt-summary.json"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--receipt", str(receipt),
+             "--summary-output", str(summary)],
+            capture_output=True, text=True, env=self._subprocess_environment(), check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        payload = json.loads(summary.read_text(encoding="utf-8"))
+        self.assertEqual(payload["check_type"], "STRUCTURE_AND_RECEIPT_SNAPSHOT")
+        self.assertNotIn(str(receipt), summary.read_text(encoding="utf-8"))
+
+    def test_summary_hash_stays_bound_to_snapshot_when_archive_is_replaced(self):
+        archive = self._write_archive()
+        summary = self.directory / "replaced-archive-summary.json"
+        original_stat = archive.stat()
+        original_bytes = archive.read_bytes()
+        replacement_bytes = b"X" * len(original_bytes)
+        self.assertNotEqual(hashlib.sha256(original_bytes).digest(), hashlib.sha256(replacement_bytes).digest())
+        validate_archive = validator.validate_archive
+
+        def validate_then_replace(snapshot, receipt_path=None):
+            result = validate_archive(snapshot, receipt_path)
+            archive.write_bytes(replacement_bytes)
+            os.utime(archive, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            return result
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.object(validator, "validate_archive", side_effect=validate_then_replace):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = validator.main([str(archive), "--summary-output", str(summary)])
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertTrue(summary.exists())
+        payload = json.loads(summary.read_text(encoding="utf-8"))
+        self.assertEqual(payload["archive_sha256"], hashlib.sha256(original_bytes).hexdigest())
+        self.assertEqual(payload["status"], "READY_FOR_STRUCTURAL_HANDOFF")
+        self.assertEqual(archive.stat().st_size, len(original_bytes))
+        self.assertEqual(archive.stat().st_mtime_ns, original_stat.st_mtime_ns)
+
+    def test_summary_output_rejects_existing_target_without_overwriting(self):
+        archive = self._write_archive()
+        summary = self.directory / "existing-summary.json"
+        original = b"KEEP_EXISTING_SUMMARY"
+        summary.write_bytes(original)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--summary-output", str(summary)],
+            capture_output=True, text=True, env=self._subprocess_environment(), check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(summary.read_bytes(), original)
+        self.assertEqual(result.stderr, "无法保存核验摘要。\n")
+        self.assertNotIn(str(summary), result.stdout)
+
+    def test_summary_output_missing_parent_is_fixed_failure_without_partial_file(self):
+        archive = self._write_archive()
+        summary = self.directory / "missing" / "summary.json"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--summary-output", str(summary)],
+            capture_output=True, text=True, env=self._subprocess_environment(), check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, "无法保存核验摘要。\n")
+        self.assertFalse(summary.exists())
+        self.assertNotIn(str(summary), result.stdout)
+
+    def test_invalid_archive_can_save_fixed_invalid_summary(self):
+        archive = self.directory / "invalid-readable.zip"
+        archive.write_bytes(b"PRIVATE_INVALID_ARCHIVE_BYTES")
+        summary = self.directory / "invalid-summary.json"
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(archive), "--summary-output", str(summary)],
+            capture_output=True, text=True, env=self._subprocess_environment(), check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads(summary.read_text(encoding="utf-8"))
+        self.assertEqual(payload["status"], "INVALID_ARCHIVE")
+        self.assertEqual(payload["archive_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertNotIn("PRIVATE_INVALID_ARCHIVE_BYTES", summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

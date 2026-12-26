@@ -4,9 +4,11 @@
 import json
 import io
 import hashlib
+import os
 import struct
 import stat
 import sys
+import tempfile
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
@@ -60,6 +62,19 @@ def _invalid():
     return {"status": "INVALID_ARCHIVE", "check_type": "STRUCTURE_ONLY", "planned_chapter_count": 12,
             "saved_chapter_count": 0, "missing_chapter_count": 0, "saved_character_count": 0,
             "literary_quality_status": "NOT_ASSESSED", "quality_approval": "NOT_GRANTED"}
+
+SUMMARY_SCHEMA_VERSION = "offline-delivery-validation-summary.v1"
+SUMMARY_NOTICE = "仅记录离线交付结构与回执快照校验结果，不代表小说成书、文学审校或正式质量批准。"
+SUMMARY_RESULT_FIELDS = (
+    "status",
+    "check_type",
+    "planned_chapter_count",
+    "saved_chapter_count",
+    "missing_chapter_count",
+    "saved_character_count",
+    "literary_quality_status",
+    "quality_approval",
+)
 
 def _sha256(value):
     return hashlib.sha256(value).hexdigest()
@@ -315,6 +330,14 @@ def _epub_xml(raw, *, allow_external_doctype=False):
 @contextmanager
 def _open_preflighted_zip(path, *, max_entries):
     """Preflight and parse a path through one stable file handle."""
+    if hasattr(path, "read") and hasattr(path, "seek"):
+        source = path
+        source.seek(0)
+        _preflight_zip_directory(source, max_entries=max_entries)
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            yield archive, source
+        return
     with Path(path).open("rb") as source:
         _preflight_zip_directory(source, max_entries=max_entries)
         source.seek(0)
@@ -410,10 +433,18 @@ def _validate_epub(raw_epub, chapters):
 
 
 def _validate(path, receipt_path=None):
-    size = path.stat().st_size
-    if size > MAX_BYTES or not path.is_file():
+    if isinstance(path, (bytes, bytearray)):
+        size = len(path)
+        source = io.BytesIO(path)
+    else:
+        path = Path(path)
+        size = path.stat().st_size
+        if not path.is_file():
+            raise ValueError
+        source = path
+    if size > MAX_BYTES:
         raise ValueError
-    with _open_preflighted_zip(path, max_entries=11) as (archive, raw_file):
+    with _open_preflighted_zip(source, max_entries=11) as (archive, raw_file):
         entries = archive.infolist()
         names = {item.filename for item in entries}
         is_workbench_zip = len(entries) == 4 and names == NAMES
@@ -542,25 +573,122 @@ def _validate(path, receipt_path=None):
             "saved_character_count": saved_chars, "literary_quality_status": "NOT_ASSESSED",
             "quality_approval": "NOT_GRANTED"}
 
-def validate_archive(path: Path, receipt_path: Path | None = None) -> dict:
+def validate_archive(path: Path | bytes, receipt_path: Path | None = None) -> dict:
     try:
-        return _validate(Path(path), receipt_path)
+        source = path if isinstance(path, (bytes, bytearray)) else Path(path)
+        return _validate(source, receipt_path)
     except Exception:
         return _invalid()
 
+
+def _archive_snapshot(path: Path) -> bytes:
+    snapshot = bytearray()
+    with Path(path).open("rb") as source:
+        while len(snapshot) <= MAX_BYTES:
+            remaining = MAX_BYTES + 1 - len(snapshot)
+            chunk = source.read(min(READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                return bytes(snapshot)
+            snapshot.extend(chunk)
+    raise ValueError
+
+
+def _archive_sha256(snapshot: bytes) -> str:
+    return hashlib.sha256(snapshot).hexdigest()
+
+
+def _summary_payload(result: dict, archive_sha256: str) -> dict:
+    return {
+        "schema_version": SUMMARY_SCHEMA_VERSION,
+        "archive_sha256": archive_sha256,
+        **{field: result[field] for field in SUMMARY_RESULT_FIELDS},
+        "notice": SUMMARY_NOTICE,
+    }
+
+
+def _write_summary(path: Path, result: dict, archive_sha256: str) -> bool:
+    serialized = json.dumps(
+        _summary_payload(result, archive_sha256),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ) + "\n"
+    destination = Path(path)
+    descriptor = None
+    temporary_path = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+            descriptor = None
+            output.write(serialized)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary_path, destination)
+        temporary_path.unlink()
+        return True
+    except Exception:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except Exception:
+                pass
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except Exception:
+                pass
+        return False
+
+
+def _parse_args(args: list[str]):
+    if not args:
+        return None
+    archive_path = Path(args[0])
+    receipt_path = None
+    summary_path = None
+    index = 1
+    while index < len(args):
+        flag = args[index]
+        if index + 1 >= len(args) or flag not in {"--receipt", "--summary-output"}:
+            return None
+        value = Path(args[index + 1])
+        if flag == "--receipt":
+            if receipt_path is not None:
+                return None
+            receipt_path = value
+        elif summary_path is not None:
+            return None
+        else:
+            summary_path = value
+        index += 2
+    return archive_path, receipt_path, summary_path
+
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    receipt_path = None
-    if len(args) == 1:
-        archive_path = Path(args[0])
-    elif len(args) == 3 and args[1] == "--receipt":
-        archive_path, receipt_path = Path(args[0]), Path(args[2])
-    else:
-        archive_path = None
-    result = validate_archive(archive_path, receipt_path) if archive_path is not None else _invalid()
+    parsed = _parse_args(args)
+    archive_path, receipt_path, summary_path = parsed if parsed is not None else (None, None, None)
+    result = _invalid()
+    summary_saved = True
+    if summary_path is not None and archive_path is not None:
+        try:
+            archive_snapshot = _archive_snapshot(archive_path)
+            result = validate_archive(archive_snapshot, receipt_path)
+            archive_sha256 = _archive_sha256(archive_snapshot)
+        except Exception:
+            summary_saved = False
+            result = _invalid()
+        else:
+            summary_saved = _write_summary(summary_path, result, archive_sha256)
+    elif archive_path is not None:
+        result = validate_archive(archive_path, receipt_path)
     try:
         sys.stdout.write(json.dumps(result, separators=(",", ":"), ensure_ascii=True) + "\n")
     except Exception:
+        return 1
+    if not summary_saved:
+        sys.stderr.write("无法保存核验摘要。\n")
         return 1
     return 0 if result["status"] != "INVALID_ARCHIVE" else 1
 
