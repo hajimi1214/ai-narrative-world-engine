@@ -493,10 +493,13 @@ def test_connection_test_is_persistently_single_use_and_cost_unknown(tmp_path: P
     reserved = reserve_connection_test(
         root, project_id="temporary-connection-project",
         provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
-        model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+        model="deepseek-v4.1-flash-1017",
     )
     assert reserved["max_output_tokens"] == 64
     assert reserved["retry_limit"] == 0
+    assert reserved["provider_account_cap_confirmed_by_author"] is False
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["connection_test"]["provider_account_hard_cap_confirmed_by_author"] is False
     result = finish_connection_test(
         root, status="SUCCEEDED",
         usage={"usage_status": "UNKNOWN", "total_tokens": 0},
@@ -504,13 +507,15 @@ def test_connection_test_is_persistently_single_use_and_cost_unknown(tmp_path: P
         accounted_calls=1,
     )
     assert result["provider_cost_status"] == "UNKNOWN"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["connection_test"]["provider_account_hard_cap_confirmed_by_author"] is False
     ledger = json.loads((root / "connection-test.json").read_text(encoding="utf-8"))
     assert ledger["attempt_count"] == 1
     with pytest.raises(ValueError, match="EXPERIMENT_CONNECTION_TEST_ALREADY_USED"):
         reserve_connection_test(
             root, project_id="temporary-connection-project",
             provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
-            model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+            model="deepseek-v4.1-flash-1017",
         )
 
 
@@ -523,7 +528,7 @@ def test_connection_test_rejects_project_mismatch_before_writing_attempt(tmp_pat
         reserve_connection_test(
             root, project_id="different-project",
             provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
-            model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+            model="deepseek-v4.1-flash-1017",
         )
 
     assert not (root / "connection-test.json").exists()
@@ -560,7 +565,7 @@ def test_connection_test_rejects_missing_project_binding_before_writing_attempt(
         reserve_connection_test(
             root, project_id=requested_project_id,
             provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
-            model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+            model="deepseek-v4.1-flash-1017",
         )
 
     assert not (root / "connection-test.json").exists()
@@ -580,7 +585,7 @@ def test_connection_status_is_project_scoped_and_omits_response_body(tmp_path: P
     reserve_connection_test(
         root, project_id="temporary-connection-project",
         provider="openai_compatible", base_url="https://newapi.moeraku.com/v1",
-        model="deepseek-v4.1-flash-1017", confirm_provider_cap=True,
+        model="deepseek-v4.1-flash-1017",
     )
     finish_connection_test(
         root, status="FAILED", upstream_status=401,

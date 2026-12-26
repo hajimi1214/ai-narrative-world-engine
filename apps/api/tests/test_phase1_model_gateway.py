@@ -884,8 +884,34 @@ def test_phase07_connection_test_is_single_use_and_writes_only_safe_ledger(tmp_p
         "base_url": "https://newapi.moeraku.com/v1",
         "model": "deepseek-v4.1-flash",
         "api_key": "synthetic-test-key",
-        "confirm_provider_account_cap": True,
     }
+
+    configured = client.put(
+        f"/projects/{project.id}/model-config",
+        json={
+            "provider": "openai_compatible",
+            "base_url": "https://newapi.moeraku.com/v1",
+            "single_model_mode": True,
+            "shared_model": "deepseek-v4.1-flash",
+            "writer_model": "deepseek-v4.1-flash",
+            "api_key": "synthetic-test-key",
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    model_config = client.get(f"/projects/{project.id}/model-config")
+    assert model_config.status_code == 200
+    assert model_config.json()["literary_experiment_workspace"] is True
+    assert model_config.json()["literary_experiment_connection_test"]["attempt_count"] == 0
+    unrelated_project = Project(name="Unrelated project during Phase 7 test")
+    session.add(unrelated_project); session.commit()
+    unrelated_saved = client.put(
+        f"/projects/{unrelated_project.id}/model-config",
+        json={"provider": "openai_compatible", "base_url": "https://unrelated.example/v1", "writer_model": "unrelated-model"},
+    )
+    assert unrelated_saved.status_code == 200, unrelated_saved.text
+    unrelated_config = client.get(f"/projects/{unrelated_project.id}/model-config")
+    assert unrelated_config.status_code == 200
+    assert unrelated_config.json().get("literary_experiment_workspace") is not True
 
     first = client.post(f"/projects/{project.id}/model-config/test-generation", json=payload)
     assert first.status_code == 200, first.text
@@ -906,6 +932,8 @@ def test_phase07_connection_test_is_single_use_and_writes_only_safe_ledger(tmp_p
     assert ledger["attempts"][0]["status"] == "SUCCEEDED"
     assert ledger["attempts"][0]["response_text"] == "连接成功。"
     assert experiment["connection_test"]["status"] == "SUCCEEDED"
+    assert experiment["connection_test"]["provider_account_hard_cap_confirmed_by_author"] is False
+    assert ledger["attempts"][0]["provider_account_cap_confirmed_by_author"] is False
     assert "synthetic-test-key" not in ledger_path.read_text(encoding="utf-8")
     assert "synthetic-test-key" not in record_path.read_text(encoding="utf-8")
 

@@ -94,14 +94,11 @@ def reserve_connection_test(
     provider: str,
     base_url: str,
     model: str,
-    confirm_provider_cap: bool,
 ) -> dict[str, Any]:
     root = experiment_directory.resolve()
     record_path = root / "experiment.json"
     lock_path = root / ".connection-test.lock"
     ledger_path = root / "connection-test.json"
-    if not confirm_provider_cap:
-        raise ValueError("EXPERIMENT_PROVIDER_CAP_CONFIRMATION_REQUIRED")
     with _exclusive_file_lock(lock_path):
         record = _read_record(record_path)
         expected = record["connection_test"]
@@ -131,8 +128,6 @@ def reserve_connection_test(
             }
         if ledger["attempt_count"] >= 1 or ledger["status"] == "IN_FLIGHT":
             raise ValueError("EXPERIMENT_CONNECTION_TEST_ALREADY_USED")
-        if expected.get("provider_account_hard_cap_confirmed_by_author") is not False:
-            raise ValueError("EXPERIMENT_PROVIDER_CAP_CONFIRMATION_INVALID")
         attempt = {
             "attempt_number": 1,
             "project_id": project_id,
@@ -143,7 +138,7 @@ def reserve_connection_test(
             "status": "IN_FLIGHT",
             "max_output_tokens": 64,
             "retry_limit": 0,
-            "provider_account_cap_confirmed_by_author": True,
+            "provider_account_cap_confirmed_by_author": False,
             "usage": None,
             "elapsed_ms": None,
             "request_id": None,
@@ -157,7 +152,6 @@ def reserve_connection_test(
         ledger["status"] = "IN_FLIGHT"
         ledger["attempts"] = [attempt]
         _write_record_atomic(ledger_path, ledger)
-        record["connection_test"]["provider_account_hard_cap_confirmed_by_author"] = True
         record["connection_test"]["status"] = "IN_FLIGHT"
         record["connection_test"]["attempts"] = [{
             key: value

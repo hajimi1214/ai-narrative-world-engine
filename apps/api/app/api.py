@@ -1491,9 +1491,10 @@ def get_model_config(project_id:str,db:Session=Depends(get_db)):
     if payload is not None and experiment_root:
         try:
             from .literary_experiment_runner import connection_test_status
-            payload["literary_experiment_connection_test"] = connection_test_status(
-                Path(experiment_root), project_id,
-            )
+            experiment_status = connection_test_status(Path(experiment_root), project_id)
+            if experiment_status is not None:
+                payload["literary_experiment_workspace"] = True
+                payload["literary_experiment_connection_test"] = experiment_status
         except (OSError, ValueError, KeyError, TypeError):
             payload["literary_experiment_connection_test"] = {
                 "status": "LEDGER_UNAVAILABLE",
@@ -1719,7 +1720,6 @@ def test_generation_config(project_id: str, payload: Payload, db: Session = Depe
                 provider=provider_name,
                 base_url=base_url,
                 model=model,
-                confirm_provider_cap=values.get("confirm_provider_account_cap") is True,
             )
         elif tidal_echo_root:
             from .tidal_echo_connection import reserve_connection_attempt
@@ -1849,7 +1849,6 @@ def test_generation_config(project_id: str, payload: Payload, db: Session = Depe
         safe_codes = {
             "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_UNSUPPORTED",
             "MODEL_CREDENTIAL_VAULT_NOT_CONFIGURED", "MODEL_CREDENTIAL_INVALID",
-            "EXPERIMENT_PROVIDER_CAP_CONFIRMATION_REQUIRED", "EXPERIMENT_PROVIDER_CAP_CONFIRMATION_INVALID",
             "EXPERIMENT_CONNECTION_PROJECT_MISMATCH",
             "EXPERIMENT_CONNECTION_ROUTE_MISMATCH", "EXPERIMENT_CONNECTION_TEST_ALREADY_USED",
             "TIDAL_ECHO_CONNECTION_ALREADY_RUNNING", "TIDAL_ECHO_CONNECTION_CONFIGURATION_ALREADY_TESTED",

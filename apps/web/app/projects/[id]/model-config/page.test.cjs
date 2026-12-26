@@ -160,10 +160,20 @@ test("generation testing requires one explicit guarded button action", () => {
       assert.ok(disabled.includes(requirement), `generation test button should be disabled without ${requirement}`);
     }
   }
-  assert.ok(buttons.some(({ disabled }) => disabled.includes("!config.tidal_echo_workspace && !providerCapConfirmed")),
-    "non-workspace generation tests must require explicit provider spending-cap confirmation");
+  assert.ok(buttons.some(({ disabled }) => disabled.includes("requiresProviderCapConfirmation(config) && !providerCapConfirmed")),
+    "ordinary project generation tests must retain the provider spending-cap confirmation");
+  assert.ok(buttons.every(({ disabled }) => disabled.includes("requiresProviderCapConfirmation(config) && !providerCapConfirmed")),
+    "both generation-test actions should use the same confirmation predicate");
   assert.match(source, /const \[providerCapConfirmed, setProviderCapConfirmed\] = useState\(false\)/,
     "provider spending-cap confirmation must default to unchecked");
+});
+
+test("provider cap confirmation is only required outside frozen experiment workspaces", () => {
+  const requiresConfirmation = compileNamedFunction("requiresProviderCapConfirmation");
+
+  assert.equal(requiresConfirmation({}), true);
+  assert.equal(requiresConfirmation({ tidal_echo_workspace: true }), false);
+  assert.equal(requiresConfirmation({ literary_experiment_workspace: true }), false);
 });
 
 test("generation connection test follows the shared model in single-model mode", () => {
@@ -292,6 +302,7 @@ function createGenerationTestHandler(shared, projectId, options = {}) {
     loadRequestSequence: shared.loadRequestSequence,
     isCurrentModelConfigLoad: compileNamedFunction("isCurrentModelConfigLoad"),
     generationTestModel: compileNamedFunction("generationTestModel"),
+    requiresProviderCapConfirmation: compileNamedFunction("requiresProviderCapConfirmation"),
     generationConnectionFailureMessages: compileNamedFunction("generationConnectionFailureMessages", {
       modelConnectionFailureDiagnostic: diagnosticExports.modelConnectionFailureDiagnostic,
     }),
