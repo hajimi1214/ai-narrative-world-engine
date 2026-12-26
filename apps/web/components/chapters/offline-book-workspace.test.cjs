@@ -209,6 +209,8 @@ function createWorkspaceHarness(
   const downloads = [];
   const objectUrls = new Map();
   const urlEvents = [];
+  const attachedAnchors = new Set();
+  let downloadFailureSite = null;
   const timers = [];
   const listeners = new Map();
   const hookSlots = [];
@@ -307,17 +309,34 @@ function createWorkspaceHarness(
   const document = {
     createElement(tag) {
       assert.equal(tag, "a");
+      if (downloadFailureSite === "createElement") {
+        throw new Error("PRIVATE_SYNTHETIC_CREATE_ELEMENT_FAILURE");
+      }
       const anchor = {
         click() {
+          if (downloadFailureSite === "click") {
+            throw new Error("PRIVATE_SYNTHETIC_CLICK_FAILURE");
+          }
           downloads.push({ filename: this.download, blob: objectUrls.get(this.href), url: this.href });
           urlEvents.push({ type: "click", url: this.href });
         },
-        remove() { urlEvents.push({ type: "remove", url: this.href }); },
+        remove() {
+          attachedAnchors.delete(this);
+          urlEvents.push({ type: "remove", url: this.href });
+        },
       };
       anchors.push(anchor);
       return anchor;
     },
-    body: { appendChild() {} },
+    body: {
+      appendChild(anchor) {
+        attachedAnchors.add(anchor);
+        urlEvents.push({ type: "append", url: anchor.href });
+        if (downloadFailureSite === "appendChild") {
+          throw new Error("PRIVATE_SYNTHETIC_APPEND_FAILURE");
+        }
+      },
+    },
   };
   class TestBlob {
     constructor(parts, options) {
@@ -384,6 +403,7 @@ function createWorkspaceHarness(
     downloads,
     objectUrls,
     urlEvents,
+    attachedAnchors,
     timers,
     listeners,
     localStorage,
@@ -391,6 +411,7 @@ function createWorkspaceHarness(
     storage,
     tree: () => tree,
     find,
+    failDownloadAt(site) { downloadFailureSite = site; },
     collect(node, predicate) {
       const found = [];
       walk(node, (candidate) => { if (predicate(candidate)) found.push(candidate); });
@@ -531,7 +552,7 @@ test("candidate receipt download uses only the saved snapshot and releases its d
   assert.deepEqual(jsonPlain(await delivery.parseOfflineCandidateProvenanceReceipt(receiptJson, savedBook)), receiptProvenance);
   assert.doesNotMatch(receiptJson, /已保存合成|尚未保存|编辑器尚未保存|body|title|author_note/);
   assert.deepEqual(Array.from(harness.storage.entries()), before, "receipt export must never write a saved draft or source record");
-  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "append", "click", "remove"]);
   assert.equal(harness.objectUrls.get(download.url), download.blob);
   assert.equal(harness.timers.length, 1);
   harness.timers[0].callback();
@@ -990,12 +1011,12 @@ test("ZIP download packages only freshly read saved chapters and title, then rel
   assert.equal(check.quality_approval, "NOT_GRANTED");
   assert.equal(check.formal_quality_approval, "NOT_GRANTED");
   assert.deepEqual(Array.from(harness.storage.entries()), storageBeforeDownload);
-  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "append", "click", "remove"]);
   assert.equal(harness.objectUrls.get(download.url), download.blob, "the URL must remain valid while the click is dispatched");
   assert.equal(harness.timers.length, 1);
   assert.equal(harness.timers[0].delay, 1000);
   harness.timers[0].callback();
-  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove", "revoke"]);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "append", "click", "remove", "revoke"]);
   assert.equal(harness.objectUrls.size, 0);
   tree = harness.render();
   assert.match(harness.text(tree), /结构检查发现缺少第 3、4、5、6、7、8、9、10、11、12 章/);
@@ -1035,11 +1056,11 @@ test("EPUB download builds a reader file from freshly read saved work and releas
   assert.equal(Object.values(files).some((content) => content.includes(editor.props.simulatedUnsavedText)), false);
   assert.equal(Object.values(files).some((content) => content.includes("尚未保存的书名")), false);
   assert.deepEqual(Array.from(harness.storage.entries()), storageBeforeDownload, "EPUB generation must not alter local source values");
-  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove"]);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "append", "click", "remove"]);
   assert.equal(harness.objectUrls.get(download.url), download.blob, "the EPUB URL must remain valid while click dispatches");
   assert.equal(harness.timers.length, 1);
   harness.timers[0].callback();
-  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "click", "remove", "revoke"]);
+  assert.deepEqual(harness.urlEvents.map((event) => event.type), ["create", "append", "click", "remove", "revoke"]);
   assert.equal(harness.objectUrls.size, 0);
   tree = harness.render();
   assert.match(harness.text(tree), /已下载本机保存稿 EPUB 阅读候选/);
@@ -1061,6 +1082,50 @@ test("EPUB download failure shows a generic message and does not leak storage er
   assert.doesNotMatch(harness.text(updated), /PRIVATE_EPUB_STORAGE_FAILURE/);
   harness.cleanup();
 });
+
+for (const [format, buttonText] of [
+  ["book", "整书 JSON 备份"],
+  ["delivery ZIP", "下载本机保存稿 ZIP"],
+  ["EPUB", "下载 EPUB 阅读版"],
+  ["provenance receipt", "下载来源追踪收据"],
+]) {
+  for (const failureSite of ["createElement", "appendChild", "click"]) {
+    test(`${format} download releases browser resources when ${failureSite} fails`, async () => {
+      const harness = createWorkspaceHarness();
+      if (format === "provenance receipt") {
+        book.restoreOfflineBook(harness.localStorage, receiptBookFixture(), "local", receiptProvenance);
+      }
+      let tree = harness.render();
+      tree = harness.render();
+      harness.failDownloadAt(failureSite);
+      const button = harness.find(
+        tree,
+        (node) => node.type === "button" && harness.text(node) === buttonText,
+      );
+      assert.ok(button, `${format} must have an author download action`);
+      button.props.onClick();
+      if (format === "provenance receipt") await harness.finishReceiptCreation();
+
+      const updated = harness.render();
+      assert.equal(harness.downloads.length, 0);
+      assert.equal(harness.objectUrls.size, 0, `${format} must revoke the URL after a download-stage failure`);
+      assert.equal(harness.attachedAnchors.size, 0, `${format} must remove any link attached before failure`);
+      assert.ok(harness.urlEvents.some((event) => event.type === "create"));
+      assert.ok(harness.urlEvents.some((event) => event.type === "revoke"));
+      if (failureSite === "createElement") {
+        assert.equal(harness.anchors.length, 0);
+        assert.equal(harness.urlEvents.some((event) => event.type === "remove"), false);
+      } else {
+        assert.equal(harness.anchors.length, 1);
+        assert.equal(harness.urlEvents.some((event) => event.type === "remove"), true);
+      }
+      const alert = harness.find(updated, (node) => node.props?.role === "alert");
+      assert.ok(alert, `${format} must show its existing failure feedback`);
+      assert.doesNotMatch(harness.text(updated), /PRIVATE_SYNTHETIC_(?:CREATE_ELEMENT|APPEND|CLICK)_FAILURE/);
+      harness.cleanup();
+    });
+  }
+}
 
 test("corrupt saved storage blocks ZIP download and preserves raw data and the unsaved editor", () => {
   for (const corruptKey of [notes.offlineNoteKey(localChapterId), book.offlineBookMetadataKey("local")]) {

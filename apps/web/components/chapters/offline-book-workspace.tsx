@@ -50,6 +50,54 @@ function displayedCandidateProvenance(stored: OfflineBookCandidateProvenance): C
   };
 }
 
+function requestBookDownload(
+  filename: string,
+  content: string | Uint8Array<ArrayBuffer> | ArrayBuffer,
+  type: string,
+) {
+  let url: string | null = null;
+  let anchor: HTMLAnchorElement | null = null;
+  let clickCompleted = false;
+
+  try {
+    const blob = new Blob([content], { type });
+    url = URL.createObjectURL(blob);
+    anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    clickCompleted = true;
+  } finally {
+    try {
+      anchor?.remove();
+    } catch {
+      // DOM cleanup must not replace the original download error.
+    }
+
+    if (url !== null) {
+      const cleanupUrl = url;
+      const revokeUrl = () => {
+        try {
+          URL.revokeObjectURL(cleanupUrl);
+        } catch {
+          // Releasing a browser URL is best-effort and must not mask click errors.
+        }
+      };
+
+      if (!clickCompleted) {
+        revokeUrl();
+      } else {
+        try {
+          window.setTimeout(revokeUrl, 1000);
+        } catch {
+          revokeUrl();
+        }
+      }
+    }
+  }
+}
+
 export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string; chapterNumber: number }) {
   const [summary, setSummary] = useState<{ written: number; characters: number } | null>(null);
   const [bookTitle, setBookTitle] = useState("");
@@ -210,15 +258,11 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     try {
       const book = readOfflineBook(window.localStorage, bookId);
       const content = format === "json" ? serializeOfflineBook(book) : format === "md" ? offlineBookMarkdown(book) : offlineBookText(book);
-      const blob = new Blob([content], { type: format === "json" ? "application/json;charset=utf-8" : format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `local-book-${bookId}-${new Date().toISOString().replace(/\D/g, "")}.${format}`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      requestBookDownload(
+        `local-book-${bookId}-${new Date().toISOString().replace(/\D/g, "")}.${format}`,
+        content,
+        format === "json" ? "application/json;charset=utf-8" : format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8",
+      );
       updateSummary(book);
       setMessage("已导出十二章本机保存稿；未保存的编辑内容未包含在文件中。");
     } catch {
@@ -232,15 +276,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       const book = readOfflineBook(window.localStorage, bookId);
       const delivery = buildOfflineBookDelivery(book);
       const zip = createOfflineBookDeliveryZip(delivery.files);
-      const blob = new Blob([zip], { type: "application/zip" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = offlineBookDeliveryFilename(book.title);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      requestBookDownload(offlineBookDeliveryFilename(book.title), zip, "application/zip");
       updateSummary(book);
       setMessage(delivery.deliveryCheck.status === "INCOMPLETE"
         ? `已下载本机保存稿 ZIP；结构检查发现缺少第 ${delivery.deliveryCheck.missing_chapters.join("、")} 章，未保存的编辑内容未包含。`
@@ -255,15 +291,7 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
     try {
       const book = readOfflineBook(window.localStorage, bookId);
       const epub = buildOfflineBookEpub(book, `urn:nwe:offline-book:${bookId}`);
-      const blob = new Blob([epub], { type: "application/epub+zip" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = offlineBookEpubFilename(book.title);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      requestBookDownload(offlineBookEpubFilename(book.title), epub, "application/epub+zip");
       setError("");
       setMessage("已下载本机保存稿 EPUB 阅读候选；仅包含已保存内容，尚未进行文学审校或质量批准。");
     } catch {
@@ -305,15 +333,11 @@ export function OfflineBookWorkspace({ bookId, chapterNumber }: { bookId: string
       if (JSON.stringify(receipt) !== JSON.stringify(latestReceipt)
         || savedSnapshot(latestBook) !== savedSnapshot(finalBook)
         || JSON.stringify(latestProvenance) !== JSON.stringify(finalProvenance)) throw new Error("snapshot changed");
-      const blob = new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = "candidate-provenance-receipt.json";
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      requestBookDownload(
+        "candidate-provenance-receipt.json",
+        JSON.stringify(receipt, null, 2),
+        "application/json;charset=utf-8",
+      );
       setMessage("来源追踪收据已下载，绑定下载时的已保存内容快照。后续修改并保存后，旧收据将失效；请重新下载与书稿配对的收据。");
     } catch {
       if (isCurrentRequest()) {
